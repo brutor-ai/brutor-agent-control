@@ -4,6 +4,9 @@
  */
 
 import type { ApiResponse, ApiSendableBody } from './api/controlPlaneTypes';
+import type { SkillPricingTable } from './declaredPrices';
+import type { SkillOriginType } from './skillAdmission';
+import type { SkillVerificationStatus } from './skillProvenance';
 
 /**
  * Agent Skill Types
@@ -16,7 +19,8 @@ import type { ApiResponse, ApiSendableBody } from './api/controlPlaneTypes';
  * - resources - fetch files from the skill execution
  * - scripts - run as part of the skill execution
  * - assets - fetch assets from the skill execution
- * - Lifecycle: draft → validated → published → deprecated → archived
+ * - Lifecycle: draft → validated → published → deprecated → archived; a published,
+ *   deprecated or archived version may be revoked (final)
  * - Execution tracking
  */
 
@@ -24,7 +28,7 @@ import type { ApiResponse, ApiSendableBody } from './api/controlPlaneTypes';
 // Enums
 // ============================================================================
 
-export type SkillStatus = 'draft' | 'validated' | 'published' | 'deprecated' | 'archived';
+export type SkillStatus = 'draft' | 'validated' | 'published' | 'deprecated' | 'archived' | 'revoked';
 export type ExecutionStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'timed_out';
 /**
  * The approval status the Control Plane carries on an execution. The gateway
@@ -47,23 +51,28 @@ export interface SkillGroupInfo {
     parent_group_id?: string;
 }
 
-export interface SkillMetadataInfo {
-    skill_type?: 'standalone' | 'composite';
+/**
+ * Product settings of a skill (the API's `gateway_config`). The Agent Skills
+ * spec's own `metadata` is a separate, author-owned string-to-string map.
+ */
+export type SkillGatewayConfig = {
     required_mcp_servers?: string[];
     required_llm_models?: string[];
     oauth_scopes_required?: string[];
     rate_limit_tier?: 'standard' | 'premium' | 'enterprise';
     approval_required?: boolean;
-    cost_estimate_usd?: number;
     tags?: string[];
     icon_name?: string;
     category?: string;
-}
+    input_schema?: Record<string, unknown>;
+    parameters?: Record<string, unknown>[];
+};
 
 export interface ExecutionSummary {
     id: string;
     skill_name?: string;
     skill_version?: string;
+    skill_content_hash?: string | null;
     execution_status: ExecutionStatus;
     approval_status: ApprovalStatus;
     duration_ms?: number;
@@ -108,6 +117,8 @@ export const SKILL_DISCLOSURE_MODES: { value: SkillDisclosureMode; label: string
 export interface AgentSkillConfig {
     // Identity
     id: string;
+    /** Run policies may rely on facts read from this skill's outputs. */
+    trusted_fact_source?: boolean;
     tenant_id: string;
     name: string;
     description: string;
@@ -120,23 +131,60 @@ export interface AgentSkillConfig {
 
     // Spec fields
     license?: string;
-    compatibility?: string[];
-    allowed_tools?: string[];
-    metadata?: SkillMetadataInfo;
+    /** One string, 1-500 chars (Agent Skills spec). */
+    compatibility?: string | null;
+    /** One string, tools separated by spaces, stored verbatim. */
+    allowed_tools?: string | null;
+    /** Author-owned string-to-string map (Agent Skills spec). */
+    metadata?: Record<string, string> | null;
+    /** Product settings; `{}` when none. */
+    gateway_config: SkillGatewayConfig;
+    /** The canonical SKILL.md, when content is included. */
+    skill_md?: string | null;
 
     // Tenant-wide default Limits / Policies (min-wins with each Resource Group).
     tenant_limits?: Record<string, any> | null;
     tenant_governance?: Record<string, any> | null;
 
+    /**
+     * Declared price of one invocation (stored form: US dollars, with what
+     * it was declared as in `declared` when that was another currency);
+     * null = unpriced. A property of the skill, not of a version.
+     */
+    pricing?: SkillPricingTable | null;
+
     // Content
     skill_md_content?: string;   // Full SKILL.md body (optionally loaded)
     skill_md_hash: string;
+
+    // Content addressing: leaving draft records the content manifest and its
+    // SHA-256; publishing fixes the content (a validated version is
+    // published only with the content it was validated with).
+    egress_allowlist?: SkillEgressRule[];
+    // Declared tool-risk classes: null is not declared (the gateway treats
+    // the risk as unknown), [] is declared: none.
+    risk_classes?: SkillRiskClass[] | null;
+    content_hash?: string | null;
+    content_manifest?: string | null;
 
     // Publishing audit
     published_at?: string;
     published_by?: string;
     deprecated_at?: string;
     deprecation_reason?: string;
+    // Revocation (final): when, by whom and why. Set exactly when the status is `revoked`.
+    revoked_at?: string | null;
+    revoked_by?: string | null;
+    revocation_reason?: string | null;
+
+    // Provenance and identity (`skillProvenance.ts` reads them).
+    bundle_digest?: string | null;
+    origin_type?: SkillOriginType | null;
+    source_digest?: string | null;
+    /** Where it was imported from, redacted (no credentials, query or fragment). */
+    source_locator?: string | null;
+    parent_version_id?: string | null;
+    verification_status?: SkillVerificationStatus | null;
 
     // Validation
     validation_errors?: string[];
@@ -159,6 +207,33 @@ export interface AgentSkillConfig {
 }
 
 // ============================================================================
+// Declared tool-risk classes
+// ============================================================================
+
+/** The tool-risk classes a skill version may declare. */
+export const SKILL_RISK_CLASSES = ['destructive', 'idempotent', 'open_world', 'read_only'] as const;
+export type SkillRiskClass = (typeof SKILL_RISK_CLASSES)[number];
+
+// ============================================================================
+// Versions and egress
+// ============================================================================
+
+/** One rule of a version's egress allow-list: a DNS host (`*.` for every
+ *  name below it) or a network, and the ports allowed to it. */
+export type SkillEgressRule =
+    | { host: string; ports: number[] }
+    | { cidr: string; ports: number[] };
+
+/** The statuses whose content is fixed (a change is a new version). A draft
+ *  and a validated version are edited; editing a validated one returns it
+ *  to draft. */
+export const isFixedSkillStatus = (status: SkillStatus): boolean =>
+    status === 'published' || status === 'deprecated' || status === 'archived' || status === 'revoked';
+
+/** The refusal code of a write to a version that is not a draft. */
+export const SKILL_VERSION_LOCKED = 'skill_version_locked';
+
+// ============================================================================
 // Catalog Entry (lightweight, ~50-100 tokens)
 // ============================================================================
 
@@ -172,9 +247,8 @@ export interface AgentSkillCatalogEntry {
     tags?: string[];
     category?: string;
     icon_name?: string;
-    cost_estimate_usd?: number;
     approval_required: boolean;
-    compatibility?: string[];
+    compatibility?: string | null;
     execution_count: number;
 }
 
@@ -190,12 +264,13 @@ export interface AgentSkillCreateRequest {
 
     // Optional spec fields
     license?: string;
-    compatibility?: string[];
-    allowed_tools?: string[];
+    compatibility?: string;
+    allowed_tools?: string;
     version?: string;  // defaults to "1.0.0"
+    metadata?: Record<string, string>;
 
-    // Gateway extensions
-    metadata?: Record<string, any>;
+    // Gateway extensions (replaced wholesale on PATCH)
+    gateway_config?: SkillGatewayConfig;
     enabled?: boolean;
 
     // Consumption mode (defaults to 'progressive').
@@ -203,6 +278,14 @@ export interface AgentSkillCreateRequest {
 
     // Group assignments
     group_ids?: string[];
+
+    /** Declared price per invocation, in the currency it is declared in; left out or null: unpriced. */
+    pricing?: SkillPricingTable | null;
+    // Where the version's scripts may connect ([] = nowhere, the default)
+    egress_allowlist?: SkillEgressRule[];
+
+    // Declared tool-risk classes (null: not declared)
+    risk_classes?: SkillRiskClass[] | null;
 }
 
 /** What this update may send: the Control Plane's request type. A key it does not name is refused. */
@@ -473,14 +556,8 @@ export interface AgentSkillAsset {
     updated_at?: string;
 }
 
-export interface AgentSkillAssetCreateRequest {
-    filename: string;
-    asset_type?: string;
-    description?: string;
-    content: string;
-    mime_type?: string;
-    encoding?: string;
-}
+/** What this create may send: the Control Plane's request type. A key it does not name is refused. */
+export type AgentSkillAssetCreateRequest = ApiSendableBody<'/v1/admin/agent-skills/{skill_id}/assets', 'post'>;
 
 /** What this update may send: the Control Plane's request type. A key it does not name is refused. */
 export type AgentSkillAssetUpdateRequest = ApiSendableBody<'/v1/admin/agent-skills/{skill_id}/assets/{asset_id}', 'patch'>;
@@ -527,7 +604,7 @@ export const SKILL_STATUS_CONFIG: Record<SkillStatus, {
         color: 'text-amber-700',
         bgColor: 'bg-amber-100',
         borderColor: 'border-amber-300',
-        description: 'Superseded, still executable'
+        description: 'Not resolvable by name; a group assigned this version still runs it by id'
     },
     archived: {
         label: 'Archived',
@@ -535,6 +612,13 @@ export const SKILL_STATUS_CONFIG: Record<SkillStatus, {
         bgColor: 'bg-red-100',
         borderColor: 'border-red-300',
         description: 'Fully disabled'
+    },
+    revoked: {
+        label: 'Revoked',
+        color: 'text-red-800',
+        bgColor: 'bg-red-200',
+        borderColor: 'border-red-500',
+        description: 'Withdrawn for good: refused everywhere, never changes status again'
     }
 };
 
@@ -592,8 +676,16 @@ export const ASSET_TYPES: { value: AssetType; label: string; description: string
     { value: 'data', label: 'Data', description: 'Lookup table, schema, or data file' },
 ];
 
+/** How an asset's content is encoded: text, or canonical base64 for binary. */
+export type AssetEncoding = 'utf-8' | 'base64';
+
+/** The encoding of a stored asset, read from its answer: anything but base64 is text. */
+export function assetEncodingOf(value: string | undefined): AssetEncoding {
+    return value === 'base64' ? 'base64' : 'utf-8';
+}
+
 /** Asset encoding options */
-export const ASSET_ENCODINGS: { value: string; label: string }[] = [
+export const ASSET_ENCODINGS: { value: AssetEncoding; label: string }[] = [
     { value: 'utf-8', label: 'UTF-8 (text)' },
     { value: 'base64', label: 'Base64 (binary)' },
 ];
@@ -609,12 +701,12 @@ export const SKILL_LICENSES = [
 
 /**
  * Skill name validation (matches backend _validate_skill_name).
- * lowercase a-z, digits, hyphens. Start with letter, end with letter/digit.
+ * 1-64 chars of a-z, 0-9, '-'; no leading/trailing '-', no '--'.
  */
-export const SKILL_NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}[a-z0-9]$/;
+export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export function isValidSkillName(name: string): boolean {
-    return SKILL_NAME_PATTERN.test(name);
+    return name.length <= 64 && SKILL_NAME_PATTERN.test(name);
 }
 
 /**
@@ -626,28 +718,28 @@ export function formatSkillName(name: string): string {
 }
 
 /**
- * Get the Lucide icon name from skill metadata, with fallback.
+ * Get the Lucide icon name from skill gateway_config, with fallback.
  */
 export function getSkillIconName(skill: AgentSkillConfig | AgentSkillCatalogEntry): string {
-    const meta = 'metadata' in skill ? skill.metadata : null;
+    const meta = 'gateway_config' in skill ? skill.gateway_config : null;
     return meta?.icon_name || 'Sparkles';
 }
 
 /**
- * Get skill category from metadata.
+ * Get skill category from gateway_config.
  */
 export function getSkillCategory(skill: AgentSkillConfig | AgentSkillCatalogEntry): string {
     if ('category' in skill && skill.category) return skill.category;
-    const meta = 'metadata' in skill ? skill.metadata : null;
+    const meta = 'gateway_config' in skill ? skill.gateway_config : null;
     return meta?.category || 'Other';
 }
 
 /**
- * Get skill tags from metadata.
+ * Get skill tags from gateway_config.
  */
 export function getSkillTags(skill: AgentSkillConfig | AgentSkillCatalogEntry): string[] {
     if ('tags' in skill && skill.tags) return skill.tags;
-    const meta = 'metadata' in skill ? skill.metadata : null;
+    const meta = 'gateway_config' in skill ? skill.gateway_config : null;
     return meta?.tags || [];
 }
 
@@ -665,6 +757,25 @@ export function isInDefaultGroup(skill: AgentSkillConfig): boolean {
 
 export type SkillSyncStatus = 'idle' | 'syncing' | 'failed';
 
+export type SkillSourceCredentialState = 'not_set' | 'valid' | 'invalid';
+
+export interface SkillSourceCredentialScope {
+    repository: string;
+    repository_private: boolean;
+    permissions?: string[];
+    token_scopes?: string[] | null;
+    expires_at?: string | null;
+}
+
+export interface SkillSourceCredential {
+    state: SkillSourceCredentialState;
+    ref?: string | null;
+    token_kind?: string | null;
+    scope?: SkillSourceCredentialScope | null;
+    checked_at?: string | null;
+    error?: string | null;
+}
+
 export interface SkillSourceResponse {
     id: string;
     tenant_id: string;
@@ -681,7 +792,12 @@ export interface SkillSourceResponse {
     last_commit_sha?: string | null;
     sync_error?: string | null;
     discovered_skill_count: number;
-    github_token_secret_ref?: string | null;
+    /** The source's credential, by state, reference and scope: never its value. */
+    credential: SkillSourceCredential;
+    /** The credential the last sync read with: a credential reference, `platform:BRUTOR_GITHUB_TOKEN` or `anonymous`. */
+    last_sync_credential_ref?: string | null;
+    /** Whether the operator lists this repository for the platform token. */
+    platform_token_allowed?: boolean;
     created_at?: string | null;
     updated_at?: string | null;
     created_by?: string | null;
@@ -700,7 +816,8 @@ export interface SkillSourceCreateRequest {
     enabled?: boolean;
     sync_interval_seconds?: number;
     auto_publish?: boolean;
-    github_token_secret_ref?: string | null;
+    /** The tenant's own GitHub token (write-only): tested against the repository before it is saved. */
+    github_token?: string;
 }
 
 /** What this update may send: the Control Plane's request type. A key it does not name is refused. */
@@ -720,4 +837,9 @@ export function downloadBlobAsFile(blob: Blob, filename: string): void {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+}
+
+/** Split the spec's space-separated `allowed_tools` string for display. */
+export function splitAllowedTools(allowedTools: string | null | undefined): string[] {
+    return allowedTools ? allowedTools.split(/\s+/).filter(Boolean) : [];
 }

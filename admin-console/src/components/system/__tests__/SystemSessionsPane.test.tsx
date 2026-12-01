@@ -54,11 +54,14 @@ import SystemSessionsPane from '../SystemSessionsPane';
 const grant = (perms: string[]) =>
     mockHasPermission.mockImplementation((p: string) => perms.includes(p));
 
-const makeListResponse = (kind: 'admin' | 'portal' | 'api_key', items: any[]) => ({
+const makeListResponse = (kind: 'admin' | 'portal' | 'api_key', items: any[], total = items.length, offset = 0) => ({
     tenant_id: 't-acme',
     kind,
     generated_at: new Date().toISOString(),
     items,
+    total,
+    limit: 50,
+    offset,
 });
 
 const sampleAdminRow = {
@@ -96,20 +99,42 @@ describe('SystemSessionsPane', () => {
     it('loads admin sessions on mount and renders the row', async () => {
         grant(['system:read', 'system:operate']);
         render(<SystemSessionsPane />);
-        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('admin'));
-        expect(screen.getByText('alice@example.com')).toBeDefined();
+        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('admin', 0, 50));
+        // The call is made before its answer is rendered.
+        expect(await screen.findByText('alice@example.com')).toBeDefined();
         expect(screen.getByTestId(`system-sessions-row-${sampleAdminRow.id}`)).toBeDefined();
+    });
+
+    it('reaches the sessions past the first page, and a kind switch starts on page 1', async () => {
+        grant(['system:read', 'system:operate']);
+        const rows = Array.from({ length: 70 }, (_, i) => ({ ...sampleAdminRow, id: `sa-${i}`, user_label: `admin-${i}` }));
+        mockListSessions.mockImplementation((kind: 'admin' | 'portal' | 'api_key', offset: number, limit: number) =>
+            Promise.resolve(makeListResponse(kind, rows.slice(offset, offset + limit), rows.length, offset)),
+        );
+        render(<SystemSessionsPane />);
+        expect(await screen.findByTestId('system-sessions-row-sa-0')).toBeDefined();
+        expect(screen.queryByTestId('system-sessions-row-sa-69')).toBeNull();
+        expect(screen.getByTestId('system-sessions-page').textContent).toContain('Page 1 of 2');
+
+        fireEvent.click(screen.getByTestId('system-sessions-next'));
+
+        expect(await screen.findByTestId('system-sessions-row-sa-69')).toBeDefined();
+        expect(mockListSessions).toHaveBeenLastCalledWith('admin', 50, 50);
+        expect(screen.getByTestId('system-sessions-range').textContent).toContain('Showing 51–70 of 70 sessions.');
+
+        fireEvent.click(screen.getByTestId('system-sessions-kind-api_key'));
+        await waitFor(() => expect(mockListSessions).toHaveBeenLastCalledWith('api_key', 0, 50));
     });
 
     it('switching to the portal tab refetches with kind=portal', async () => {
         grant(['system:read', 'system:operate']);
         mockListSessions.mockResolvedValue(makeListResponse('admin', [sampleAdminRow]));
         render(<SystemSessionsPane />);
-        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('admin'));
+        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('admin', 0, 50));
 
         mockListSessions.mockResolvedValueOnce(makeListResponse('portal', []));
         fireEvent.click(screen.getByTestId('system-sessions-kind-portal'));
-        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('portal'));
+        await waitFor(() => expect(mockListSessions).toHaveBeenCalledWith('portal', 0, 50));
         await waitFor(() =>
             expect(screen.getByTestId('system-sessions-empty')).toBeDefined(),
         );

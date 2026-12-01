@@ -213,7 +213,7 @@ impl BedrockGuardrailDetector {
             SERVICE,
             &url,
             &body_bytes,
-            chrono::Utc::now(),
+            brutor_time::UtcDateTime::now(),
         )
         .ok_or_else(|| DetectorError::Other {
             provider: PROVIDER,
@@ -349,10 +349,10 @@ fn category_from_assessments(body: &Value) -> String {
         .and_then(|v| v.as_object());
     if let Some(obj) = first {
         for key in obj.keys() {
-            if let Some(stripped) = key.strip_suffix("Policy") {
-                if !stripped.is_empty() {
-                    return stripped.to_string();
-                }
+            if let Some(stripped) = key.strip_suffix("Policy")
+                && !stripped.is_empty()
+            {
+                return stripped.to_string();
             }
         }
     }
@@ -678,9 +678,7 @@ mod tests {
         );
         let url = format!("https://bedrock-runtime.us-east-1.amazonaws.com{path}");
         let body = br#"{"source":"INPUT"}"#;
-        let now = chrono::DateTime::parse_from_rfc3339("2015-08-30T12:36:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = brutor_time::UtcDateTime::parse_rfc3339("2015-08-30T12:36:00Z").unwrap();
         let signed = sigv4_headers_canonical(&creds, "us-east-1", SERVICE, &url, body, now)
             .expect("a signable URL");
         let authorization = &signed

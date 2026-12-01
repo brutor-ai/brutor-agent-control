@@ -25,7 +25,7 @@ use brutor_gateway_core::services::cache::usage_state::{
 };
 
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    crate::common::test_redis_url()
 }
 
 async fn conn() -> redis::aio::ConnectionManager {
@@ -58,6 +58,7 @@ fn tokens(in_t: i64, out: i64) -> Shape {
         choices: 1,
         in_micros_per_token: 2.0,
         out_micros_per_token: 8.0,
+        flat_micros: 0,
     }
 }
 
@@ -112,9 +113,20 @@ async fn the_twin_and_the_script_agree_step_for_step() {
             let a = redis.admit(&adm).await.expect("redis admit");
             let b = mem.admit(&adm).await.expect("mem admit");
             let same = match (&a, &b) {
-                (Verdict::Admitted { out_tokens: x }, Verdict::Admitted { out_tokens: y }) => {
-                    x == y
-                }
+                // The state each counter held is the twin's too: it is what
+                // the audit row records the decision was taken against.
+                (
+                    Verdict::Admitted {
+                        out_tokens: x,
+                        observed: ox,
+                        history: hx,
+                    },
+                    Verdict::Admitted {
+                        out_tokens: y,
+                        observed: oy,
+                        history: hy,
+                    },
+                ) => x == y && ox == oy && hx == hy,
                 (Verdict::Refused { dim: x, .. }, Verdict::Refused { dim: y, .. }) => x == y,
                 _ => false,
             };
@@ -206,7 +218,7 @@ async fn a_token_cap_cannot_be_overshot_by_concurrent_worst_cases() {
                     },
                 };
                 match us.admit(&adm).await.unwrap() {
-                    Verdict::Admitted { out_tokens } => {
+                    Verdict::Admitted { out_tokens, .. } => {
                         // The call uses everything it was allowed.
                         us.finish_hold(
                             &id,
@@ -263,7 +275,7 @@ async fn a_dead_replicas_slot_is_freed_by_another_replicas_reaper() {
 
     // The holder dies: its lease is never renewed. Age it out.
     let mut c = conn().await;
-    let past = crate::common::db_now().timestamp_millis() - 1;
+    let past = crate::common::db_now().unix_millis() - 1;
     let _: () = redis::cmd("ZADD")
         .arg("brutor:holds")
         .arg(past)
@@ -298,7 +310,7 @@ async fn a_live_replica_keeps_its_lease_by_renewing() {
     let _g = us.adopt_hold(brutor_gateway_core::services::limits::Held::for_test(&id));
     // Push the lease to the edge, then renew: the reaper must not take it.
     let mut c = conn().await;
-    let soon = crate::common::db_now().timestamp_millis() + 50;
+    let soon = crate::common::db_now().unix_millis() + 50;
     let _: () = redis::cmd("ZADD")
         .arg("brutor:holds")
         .arg(soon)
@@ -458,7 +470,8 @@ async fn one_member_arriving_many_times_at_once_takes_one_place() {
         Verdict::Refused {
             dim: 0,
             current: 1.0,
-            retry_after_ms: 0
+            retry_after_ms: 0,
+            history: Vec::new(),
         }
     );
     assert_eq!(scard(&key).await, 1, "a refused member was added");
@@ -518,7 +531,8 @@ async fn a_member_and_a_counter_are_admitted_together_or_not_at_all() {
         Verdict::Refused {
             dim: 1,
             current: 1.0,
-            retry_after_ms: 0
+            retry_after_ms: 0,
+            history: Vec::new(),
         }
     );
     assert_eq!(us.counter_value(&beside).await.unwrap(), 0);
@@ -621,4 +635,197 @@ async fn a_member_set_that_is_not_a_set_fails_closed() {
         .await
         .unwrap();
     assert!(us.admit(&member(&key, "r1", 5)).await.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// The run history as a dimension of the one admission (`DimKind::History`)
+// ---------------------------------------------------------------------------
+
+mod history_dim {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use brutor_gateway_core::services::cache::usage_state::{
+        Admission, Dim, DimKind, Measure, Shape, UsageState, Verdict,
+    };
+    use brutor_gateway_core::services::run_history::{
+        self, AppendPlan, Appended, Decision, FactsState, Limits, Phase, Provenance, RunEvent,
+        RunRef, State,
+    };
+
+    fn event(action: &str, n: u64) -> RunEvent {
+        RunEvent {
+            seq: 0,
+            action: action.to_owned(),
+            ai_system_id: "sys".into(),
+            decision: Decision::Allowed,
+            phase: Phase::Request,
+            state: State::Pending,
+            provenance: Provenance::GatewayObserved,
+            requested_at_ms: 1_000 + n as i64,
+            completed_at_ms: None,
+            inputs: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            facts_state: FactsState::None,
+            proxy_log_id: format!("log-{n}"),
+            inputs_hmac_kid: None,
+            facts_hmac_kid: None,
+            final_reason: None,
+            activation_ids: Vec::new(),
+        }
+    }
+
+    fn small() -> Limits {
+        Limits {
+            max_events: 40,
+            max_bytes: 6_000,
+            max_summary_bytes: 1 << 20,
+            window_events: 8,
+            window_bytes: 2_000,
+            hard_events: 30,
+            hard_bytes: 5_000,
+        }
+    }
+
+    fn dim(run: &RunRef, epoch_key: &str, plan: &AppendPlan, enforced: bool) -> Dim {
+        Dim {
+            kind: DimKind::History {
+                meta_key: run.meta_key(),
+                epoch_key: epoch_key.to_owned(),
+                spec: run_history::append_spec(run, plan, small(), enforced),
+            },
+            measure: Measure::One,
+            cooldown_on_refuse: None,
+        }
+    }
+
+    fn answer(v: &Verdict, read: &BTreeMap<String, u32>) -> Result<Appended, String> {
+        let strs = match v {
+            Verdict::Admitted { history, .. } | Verdict::Refused { history, .. } => history,
+        };
+        run_history::parse_append_answer(strs, read).map_err(|e| e.to_string())
+    }
+
+    /// The in-process twin answers every append as the script does, over
+    /// random sequences: stale and fresh read sets, policy-set epochs that
+    /// move, the published limits and the hard bound (small test limits).
+    #[tokio::test]
+    async fn the_twin_and_the_script_judge_every_append_alike() {
+        let redis = super::replica().await;
+        let mem = Arc::new(UsageState::new(None));
+        let mut rng_state: u64 = 0x5eed_1234;
+        let mut next = move || {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
+        let actions = ["mcp:crm/get", "mcp:crm/export_all", "skill:score"];
+        for round in 0..6 {
+            let run = RunRef::new(super::ns(), format!("root-{round}"));
+            let epoch_key = format!("{}:epoch", super::ns());
+            // What each store's judgement last read, per action.
+            let mut read: BTreeMap<String, u32> = BTreeMap::new();
+            for n in 0..60u64 {
+                let r = next();
+                let action = actions[(r % 3) as usize];
+                let ak = run_history::action_key(action);
+                let mut read_set = BTreeMap::new();
+                if r % 4 != 0 {
+                    // A judgement that read this action's list (maybe stale).
+                    let v = read.get(&ak).copied().unwrap_or(0);
+                    read_set.insert(ak.clone(), if r % 7 == 0 { v.saturating_sub(1) } else { v });
+                }
+                let epoch = (r % 5 == 0).then_some(r % 2);
+                let plan = AppendPlan {
+                    events: vec![event(action, n)],
+                    read_set: read_set.clone(),
+                    epoch,
+                    policy_applies: r % 3 != 0,
+                };
+                let adm = Admission {
+                    hold_id: None,
+                    dims: vec![dim(&run, &epoch_key, &plan, r % 2 == 0)],
+                    shape: Shape::count(),
+                };
+                let a = redis.admit(&adm).await.unwrap();
+                let b = mem.admit(&adm).await.unwrap();
+                let (aa, bb) = (answer(&a, &read_set), answer(&b, &read_set));
+                assert_eq!(aa, bb, "round {round} step {n}: script {a:?} twin {b:?}");
+                assert_eq!(
+                    matches!(a, Verdict::Admitted { .. }),
+                    matches!(b, Verdict::Admitted { .. }),
+                    "round {round} step {n}"
+                );
+                match aa {
+                    Ok(Appended::Stored { first_seq, .. }) => {
+                        read.insert(ak, first_seq);
+                    }
+                    Ok(Appended::Moved { versions, .. }) => read.extend(versions),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Twenty steps judged on the same history, admitted at once on two
+    /// replicas: exactly one is appended (the rest find the history moved
+    /// and nothing they asked for is reserved), so `at_most n = 1` can never
+    /// let two through.
+    #[tokio::test]
+    async fn twenty_steps_on_one_history_across_two_replicas_append_exactly_one() {
+        let (a, b) = (super::replica().await, super::replica().await);
+        let run = RunRef::new(super::ns(), "root-race");
+        let epoch_key = format!("{}:epoch", super::ns());
+        let counter = format!("{}:calls", super::ns());
+        let ak = run_history::action_key("mcp:crm/export_all");
+        let mut tasks = Vec::new();
+        for i in 0..20u64 {
+            let us = if i % 2 == 0 { a.clone() } else { b.clone() };
+            let plan = AppendPlan {
+                events: vec![event("mcp:crm/export_all", i)],
+                read_set: BTreeMap::from([(ak.clone(), 0)]),
+                epoch: None,
+                policy_applies: true,
+            };
+            let adm = Admission {
+                hold_id: None,
+                dims: vec![
+                    Dim::counter(counter.clone(), None, 3600, Measure::One),
+                    dim(&run, &epoch_key, &plan, true),
+                ],
+                shape: Shape::count(),
+            };
+            tasks.push(tokio::spawn(async move {
+                let v = us.admit(&adm).await.unwrap();
+                (v, plan.read_set)
+            }));
+        }
+        let mut stored = 0;
+        let mut moved = 0;
+        for t in tasks {
+            let (v, read) = t.await.unwrap();
+            match answer(&v, &read) {
+                Ok(Appended::Stored { first_seq, .. }) => {
+                    assert_eq!(first_seq, 1);
+                    stored += 1;
+                }
+                Ok(Appended::Moved { events, .. }) => {
+                    assert!(matches!(v, Verdict::Refused { .. }));
+                    assert_eq!(events.len(), 1, "the moved answer hands back the one event");
+                    moved += 1;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!((stored, moved), (1, 19));
+        // Only the admitted step was counted.
+        let mut c = super::conn().await;
+        let n: i64 = redis::cmd("GET")
+            .arg(&counter)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    }
 }

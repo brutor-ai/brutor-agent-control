@@ -10,13 +10,16 @@ from uuid import uuid4
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Literal
 from fastapi import APIRouter, HTTPException, Depends, Request, status, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, or_ as sa_or
 
 from app.core.sync_bridge import block_on
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
+from app.services import admin_audit
 from app.services.tenant.tenant_service import TenantService
 from app.services.admin_export import (
     AUDIT_LOG_CSV_HEADERS,
@@ -32,6 +35,9 @@ from app.database import get_db
 from app.composition.permissions import PERMISSIONS
 from app.core.admin_user.permissions import Permission
 from app.composition.principals import PRINCIPALS
+from app.constants.tenant import TenantDefaultRole
+from app.core.refusal import Refusal
+from app.database.names import same_name
 from app.database.models.admin import (
     TenantAdmin,
     TenantAdminAuditLog,
@@ -40,7 +46,7 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
-from app.core.admin_user import lockout
+from app.core.admin_user import browser_session, lockout
 from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.dependencies import (
@@ -53,31 +59,73 @@ from app.api.v1.models.admin.admin_rbac import (
     LoginResponse, SystemAdminLoginRequest, AdminResponse, CurrentAdminResponse,
     TenantAdminLoginRequest, CreateTenantAdminRequest, LogoutResponse,
     RoleListResponse, RoleResponse, CreateRoleRequest, UpdateRoleRequest,
-    AssignRoleRequest, PermissionsListResponse, PermissionInfo, UpdateTenantAdminRequest
+    AssignRoleRequest, PermissionsListResponse, PermissionInfo, UpdateTenantAdminRequest,
+    TenantAdminSessionListResponse,
+)
+from app.api.v1.models.admin.audit_log_query import (
+    AuditLogFacetsRequest,
+    AuditLogSearchRequest,
+    AuditLogSuggestRequest,
 )
 from app.api.v1.models.admin.in_use import IN_USE_RESPONSE, in_use
 from app.core.logging_system import BrutorLogger
+from app.middleware import rate_limit
 from app.middleware.trusted_proxies import client_ip
+
+PRINCIPAL_TENANT = AdminType.TENANT_ADMIN_TYPE.value
+
+
+def refuse_grant_beyond_the_caller(admin, permissions) -> None:
+    """403 `permission_beyond_caller` when `permissions` holds one the caller
+    does not hold: an administrator grants only permissions it holds itself.
+
+    It is asked on every path a permission is handed out by: a role created,
+    permissions added to a role, a role given to a new administrator or
+    assigned to one, another administrator's password set (signing in as an
+    administrator that holds more is the same grant), and a service account's
+    permissions and tokens. `system:admin` answers yes to every permission
+    check, so its holders grant anything; writing `system:admin` itself takes
+    holding it.
+    """
+    wanted = sorted(set(permissions or []))
+    if Permission.SYSTEM_ADMIN.value in wanted and not admin.has_permission(Permission.SYSTEM_ADMIN.value):
+        raise Refusal(
+            status.HTTP_403_FORBIDDEN,
+            "permission_beyond_caller",
+            "Only system administrators can grant system:admin permission",
+            permissions=[Permission.SYSTEM_ADMIN.value],
+        )
+    beyond = [p for p in wanted if not admin.has_permission(p)]
+    if beyond:
+        raise Refusal(
+            status.HTTP_403_FORBIDDEN,
+            "permission_beyond_caller",
+            "You can grant only permissions you hold: " + ", ".join(beyond),
+            permissions=beyond,
+        )
 
 
 def refuse_role_beyond_the_caller(admin, role) -> None:
-    """403 when `role` holds `system:admin` and the caller does not.
-
-    `system:admin` answers yes to every permission check. Writing it into a
-    role already takes holding it; handing out a role that holds it — to
-    another administrator, or to a new one — takes the same. Without this a
-    tenant administrator with `roles:assign` or `admin:user:create` could give a
-    second account a role the system administrator had made in the tenant.
+    """403 when `role` holds a permission the caller does not
+    ([`refuse_grant_beyond_the_caller`]): handing out a role, to another
+    administrator or to a new one, grants every permission it holds. Without
+    this an administrator with `roles:assign` or `admin:user:create` could give
+    an account it controls the full Admin role, or a role the system
+    administrator made in the tenant.
     """
     if role is None:
         return
-    if Permission.SYSTEM_ADMIN.value in role.get_permissions() and not admin.has_permission(
-        Permission.SYSTEM_ADMIN.value
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only system administrators can grant system:admin permission"
-        )
+    refuse_grant_beyond_the_caller(admin, role.get_permissions())
+
+
+class TenantAuditLogPage(BrutorModel):
+    """One page of the tenant admin audit log, newest first."""
+
+    logs: List[Dict[str, Any]]
+    total: int = Field(description="Every entry the filters match, not only this page's.")
+    limit: int
+    offset: int
+    filters_applied: Dict[str, Any]
 
 
 def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
@@ -94,8 +142,17 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
     @router.post(
         "/tenant/login",
         summary="Tenant Admin Login",
+        responses={**lockout.RESPONSES},
         description="""
-        Login endpoint for tenant administrators.
+        Login endpoint for tenant administrators. The user name is matched
+        without regard to case.
+
+        Too many sign-ins from one address answer `429 rate_limited`; too
+        many wrong passwords from one address for one account answer `429
+        sign_in_backoff` for a growing wait; and after too many wrong answers
+        for an account, every sign-in of it must carry `proof_of_work`
+        answering the challenge of a `428 proof_of_work_required`. Wrong
+        answers never lock the account.
 
         Returns either a full login response on success, or a 2FA
         challenge payload (`{requires_2fa: true, temp_token, ...}`) when
@@ -107,6 +164,13 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         `{requires_2fa_enrollment: true, temp_token, admin_type, tenant_id,
         tenant_display_name, admin}` and the client enrols through
         `POST /v1/admin/users/login/2fa/enroll/setup` and `.../enroll/verify`.
+
+        A browser (a request with `Origin`, which must be listed in
+        `BRUTOR_CORS_ORIGINS`) gets no token in the body: the session is an
+        HttpOnly cookie, the body carries `csrf_token` and
+        `session_expires_at`, and a second step's `temp_token` is a cookie
+        too. Any other caller gets `access_token` (or `temp_token`) in the
+        body and no cookie.
         """
     )
     # sync `def` — runs in the threadpool. Same rationale as
@@ -124,6 +188,18 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         ip_address = client_ip(request)
         user_agent = request.headers.get('user-agent')
 
+        # Before anything is looked up: the address's rate limit, then this
+        # address's backoff for this account name and the account's proof of
+        # work (`app/core/admin_user/lockout.py`). None of them says whether
+        # the account exists.
+        rate_limit.enforce(request, "admin_sign_in", ip=ip_address)
+        guard = lockout.guard_of(request.app)
+        account = lockout.account_name(PRINCIPAL_TENANT, login_request.tenant_id, login_request.username)
+        guard.before_password(
+            db, account, ip_address,
+            login_request.proof_of_work.model_dump() if login_request.proof_of_work else None,
+        )
+
         result = auth_service.login_tenant_admin(
             username=login_request.username,
             password=login_request.password,
@@ -134,6 +210,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         )
 
         if not result:
+            guard.failed(account, ip_address)
 
             audit.log(
                 action="tenant_admin_login_failed",
@@ -182,7 +259,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 request_path=str(request.url.path),
                 db=db
             )
-            return result
+            return browser_session.deliver(request, result)
 
         # Enrolment owed: the password verified, the tenant's policy
         # requires 2FA of administrators and this one has none. Like the
@@ -207,10 +284,12 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 request_path=str(request.url.path),
                 db=db
             )
-            return result
+            return browser_session.deliver(request, result)
 
         # Get the admin object from result
         admin = db.query(TenantAdmin).filter(TenantAdmin.id == result['admin']['id']).first()
+        # The sign-in is complete: what wrong answers cost is forgotten.
+        guard.succeeded(account, *lockout.names_of(PRINCIPAL_TENANT, admin.tenant_id, admin.username), ip=ip_address)
 
         # Eager load admin attributes
         admin_id = admin.id
@@ -249,7 +328,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # is_trial, trial_ends_at, suspended, suspension_reason) reach the
         # client. Constructing LoginResponse(**result) was silently dropping
         # the extra fields under Pydantic V2's default `extra='ignore'`.
-        return result
+        return browser_session.deliver(request, result)
 
     @router.post(
         "/tenant",
@@ -289,14 +368,21 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 detail="Tenant admins can only create admins for their own tenant"
             )
 
-        # A role that holds `system:admin` is handed out only by a caller
-        # that holds it. A role of another tenant, or none, is the
-        # service's to refuse below.
+        # The new administrator's role, named or the default one, holds
+        # only permissions the caller holds. A role of another tenant, or a
+        # tenant without the default role, is the service's to refuse below.
         if create_request.role_id:
-            refuse_role_beyond_the_caller(current_admin, db.query(TenantRole).filter(
+            new_role = db.query(TenantRole).filter(
                 TenantRole.id == create_request.role_id,
                 TenantRole.tenant_id == create_request.tenant_id,
-            ).first())
+            ).first()
+        else:
+            new_role = db.query(TenantRole).filter(
+                TenantRole.tenant_id == create_request.tenant_id,
+                TenantRole.name == TenantDefaultRole.ADMIN_USER.value,
+                TenantRole.is_system == True,  # noqa: E712 (SQL expression)
+            ).first()
+        refuse_role_beyond_the_caller(current_admin, new_role)
 
         # Check tenant quota
         TenantService.check_quota(db, create_request.tenant_id, TenantResourceTypes.ADMIN_USERS)
@@ -458,12 +544,16 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/tenant/sessions",
+        response_model=TenantAdminSessionListResponse,
         summary="List Tenant Admin Sessions",
         description=(
             "List JWT sessions for the caller's tenant admins. Tenant "
             "admins see only their own tenant; system admins may pass "
             "`tenant_id` to target a specific tenant, or omit it to see "
-            "every tenant."
+            "every tenant. One page, newest first: `limit` (1 to 1000) "
+            "sessions from `offset`, with the `total` matching. "
+            "`current_session_id` names the caller's own session whichever "
+            "page it is on."
         ),
     )
     def list_tenant_admin_sessions(
@@ -477,10 +567,11 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             description="If true, include revoked/expired sessions. Defaults to active-only.",
         ),
         limit: int = Query(200, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         current_admin_and_type=Depends(get_current_admin),
         _: Any = Depends(require_permission(Permission.ADMIN_USER_READ)),
-    ):
+    ) -> TenantAdminSessionListResponse:
         current_admin, admin_type = current_admin_and_type
 
         q = db.query(TenantAdminSession)
@@ -496,8 +587,14 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             q = q.filter(TenantAdminSession.is_active == True)  # noqa: E712
 
         # Newest first — typically you want to inspect the most recent
-        # sign-ins, and the current session is almost always there.
-        rows = q.order_by(desc(TenantAdminSession.created_at)).limit(limit).all()
+        # sign-ins. The id ends the order, so pages neither repeat nor skip.
+        total = q.count()
+        rows = (
+            q.order_by(desc(TenantAdminSession.created_at), TenantAdminSession.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
 
         # Eager-load admin usernames/emails in one round-trip.
         admin_ids = {s.admin_id for s in rows}
@@ -508,18 +605,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
 
         # Identify the caller's own current session so the UI can mark
         # it "This device" and warn before revoking. We hash the caller's
-        # bearer token the same way create_admin_jwt does and match.
+        # bearer token the same way create_admin_jwt does and look it up in
+        # the same scope, so it is named whichever page it falls on.
         import hashlib as _hashlib
         current_session_id: Optional[str] = None
-        auth_header = request.headers.get("authorization") or ""
-        if auth_header.lower().startswith("bearer "):
-            bearer = auth_header.split(" ", 1)[1].strip()
-            if bearer:
-                caller_hash = _hashlib.sha256(bearer.encode()).hexdigest()
-                for s in rows:
-                    if s.token_hash == caller_hash:
-                        current_session_id = s.id
-                        break
+        bearer = browser_session.presented_token(request)
+        if bearer:
+            caller_hash = _hashlib.sha256(bearer.encode()).hexdigest()
+            own = q.filter(TenantAdminSession.token_hash == caller_hash).first()
+            current_session_id = own.id if own is not None else None
 
         def _serialize(s: TenantAdminSession) -> Dict[str, Any]:
             a = admins_by_id.get(s.admin_id)
@@ -541,11 +635,13 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "is_current": s.id == current_session_id,
             }
 
-        return {
-            "sessions": [_serialize(s) for s in rows],
-            "total": len(rows),
-            "current_session_id": current_session_id,
-        }
+        return TenantAdminSessionListResponse(
+            sessions=[_serialize(s) for s in rows],
+            total=total,
+            limit=limit,
+            offset=offset,
+            current_session_id=current_session_id,
+        )
 
     @router.post(
         "/tenant/sessions/{session_id}/revoke",
@@ -742,6 +838,40 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                     detail="Use POST /v1/admin/users/me/change-password to change your own password.",
                 )
 
+            # Setting another administrator's password is signing in as it:
+            # only for an administrator whose permissions the caller holds.
+            if 'password' in update_data and target_admin.id != current_admin_id:
+                target_permissions = target_admin.role.get_permissions() if target_admin.role else []
+                if [p for p in target_permissions if not current_admin.has_permission(p)]:
+                    raise Refusal(
+                        status.HTTP_403_FORBIDDEN,
+                        "administrator_beyond_caller",
+                        "You can set the password only of an administrator whose permissions you hold.",
+                    )
+
+            # Deactivating or reactivating is never done to one's own account:
+            # it is another administrator's decision, and an administrator who
+            # deactivates itself has nobody left to undo it.
+            if target_admin.id == current_admin_id and 'is_active' in update_data:
+                raise Refusal(
+                    status.HTTP_403_FORBIDDEN,
+                    "own_account",
+                    "An administrator does not deactivate or reactivate its own account.",
+                )
+
+            # An address is unique within the tenant without regard to case
+            # (`app/database/names.py`): another administrator's, in any
+            # case, is refused here and not by the index (a 500).
+            if update_data.get('email') and db.query(TenantAdmin.id).filter(
+                TenantAdmin.tenant_id == target_admin.tenant_id,
+                TenantAdmin.id != target_admin.id,
+                same_name(TenantAdmin.email, str(update_data['email'])),
+            ).first():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Another administrator of this tenant has this e-mail address",
+                )
+
             # Update allowed fields
             allowed_fields = ['email', 'full_name', 'is_active']
             updated_fields = {}
@@ -934,21 +1064,21 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 detail=f"Failed to delete tenant admin: {str(e)}"
             )
 
-    @router.post(
-        "/tenant/{admin_id}/unlock",
+    @router.delete(
+        "/tenant/{admin_id}/failed-sign-ins",
         response_model=AdminResponse,
-        summary="Unlock Tenant Admin",
+        summary="Clear a tenant administrator's failed sign-ins",
         description="""
-        Lift the lock on a tenant administrator's account: the lock, its end
-        and the count of failed attempts are cleared, so the administrator
-        can sign in again. (A lock stops new sign-ins only; sessions that
-        were open went on working.)
+        Forget a tenant administrator's failed sign-ins: the count is
+        cleared, so its next sign-in needs no proof of work, and every
+        address's backoff for it ends. Wrong answers never lock an account;
+        this is what an administrator does when the proof of work stands in
+        the way of a colleague.
 
         - Tenant admins: administrators of their own tenant
         - System admins: any tenant admin
 
-        An account that is not locked is left as it is (200). The action is
-        recorded in the audit trail either way.
+        Recorded in the audit trail, with the count it cleared.
         """,
         responses={
             401: {"description": "Not signed in"},
@@ -956,15 +1086,14 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             404: {"description": "No such tenant administrator"},
         },
     )
-    def unlock_tenant_admin(
+    def clear_tenant_admin_failed_sign_ins(
             request: Request,
             admin_id: str,
             db: Session = Depends(get_db),
             current_admin_and_type=Depends(get_current_admin),
-            audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
+            auth_service: UnifiedAuthService = Depends(get_auth_service),
             _: Any = Depends(require_permission(Permission.ADMIN_USER_UPDATE))
     ) -> AdminResponse:
-        """Unlock a tenant administrator"""
         current_admin, admin_type = current_admin_and_type
 
         # Before anything is looked up: a caller that is no registered
@@ -980,45 +1109,27 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         if not may_act_on_tenant(current_admin, admin_type, target_admin.tenant_id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot unlock admin from another tenant"
+                detail="Cannot act on an administrator of another tenant"
             )
 
-        details = {
-            "unlocked_admin_id": target_admin.id,
-            "unlocked_username": target_admin.username,
-            "was_locked": lockout.currently_locked(target_admin),
-            "failed_login_attempts": target_admin.failed_login_attempts or 0,
-        }
-        lockout.clear(target_admin)
-        target_admin.updated_at = datetime.now(timezone.utc)
-        db.flush()
+        before = admin_audit.snapshot(target_admin)
+        cleared = target_admin.failed_login_attempts or 0
+        auth_service.clear_failed_sign_ins(target_admin.id, PRINCIPAL_TENANT, target_admin.tenant_id, db)
+        lockout.guard_of(request.app).succeeded(
+            *lockout.names_of(PRINCIPAL_TENANT, target_admin.tenant_id, target_admin.username)
+        )
         db.refresh(target_admin)
 
-        audit.log(
-            action="tenant_admin_unlocked",
-            admin=current_admin,
-            admin_type=admin_type,
-            tenant_id=target_admin.tenant_id,
-            success=True,
-            resource_type="tenant_admin",
-            resource_id=target_admin.id,
-            details=details,
-            ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
+        admin_audit.record(
+            request, db, current_admin, admin_type,
+            action="tenant_admin_failed_sign_ins_cleared", resource_type="tenant_admin",
+            before=before, after=target_admin, details={"failed_sign_ins": cleared},
         )
-        logger.info("Tenant admin unlocked", context={
-            "requester_id": current_admin.id,
-            "target_admin_id": target_admin.id,
-            "was_locked": details["was_locked"],
-        })
         return AdminResponse(**target_admin.to_dict())
 
     @router.get(
         "/audit-logs",
-        response_model=Dict[str, Any],
+        response_model=TenantAuditLogPage,
         summary="Get Admin user Audit Logs",
         description="""
             Retrieve audit logs for the current tenant's admin actions.
@@ -1030,17 +1141,21 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             - System admins can view logs for all tenants
 
             **Query Parameters**:
-            - `limit`: Maximum number of logs to return (default: 100, max: 1000)
+            - `limit`: Entries per page (default: 100, 1 to 1000)
+            - `offset`: Entries to skip (default: 0)
             - `user_filter`: Filter by admin_id
             - `action_filter`: Filter by action type (partial match)
             - `success_only`: Filter by success status (true/false)
 
-            **Returns**: Tenant admin audit logs from `tenant_admin_audit_logs` table
+            **Returns**: One page of the tenant admin audit logs from the
+            `tenant_admin_audit_logs` table, newest first, with the `total`
+            of every entry the filters match
             **NOT**: MCP proxy transport logs
             """
     )
     def get_tenant_audit_logs(
-            limit: int = Query(100, ge=1, le=1000, description="Maximum number of logs to return"),
+            limit: int = Query(100, ge=1, le=1000, description="Entries per page"),
+            offset: int = Query(0, ge=0, description="Entries to skip"),
             user_filter: Optional[str] = Query(None, description="Filter by admin ID"),
             action_filter: Optional[str] = Query(None, description="Filter by action type"),
             success_only: Optional[bool] = Query(None, description="Filter by success status"),
@@ -1087,22 +1202,22 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 query = query.filter(TenantAdminAuditLog.success == success_only)
                 logger.debug(f"Filtering by success: {success_only}")
 
-            # Order by timestamp descending (newest first) and apply limit
-            query = query.order_by(desc(TenantAdminAuditLog.timestamp))
-            query = query.limit(limit)
-
-            # Execute query
-            logs = query.all()
-
-            # Convert to dict format
+            # Every matching entry is counted; one page is read, newest
+            # first, then id, so pages neither repeat nor skip an entry.
+            total = query.count()
+            logs = (
+                query.order_by(desc(TenantAdminAuditLog.timestamp), TenantAdminAuditLog.id)
+                .offset(offset)
+                .limit(limit)
+                .all()
+            )
             logs_data = [log.to_dict() for log in logs]
-
-            logger.debug(f"Retrieved {len(logs_data)} tenant audit logs (limit: {limit})")
 
             return {
                 "logs": logs_data,
-                "count": len(logs_data),
+                "total": total,
                 "limit": limit,
+                "offset": offset,
                 "filters_applied": {
                     "user_filter": user_filter,
                     "action_filter": action_filter,
@@ -1220,17 +1335,18 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def search_audit_logs(
-        body: Dict[str, Any],
+        request_body: AuditLogSearchRequest,
         db: Session = Depends(get_db),
         current_admin: tuple = Depends(get_current_admin),
         _: Any = Depends(require_permission(Permission.ADMIN_AUDIT_READ)),
     ):
         admin_obj, admin_type = current_admin
+        body = request_body.filters()
         try:
             q = _audit_scope_query(db, admin_obj, admin_type, body)
             total = q.count()
-            limit = min(int(body.get("limit", 100)), 1000)
-            offset = int(body.get("offset", 0))
+            limit = request_body.limit
+            offset = request_body.offset
             q = q.order_by(desc(TenantAdminAuditLog.timestamp))
             logs = q.limit(limit).offset(offset).all()
             return {
@@ -1261,16 +1377,17 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def get_audit_facets(
-        body: Dict[str, Any],
+        request_body: AuditLogFacetsRequest,
         db: Session = Depends(get_db),
         current_admin: tuple = Depends(get_current_admin),
         _: Any = Depends(require_permission(Permission.ADMIN_AUDIT_READ)),
     ):
         admin_obj, admin_type = current_admin
+        body = request_body.filters()
         try:
-            fields = body.get("fields") or list(_AUDIT_FACETABLE.keys())
+            fields = request_body.fields or list(_AUDIT_FACETABLE.keys())
             fields = [f for f in fields if f in _AUDIT_FACETABLE]
-            per_field_limit = int(body.get("per_field_limit", 50))
+            per_field_limit = request_body.per_field_limit
 
             base_subq = _audit_scope_query(db, admin_obj, admin_type, body).subquery()
 
@@ -1308,15 +1425,16 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def get_audit_suggestions(
-        body: Dict[str, Any],
+        request_body: AuditLogSuggestRequest,
         db: Session = Depends(get_db),
         current_admin: tuple = Depends(get_current_admin),
         _: Any = Depends(require_permission(Permission.ADMIN_AUDIT_READ)),
     ):
         admin_obj, admin_type = current_admin
-        field = body.get("field")
-        prefix = body.get("prefix", "")
-        suggest_limit = int(body.get("suggest_limit", 20))
+        body = request_body.filters()
+        field = request_body.field
+        prefix = request_body.prefix
+        suggest_limit = request_body.suggest_limit
         if field not in _AUDIT_FACETABLE:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1398,7 +1516,7 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             ip_addresses: Optional[List[str]] = Query(None, description="IP addresses (repeat the parameter)"),
             request_methods: Optional[List[str]] = Query(None, description="HTTP methods (repeat the parameter)"),
             success: Optional[bool] = Query(None, description="Outcome"),
-            hours_ago: Optional[float] = Query(None, gt=0, description="Only rows of the last N hours"),
+            hours_ago: Optional[float] = Query(None, gt=0, description="Only rows of the last N hours", allow_inf_nan=False),
             q: Optional[str] = Query(None, description="Free text: action, resource, IP address, path"),
             db: Session = Depends(get_db),
             current_admin: tuple = Depends(get_current_admin),
@@ -1555,17 +1673,10 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         current_admin_username = current_admin.username
         current_admin_tenant_id = current_admin.tenant_id if hasattr(current_admin, 'tenant_id') else None
 
-        # Extract token from Authorization header
-        auth_header = request.headers.get('Authorization')
-        if not auth_header or not auth_header.startswith('Bearer '):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authorization header"
-            )
-
-        token = auth_header.split(' ')[1]
-
-        success = auth_service.logout(token, db)
+        # The credential the request was authenticated with: the bearer
+        # header, or the console's session cookie.
+        found = browser_session.presented(request)
+        success = auth_service.logout(found.token, db) if found else False
 
         if success:
 
@@ -1590,7 +1701,13 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
                 "username": current_admin_username
             })
 
-        return LogoutResponse(message="Successfully logged out")
+        answer = LogoutResponse(message="Successfully logged out")
+        if found is not None and found.is_cookie:
+            # A browser's sign-out also expires its cookies.
+            response = JSONResponse(content=answer.model_dump())
+            browser_session.clear(response)
+            return response
+        return answer
 
     @router.get(
         "/me",
@@ -1753,20 +1870,15 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
         # Validate permissions
         valid_permissions = set(PERMISSIONS.values())
 
-        # SYSTEM_ADMIN can only be granted by other SYSTEM_ADMIN holders
-        if Permission.SYSTEM_ADMIN.value in role_request.permissions:
-            if not admin.has_permission(Permission.SYSTEM_ADMIN.value):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Only system administrators can grant system:admin permission"
-                )
-
         for perm in role_request.permissions:
             if perm not in valid_permissions:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Invalid permission: {perm}"
                 )
+
+        # The caller grants only what it holds (`system:admin` included).
+        refuse_grant_beyond_the_caller(admin, role_request.permissions)
 
         # Create role
         role_id = f"role-{uuid4().hex[:12]}"
@@ -1916,20 +2028,21 @@ def create_admin_users_router(logger: BrutorLogger) -> APIRouter:
             # Validate permissions
             valid_permissions = set(PERMISSIONS.values())
 
-            # Check SYSTEM_ADMIN permission
-            if Permission.SYSTEM_ADMIN.value in role_update.permissions:
-                if not admin.has_permission(Permission.SYSTEM_ADMIN.value):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Only system administrators can grant system:admin permission"
-                    )
-
             for perm in role_update.permissions:
                 if perm not in valid_permissions:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Invalid permission: {perm}"
                     )
+
+            # What is added is granted, and only what the caller holds may
+            # be. Removing is not granting: the role may keep a permission
+            # the editor does not hold, except `system:admin`, which only its
+            # holders write into a role at all.
+            held_already = set(role.get_permissions()) - {Permission.SYSTEM_ADMIN.value}
+            refuse_grant_beyond_the_caller(
+                admin, [p for p in role_update.permissions if p not in held_already]
+            )
 
             # Track old permissions
             old_values["permissions"] = role.get_permissions()

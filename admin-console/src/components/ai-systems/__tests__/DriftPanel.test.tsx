@@ -239,7 +239,8 @@ describe('DriftPanel', () => {
             expect(mockClose).toHaveBeenCalledWith('drift-1', { kind: 'accepted_change', note: 'the 09-26 retune' }),
         );
         await waitFor(() => expect(mockDrift).toHaveBeenCalledTimes(2));
-        expect(screen.queryByTestId('resolve-drift-dialog')).not.toBeInTheDocument();
+        // The dialog unmounts in a later commit than the reload call.
+        await waitFor(() => expect(screen.queryByTestId('resolve-drift-dialog')).not.toBeInTheDocument());
     });
 
     it('a grouped card closes every member with the same request', async () => {

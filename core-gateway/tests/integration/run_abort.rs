@@ -193,7 +193,7 @@ async fn the_intervention_records_that_it_actually_bit(pool: PgPool) {
     let observed = observed_root_task_id(&pool, run_id).await;
     let id = request_abort(&pool, &observed, "runaway").await;
 
-    let before: (String, Option<chrono::DateTime<chrono::Utc>>, i32) = sqlx::query_as(
+    let before: (String, Option<brutor_time::UtcDateTime>, i32) = sqlx::query_as(
         "SELECT status, first_blocked_at, steps_blocked FROM run_interventions WHERE id = $1",
     )
     .bind(&id)
@@ -205,7 +205,7 @@ async fn the_intervention_records_that_it_actually_bit(pool: PgPool) {
 
     call_with_run(&pool, &key, run_id).await;
 
-    let after: (String, Option<chrono::DateTime<chrono::Utc>>, i32) = sqlx::query_as(
+    let after: (String, Option<brutor_time::UtcDateTime>, i32) = sqlx::query_as(
         "SELECT status, first_blocked_at, steps_blocked FROM run_interventions WHERE id = $1",
     )
     .bind(&id)
@@ -234,10 +234,10 @@ async fn pending_approvals_on_the_run_are_expired(pool: PgPool) {
 
     sqlx::query(
         "INSERT INTO tool_approval_requests \
-         (id, tenant_id, server_name, capability_type, capability_name, status, \
+         (originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name, status, \
           token_used, requester_type, requester_group_id, timeout_seconds, \
           originating_trace_root_id, created_at, expires_at) \
-         VALUES ('appr-abort', $1, 'tools', 'tool', 'do_thing', 'pending', 'N', \
+         VALUES (0, 'appr-abort', $1, 'tools', 'tool', 'do_thing', 'pending', 'N', \
                  'agent', 'rg-abort', 300, $2, now(), now() + interval '1 hour')",
     )
     .bind(T)

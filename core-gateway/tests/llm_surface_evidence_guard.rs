@@ -140,7 +140,8 @@ fn the_evidence_tail_writes_all_three_records() {
 // `calls`, `tokens` and `cost` stayed at zero and the gate compared against
 // nothing. A run's counted terms
 // are dimensions of the call's ONE admission in preflight (`run_budget::
-// run_dims`, unless the surface opts out with `not_run_accounted`), and the
+// run_dims_for`; embeddings and media count their cost only, with
+// `run_spend_only`), and the
 // usage log SETTLES that admission by the request's correlation id. So the
 // failure now has two shapes, both silent: a surface that opts out of run
 // accounting, and a surface that settles under some other id (its run
@@ -221,19 +222,32 @@ fn every_llm_surface_charges_at_least_once() {
     }
 }
 
+/// The media routes' shared preflight.
+const MEDIA_PREFLIGHT: &str = "src/services/multimodal_pipeline.rs";
+
 #[test]
-fn only_embeddings_opt_out_of_run_accounting() {
-    // An LLM surface that generates output is counted into the run. The one
-    // exception in these files is the embeddings route.
-    let mut opted_out = 0;
-    for path in CHARGE_SITES {
+fn no_llm_surface_opts_out_of_run_accounting() {
+    // Every model call is spend of its run. Embeddings and media used to opt
+    // out, so neither moved the run's cost towards its ceiling; they now
+    // count their spend (`run_spend_only`), and nothing opts out.
+    let mut opted_out = Vec::new();
+    let mut spend_only = 0;
+    for path in CHARGE_SITES.iter().chain([&MEDIA_PREFLIGHT]) {
         let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-        opted_out += src.matches(".not_run_accounted()").count();
+        if src.contains(".not_run_accounted()") {
+            opted_out.push(*path);
+        }
+        spend_only += src.matches(".run_spend_only()").count();
     }
+    assert!(
+        opted_out.is_empty(),
+        "an LLM surface opted out of run accounting — its calls would never count \
+         toward the run's ceilings: {opted_out:?}",
+    );
     assert_eq!(
-        opted_out, 1,
-        "a generating LLM surface opted out of run accounting — its calls would \
-         never count toward the run's ceilings",
+        spend_only, 2,
+        "embeddings and the media preflight count their spend only; anything else \
+         counting spend only skips the run's call and token ceilings",
     );
 }
 
@@ -543,13 +557,36 @@ fn the_actor_planes_have_one_implementation() {
 
 #[test]
 fn the_planes_still_cover_all_three_controls() {
-    // Guards the helper's contents, not just that it is called: dropping one
-    // plane from it would silently disarm that control everywhere at once.
+    // Guards the planes' contents, not just that they are called: dropping
+    // one would silently disarm that control everywhere at once. The
+    // caller's own planes (an agent's grant, the autonomy of any other
+    // caller) are the action gate's, asked by every model call's preflight
+    // with the model call's access plane; semantic policy is the routes'
+    // later plane.
     let src = fs::read_to_string("src/services/llm_preflight.rs").expect("read llm_preflight.rs");
-    let helper = src
-        .split("pub async fn enforce_actor_planes(")
+    let preflight = src
+        .split("pub async fn run_preflight(")
         .nth(1)
-        .expect("helper is present");
+        .and_then(|rest| rest.split("\npub async fn ").next())
+        .expect("run_preflight is present");
+    for needed in ["action_gate::decide(", "LlmAsk::of("] {
+        assert!(
+            preflight.contains(needed),
+            "run_preflight no longer calls `{needed}`: a model call's grants and autonomy \
+             are no longer judged",
+        );
+    }
+    assert!(
+        src.contains("access: Access::Model {"),
+        "the model call's question no longer states its access plane (grant requirement, \
+         autonomy groups)",
+    );
+    let gate = fs::read_to_string("src/services/action_gate.rs").expect("read action_gate.rs");
+    let grants = gate
+        .split("async fn autonomy_and_grants_step(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfn ").next())
+        .expect("the gate's grants step is present");
     for needed in [
         // `decide_for_agent` with the grant requirement stated:
         // the same decision, every gate of it.
@@ -557,14 +594,22 @@ fn the_planes_still_cover_all_three_controls() {
         // Every membership is evaluated (strictest wins) since the group
         // header stopped being trusted verbatim — see autonomy_group_header.rs.
         "autonomy::enforce_for_groups(",
-        "semantic_policy::evaluate(",
     ] {
         assert!(
-            helper.contains(needed),
-            "the actor-plane helper no longer calls `{needed}` — that control is now \
+            grants.contains(needed),
+            "the gate's grants step no longer calls `{needed}` — that control is now \
              disarmed on every LLM surface at once",
         );
     }
+    let helper = src
+        .split("pub async fn enforce_actor_planes(")
+        .nth(1)
+        .expect("helper is present");
+    assert!(
+        helper.contains("semantic_policy::evaluate("),
+        "the actor-plane helper no longer calls `semantic_policy::evaluate(` — that control \
+         is now disarmed on every LLM surface at once",
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -22,9 +22,9 @@
 
 use brutor_cose::CoseError;
 use brutor_cose::cbor::{self, Value, as_bytes, as_text, as_u64, bytes, int, text};
+use brutor_cose::key::{CoseSigner, PublicKey};
 use brutor_cose::merkle::{self, Hash, MerkleError};
 use brutor_cose::sign1::{self, CoseSign1, cwt, label};
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::collections::HashMap;
 
 pub const TREE_HEAD_CONTENT_TYPE: &str = "application/vnd.brutor.tree-head+cbor";
@@ -395,12 +395,13 @@ impl TreeHead {
         })
     }
 
-    /// Seal as an RFC 9943 Signed Statement (Full-Content mode).
-    pub fn sign(&self, key: &SigningKey) -> Result<Vec<u8>, LogError> {
+    /// Seal as an RFC 9943 Signed Statement (Full-Content mode), signed
+    /// by `signer` (EdDSA or ES256; a local key or one a key backend
+    /// holds). The statement's `alg` and `kid` are the signer's.
+    pub async fn sign(&self, signer: &dyn CoseSigner) -> Result<Vec<u8>, LogError> {
         let payload = self.to_cbor()?;
         let protected = vec![
             (int(label::CONTENT_TYPE), text(TREE_HEAD_CONTENT_TYPE)),
-            (int(label::KID), bytes(key.verifying_key().as_bytes())),
             (
                 int(label::CWT_CLAIMS),
                 cbor::canonical_map(vec![
@@ -412,17 +413,20 @@ impl TreeHead {
                 ])?,
             ),
         ];
-        Ok(sign1::sign_ed25519(protected, vec![], Some(&payload), key)?.encode()?)
+        Ok(sign1::sign(protected, vec![], Some(&payload), signer)
+            .await?
+            .encode()?)
     }
 
-    /// Verify a signed head against a trusted key and re-check the
-    /// embedded consistency proof against `prev_root`.
-    pub fn verify(raw: &[u8], key: &VerifyingKey) -> Result<(Self, CoseSign1), LogError> {
+    /// Verify a signed head against a trusted key (the head must declare
+    /// the key's algorithm) and re-check the embedded consistency proof
+    /// against `prev_root`.
+    pub fn verify(raw: &[u8], key: &PublicKey) -> Result<(Self, CoseSign1), LogError> {
         let s = CoseSign1::decode(raw)?;
         if s.content_type() != Some(TREE_HEAD_CONTENT_TYPE) {
             return Err(LogError::Head("content type".into()));
         }
-        s.verify_ed25519(key, None)?;
+        s.verify(key, None)?;
         let payload = s.payload.clone().ok_or(CoseError::DetachedPayload)?;
         let head = Self::from_cbor(&payload)?;
         let iss = s.cwt_claim(cwt::ISS).and_then(as_text);
@@ -448,6 +452,7 @@ impl TreeHead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brutor_cose::key::{LocalKey, ready};
     use brutor_cose::merkle::{
         consistency_proof, inclusion_path, leaf_hash, tree_hash, verify_consistency,
         verify_inclusion,
@@ -594,22 +599,46 @@ mod tests {
             issued_at: "2026-09-19T10:15:00Z".into(),
             consistency_proof: log.consistency_proof(5, 12).unwrap(),
         };
-        let key = SigningKey::from_bytes(&[5u8; 32]);
-        let raw1 = first.sign(&key).unwrap();
-        let raw2 = second.sign(&key).unwrap();
-        let (h1, _) = TreeHead::verify(&raw1, &key.verifying_key()).unwrap();
+        let key = LocalKey::ed25519(&[5u8; 32]);
+        let raw1 = ready(first.sign(&key)).unwrap().unwrap();
+        let raw2 = ready(second.sign(&key)).unwrap().unwrap();
+        let (h1, _) = TreeHead::verify(&raw1, key.public_key()).unwrap();
         assert_eq!(h1, first);
-        let (h2, s2) = TreeHead::verify(&raw2, &key.verifying_key()).unwrap();
+        let (h2, s2) = TreeHead::verify(&raw2, key.public_key()).unwrap();
         assert_eq!(h2, second);
         assert_eq!(s2.cwt_claim(cwt::SUB).and_then(as_text), Some("log-a#12"));
 
         // A head whose proof does not extend the claimed prev_root is rejected.
         let mut forged = second.clone();
         forged.prev_root = Some([1u8; 32]);
-        let raw = forged.sign(&key).unwrap();
-        assert!(TreeHead::verify(&raw, &key.verifying_key()).is_err());
+        let raw = ready(forged.sign(&key)).unwrap().unwrap();
+        assert!(TreeHead::verify(&raw, key.public_key()).is_err());
         // Wrong key.
-        let other = SigningKey::from_bytes(&[6u8; 32]);
-        assert!(TreeHead::verify(&raw2, &other.verifying_key()).is_err());
+        let other = LocalKey::ed25519(&[6u8; 32]);
+        assert!(TreeHead::verify(&raw2, other.public_key()).is_err());
+    }
+
+    #[test]
+    fn es256_tree_heads_verify_under_their_p256_key_only() {
+        let head = TreeHead {
+            log_id: "log-b".into(),
+            tree_size: 1,
+            root: [4u8; 32],
+            prev_size: 0,
+            prev_root: None,
+            issued_at: "2026-11-24T10:00:00Z".into(),
+            consistency_proof: vec![],
+        };
+        let p = LocalKey::p256(&[8u8; 32]).unwrap();
+        let raw = ready(head.sign(&p)).unwrap().unwrap();
+        let (h, s) = TreeHead::verify(&raw, p.public_key()).unwrap();
+        assert_eq!(h, head);
+        assert_eq!(s.alg(), Some(brutor_cose::sign1::alg::ES256));
+        assert_eq!(s.kid_key().unwrap(), *p.public_key());
+        // An Ed25519 key never verifies an ES256 head, nor another P-256 key.
+        let ed = LocalKey::ed25519(&[5u8; 32]);
+        assert!(TreeHead::verify(&raw, ed.public_key()).is_err());
+        let other = LocalKey::p256(&[7u8; 32]).unwrap();
+        assert!(TreeHead::verify(&raw, other.public_key()).is_err());
     }
 }

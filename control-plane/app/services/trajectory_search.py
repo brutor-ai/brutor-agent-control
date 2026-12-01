@@ -33,17 +33,21 @@ spend by team — a single indexed scan, which is most of what this product does
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services.governed_calls import is_call_sql
+
 #: proxy_type values that count as a tool-ish action.
 TOOL_TYPES = ("mcp", "virtual-mcp")
 
-#: Hard ceiling on rows returned by any single search, so a pathological run
-#: (a 400-action loop) cannot turn one operator click into a slow query.
-MAX_ROWS = 2000
+#: The turn and consequence lists are paged: a page's default and largest
+#: size. Every row is reachable (limit, offset, and the total of every row);
+#: nothing is cut where a ceiling falls.
+PAGE_DEFAULT = 200
+PAGE_MAX = 500
 
 
 @dataclass
@@ -81,7 +85,7 @@ OPENS_TURN_SQL = (
 
 
 # ── 1. Step → Turn → Action rollup ──────────────────────────────────────
-_STEP_TURNS_SQL = text(
+_STEP_TURNS_FROM = (
     """
     WITH ordered AS (
       SELECT *,
@@ -96,6 +100,7 @@ _STEP_TURNS_SQL = text(
                                                              AS inferred_turn
         FROM proxy_logs
        WHERE tenant_id = :tenant AND root_task_id = :run
+         AND __IS_CALL__
     )
     SELECT a.turn_id,
            MIN(a.turn_seq)                                   AS turn_seq,
@@ -118,10 +123,14 @@ _STEP_TURNS_SQL = text(
      -- Group by the asserted id when there is one, else by the inferred
      -- ordinal. COALESCE on a text cast keeps both in one grouping key.
      GROUP BY COALESCE(a.turn_id, 'inferred:' || a.inferred_turn::text), a.turn_id
-     ORDER BY MIN(a."timestamp"), MIN(a.id)
-     LIMIT :limit
-    """.replace("__OPENS_TURN__", OPENS_TURN_SQL)
+    """.replace("__OPENS_TURN__", OPENS_TURN_SQL).replace("__IS_CALL__", is_call_sql())
 )
+_STEP_TURNS_SQL = text(
+    _STEP_TURNS_FROM + """     ORDER BY MIN(a."timestamp"), MIN(a.id)
+     LIMIT :limit OFFSET :offset
+"""
+)
+_STEP_TURNS_COUNT_SQL = text("SELECT COUNT(*) FROM (" + _STEP_TURNS_FROM + ") AS turns")
 
 
 def turns_in_run(
@@ -130,23 +139,18 @@ def turns_in_run(
     tenant_id: str,
     root_task_id: str,
     step_id: Optional[str] = None,
-    limit: int = MAX_ROWS,
-) -> List[TurnGroup]:
+    limit: int = PAGE_DEFAULT,
+    offset: int = 0,
+) -> Tuple[List[TurnGroup], int]:
     """*"All tool calls from Step X inside Run Y, with their parent turns."*
 
-    One indexed scan plus a grouping — see the module docstring. Passing
-    `step_id=None` returns the whole run, grouped by turn.
+    One page of turns in the run's order, and the count of every turn
+    matching. One indexed scan plus a grouping — see the module docstring.
+    Passing `step_id=None` returns the whole run, grouped by turn.
     """
-    rows = db.execute(
-        _STEP_TURNS_SQL,
-        {
-            "tenant": tenant_id,
-            "run": root_task_id,
-            "step": step_id,
-            "tool_types": list(TOOL_TYPES),
-            "limit": min(limit, MAX_ROWS),
-        },
-    ).mappings()
+    params = {"tenant": tenant_id, "run": root_task_id, "step": step_id, "tool_types": list(TOOL_TYPES)}
+    total = int(db.execute(_STEP_TURNS_COUNT_SQL, params).scalar() or 0)
+    rows = db.execute(_STEP_TURNS_SQL, {**params, "limit": limit, "offset": offset}).mappings()
     return [
         TurnGroup(
             turn_id=r["turn_id"],
@@ -163,7 +167,7 @@ def turns_in_run(
             blocked=bool(r["blocked"]),
         )
         for r in rows
-    ]
+    ], total
 
 
 # ── 2. Consequence search ───────────────────────────────────────────────
@@ -171,7 +175,7 @@ def turns_in_run(
 #
 # `within` bounds how far ahead we look. Unbounded, a 400-action run yields a
 # quadratic result set that tells an operator nothing they can read.
-_CONSEQUENCE_SQL = text(
+_CONSEQUENCE_FROM = (
     """
     WITH traj AS (
       SELECT id, "timestamp", turn_id, turn_seq, step_id, step_name,
@@ -181,6 +185,7 @@ _CONSEQUENCE_SQL = text(
              ROW_NUMBER() OVER (ORDER BY "timestamp", id) AS action_no
         FROM proxy_logs
        WHERE tenant_id = :tenant AND root_task_id = :run
+         AND __IS_CALL__
     ),
     trips AS (
       SELECT * FROM traj
@@ -211,10 +216,14 @@ _CONSEQUENCE_SQL = text(
         ON l.action_no > t.action_no
        AND l.action_no <= t.action_no + :within
      WHERE l.proxy_type = ANY(:tool_types)
-     ORDER BY t.action_no, l.action_no
-     LIMIT :limit
-    """
+    """.replace("__IS_CALL__", is_call_sql())
 )
+_CONSEQUENCE_SQL = text(
+    _CONSEQUENCE_FROM + """     ORDER BY t.action_no, l.action_no
+     LIMIT :limit OFFSET :offset
+"""
+)
+_CONSEQUENCE_COUNT_SQL = text("SELECT COUNT(*) FROM (" + _CONSEQUENCE_FROM + ") AS pairs")
 
 
 def consequences_of_trips(
@@ -223,25 +232,20 @@ def consequences_of_trips(
     tenant_id: str,
     root_task_id: str,
     within: int = 10,
-    limit: int = MAX_ROWS,
-) -> List[Dict[str, Any]]:
+    limit: int = PAGE_DEFAULT,
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
     """*"Find the turn where a check tripped, and what ran shortly after."*
 
     Returns co-occurrence **ordered in time**, not causation — hence
     `actions_apart` rather than anything implying a causal claim. An operator
     reads it as "these tool calls happened within N actions of a trip"; the
-    judgement stays theirs.
+    judgement stays theirs. One page of pairs in time order, and the count
+    of every pair.
     """
-    rows = db.execute(
-        _CONSEQUENCE_SQL,
-        {
-            "tenant": tenant_id,
-            "run": root_task_id,
-            "within": max(1, within),
-            "tool_types": list(TOOL_TYPES),
-            "limit": min(limit, MAX_ROWS),
-        },
-    ).mappings()
+    params = {"tenant": tenant_id, "run": root_task_id, "within": max(1, within), "tool_types": list(TOOL_TYPES)}
+    total = int(db.execute(_CONSEQUENCE_COUNT_SQL, params).scalar() or 0)
+    rows = db.execute(_CONSEQUENCE_SQL, {**params, "limit": limit, "offset": offset}).mappings()
     out: List[Dict[str, Any]] = []
     for r in rows:
         d = dict(r)
@@ -249,7 +253,7 @@ def consequences_of_trips(
             if d.get(k) is not None:
                 d[k] = d[k].isoformat()
         out.append(d)
-    return out
+    return out, total
 
 
 # ── 3. Cost by step ─────────────────────────────────────────────────────
@@ -266,9 +270,10 @@ _STEP_COST_SQL = text(
      WHERE a.tenant_id = :tenant
        AND a.root_task_id = :run
        AND a.step_id IS NOT NULL
+       AND __IS_CALL_A__
      GROUP BY a.step_id
      ORDER BY MIN(a."timestamp")
-    """
+    """.replace("__IS_CALL_A__", is_call_sql("a"))
 )
 
 
@@ -299,22 +304,32 @@ def cost_by_step(
 # The fleet-level question the drill-down cannot answer: "where has this tool
 # been called at all, and in which phase". Bounded by time and system so it
 # stays an indexed scan.
-_FIND_ACTIONS_SQL = """
-    SELECT a.root_task_id,
-           a.step_id, a.step_name, a.turn_id, a.turn_seq,
-           a.proxy_type, a.mcp_capability_name, a.llm_model_used,
-           a.success, a.guardrail_blocked, a.argument_policy_denied,
-           a.duration_ms, a.llm_estimated_cost_usd, a."timestamp",
-           a.correlation_id, r.ai_system_id, r.terminal_state
+_FIND_ACTIONS_FROM = """
       FROM proxy_logs a
       LEFT JOIN ai_system_runs r
              ON r.tenant_id = a.tenant_id AND r.root_task_id = a.root_task_id
      WHERE a.tenant_id = :tenant
        AND a.root_task_id IS NOT NULL
        {filters}
-     ORDER BY a."timestamp" DESC, a.id DESC
-     LIMIT :limit
 """
+
+_FIND_ACTIONS_SQL = (
+    """
+    SELECT a.id AS proxy_log_id, a.root_task_id,
+           a.step_id, a.step_name, a.turn_id, a.turn_seq,
+           a.proxy_type, a.mcp_capability_name, a.llm_model_used,
+           a.success, a.guardrail_blocked, a.argument_policy_denied,
+           a.duration_ms, a.llm_estimated_cost_usd, a."timestamp",
+           a.correlation_id, r.ai_system_id, r.terminal_state
+    """
+    + _FIND_ACTIONS_FROM
+    + """
+     ORDER BY a."timestamp" DESC, a.id DESC
+     LIMIT :limit OFFSET :offset
+"""
+)
+
+_FIND_ACTIONS_COUNT_SQL = "SELECT COUNT(*)" + _FIND_ACTIONS_FROM
 
 
 def find_actions(
@@ -328,13 +343,17 @@ def find_actions(
     only_blocked: bool = False,
     since_hours: int = 168,
     limit: int = 200,
-) -> List[Dict[str, Any]]:
-    """Fleet-wide action lookup, filtered — the entry point to a trajectory."""
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Fleet-wide action lookup, filtered — the entry point to a trajectory.
+
+    One page (newest first, then proxy-log id, so pages neither repeat nor
+    skip an action) and the count of every action the filters match.
+    """
     filters = ['AND a."timestamp" >= NOW() - MAKE_INTERVAL(hours => :since)']
     params: Dict[str, Any] = {
         "tenant": tenant_id,
         "since": max(1, since_hours),
-        "limit": min(limit, MAX_ROWS),
     }
     if ai_system_id:
         filters.append("AND r.ai_system_id = :sys")
@@ -353,12 +372,15 @@ def find_actions(
             "AND (a.guardrail_blocked OR a.argument_policy_denied OR a.pii_detected)"
         )
 
-    sql = text(_FIND_ACTIONS_SQL.format(filters="\n       ".join(filters)))
-    rows = db.execute(sql, params).mappings()
+    where = "\n       ".join(filters)
+    total = int(db.execute(text(_FIND_ACTIONS_COUNT_SQL.format(filters=where)), params).scalar() or 0)
+    rows = db.execute(
+        text(_FIND_ACTIONS_SQL.format(filters=where)), {**params, "limit": limit, "offset": offset}
+    ).mappings()
     out = []
     for r in rows:
         d = dict(r)
         if d.get("timestamp") is not None:
             d["timestamp"] = d["timestamp"].isoformat()
         out.append(d)
-    return out
+    return out, total

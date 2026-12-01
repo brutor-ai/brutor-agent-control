@@ -85,6 +85,29 @@ describe('TenantScoped', () => {
         expect(screen.getByTestId('tenant-shown')).toHaveTextContent('Showing tenant');
     });
 
+    it('names the chosen tenant on the requests the page makes from its effects', () => {
+        // A page reads in an effect, which runs before the effects of the
+        // page around it: the tenant is named by then, on the first choice
+        // and on a change.
+        const fromEffects: Array<string | null> = [];
+        function Reader() {
+            React.useEffect(() => {
+                fromEffects.push(actingTenant());
+            }, []);
+            return <p>reader</p>;
+        }
+        principal = { id: 'system', TenantChoice: Choice };
+        render(
+            <TenantScoped pageName="Approvals">
+                <Reader />
+            </TenantScoped>,
+        );
+        fireEvent.change(screen.getByLabelText('Tenant'), { target: { value: 'acme' } });
+        fireEvent.change(screen.getByLabelText('Tenant'), { target: { value: 'globex' } });
+        expect(fromEffects).toEqual(['acme', 'globex']);
+        expect(actingTenant()).toBe('globex');
+    });
+
     it('draws the page again for another tenant', () => {
         principal = { id: 'system', TenantChoice: Choice };
         open();

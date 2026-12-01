@@ -1,0 +1,24 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Agent Skill admission: what a version needs before it is published.
+
+* `scan_queue`: a scan is queued here and run by the Core Gateway's scan
+  worker, which has the skill runner scan the version's exact content in
+  its sandbox (no network, no credentials) with the Cisco AI Defense
+  skill-scanner 2.3.2 or NVIDIA SkillSpector 2.13.7 (local static analysers
+  only) and records the normalised, redacted result as evidence bound to
+  that content hash. The Control Plane never calls the runner.
+* `policy`: the tenant's admission policy, versioned and audited.
+* `decision`: the decision for one version (content identity, trusted
+  origin, each required scanner, separation of duties).
+* `authorship`: who wrote a version (`agent_skills.content_authors`).
+* `service`: queue scans, decide, publish through admission, exceptions.
+
+"Not scanned" is never clean, and neither is a scan still queued or
+running; a required scanner's pending scan, error, timeout, partial
+analysis or not running blocks publication (and distribution). Both
+editions (Community).
+
+This module imports nothing itself: the database models load `authorship`.
+"""

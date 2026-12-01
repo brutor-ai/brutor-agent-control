@@ -14,6 +14,7 @@
 import { useCallback } from 'react';
 import type { GatewayCore } from './core';
 import type { ApiBodyExactly } from '../../lib/api/controlPlaneTypes';
+import type { AuditExportPresetFields } from '../../lib/gatewayApi/auditExport';
 import { errorKind } from '../../lib/narrow';
 
 
@@ -69,9 +70,13 @@ export function useAuditExportGateway(ctx: Pick<GatewayCore, 'addError' | 'gatew
         }
     }, [gatewayClient, addError]);
 
-    const updateAuditExportDestination = useCallback(async <Sent>(destinationId: string, updates: ApiBodyExactly<'/v1/admin/audit-export-destinations/{destination_id}', 'patch', Sent>) => {
+    const updateAuditExportDestination = useCallback(async <Sent>(
+        destinationId: string,
+        updates: ApiBodyExactly<'/v1/admin/audit-export-destinations/{destination_id}', 'patch', Sent>,
+        preset: AuditExportPresetFields = {},
+    ) => {
         try {
-            return await gatewayClient.updateAuditExportDestination(destinationId, updates);
+            return await gatewayClient.updateAuditExportDestination(destinationId, updates, preset);
         } catch (error) {
             console.error('Failed to update audit export destination:', errorKind(error));
             addError({

@@ -16,6 +16,7 @@
 
 import type { ApiRequestBody, ApiResponse } from './api/controlPlaneTypes';
 import { getArray, getBoolean, getRecord, getString, isRecord } from './narrow';
+import { HIGH_RISK_CLASSIFICATIONS } from './aiAssetTypes';
 
 // ─── Evidence ledger ─────────────────────────────────────────────────────────
 
@@ -514,8 +515,13 @@ export const FRAMEWORK_ROLE_FIELD: Record<string, string> = {
 export function roleFieldFor(frameworkId: string): string {
     return FRAMEWORK_ROLE_FIELD[frameworkId] ?? 'role';
 }
-export function classificationFieldFor(_frameworkId: string): string {
-    return 'risk_tier';
+/**
+ * A framework whose classification counts as high risk keeps it in the field
+ * the high-risk rule reads (Korea: `classification`); every other framework
+ * in `risk_tier`.
+ */
+export function classificationFieldFor(frameworkId: string): string {
+    return HIGH_RISK_CLASSIFICATIONS[frameworkId]?.field ?? 'risk_tier';
 }
 
 /** True when a verify answer says the verifier itself could not run — a

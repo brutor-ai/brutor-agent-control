@@ -13,7 +13,8 @@
  * status also has to stay unknown, never rendered as "2FA is off, enable it".
  *
  * Beyond that: the code sent on verify and disable, that a rejected code changes
- * nothing, and that backup codes are shown, copyable and downloadable once.
+ * nothing, that recovery codes are shown, copyable and downloadable once, that
+ * how many remain is said, and that new ones are made with a current code.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -32,9 +33,10 @@ const STATUS = '/v1/admin/users/me/2fa/status';
 const SETUP = '/v1/admin/users/me/2fa/setup';
 const VERIFY = '/v1/admin/users/me/2fa/verify';
 const DISABLE = '/v1/admin/users/me/2fa/disable';
+const RECOVERY = '/v1/admin/users/me/2fa/recovery-codes';
 
 const QR = { qr_code: 'data:image/png;base64,QQ==', secret: 'JBSWY3DPEHPK3PXP' };
-const CODES = ['aaaa-1111', 'bbbb-2222'];
+const CODES = ['AAAA-1111-BBBB', 'CCCC-2222-DDDD'];
 
 type Handler = () => unknown;
 
@@ -178,14 +180,14 @@ describe('TwoFactorSetup', () => {
             expect(screen.getByRole('button', { name: 'Verify' })).toBeEnabled();
         });
 
-        it('sends the code, then shows backup codes and reports enabled', async () => {
-            await toQrStep({ [VERIFY]: () => ({ enabled: true, backup_codes: CODES }) });
+        it('sends the code, then shows recovery codes and reports enabled', async () => {
+            await toQrStep({ [VERIFY]: () => ({ enabled: true, recovery_codes: CODES }) });
 
             enterCode('123456');
             fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
 
-            expect(await screen.findByText('aaaa-1111')).toBeInTheDocument();
-            expect(screen.getByText('bbbb-2222')).toBeInTheDocument();
+            expect(await screen.findByText('AAAA-1111-BBBB')).toBeInTheDocument();
+            expect(screen.getByText('CCCC-2222-DDDD')).toBeInTheDocument();
             expect(request).toHaveBeenCalledWith(VERIFY, {
                 method: 'POST',
                 body: JSON.stringify({ code: '123456' }),
@@ -193,7 +195,7 @@ describe('TwoFactorSetup', () => {
             expect(onStatusChange).toHaveBeenCalledWith(true);
 
             fireEvent.click(screen.getByRole('button', { name: 'Done' }));
-            expect(screen.queryByText('aaaa-1111')).not.toBeInTheDocument();
+            expect(screen.queryByText('AAAA-1111-BBBB')).not.toBeInTheDocument();
             expect(screen.getByText(/your account is protected/)).toBeInTheDocument();
         });
 
@@ -228,12 +230,12 @@ describe('TwoFactorSetup', () => {
         });
     });
 
-    describe('backup codes', () => {
+    describe('recovery codes', () => {
         async function toBackup() {
-            await toQrStep({ [VERIFY]: () => ({ enabled: true, backup_codes: CODES }) });
+            await toQrStep({ [VERIFY]: () => ({ enabled: true, recovery_codes: CODES }) });
             enterCode('123456');
             fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
-            await screen.findByText('aaaa-1111');
+            await screen.findByText('AAAA-1111-BBBB');
         }
 
         it('copies them one per line', async () => {
@@ -243,7 +245,7 @@ describe('TwoFactorSetup', () => {
 
             fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
 
-            expect(writeText).toHaveBeenCalledWith('aaaa-1111\nbbbb-2222');
+            expect(writeText).toHaveBeenCalledWith('AAAA-1111-BBBB\nCCCC-2222-DDDD');
         });
 
         it('downloads them as a named text file', async () => {
@@ -261,9 +263,42 @@ describe('TwoFactorSetup', () => {
 
             fireEvent.click(screen.getByRole('button', { name: 'Download' }));
 
-            expect(downloads).toEqual(['brutor-2fa-backup-codes.txt']);
-            expect(await blobs[0].text()).toBe('aaaa-1111\nbbbb-2222');
+            expect(downloads).toEqual(['brutor-2fa-recovery-codes.txt']);
+            expect(await blobs[0].text()).toBe('AAAA-1111-BBBB\nCCCC-2222-DDDD');
             expect(revoke).toHaveBeenCalledWith('blob:codes');
+        });
+    });
+
+    describe('making new recovery codes', () => {
+        it('says how many are left', async () => {
+            serve({ [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 3 }) });
+            render(<TwoFactorSetup />);
+            expect(await screen.findByText('3 recovery codes left')).toBeInTheDocument();
+        });
+
+        it('takes a current code and shows the new ones once', async () => {
+            serve({ [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 1 }), [RECOVERY]: () => ({ recovery_codes: CODES }) });
+            render(<TwoFactorSetup />);
+            fireEvent.click(await screen.findByRole('button', { name: 'Make new recovery codes' }));
+            enterCode('112233');
+            fireEvent.click(screen.getByRole('button', { name: 'Make new codes' }));
+            expect(await screen.findByText('AAAA-1111-BBBB')).toBeInTheDocument();
+            expect(request).toHaveBeenCalledWith(RECOVERY, { method: 'POST', body: JSON.stringify({ code: '112233' }) });
+            fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+            expect(await screen.findByText('2 recovery codes left')).toBeInTheDocument();
+        });
+
+        it('a rejected code makes nothing new', async () => {
+            serve({
+                [STATUS]: () => ({ enabled: true, recovery_codes_remaining: 4 }),
+                [RECOVERY]: () => { throw new Error('Invalid TOTP code'); },
+            });
+            render(<TwoFactorSetup />);
+            fireEvent.click(await screen.findByRole('button', { name: 'Make new recovery codes' }));
+            enterCode('000000');
+            fireEvent.click(screen.getByRole('button', { name: 'Make new codes' }));
+            expect(await screen.findByText('Invalid TOTP code')).toBeInTheDocument();
+            expect(screen.queryByText('AAAA-1111-BBBB')).not.toBeInTheDocument();
         });
     });
 

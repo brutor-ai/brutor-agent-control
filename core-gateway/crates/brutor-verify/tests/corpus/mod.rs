@@ -17,6 +17,8 @@
 #![allow(dead_code)]
 
 use base64::Engine as _;
+use brutor_cose::LocalKey;
+use brutor_cose::key::ready;
 use brutor_cose::merkle::{self, Hash, leaf_hash};
 use brutor_cose::receipt::{InclusionProof, build_receipt};
 use brutor_cose::sign1::CoseSign1;
@@ -35,7 +37,6 @@ use brutor_evidence::record::{
 };
 use brutor_evidence::statement::seal_record;
 use brutor_verify::{BundleOptions, TrustedKeys};
-use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -63,24 +64,14 @@ pub fn core_root() -> PathBuf {
 pub const CP_FIXTURE: &str = "tests/fixtures/evidence_interop_v1.json";
 
 /// Where the generator writes the control plane's fixture:
-/// `BRUTOR_CONTROL_REPO` when set (CI checks the control plane out into the
-/// workspace), else the control plane beside this repository under its own
-/// name (`../brutor-gateway-control`) or, in the public monorepo, under its
-/// directory there (`../control-plane`), the first that is there. Neither:
-/// the first, which the generator reports as not found. The test does not
-/// read this: it takes the control plane from `tests/support/roots.rs`.
+/// `BRUTOR_CONTROL_REPO` when set, else the control plane beside this
+/// directory (`../control-plane`), which the generator reports as not found
+/// when it is not there. The test does not read this: it takes the control
+/// plane from `tests/support/roots.rs`.
 pub fn cp_fixture_path() -> PathBuf {
     let base = std::env::var("BRUTOR_CONTROL_REPO")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let beside =
-                ["../brutor-gateway-control", "../control-plane"].map(|d| core_root().join(d));
-            beside
-                .iter()
-                .find(|d| d.is_dir())
-                .unwrap_or(&beside[0])
-                .clone()
-        });
+        .unwrap_or_else(|_| core_root().join("../control-plane"));
     base.join(CP_FIXTURE)
 }
 
@@ -139,34 +130,44 @@ pub fn pretty(v: &Value) -> String {
 
 /// Test key seeds: `SHA-256("brutor-verify/vectors/v1/<label>")`. Published
 /// on purpose — these keys sign nothing but the corpus.
-pub fn key(label: &str) -> SigningKey {
-    let seed: [u8; 32] = Sha256::digest(format!("brutor-verify/vectors/v1/{label}")).into();
-    SigningKey::from_bytes(&seed)
+pub fn key(label: &str) -> LocalKey {
+    LocalKey::ed25519(&seed(label))
 }
 
-pub fn kid(k: &SigningKey) -> String {
-    hex::encode(k.verifying_key().to_bytes())
+fn seed(label: &str) -> [u8; 32] {
+    Sha256::digest(format!("brutor-verify/vectors/v1/{label}")).into()
 }
 
-fn jwk(k: &SigningKey, status: &str) -> Value {
-    json!({
-        "kid": kid(k),
-        "kty": "OKP",
-        "crv": "Ed25519",
-        "alg": "EdDSA",
-        "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(k.verifying_key().to_bytes()),
+/// A P-256 test key, its scalar derived like [`key`]'s seed.
+pub fn p256_key(label: &str) -> LocalKey {
+    LocalKey::p256(&seed(label)).expect("a SHA-256 output is a valid P-256 scalar")
+}
+
+pub fn kid(k: &LocalKey) -> String {
+    k.public_key().kid_hex()
+}
+
+fn jwk(k: &LocalKey, status: &str) -> Value {
+    let mut v = json!({
         "use": "sig",
         "issuer": ISS,
         "status": status,
         "scope": "deployment",
-    })
+    });
+    for (name, value) in k.public_key().jwk_members() {
+        v[name] = json!(value);
+    }
+    v
 }
 
 pub struct Keys {
-    pub deployment: SigningKey,
-    pub retired: SigningKey,
-    pub stranger: SigningKey,
-    pub witness: SigningKey,
+    pub deployment: LocalKey,
+    pub retired: LocalKey,
+    pub stranger: LocalKey,
+    pub witness: LocalKey,
+    /// The deployment's second active key: ES256, as a KMS, an HSM or a
+    /// PKCS#11 token holds it.
+    pub p256: LocalKey,
 }
 
 impl Keys {
@@ -176,12 +177,17 @@ impl Keys {
             retired: key("retired-key"),
             stranger: key("stranger-key"),
             witness: key("witness-key"),
+            p256: p256_key("deployment-key-p256"),
         }
     }
     fn well_known(&self) -> Value {
         json!({
             "issuer": ISS,
-            "keys": [jwk(&self.deployment, "active"), jwk(&self.retired, "retired")],
+            "keys": [
+                jwk(&self.deployment, "active"),
+                jwk(&self.retired, "retired"),
+                jwk(&self.p256, "active"),
+            ],
             "statement_content_type": brutor_evidence::statement::RECORD_CONTENT_TYPE,
             "tree_head_content_type": brutor_ctlog::TREE_HEAD_CONTENT_TYPE,
             "record_schema": brutor_evidence::SCHEMA,
@@ -338,11 +344,36 @@ fn rid(v: &Value) -> String {
     v["record_id"].as_str().unwrap().to_owned()
 }
 
-fn statement(v: &Value, k: &SigningKey) -> Vec<u8> {
-    seal_record(v, ISS, &format!("ai-system:{SYSTEM_ID}"), k).unwrap()
+fn statement(v: &Value, k: &LocalKey) -> Vec<u8> {
+    ready(seal_record(v, ISS, &format!("ai-system:{SYSTEM_ID}"), k))
+        .unwrap()
+        .unwrap()
 }
 
 /// Literal preimages of the digests.
+/// `raw` with its protected algorithm (1) replaced: a header that names
+/// another algorithm than the kid's key, the signature left as it was.
+fn with_alg(raw: &[u8], alg_id: i64) -> Vec<u8> {
+    let s = CoseSign1::decode(raw).unwrap();
+    let mut entries = match s.protected.clone() {
+        brutor_cose::Value::Map(e) => e,
+        _ => unreachable!(),
+    };
+    for (k, v) in entries.iter_mut() {
+        if brutor_cose::cbor::as_i64(k) == Some(brutor_cose::sign1::label::ALG) {
+            *v = brutor_cose::cbor::int(alg_id);
+        }
+    }
+    let protected = brutor_cose::cbor::canonical_map(entries).unwrap();
+    CoseSign1 {
+        protected_bytes: brutor_cose::cbor::encode(&protected).unwrap(),
+        protected,
+        ..s
+    }
+    .encode()
+    .unwrap()
+}
+
 fn tool_args() -> Value {
     json!({"tool": "orders.refund", "arguments": {"order_id": "PO-88213", "amount": "1240.19", "currency": "EUR"}})
 }
@@ -1168,6 +1199,45 @@ fn record_vectors(k: &Keys, run: &Run) -> Vec<RecVector> {
         &["signature_invalid"],
     ));
 
+    // ES256: a statement signed by the deployment's P-256 key (kid = its
+    // SubjectPublicKeyInfo), and the kid rules around it.
+    let es = statement(&run.denied, &k.p256);
+    out.push(rv(
+        "es256-statement",
+        "a record statement signed with ES256 (alg -7) by a P-256 key; the kid is the key's DER SubjectPublicKeyInfo",
+        run.denied.clone(),
+        Some(es.clone()),
+        true,
+        &[],
+    ));
+    out.push(rv(
+        "neg/es256-kid-under-eddsa-header",
+        "the ES256 statement with its header rewritten to EdDSA (-8): a P-256 kid is not an EdDSA key",
+        run.denied.clone(),
+        Some(with_alg(&es, brutor_cose::sign1::alg::EDDSA)),
+        false,
+        &["kid_invalid"],
+    ));
+    out.push(rv(
+        "neg/es384-statement",
+        "the ES256 statement with its header rewritten to ES384 (-35): evidence is EdDSA or ES256 only",
+        run.denied.clone(),
+        Some(with_alg(&es, brutor_cose::sign1::alg::ES384)),
+        false,
+        &["alg_unsupported"],
+    ));
+    let mut bad = es;
+    let n = bad.len();
+    bad[n - 1] ^= 0x01;
+    out.push(rv(
+        "neg/es256-bad-signature",
+        "the ES256 statement with one bit of s flipped",
+        run.denied.clone(),
+        Some(bad),
+        false,
+        &["signature_invalid"],
+    ));
+
     let mut b = builder("approval/apr-01K5VEC0001/resolved", 13, verdict::RESOLVED);
     b.disposition = disp("reject", "human", true, Some("apr-01K5VEC0001"));
     b.chain = Some(Chain {
@@ -1336,7 +1406,7 @@ fn world(k: &Keys, run: &Run) -> World {
         records.push((r.clone(), st, seq));
     }
     let h1 = l.head(None, "2026-09-19T10:05:00.000Z", &log);
-    let h1s = h1.sign(d).unwrap();
+    let h1s = ready(h1.sign(d)).unwrap().unwrap();
     l.append(&h1s); // the head's own log entry (kind tree_head), as the gateway stamps it
     for r in [&run.blocked, &run.denied] {
         let st = statement(r, d);
@@ -1344,7 +1414,7 @@ fn world(k: &Keys, run: &Run) -> World {
         records.push((r.clone(), st, seq));
     }
     let h2 = l.head(Some(&h1), "2026-09-19T10:10:00.000Z", &log);
-    let h2s = h2.sign(d).unwrap();
+    let h2s = ready(h2.sign(d)).unwrap().unwrap();
     // Everything a bundle needs at size 7, before the log grows further.
     let size2 = h2.tree_size;
     let proofs: Vec<(u64, Vec<Hash>)> = records
@@ -1376,7 +1446,7 @@ fn world(k: &Keys, run: &Run) -> World {
     l.append(&statement(&run.denied, d));
     l.append(&statement(&run.blocked, d));
     let h3 = l.head(Some(&h2), "2026-09-19T10:15:00.000Z", &log);
-    let h3s = h3.sign(d).unwrap();
+    let h3s = ready(h3.sign(d)).unwrap().unwrap();
     World {
         ledger: l,
         records,
@@ -1553,7 +1623,7 @@ fn bundles(k: &Keys, w: &World, files: &mut BTreeMap<String, String>) -> Vec<Gol
     let st = statement(&decl, &k.deployment);
     l.append(&st);
     let h = l.head(None, "2026-09-19T10:30:00.000Z", &log_id());
-    let hs = h.sign(&k.deployment).unwrap();
+    let hs = ready(h.sign(&k.deployment)).unwrap().unwrap();
     let (g4, _) = bdl::build(BundleInput {
         bundle_id: "bdl-vectors-single".into(),
         root_record_id: Some(rid(&decl)),
@@ -1592,6 +1662,61 @@ fn bundles(k: &Keys, w: &World, files: &mut BTreeMap<String, String>) -> Vec<Gol
         "the smallest bundle: one record, a one-leaf log, one head, no consistency proof",
         g4,
     ));
+
+    // G5 — G4 signed with ES256 by the deployment's P-256 key.
+    let mut l = Ledger::new();
+    let st = statement(&decl, &k.p256);
+    l.append(&st);
+    let h = l.head(None, "2026-09-19T10:30:00.000Z", &log_id());
+    let hs = ready(h.sign(&k.p256)).unwrap().unwrap();
+    let (g5, _) = bdl::build(BundleInput {
+        bundle_id: "bdl-vectors-es256".into(),
+        root_record_id: Some(rid(&decl)),
+        selector: json!({"record_ids": [rid(&decl)]}),
+        produced_at: "2026-09-19T11:00:00.000Z".into(),
+        issuer: ISS.into(),
+        log_id: log_id(),
+        framework_id: None,
+        catalog_version: None,
+        closure_depth: 1,
+        selection: selection::PRODUCER_SELECTED.into(),
+        missing: vec![],
+        records: vec![BundleRecord {
+            record: decl.clone(),
+            statement_b64: b64(&st),
+            seq: 0,
+        }],
+        proofs: vec![RecordProof {
+            record_id: rid(&decl),
+            leaf_index: 0,
+            tree_size: 1,
+            path: vec![],
+        }],
+        tree_heads: vec![BundleHead {
+            statement_b64: b64(&hs),
+            transparent_statement_b64: None,
+            receipts: vec![],
+        }],
+        consistency: vec![],
+        prunes: vec![],
+        extensions: Map::new(),
+    })
+    .unwrap();
+    cases.push(golden(
+        "golden/single-record-es256.json",
+        "the single-record bundle with its record statement and tree head signed with ES256 by a P-256 key (a KMS, HSM or PKCS#11 key)",
+        g5.clone(),
+    ));
+    cases.push(BundleCase {
+        file: "tampered/es256-against-stranger.json".into(),
+        description: "the ES256 bundle against a keys document that does not list the P-256 key: the record statement and the head are untrusted",
+        bundle: Some(g5),
+        keys: Some("keys/stranger.json"),
+        witness: false,
+        expected_digest: None,
+        ok: false,
+        codes: vec!["untrusted_kid", "untrusted_kid"],
+    });
 
     // Trust variations over G1 (no new file).
     cases.push(BundleCase {
@@ -1686,7 +1811,8 @@ fn bundles(k: &Keys, w: &World, files: &mut BTreeMap<String, String>) -> Vec<Gol
     );
 
     let mut t = g1.clone();
-    t["tree_heads"][0]["statement_b64"] = json!(b64(&w.head1.0.sign(&k.stranger).unwrap()));
+    t["tree_heads"][0]["statement_b64"] =
+        json!(b64(&ready(w.head1.0.sign(&k.stranger)).unwrap().unwrap()));
     tamper(
         "head-signed-by-stranger.json",
         "the first head re-signed by a key outside the trusted set",
@@ -1869,16 +1995,16 @@ fn heads(k: &Keys, w: &World, files: &mut BTreeMap<String, String>) {
         issued_at: "2026-09-19T10:10:30.000Z".into(),
         ..h2.clone()
     };
-    let fork_s = fork.sign(d).unwrap();
+    let fork_s = ready(fork.sign(d)).unwrap().unwrap();
     // A head whose embedded proof does not reproduce its root.
     let mut lying = h3.clone();
     lying.root = leaf_hash(b"rewritten history");
-    let lying_s = lying.sign(d).unwrap();
+    let lying_s = ready(lying.sign(d)).unwrap().unwrap();
     let other_log = TreeHead {
         log_id: sha_hex("another tenant's log"),
         ..h1.clone()
     };
-    let other_log_s = other_log.sign(d).unwrap();
+    let other_log_s = ready(other_log.sign(d)).unwrap().unwrap();
     let mut flipped = h2s.clone();
     let n = flipped.len();
     flipped[n - 1] ^= 0x01;
@@ -1990,6 +2116,35 @@ fn heads(k: &Keys, w: &World, files: &mut BTreeMap<String, String>) {
             Value::Null,
         ),
     ];
+    // ES256: head 1 signed by the deployment's P-256 key, and the kid rules.
+    let es_h1 = ready(h1.sign(&k.p256)).unwrap().unwrap();
+    cases.push(hv(
+        "es256-first-head",
+        "head 1 signed with ES256 (alg -7) by a P-256 key; the kid is the key's DER SubjectPublicKeyInfo",
+        &es_h1,
+        None,
+        true,
+        &[],
+        Value::Null,
+    ));
+    cases.push(hv(
+        "es256-kid-under-eddsa-header",
+        "the ES256 head with its header rewritten to EdDSA (-8): a P-256 kid is not an EdDSA key",
+        &with_alg(&es_h1, brutor_cose::sign1::alg::EDDSA),
+        None,
+        false,
+        &["kid_invalid"],
+        Value::Null,
+    ));
+    cases.push(hv(
+        "es256-previous-of-eddsa-head",
+        "head 2 (EdDSA) chained from head 1 as the P-256 key signed it: one log, two keys of one deployment",
+        h2s,
+        Some(&es_h1),
+        true,
+        &[],
+        json!(true),
+    ));
     let mut c = hv(
         "non-adjacent-with-proof",
         "head 3 against head 1 (not adjacent) with an RFC 6962 consistency proof from head 1's size to head 3's",

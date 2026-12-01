@@ -1,0 +1,24 @@
+Cisco AI Defense skill-scanner 2.3.2: recorded reports
+
+clean.json     the JSON report of `skill-scanner scan samples/clean-greeter --format json`
+findings.json  the JSON report of `skill-scanner scan samples/risky-installer --format json`
+
+Produced by the Cisco AI Defense skill-scanner, release 2.3.2
+(https://github.com/cisco-ai-defense/skill-scanner, tag 2.3.2, commit
+f7824651ffeb9b89f7682ddd97d6fba8fe9c10b1), installed from PyPI
+(cisco-ai-skill-scanner==2.3.2, the dependency set of
+skill-runner/scanners/cisco-skill-scanner/constraints.txt) in
+python:3.14-slim-bookworm on linux/arm64, with no network, local static
+analysers only (no --use-llm, --use-virustotal, --use-aidefense or --use-osv).
+The reports are unedited. The rule titles, descriptions,
+remediation texts and taxonomy mappings they contain are the scanner's.
+
+Copyright Cisco Systems, Inc. and its contributors.
+SPDX-License-Identifier: Apache-2.0 (the scanner's licence; its full text is
+in skill-runner/scanners/cisco-skill-scanner/THIRD_PARTY_LICENSES)
+
+samples/  harmless test skills written for these fixtures (Copyright 2026
+Brutor AI Ltd., SPDX-License-Identifier: Apache-2.0). They hold no secret and
+no working command: risky-installer only names an SSH key path and the
+reserved .invalid top-level domain (one that never resolves) so that the scanner reports findings, and
+no-skill-md has no SKILL.md (the scanner's error case). No test runs them.

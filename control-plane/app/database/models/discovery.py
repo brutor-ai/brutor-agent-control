@@ -26,10 +26,12 @@ agent_card.py) rather than pg ENUMs, so renames survive without ALTER TYPE.
 Contract: discovery-event v1.
 """
 
-from typing import Any, Dict
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
@@ -93,13 +95,29 @@ TRUST_RANK = {
     TRUST_FIRST_PARTY: 3, TRUST_CHANNEL: 2, TRUST_CUSTOMER: 1, TRUST_COMMUNITY: 0,
 }
 
-# Reconciled governance status — ALWAYS computed by the platform against the
-# config tables, never taken from the collector's advisory governance_hint.
+# Reconciled governance status — ALWAYS computed by the platform, never taken
+# from the collector's advisory governance_hint.
+#
+#   governed                 a gateway-configured route matches the asset AND
+#                            the gateway's own telemetry (proxy_logs) shows a
+#                            request on that route inside the asset's
+#                            observation window ("governed, observed")
+#   registered_not_observed  a configured route matches, but the gateway
+#                            recorded no request on it in the window: the
+#                            observed traffic may well have gone direct
+#   ungoverned               no enabled configured route matches
+#   unknown                  nothing to match on (no host)
+#
+# A config match alone is never "governed": a collector seeing direct traffic
+# to an upstream the tenant also configured is the shadow-AI case itself.
 GOV_GOVERNED = "governed"
+GOV_REGISTERED_NOT_OBSERVED = "registered_not_observed"
 GOV_UNGOVERNED = "ungoverned"
 GOV_UNKNOWN = "unknown"
 
-GOVERNANCE_STATUSES = frozenset({GOV_GOVERNED, GOV_UNGOVERNED, GOV_UNKNOWN})
+GOVERNANCE_STATUSES = frozenset({
+    GOV_GOVERNED, GOV_REGISTERED_NOT_OBSERVED, GOV_UNGOVERNED, GOV_UNKNOWN,
+})
 
 # Operator review state for a discovered asset.
 STATUS_ACTIVE = "active"        # newly discovered, awaiting operator action
@@ -109,6 +127,25 @@ STATUS_DISMISSED = "dismissed"  # operator marked not-relevant
 DISCOVERED_STATUSES = frozenset({STATUS_ACTIVE, STATUS_ONBOARDED, STATUS_DISMISSED})
 
 
+# Collector key lifetime. A key is registered with an expiry, at most
+# MAX_KEY_LIFETIME away; rotation keeps the old key valid for an overlap of at
+# most MAX_ROTATION_OVERLAP (never past its own expiry) so collectors can
+# switch to the successor without a gap.
+MAX_KEY_LIFETIME = timedelta(days=366)
+MAX_ROTATION_OVERLAP = timedelta(days=7)
+
+KEY_STATE_ACTIVE = "active"
+KEY_STATE_ROTATING = "rotating"   # superseded, still valid for the overlap
+KEY_STATE_EXPIRED = "expired"
+KEY_STATE_REVOKED = "revoked"
+
+
+def _aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 class CollectorKey(Base):
     """A registered Ed25519 public key for a discovery collector. Ingest
     verifies each event's signature against the key named by its `key_id`;
@@ -116,10 +153,13 @@ class CollectorKey(Base):
 
     __tablename__ = "collector_keys"
 
-    key_id = Column(String(255), primary_key=True)
+    # Unique per tenant, not globally: a global key id would let one tenant
+    # learn another's key ids from a registration conflict. Ingest looks a
+    # key up by (tenant_id from the signed body, key_id).
     tenant_id = Column(
-        String(255), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False,
+        String(255), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True,
     )
+    key_id = Column(String(255), primary_key=True)
     collector_id = Column(String(255), nullable=False)
     collector_type = Column(String(64), nullable=True)
     # Base64 (standard) Ed25519 public key, 32 bytes decoded.
@@ -133,10 +173,12 @@ class CollectorKey(Base):
     created_by = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_used_at = Column(DateTime(timezone=True), nullable=True)
-
-    __table_args__ = (
-        Index("ix_collector_keys_tenant", "tenant_id"),
-    )
+    # Refused after this. Required: a key that never expires is a key nobody
+    # rotates.
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    # The key id this key was rotated to (same tenant); it stays valid until
+    # its expires_at, which rotation shortened to the overlap window.
+    superseded_by = Column(String(255), nullable=True)
 
     @validates("trust_tier")
     def _v_trust(self, _k, v):
@@ -146,7 +188,16 @@ class CollectorKey(Base):
 
     @property
     def is_active(self) -> bool:
-        return bool(self.enabled) and self.revoked_at is None
+        return self.state in (KEY_STATE_ACTIVE, KEY_STATE_ROTATING)
+
+    @property
+    def state(self) -> str:
+        if not self.enabled or self.revoked_at is not None:
+            return KEY_STATE_REVOKED
+        expires = _aware_utc(self.expires_at)
+        if expires is None or expires <= datetime.now(timezone.utc):
+            return KEY_STATE_EXPIRED
+        return KEY_STATE_ROTATING if self.superseded_by else KEY_STATE_ACTIVE
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -160,6 +211,9 @@ class CollectorKey(Base):
             "created_by": self.created_by,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
+            "expires_at": _aware_utc(self.expires_at).isoformat() if self.expires_at else None,
+            "superseded_by": self.superseded_by,
+            "state": self.state,
             # public_key is intentionally NOT exposed by default in lists; the
             # endpoint may include it explicitly. (Not a secret, but noisy.)
         }
@@ -194,11 +248,15 @@ class DiscoveredAsset(Base):
 
     # Reconciled against the config tables.
     governance_status = Column(
-        String(16), nullable=False,
+        String(32), nullable=False,
         default=GOV_UNKNOWN, server_default=GOV_UNKNOWN,
     )
     governed_kind = Column(String(32), nullable=True)   # llm_provider|mcp_server|agent_card|…
     governed_ref = Column(String(255), nullable=True)   # matched config row id
+    # The latest gateway request (proxy_logs.timestamp) on the matched route
+    # inside the asset's observation window: the positive evidence behind
+    # `governed`. NULL for every other status.
+    gateway_observed_at = Column(DateTime(timezone=True), nullable=True)
 
     # Scout — the device an endpoint-plane asset was seen on
     # (local_ai_client / local_mcp_server). NULL for network/import assets.
@@ -263,6 +321,9 @@ class DiscoveredAsset(Base):
             "governance_status": self.governance_status,
             "governed_kind": self.governed_kind,
             "governed_ref": self.governed_ref,
+            "gateway_observed_at": (
+                self.gateway_observed_at.isoformat() if self.gateway_observed_at else None
+            ),
             "device_id": self.device_id,
             "device_name": self.device_name,
             "status": self.status,
@@ -353,8 +414,17 @@ class DiscoveryEvent(Base):
     accepted = Column(Boolean, nullable=False, default=True, server_default="true")
     reject_reason = Column(String(255), nullable=True)
     payload = Column(JSONB, nullable=True)
+    # SHA-256 (lower-case hex) of the exact bytes the signature was verified
+    # over: canonical JSON of the event minus `signature`. It tells a
+    # collector's retry (same bytes → duplicate) from a conflicting replay of
+    # the event_id (different bytes → refused), and it is the verification
+    # record kept in place of the raw body (`payload` is stored redacted).
+    content_sha256 = Column(String(64), nullable=False)
 
     __table_args__ = (
+        CheckConstraint(
+            "content_sha256 ~ '^[0-9a-f]{64}$'", name="ck_discovery_events_content_sha256",
+        ).ddl_if(dialect="postgresql"),
         Index("ix_discovery_events_tenant_received", "tenant_id", "received_at"),
         Index("ix_discovery_events_asset_key", "tenant_id", "asset_key"),
     )

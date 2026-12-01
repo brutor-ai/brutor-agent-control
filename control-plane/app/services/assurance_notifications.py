@@ -24,6 +24,7 @@ Design invariants:
 
 import hashlib
 import hmac
+import html
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -83,6 +84,33 @@ def _aware(dt: datetime) -> datetime:
 
 
 # ── Rendering ───────────────────────────────────────────────────────────
+#
+# A title can be partner data (an external finding's): it is rendered as
+# text, never as markup. Slack mrkdwn reads `&`, `<` and `>` as control
+# characters (`<!channel>`, `<url|label>`), so they are escaped there; an
+# HTML rendering escapes it as HTML. A partner's item is prefixed with its
+# source, so a reader sees it was not raised by Brutor.
+
+
+def slack_escape(text: str) -> str:
+    """`text` as Slack mrkdwn shows it literally (`&`, `<`, `>` escaped)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def item_title(item: AssuranceInboxItem) -> str:
+    """The item's title as a notification states it: a partner's item
+    prefixed with `[external:<source_name>]`."""
+    return f"[{item.source}] {item.title}" if getattr(item, "source", None) else item.title
+
+
+def slack_title(item: AssuranceInboxItem) -> str:
+    return slack_escape(item_title(item))
+
+
+def html_title(item: AssuranceInboxItem) -> str:
+    """The item's title for an HTML body (an e-mail): HTML-escaped, quotes too."""
+    return html.escape(item_title(item), quote=True)
+
 
 
 def render_slack(item: AssuranceInboxItem, event_kind: str) -> Dict[str, Any]:
@@ -94,7 +122,7 @@ def render_slack(item: AssuranceInboxItem, event_kind: str) -> Dict[str, Any]:
         if event_kind == "reoccurred"
         else ""
     )
-    text = f"{emoji} [{item.severity.upper()}] {item.title}{reoccur}"
+    text = f"{emoji} [{item.severity.upper()}] {slack_title(item)}{reoccur}"
     fields = [
         {"type": "mrkdwn", "text": f"*Category:*\n{item.category}"},
         {"type": "mrkdwn", "text": f"*State:*\n{item.state}"},
@@ -144,6 +172,11 @@ def sign_payload(secret: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
+
+def _of_total(shown: int, total: Any) -> str:
+    """` (top 5 of 8)` when the list is a part of more, else nothing."""
+    return f" (top {shown} of {total})" if isinstance(total, int) and total > shown else ""
+
 def render_digest_slack(content: Dict[str, Any]) -> Dict[str, Any]:
     """Slack payload for the weekly digest. The numbers
     are the stored projection — never recomputed at render time."""
@@ -160,7 +193,7 @@ def render_digest_slack(content: Dict[str, Any]) -> Dict[str, Any]:
         state = system.get("health_state", "unknown")
         emoji = {"healthy": "✅"}.get(state, "⚠️")
         system_lines.append(
-            f"{emoji} *{system.get('name')}* — {state}; "
+            f"{emoji} *{slack_escape(str(system.get('name')))}* — {state}; "
             f"{system.get('runs', 0)} runs, "
             f"${system.get('cost_usd', 0)}, "
             f"{system.get('open_critical', 0)} critical open"
@@ -178,16 +211,17 @@ def render_digest_slack(content: Dict[str, Any]) -> Dict[str, Any]:
     breaches = content.get("top_check_breaches") or []
     if breaches:
         breach_lines = [
-            f"• [{b.get('severity', '?').upper()}] {b.get('title')} "
+            f"• [{b.get('severity', '?').upper()}] {slack_escape(str(b.get('title')))} "
             f"(×{b.get('occurrences', 1)})"
-            for b in breaches[:5]
+            for b in breaches
         ]
         blocks.append(
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "*Top check breaches:*\n" + "\n".join(breach_lines),
+                    "text": f"*Top check breaches{_of_total(len(breaches), content.get('check_breaches_total'))}:*\n"
+                    + "\n".join(breach_lines),
                 },
             }
         )
@@ -305,7 +339,7 @@ class NotificationDispatcher:
     # -- channel config ------------------------------------------------
 
     def decrypt_config(self, channel: NotificationChannel) -> Dict[str, Any]:
-        return json.loads(self.encryption.decrypt(channel.config_encrypted))
+        return json.loads(self.encryption.open_row(channel.config_row(), channel.config_encrypted))
 
     # -- the tick ------------------------------------------------------
 

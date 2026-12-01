@@ -280,6 +280,32 @@ function isServiceAccountKey(text: string): boolean {
 }
 
 /**
+ * The check of a typed service-account key, for every model that
+ * authenticates with one (Vertex AI, Google Speech-to-Text). Empty keeps the
+ * stored key; `required`: the model is enabled, so it must have one.
+ */
+export function serviceAccountKeyError(
+    credentialsJson: string,
+    { stored, required }: { stored: boolean; required: boolean },
+): string | undefined {
+    const key = credentialsJson.trim();
+    if (key) {
+        return isServiceAccountKey(key)
+            ? undefined
+            : 'Service account JSON key must be the JSON file downloaded from Google Cloud (an object with "type": "service_account").';
+    }
+    return required && !stored
+        ? 'Service account JSON key is required for a model that is enabled: the gateway uses no Google identity of its own. Enter it, or save the model disabled.'
+        : undefined;
+}
+
+/** The `provider_config` key of a typed service-account key; nothing when none is typed. */
+function serviceAccountKeyConfig(credentialsJson: string): Record<string, string> {
+    const key = credentialsJson.trim();
+    return key ? { gcp_credentials_json: key } : {};
+}
+
+/**
  * The form's check of the Google Cloud fields.
  *
  * An empty key field keeps the stored key. The rules are the gateway's: a
@@ -303,15 +329,8 @@ export function vertexCredentialErrors(
     const location = input.location.trim();
     const credentialsJson = input.credentialsJson.trim();
     const errors: VertexCredentialErrors = {};
-    if (credentialsJson) {
-        if (!isServiceAccountKey(credentialsJson)) {
-            errors.credentialsJson =
-                'Service account JSON key must be the JSON file downloaded from Google Cloud (an object with "type": "service_account").';
-        }
-    } else if (enabled && !stored.credentialsJson) {
-        errors.credentialsJson =
-            'Service account JSON key is required for a model that is enabled: the gateway uses no Google identity of its own. Enter it, or save the model disabled.';
-    }
+    const keyError = serviceAccountKeyError(credentialsJson, { stored: stored.credentialsJson, required: enabled });
+    if (keyError) errors.credentialsJson = keyError;
     if (projectId) {
         if (!GCP_PROJECT.test(projectId) || projectId.includes('..')) {
             errors.projectId = 'GCP project ID must be a project ID: lower-case letters, digits and hyphens.';
@@ -345,11 +364,142 @@ export function vertexProviderConfig(
     const patch: Record<string, string | null> = {};
     const projectId = input.projectId.trim();
     const location = input.location.trim();
-    const credentialsJson = input.credentialsJson.trim();
     if (projectId !== stored.projectId) patch.gcp_project_id = projectId || null;
     if (location !== stored.location) patch.gcp_location = location || null;
-    if (credentialsJson) patch.gcp_credentials_json = credentialsJson;
+    Object.assign(patch, serviceAccountKeyConfig(input.credentialsJson));
     return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+// --- Google Cloud Speech-to-Text ----------------------------------------------
+
+/**
+ * Google Cloud Speech-to-Text: a transcription model of these providers
+ * (`providers::google_stt_service_account` of the gateway). It recognises
+ * audio of up to about a minute and 10 MB synchronously, with the API key or
+ * the model's service account. Longer audio is uploaded to the model's Cloud
+ * Storage staging bucket (`model_metadata.gcs_staging_bucket`) and recognised
+ * from there, which takes the service account only (`auth_type`
+ * `gcp_service_account`, `provider_config.gcp_credentials_json`: the only
+ * Google key the gateway reads of such a model; no project, no location).
+ */
+export const GOOGLE_STT_PROVIDERS: readonly string[] = ['google', 'google_cloud', 'google-cloud'];
+
+export function isGoogleSttModel(provider: string | null | undefined, mode: string | null | undefined): boolean {
+    return GOOGLE_STT_PROVIDERS.includes((provider ?? '').trim().toLowerCase()) && mode === 'audio_transcription';
+}
+
+/** Whether the gateway can authenticate a model of `provider` in `mode` with a Google service account. */
+export function offersServiceAccount(provider: string | null | undefined, mode: string | null | undefined): boolean {
+    return isVertexProvider(provider) || isGoogleSttModel(provider, mode);
+}
+
+/** The service-account key typed for a Google Speech-to-Text model. */
+export interface GoogleSttCredentialInput {
+    credentialsJson: string;
+}
+
+export function googleSttCredentialErrors(
+    input: GoogleSttCredentialInput,
+    { stored, enabled, authType }: { stored: StoredVertexCredential; enabled: boolean; authType: string },
+): VertexCredentialErrors {
+    // Only the key: the gateway reads no project or location of such a model.
+    if (authType !== 'gcp_service_account') return {};
+    const error = serviceAccountKeyError(input.credentialsJson, { stored: stored.credentialsJson, required: enabled });
+    return error ? { credentialsJson: error } : {};
+}
+
+/**
+ * The `provider_config` to send for a Google Speech-to-Text model: the key
+ * when one is typed; and, when the model goes back to its API key, `null`
+ * for a stored key, which the gateway would read nowhere. `undefined` keeps
+ * what is stored.
+ */
+export function googleSttProviderConfig(
+    input: GoogleSttCredentialInput,
+    stored: StoredVertexCredential,
+    authType: string,
+): Record<string, string | null> | undefined {
+    if (authType !== 'gcp_service_account') {
+        return stored.credentialsJson ? { gcp_credentials_json: null } : undefined;
+    }
+    const patch = serviceAccountKeyConfig(input.credentialsJson);
+    return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+/** Where the model's long audio is staged (`audio_transcribe.rs`). */
+export const GCS_STAGING_BUCKET = 'gcs_staging_bucket';
+
+/**
+ * Why `name` is not a Cloud Storage bucket name; `undefined` for one and
+ * for none. The rule of the gateway and of the control plane, which is
+ * Google's: 3 to 63 of `a-z 0-9 - _ .`, starting and ending with a letter
+ * or digit; a name with dots at most 222, each dot-separated part 1 to 63;
+ * not an IP address; not starting with `goog`; not containing `google` or
+ * `g00gle`.
+ */
+export function gcsBucketNameError(name: string): string | undefined {
+    const bucket = name.trim();
+    if (!bucket) return undefined;
+    const parts = bucket.split('.');
+    const ok =
+        bucket.length >= 3 &&
+        bucket.length <= 222 &&
+        /^[a-z0-9][a-z0-9._-]*[a-z0-9]$/.test(bucket) &&
+        !(parts.length === 1 && bucket.length > 63) &&
+        parts.every((part) => part.length >= 1 && part.length <= 63) &&
+        !(parts.length === 4 && parts.every((part) => /^[0-9]+$/.test(part))) &&
+        !bucket.startsWith('goog') &&
+        !bucket.includes('google') &&
+        !bucket.includes('g00gle');
+    return ok
+        ? undefined
+        : 'Staging bucket must be a Cloud Storage bucket name: 3 to 63 lower-case letters, digits, "-", "_" and "." (up to 222 with dots), starting and ending with a letter or digit, not containing "google". The bare name (my-stt-staging), not a gs:// URL.';
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The staging bucket in a model's stored metadata; `''` for none. */
+export function storedStagingBucket(metadata: unknown): string {
+    return getString(metadata, GCS_STAGING_BUCKET) ?? '';
+}
+
+/** The model's metadata as the metadata JSON field shows it beside the bucket field: without the bucket. */
+export function metadataTextWithoutStagingBucket(metadata: unknown): string {
+    if (!isPlainObject(metadata)) return '';
+    const rest = Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== GCS_STAGING_BUCKET));
+    return Object.keys(rest).length > 0 ? JSON.stringify(rest, null, 2) : '';
+}
+
+/**
+ * The `model_metadata` to send for a Google Speech-to-Text model: what the
+ * metadata JSON field holds, with the bucket set (or removed when it is
+ * cleared). An `error`, and nothing to send, when the field is no JSON
+ * object, so none of it is lost, or sets the bucket too.
+ */
+export function metadataWithStagingBucket(
+    metadataText: string,
+    bucket: string,
+): { metadata?: Record<string, unknown>; error?: string } {
+    let base: Record<string, unknown> = {};
+    if (metadataText.trim()) {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(metadataText);
+        } catch {
+            parsed = undefined;
+        }
+        if (!isPlainObject(parsed)) {
+            return { error: 'Model metadata must be a JSON object ({"key": "value"}) for the staging bucket to be added to it. Correct it, or empty it.' };
+        }
+        if (GCS_STAGING_BUCKET in parsed) {
+            return { error: `Model metadata sets ${GCS_STAGING_BUCKET} too: remove it there. The staging bucket is set in its own field.` };
+        }
+        base = parsed;
+    }
+    const name = bucket.trim();
+    return { metadata: name ? { ...base, [GCS_STAGING_BUCKET]: name } : base };
 }
 
 /**
@@ -363,6 +513,253 @@ export function cloudModelApiKey(storedProvider: string | null | undefined, prov
     const wasCloud = isBedrockProvider(storedProvider) || isVertexProvider(storedProvider);
     const isCloud = isBedrockProvider(provider) || isVertexProvider(provider);
     return isCloud && !wasCloud ? null : undefined;
+}
+
+// --- Microsoft Entra ID (Azure OpenAI, Azure AI Foundry) ----------------------
+
+/** The providers whose models may sign in with Microsoft Entra ID (`auth_type` `azure_ad`). */
+export const AZURE_PROVIDERS: readonly string[] = ['azure', 'azure_ai'];
+
+export function isAzureProvider(provider: string | null | undefined): boolean {
+    return AZURE_PROVIDERS.includes((provider ?? '').trim().toLowerCase());
+}
+
+/** How the gateway signs in (`azure_auth_method`, `services::azure_entra` of the gateway). */
+export type EntraMethod = 'client_secret' | 'client_certificate' | 'managed_identity' | 'workload_identity';
+
+export const ENTRA_METHODS: ReadonlyArray<{ value: EntraMethod; label: string }> = [
+    { value: 'client_secret', label: 'Application: client secret' },
+    { value: 'client_certificate', label: 'Application: certificate' },
+    { value: 'managed_identity', label: "The gateway's managed identity" },
+    { value: 'workload_identity', label: "The gateway's workload identity (federation)" },
+];
+
+/** The Entra authority hosts the gateway signs in at. */
+export const ENTRA_AUTHORITY_HOSTS: readonly string[] = [
+    'login.microsoftonline.com',
+    'login.microsoftonline.us',
+    'login.partner.microsoftonline.cn',
+];
+
+/** What the administrator typed. The secret and the certificate are never filled in from the server. */
+export interface EntraInput {
+    method: EntraMethod | '';
+    tenantId: string;
+    clientId: string;
+    clientSecret: string;
+    certificate: string;
+    authorityHost: string;
+    scope: string;
+}
+
+/** What the control plane says of the stored sign-in; for the secrets only whether one is stored. */
+export interface StoredEntra {
+    method: EntraMethod | '';
+    tenantId: string;
+    clientId: string;
+    authorityHost: string;
+    scope: string;
+    clientSecret: boolean;
+    certificate: boolean;
+}
+
+export function storedEntra(
+    model:
+        | {
+              azure_auth_method?: string | null;
+              azure_tenant_id?: string | null;
+              azure_client_id?: string | null;
+              azure_authority_host?: string | null;
+              azure_scope?: string | null;
+              provider_config_keys?: Record<string, boolean> | null;
+          }
+        | null
+        | undefined,
+): StoredEntra {
+    const method = ENTRA_METHODS.find((m) => m.value === model?.azure_auth_method)?.value ?? '';
+    return {
+        method,
+        tenantId: model?.azure_tenant_id ?? '',
+        clientId: model?.azure_client_id ?? '',
+        authorityHost: model?.azure_authority_host ?? '',
+        scope: model?.azure_scope ?? '',
+        clientSecret: model?.provider_config_keys?.azure_client_secret === true,
+        certificate: model?.provider_config_keys?.azure_client_certificate === true,
+    };
+}
+
+export function initialEntraInput(stored: StoredEntra): EntraInput {
+    return { ...stored, clientSecret: '', certificate: '' };
+}
+
+const GUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const TENANT = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
+
+export type EntraErrors = Partial<Record<keyof EntraInput, string>>;
+
+/**
+ * The form's check of the Entra fields, the gateway's rules: an application
+ * sign-in needs the tenant, the application and its secret or certificate; the
+ * gateway's own identity needs neither secret nor certificate (and a managed
+ * identity no tenant), and is the operator's to grant to the tenant.
+ */
+export function entraErrors(input: EntraInput, stored: StoredEntra): EntraErrors {
+    const errors: EntraErrors = {};
+    const tenantId = input.tenantId.trim();
+    const clientId = input.clientId.trim();
+    if (!input.method) {
+        errors.method = 'Choose how the gateway signs in to Microsoft Entra ID.';
+        return errors;
+    }
+    const application = input.method === 'client_secret' || input.method === 'client_certificate';
+    if (tenantId && !TENANT.test(tenantId)) errors.tenantId = 'Tenant ID must be a directory (tenant) ID or a domain name.';
+    if (!tenantId && application) errors.tenantId = 'Tenant ID is required: the directory (tenant) ID of the application.';
+    if (tenantId && input.method === 'managed_identity') errors.tenantId = "A managed identity takes no tenant ID: the identity's own is used.";
+    if (clientId && !GUID.test(clientId)) errors.clientId = 'Client ID must be an application (client) ID: a GUID.';
+    if (!clientId && application) errors.clientId = 'Client ID is required: the application (client) ID.';
+    if (input.method === 'client_secret' && !input.clientSecret.trim() && !(stored.clientSecret && stored.method === 'client_secret')) {
+        errors.clientSecret = 'Client secret is required.';
+    }
+    if (input.method === 'client_certificate') {
+        const pem = input.certificate.trim();
+        if (pem) {
+            if (!pem.includes('-----BEGIN CERTIFICATE-----') || !/-----BEGIN (RSA )?PRIVATE KEY-----/.test(pem)) {
+                errors.certificate = 'Paste the PEM certificate and its RSA private key (-----BEGIN CERTIFICATE----- and -----BEGIN PRIVATE KEY-----).';
+            }
+        } else if (!(stored.certificate && stored.method === 'client_certificate')) {
+            errors.certificate = 'Certificate and private key are required (PEM).';
+        }
+    }
+    const host = input.authorityHost.trim();
+    if (host && !ENTRA_AUTHORITY_HOSTS.includes(host)) errors.authorityHost = `Authority must be one of ${ENTRA_AUTHORITY_HOSTS.join(', ')}.`;
+    const scope = input.scope.trim();
+    if (scope && !/^https:\/\/[^/?#\s]+(\/[^?#\s]*)?\/\.default$/.test(scope)) {
+        errors.scope = 'Scope must have the form https://<resource>/.default.';
+    }
+    return errors;
+}
+
+/**
+ * The `provider_config` to send for the Entra sign-in: the fields that
+ * changed; the secret of another method is removed (`null`) when the method
+ * changes, and so is a tenant a managed identity takes none of.
+ */
+export function entraProviderConfig(input: EntraInput, stored: StoredEntra): Record<string, string | null> | undefined {
+    const patch: Record<string, string | null> = {};
+    const text = (value: string) => value.trim();
+    if (input.method && input.method !== stored.method) patch.azure_auth_method = input.method;
+    const fields: Array<[keyof EntraInput & keyof StoredEntra, string]> = [
+        ['tenantId', 'azure_tenant_id'],
+        ['clientId', 'azure_client_id'],
+        ['authorityHost', 'azure_authority_host'],
+        ['scope', 'azure_scope'],
+    ];
+    for (const [field, key] of fields) {
+        const value = text(input[field]);
+        if (value !== stored[field]) patch[key] = value || null;
+    }
+    if (input.method === 'client_secret' && text(input.clientSecret)) patch.azure_client_secret = text(input.clientSecret);
+    if (input.method === 'client_certificate' && text(input.certificate)) patch.azure_client_certificate = text(input.certificate);
+    if (input.method !== 'client_secret' && stored.clientSecret) patch.azure_client_secret = null;
+    if (input.method !== 'client_certificate' && stored.certificate) patch.azure_client_certificate = null;
+    if (input.method === 'managed_identity' && stored.tenantId) patch.azure_tenant_id = null;
+    return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+// --- Where a batch job of a cloud model is staged ----------------------------
+
+/**
+ * Amazon Bedrock batch inference and Vertex AI batch prediction read a job's
+ * input from, and write its output to, the customer's object storage. The
+ * fields are no secrets; all are optional until the model runs batch jobs.
+ */
+export interface BatchStagingInput {
+    roleArn: string;
+    inputUri: string;
+    outputUri: string;
+    kmsKeyId: string;
+}
+
+export function storedBedrockBatch(
+    model:
+        | {
+              aws_batch_role_arn?: string | null;
+              aws_batch_input_s3_uri?: string | null;
+              aws_batch_output_s3_uri?: string | null;
+              aws_batch_output_kms_key_id?: string | null;
+          }
+        | null
+        | undefined,
+): BatchStagingInput {
+    return {
+        roleArn: model?.aws_batch_role_arn ?? '',
+        inputUri: model?.aws_batch_input_s3_uri ?? '',
+        outputUri: model?.aws_batch_output_s3_uri ?? '',
+        kmsKeyId: model?.aws_batch_output_kms_key_id ?? '',
+    };
+}
+
+export function storedVertexBatch(
+    model: { gcp_batch_input_gcs_uri?: string | null; gcp_batch_output_gcs_uri?: string | null } | null | undefined,
+): BatchStagingInput {
+    return { roleArn: '', inputUri: model?.gcp_batch_input_gcs_uri ?? '', outputUri: model?.gcp_batch_output_gcs_uri ?? '', kmsKeyId: '' };
+}
+
+const ROLE_ARN = /^arn:aws[a-z-]*:iam::[0-9]{12}:role\/[A-Za-z0-9+=,.@_/-]+$/;
+
+function locationOk(uri: string, scheme: 's3' | 'gs'): boolean {
+    const match = new RegExp(`^${scheme}://([a-z0-9][a-z0-9._-]{2,62})(/.*)?$`).exec(uri);
+    if (!match) return false;
+    const prefix = (match[2] ?? '').replace(/^\/+|\/+$/g, '');
+    return prefix.length <= 512 && !prefix.split('/').some((seg) => seg === '..' || seg === '.') && !/[\\?#]/.test(prefix);
+}
+
+export type BatchStagingErrors = Partial<Record<keyof BatchStagingInput, string>>;
+
+export function batchStagingErrors(input: BatchStagingInput, scheme: 's3' | 'gs'): BatchStagingErrors {
+    const errors: BatchStagingErrors = {};
+    const where = scheme === 's3' ? 's3://bucket/prefix' : 'gs://bucket/prefix';
+    if (input.inputUri.trim() && !locationOk(input.inputUri.trim(), scheme)) errors.inputUri = `Input location must have the form ${where}.`;
+    if (input.outputUri.trim() && !locationOk(input.outputUri.trim(), scheme)) errors.outputUri = `Output location must have the form ${where}.`;
+    if (scheme === 's3' && input.roleArn.trim() && !ROLE_ARN.test(input.roleArn.trim())) {
+        errors.roleArn = 'Service role must be an IAM role ARN (arn:aws:iam::<account>:role/<name>).';
+    }
+    return errors;
+}
+
+/** The staging fields that changed, as `provider_config` keys; `null` removes a cleared one. */
+export function batchStagingConfig(
+    input: BatchStagingInput,
+    stored: BatchStagingInput,
+    scheme: 's3' | 'gs',
+): Record<string, string | null> {
+    const keys: Array<[keyof BatchStagingInput, string]> =
+        scheme === 's3'
+            ? [
+                  ['roleArn', 'aws_batch_role_arn'],
+                  ['inputUri', 'aws_batch_input_s3_uri'],
+                  ['outputUri', 'aws_batch_output_s3_uri'],
+                  ['kmsKeyId', 'aws_batch_output_kms_key_id'],
+              ]
+            : [
+                  ['inputUri', 'gcp_batch_input_gcs_uri'],
+                  ['outputUri', 'gcp_batch_output_gcs_uri'],
+              ];
+    const patch: Record<string, string | null> = {};
+    for (const [field, key] of keys) {
+        const value = input[field].trim();
+        if (value !== stored[field]) patch[key] = value || null;
+    }
+    return patch;
+}
+
+/** Two `provider_config` patches as one; `undefined` when both are empty. */
+export function mergeConfigPatches(
+    ...patches: Array<Record<string, string | null> | undefined>
+): Record<string, string | null> | undefined {
+    const merged: Record<string, string | null> = {};
+    for (const patch of patches) Object.assign(merged, patch);
+    return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 // --- What the control plane refuses when a model is saved or imported ---------

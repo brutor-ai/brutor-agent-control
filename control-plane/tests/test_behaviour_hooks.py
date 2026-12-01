@@ -6,7 +6,7 @@ Three Enterprise behaviours are behind behaviour hooks
 (`app/composition/hooks.py`), not inline in Community code.
 
 * **Deployment teardown on MCP server delete** (`deployment`): deleting an MCP
-  server removes its container / Kubernetes deployment / ECS task first.
+  server removes its container / Kubernetes deployment / ECS service first.
 * **The containerised step of catalog install** (`deployment`): importing a
   containerised catalog entry with `deploy_container=true` deploys it.
 * **The Qdrant probe** (`knowledge_base`): the System Operations overview
@@ -140,8 +140,11 @@ def _server(h, client, headers, **deployment):
             s.add(
                 EcsDeployment(
                     id=f"ecs-{name}", tenant_id="t1", deployment_name=name, mcp_server_id=sid,
-                    cluster_name="cluster-a", task_definition_arn=f"arn:td/{name}", task_arn=f"arn:task/{name}",
-                    region="eu-north-1", image_name="img:1", deployed_at=now,
+                    region="eu-north-1", cluster_name="cluster-a", service_name=f"brutor-mcp-t1-{name}",
+                    discovery_namespace_id="ns-abcdef0123456789", image_name="img:1", container_port=8099,
+                    cpu="512", memory="1024", secret_store="secretsmanager", log_group="/brutor/mcp",
+                    log_stream_prefix=f"brutor-mcp-t1-{name}", resources={"installation": "brutor-mcp"},
+                    status="running", deployed_at=now,
                 )
             )
 

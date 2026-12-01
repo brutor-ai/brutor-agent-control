@@ -54,6 +54,7 @@ vi.mock('../RecordDialog', () => ({
 }));
 
 import EvidenceLedgerPage from '../pages/EvidenceLedgerPage';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 import { RECORD_VERDICTS } from '../../../lib/complianceEvidenceTypes';
 
 const RECORDS = {
@@ -134,9 +135,11 @@ describe('EvidenceLedgerPage', () => {
         );
         expect(getEvidenceSummary).toHaveBeenLastCalledWith(expect.objectContaining({ since: '2026-09-01T00:00:00Z' }));
 
+        // Next exists (and is enabled) only once the filtered page has loaded.
+        await waitFor(() => expect(screen.getByTestId('ledger-next')).toBeEnabled());
         fireEvent.click(screen.getByTestId('ledger-next'));
         await waitFor(() => expect(listEvidenceRecords).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 })));
-        expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByText('Page 2 of 3')).toBeInTheDocument());
     });
 
     it('a verdict chip in the summary strip becomes a filter', async () => {
@@ -187,5 +190,31 @@ describe('EvidenceLedgerPage', () => {
         expect(row).toHaveTextContent('seq 7');
         fireEvent.click(screen.getByText('disclosed'));
         await waitFor(() => expect(listEvidenceDisclosures).toHaveBeenCalledTimes(2));
+    });
+
+    it('pages through more disclosures than one page holds', async () => {
+        const disclosure = (n: number) => ({ id: `d${n}`, tenant_id: 't', log_id: 'log-1', audience: `auditor-${n}`, selector: { root_task_id: 'run-1' }, completeness: 'complete', disclosed_record_ids: [], disclosed_count: 0, suppressed_fields: [], bundle_digest: null, seq: n, created_at: '2026-09-19T00:00:00Z' });
+        listEvidenceDisclosures.mockImplementation(({ limit = 50, offset = 0 }: { limit?: number; offset?: number }) =>
+            Promise.resolve({
+                items: Array.from({ length: Math.max(0, Math.min(limit, 45 - offset)) }, (_, i) => disclosure(offset + i)),
+                total: 45, limit, offset,
+            }),
+        );
+        render(<EvidenceLedgerPage {...props()} />);
+        await screen.findByTestId('disclosure-d0');
+        expect(screen.queryByTestId('disclosure-d20')).toBeNull();
+        expect(screen.getByTestId('disclosures-pager-page')).toHaveTextContent('Page 1 of 3');
+        fireEvent.click(screen.getByTestId('disclosures-pager-next'));
+        fireEvent.click(await screen.findByTestId('disclosures-pager-next'));
+        expect(await screen.findByTestId('disclosure-d44')).toBeInTheDocument();
+        expect(listEvidenceDisclosures).toHaveBeenLastCalledWith({ limit: 20, offset: 40 });
+    });
+
+    it('offers every AI System in the system filter, not only the first page', async () => {
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        render(<EvidenceLedgerPage {...props()} />);
+        const select = await screen.findByTestId('ledger-filter-system');
+        await waitFor(() => expect(select.querySelector('option[value="sys-649"]')).not.toBeNull());
+        expect(select.querySelectorAll('option[value^="sys-"]')).toHaveLength(650);
     });
 });

@@ -58,10 +58,14 @@ describe('AgentCardEditDialog: what the gateway enforces', () => {
         );
     });
 
-    it('says the trust tier is informational, and that a revoked card takes no call', () => {
+    it('says what the gateway does with a revoked and an unsigned card', () => {
         open('Signing');
         expect(screen.getByTestId('trust-tier-help')).toHaveTextContent(
-            'The trust tier is informational: the gateway decides no call by it. A revoked card takes no call.',
+            "A revoked card takes no call. An unsigned card is published and routed to unless its own rule or the tenant's requires a verified signature; then it is neither until it is signed.",
         );
+        expect(screen.getByTestId('require-signed-rule')).toHaveTextContent('Follow the tenant');
     });
 });
+
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../../common/FactSourceTrustToggle', () => ({ default: () => null }));

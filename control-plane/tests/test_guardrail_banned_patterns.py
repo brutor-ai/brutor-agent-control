@@ -33,8 +33,6 @@ import pytest
 from pydantic import ValidationError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.models.admin.guardrail import GuardrailBuiltinConfig
@@ -344,7 +342,7 @@ def test_an_ordinary_pattern_is_saved(pattern):
 
 @pytest.mark.parametrize(
     "pattern",
-    [r"(?<key>a)", r"end\z", r"\x{41}", r"a(?i)b"],
+    [r"(?<key>a)", r"\u{1F4A9}", r"\x{41}", r"a(?i)b"],
 )
 def test_a_pattern_only_the_gateway_compiles_is_refused_for_the_control_planes_own_test(pattern):
     # The control plane's guardrail test runs patterns with Python's `re`.
@@ -352,6 +350,14 @@ def test_a_pattern_only_the_gateway_compiles_is_refused_for_the_control_planes_o
     with pytest.raises(ValidationError) as refused:
         GuardrailBuiltinConfig(banned_patterns=[pattern])
     assert "control plane" in str(refused.value)
+
+
+def test_the_end_of_text_anchor_compiles_in_both_and_is_saved():
+    # `\z`, the end of the text, is the gateway's and, since Python 3.14, `re`'s too
+    # (the same anchor as `\Z`): the control plane's own test can run it.
+    re.compile(r"end\z")
+    assert regex_lite.problem(r"end\z") is None
+    assert GuardrailBuiltinConfig(banned_patterns=[r"end\z"]).banned_patterns == [r"end\z"]
 
 
 def test_a_repetition_of_a_repetition_is_written_with_a_group():

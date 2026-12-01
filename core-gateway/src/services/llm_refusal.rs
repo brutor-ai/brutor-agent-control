@@ -26,6 +26,7 @@
 //! guard `tests/llm_refusal_guard.rs` fails if an LLM surface builds a
 //! 403/429 anywhere else.
 
+use crate::services::err_response::ErrResponse;
 use std::time::Instant;
 
 use axum::http::HeaderMap;
@@ -360,29 +361,30 @@ pub fn router_limit_subtype(err: &crate::services::llm_router::LlmRouterError) -
     }
 }
 
-/// Take the cluster-wide resource-group / per-model concurrency slot
-/// (`llm_global_limits.concurrency.max_concurrent`), or refuse with
-/// `rate_limit_concurrency`. `Ok(None)` when there is no group to gate.
+/// Take the call's concurrency slots across the cluster: the model's own
+/// allowance (`max_concurrent_requests`) and the resource-group / per-model
+/// caps (`llm_global_limits.concurrency.max_concurrent`), in one admission,
+/// or refuse with `rate_limit_concurrency`.
 pub async fn acquire_concurrency(
     state: &SharedState,
     group: Option<&crate::models::db::ResourceGroup>,
     model: &LlmModel,
     scope: &RefusalScope<'_>,
-) -> Result<Option<crate::services::usage::LlmConcurrencyGuard>, Response> {
-    let Some(g) = group else { return Ok(None) };
+) -> Result<Option<crate::services::usage::LlmConcurrencyGuard>, ErrResponse> {
     match crate::services::usage::acquire_llm_concurrency(
         &state.usage_state,
         &state.db,
-        g,
-        &model.id,
-        model.routed_via_group_id.as_deref(),
+        group,
+        crate::services::usage::LlmSlotTarget::of(model),
     )
     .await
     {
         Ok(guard) => Ok(Some(guard)),
         Err(block) => {
             let scope = RefusalScope {
-                group_id: Some(g.id.clone()),
+                group_id: group
+                    .map(|g| g.id.clone())
+                    .or_else(|| scope.group_id.clone()),
                 ..scope.clone()
             };
             Err(refuse(
@@ -394,12 +396,10 @@ pub async fn acquire_concurrency(
                 )
                 .error_type(format!("llm_concurrency:{}", block.scope)),
                 crate::services::llm_resilience::gate_rejection_response(
-                    &crate::services::llm_resilience::GateRejection::RgConcurrencySaturated {
-                        scope: block.scope,
-                        message: block.message.clone(),
-                    },
+                    &crate::services::llm_resilience::concurrency_rejection(&block, model),
                 ),
-            ))
+            )
+            .into())
         }
     }
 }

@@ -14,13 +14,21 @@
 import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 import type {
     AIAsset,
-    AIAssetCreateRequest,
     AssetKind,
     AssetStatus,
     LifecycleStage,
     RiskTier,
 } from '../aiAssetTypes';
+import { identityFloorChangesOf, type IdentityFloorChange } from '../identityFloorChange';
+import { getBoolean } from '../narrow';
 import { GatewayApiBase } from './base';
+
+type ProfilePath = '/v1/admin/compliance/ai-systems/{ai_system_id}/profile';
+
+/** The answer of a write: the profile, and not the preview only `?dry_run=true` is answered with. */
+function isProfile(answer: ApiResponse<ProfilePath, 'put'>): answer is ApiResponse<ProfilePath, 'get'> {
+    return !('dry_run' in answer && answer.dry_run === true);
+}
 
 export class AiAssetsApi extends GatewayApiBase {
 
@@ -58,7 +66,7 @@ export class AiAssetsApi extends GatewayApiBase {
         });
     }
 
-    async createAIAsset(body: AIAssetCreateRequest) {
+    async createAIAsset<Sent>(body: ApiBodyExactly<'/v1/admin/assets', 'post', Sent>) {
         return this.request<AIAsset>(`/v1/admin/assets`, {
             method: 'POST',
             body: JSON.stringify(body),
@@ -118,11 +126,33 @@ export class AiAssetsApi extends GatewayApiBase {
     async putAISystemComplianceProfile<Sent>(
         aiSystemId: string,
         body: ApiBodyExactly<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'put', Sent>,
-    ): Promise<ApiResponse<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'put'>> {
-        return this.request<ApiResponse<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'put'>>(
+    ): Promise<ApiResponse<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'get'>> {
+        const answer = await this.request<ApiResponse<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'put'>>(
             `/v1/admin/compliance/ai-systems/${encodeURIComponent(aiSystemId)}/profile`,
             { method: 'PUT', body: JSON.stringify(body) },
         );
+        // Only `?dry_run=true` is answered with a preview (previewAISystemComplianceProfile).
+        if (!isProfile(answer)) throw new Error('The Control Plane answered a preview to a declaration: nothing was written.');
+        return answer;
+    }
+
+    /**
+     * What a declaration of the profile would change, without writing it: the
+     * Control Plane validates the same profile and answers the credential
+     * floor it would raise for the AI System in production (its EU AI Act
+     * tier or a high-risk classification such as Korea's `high_impact`), for
+     * every AI System it raises (empty when none). An answer that is not a dry run is refused.
+     */
+    async previewAISystemComplianceProfile<Sent>(
+        aiSystemId: string,
+        body: ApiBodyExactly<'/v1/admin/compliance/ai-systems/{ai_system_id}/profile', 'put', Sent>,
+    ): Promise<IdentityFloorChange[]> {
+        const answer = await this.request<unknown>(`/v1/admin/compliance/ai-systems/${encodeURIComponent(aiSystemId)}/profile?dry_run=true`, {
+            method: 'PUT',
+            body: JSON.stringify(body),
+        });
+        if (getBoolean(answer, 'dry_run') !== true) throw new Error('The Control Plane answered something that is not a preview: nothing is assumed about the declaration.');
+        return identityFloorChangesOf(answer);
     }
 
     /**

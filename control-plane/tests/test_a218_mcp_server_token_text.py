@@ -49,8 +49,11 @@ def test_the_ciphertext_of_a_long_token_is_stored_whole(h):
     log = BrutorLogger("mcp-server-token-text")
     encryption = EncryptionService(config_manager=ConfigManager(logger=log, validate=False), logger=log)
     token = "t" * 480
-    sealed = encryption.encrypt(token)
+    from app.services.mcp.server import server_token
+
+    row = server_token.row("mcp-long", "t1")
+    sealed = encryption.seal_row(row, token)
     assert len(sealed) > 500
     h.seed(lambda s: s.add(_server(sealed)))
     with h.Factory() as s:
-        assert encryption.decrypt(s.get(MCPServer, "mcp-long").auth_token) == token
+        assert encryption.open_row(row, s.get(MCPServer, "mcp-long").auth_token) == token

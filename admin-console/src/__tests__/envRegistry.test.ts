@@ -48,7 +48,7 @@ describe('the registry of environment variables', () => {
                 expect(variable[field], `${variable.name}: ${field}`).toEqual(expect.any(String));
                 expect(String(variable[field]).length, `${variable.name}: ${field}`).toBeGreaterThan(0);
             }
-            expect(['application', 'tool']).toContain(variable.read_by);
+            expect(['application', 'container', 'tool']).toContain(variable.read_by);
             expect(['both', 'community', 'enterprise']).toContain(variable.edition);
             expect(['url', 'boolean', 'path', 'string']).toContain(variable.type);
             for (const name of [variable.name, variable.build_name]) {
@@ -85,6 +85,19 @@ describe('the registry of environment variables', () => {
         // The build-time name is the run-time name with the Vite prefix.
         const built = application.filter((variable) => variable.build_name !== null);
         expect(built.map((variable) => variable.build_name)).toEqual(built.map((variable) => variable.name.replace(/^BRUTOR_/, 'VITE_')));
+    });
+
+    it("names the container's own variables, read by its start script, in both editions", () => {
+        const container = (readRegistry('community')?.variables ?? []).filter((variable) => variable.read_by === 'container');
+        expect(container.map((variable) => variable.name)).toEqual([
+            'BRUTOR_CSP_REPORT_ONLY_ENABLED',
+            'BRUTOR_HSTS_PRELOAD_ENABLED',
+            'BRUTOR_LOG_JSON_ENABLED',
+        ]);
+        for (const variable of container) {
+            expect(variable.build_name).toBeNull();
+            expect(variable.edition).toBe('both');
+        }
     });
 
     it('keeps the Enterprise-only variable out of the Community registry', () => {

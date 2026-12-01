@@ -6,10 +6,11 @@ Pydantic models for Tool Approval Request endpoints (Admin + Portal).
 """
 
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 
-class ToolApprovalSummary(BaseModel):
+class ToolApprovalSummary(BrutorModel):
     """Compact approval request for listing views"""
     id: str
     server_name: Optional[str] = None
@@ -41,7 +42,7 @@ class ToolApprovalSummary(BaseModel):
     )
 
 
-class ToolApprovalDetail(BaseModel):
+class ToolApprovalDetail(BrutorModel):
     """Full approval request detail"""
     id: str
     tenant_id: str
@@ -83,9 +84,16 @@ class ToolApprovalDetail(BaseModel):
         None,
         description="What kind of call the trace root is, as the gateway labelled it; null with the root.",
     )
+    reminded_at: Optional[str] = Field(
+        None, description="When the people who can decide this hold were reminded of it; null = not yet."
+    )
+    escalated_at: Optional[str] = Field(
+        None,
+        description="When this hold escalated to the AI System's owner and the tenant's approvers; null = not yet.",
+    )
 
 
-class ToolApprovalListResponse(BaseModel):
+class ToolApprovalListResponse(BrutorModel):
     """Paginated list of approval requests"""
     items: List[ToolApprovalSummary]
     total: int
@@ -94,17 +102,20 @@ class ToolApprovalListResponse(BaseModel):
     status_filter: Optional[str] = None
 
 
-class ToolApprovalDetailResponse(BaseModel):
+class ToolApprovalDetailResponse(BrutorModel):
     """Single approval request detail response"""
     approval: ToolApprovalDetail
 
 
-class ToolApprovalResolveRequest(BaseModel):
+class ToolApprovalResolveRequest(BrutorModel):
     """Request body for approve/reject actions"""
+
+    model_config = ConfigDict(extra="forbid")
+
     note: Optional[str] = Field(None, max_length=1000, description="Optional note explaining the decision")
 
 
-class ToolApprovalResolveResponse(BaseModel):
+class ToolApprovalResolveResponse(BrutorModel):
     """Response after approving or rejecting"""
     id: str
     status: str
@@ -114,12 +125,12 @@ class ToolApprovalResolveResponse(BaseModel):
     message: str
 
 
-class ToolApprovalCountResponse(BaseModel):
+class ToolApprovalCountResponse(BrutorModel):
     """Pending approval count for badge display"""
     pending_count: int
 
 
-class NotificationItem(BaseModel):
+class NotificationItem(BrutorModel):
     """Single notification"""
     id: str
     notification_type: str
@@ -131,7 +142,7 @@ class NotificationItem(BaseModel):
     created_at: Optional[str] = None
 
 
-class NotificationListResponse(BaseModel):
+class NotificationListResponse(BrutorModel):
     """Paginated notification list"""
     items: List[NotificationItem]
     total: int
@@ -139,12 +150,12 @@ class NotificationListResponse(BaseModel):
     page_size: int
 
 
-class NotificationUnreadCountResponse(BaseModel):
+class NotificationUnreadCountResponse(BrutorModel):
     """Unread count for badge display"""
     unread_count: int
 
 
-class NotificationMarkReadResponse(BaseModel):
+class NotificationMarkReadResponse(BrutorModel):
     """Response after marking notification(s) as read"""
     message: str
     count: int = 0

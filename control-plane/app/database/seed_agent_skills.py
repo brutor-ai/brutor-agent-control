@@ -28,6 +28,7 @@ from app.database.models.agent_skill_script import AgentSkillScript
 from app.database.models.agent_skill_asset import AgentSkillAsset
 from app.database.models.agent_skill_resource import AgentSkillResource
 from app.database.models.resource_group import ResourceGroup
+from app.services.pricing import skill_pricing
 from app.constants.agent_skill import (
     SkillStatus,
     ScriptLanguage,
@@ -116,20 +117,19 @@ def _seed_hello_world_skill(
                 "Shows how skills use scripts and templates."
             ),
             version="1.0.0",
-            status=SkillStatus.PUBLISHED,
+            status=SkillStatus.DRAFT,
             enabled=True,
+            # Declared free by the platform (an operator may price it).
+            pricing=dict(skill_pricing.BUILT_IN_PRICING),
             license="MIT",
             skill_md_content=skill_md_content,
             skill_md_hash=_sha256(skill_md_content),
-            skill_metadata={
+            gateway_config={
                 "tags": ["demo", "getting-started"],
                 "category": "utility",
                 "icon_name": "hand-wave",
                 "approval_required": False,
-                "cost_estimate_usd": 0.0,
             },
-            published_at=now,
-            published_by="system",
             created_by="system",
             created_at=now,
             updated_at=now,
@@ -239,6 +239,9 @@ def _seed_hello_world_skill(
             "asset_id": asset_id, "skill_id": skill_id,
         })
 
+    # Published once its files are in: publishing fixes the content.
+    _publish_seeded_skill(db, skill)
+
     # ------------------------------------------------------------------
     # 4. Bind to Default Resource Group
     # ------------------------------------------------------------------
@@ -280,36 +283,33 @@ def _seed_skill_creator_skill(
     if existing:
         skill = existing
     else:
-        skill_md_content = _get_skill_creator_md()
+        # The seeded SKILL.md read as an import reads one: its fields, and
+        # its body as the stored content (never the frontmatter again).
+        from app.services.agent_skill_format.skill_md import parse_skill_md
+
+        seeded = parse_skill_md(_get_skill_creator_md(), directory="skill-creator")
+        skill_md_content = seeded.body
 
         skill = AgentSkill(
             id=skill_id,
             tenant_id=tenant_id,
-            name="skill-creator",
-            description=(
-                "Create new skills, modify and improve existing skills, and "
-                "measure skill performance. Use when users want to create a "
-                "skill from scratch, edit, or optimize an existing skill, run "
-                "evals to test a skill, benchmark skill performance with "
-                "variance analysis, or optimize a skill's description for "
-                "better triggering accuracy."
-            ),
+            name=seeded.fields.name,
+            description=seeded.fields.description,
             version="1.0.0",
-            status=SkillStatus.PUBLISHED,
+            status=SkillStatus.DRAFT,
             enabled=True,
+            # Declared free by the platform (an operator may price it).
+            pricing=dict(skill_pricing.BUILT_IN_PRICING),
             license="MIT",
             skill_md_content=skill_md_content,
             skill_md_hash=_sha256(skill_md_content),
-            skill_metadata={
+            gateway_config={
                 "tags": ["meta", "developer-tools", "automation", "skills"],
                 "category": "developer-tools",
                 "icon_name": "wand-sparkles",
                 "approval_required": False,
-                "cost_estimate_usd": 0.01,
                 "required_llm_models": ["chat"],
             },
-            published_at=now,
-            published_by="system",
             created_by="system",
             created_at=now,
             updated_at=now,
@@ -336,6 +336,9 @@ def _seed_skill_creator_skill(
     # 4. AgentSkillAsset record (eval_review.html template)
     # ------------------------------------------------------------------
     _seed_skill_creator_assets(db, tenant_id, skill_id, now, logger)
+
+    # Published once its files are in: publishing fixes the content.
+    _publish_seeded_skill(db, skill)
 
     # ------------------------------------------------------------------
     # 5. Bind to Default Resource Group
@@ -573,7 +576,7 @@ def _get_skill_creator_md() -> str:
     return '''\
 ---
 name: skill-creator
-description: >
+description: >-
   Create new skills, modify and improve existing skills, and measure skill
   performance. Use when users want to create a skill from scratch, edit, or
   optimize an existing skill, run evals to test a skill, benchmark skill
@@ -3247,6 +3250,14 @@ def _get_asset_eval_review_html() -> str:
 # ======================================================================
 # Helpers
 # ======================================================================
+
+def _publish_seeded_skill(db: Session, skill: AgentSkill) -> None:
+    """Publish a seeded skill once all its files are written (a seeded skill
+    is created as a draft: only a draft's files can be added). Idempotent."""
+    if skill.status == SkillStatus.DRAFT:
+        skill.publish(published_by="system")
+        db.flush()
+
 
 def _bind_skill_to_group(
     db: Session,

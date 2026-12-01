@@ -27,7 +27,7 @@
 # Pinned by version AND digest, matching rust-toolchain.toml:
 # the compiler that is tested is the one that ships. Bump
 # both together.
-FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS chef
+FROM rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS chef
 
 RUN apt-get update && apt-get install -y \
     pkg-config \
@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN cargo install cargo-chef --locked
+RUN cargo install --locked cargo-chef@0.1.78
 
 # The third-party licences generator (scripts/third-party-licenses.sh), pinned.
 RUN cargo install --locked --features cli cargo-about@0.9.3
@@ -92,7 +92,7 @@ RUN scripts/third-party-licenses.sh --check --out /build/THIRD_PARTY_LICENSES.ge
 # =============================================================================
 # Stage 4: Runtime - Minimal image with just the binary
 # =============================================================================
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 
 # Metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md).
 # The image is `ghcr.io/brutor-ai/brutor-agent-control-core-gateway`; the
@@ -135,8 +135,8 @@ COPY --from=builder /build/target/release/brutor-gateway-core /app/brutor-gatewa
 COPY --from=builder /build/THIRD_PARTY_LICENSES.generated /usr/share/licenses/brutor/THIRD_PARTY_LICENSES
 COPY --from=builder /build/THIRD_PARTY_LICENSES.generated /app/THIRD_PARTY_LICENSES
 
-# Create directories for logs and data
-RUN mkdir -p /app/logs /app/data && \
+# Create directories for logs, data and the audit spill
+RUN mkdir -p /app/logs /app/data /app/audit-wal && \
     chown -R brutor:brutor /app
 
 # Switch to non-root user

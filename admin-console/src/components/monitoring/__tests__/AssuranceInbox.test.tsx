@@ -35,6 +35,7 @@ const gatewayClient = {
   reopenAssuranceInboxItem: mockReopen,
 };
 
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => false }) }));
 vi.mock('../../../hooks/useGateway', () => ({
   useGateway: () => ({ gatewayClient }),
 }));

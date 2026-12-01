@@ -34,7 +34,6 @@ import os
 from contextlib import asynccontextmanager
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import anyio
@@ -49,6 +48,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.logging_system import BrutorLogger
 from app.database import Base
 from app.database.models.mcp_capability_snapshot import MCPCapabilitySnapshot
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
 from app.database.models.mcp_server import MCPServer
 from app.database.models.system_alert import SystemAlert
 from app.database.models.tenant import Tenant
@@ -73,8 +73,8 @@ from tests.core_repo import core_repo_path
 @pytest.fixture(scope="module")
 def contract():
     # The point of the shared fixture is that both planes read the same
-    # file. Skipped without BRUTOR_CORE_REPO; fails when it names a core
-    # that does not have the file (`tests/core_repo.py`).
+    # file. Skipped without the core; fails when the core does not have
+    # the file (`tests/core_repo.py`).
     fixture = core_repo_path() / "tests" / "fixtures" / "mcp_tool_annotations_contract.json"
     return json.loads(fixture.read_text(encoding="utf-8"))
 
@@ -148,7 +148,7 @@ def db():
     try:
         engine = create_engine("sqlite://", future=True)
         Base.metadata.create_all(engine, tables=[
-            Tenant.__table__, MCPServer.__table__,
+            Tenant.__table__, MCPServer.__table__, MCPServerToolFactTrust.__table__,
             MCPCapabilitySnapshot.__table__, SystemAlert.__table__,
         ])
     finally:
@@ -207,10 +207,6 @@ def _manager_against(upstream: LowLevelServer, monkeypatch) -> MCPServerManager:
 
     monkeypatch.setattr(mgr, "_probe_stateless", no_stateless)
     monkeypatch.setattr(mgr, "_create_session_context", in_memory_session)
-    monkeypatch.setattr(
-        "app.services.mcp.tool_description_scanner.scan_for_poisoned_descriptions",
-        lambda *_a, **_k: [],
-    )
     return mgr
 
 

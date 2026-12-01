@@ -13,13 +13,22 @@ impl LlmAdapter for OpenRouterAdapter {
         "openrouter"
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("max_completion_tokens", &["/max_tokens"])]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        _model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // max_completion_tokens → max_tokens
-        if let Some(mct) = obj.remove("max_completion_tokens") {
-            if !obj.contains_key("max_tokens") {
-                obj.insert("max_tokens".into(), mct);
-            }
+        if let Some(mct) = obj.remove("max_completion_tokens")
+            && !obj.contains_key("max_tokens")
+        {
+            obj.insert("max_tokens".into(), mct);
         }
+        Ok(())
     }
 }
 
@@ -35,17 +44,14 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_unsupported_params_empty() {
-        assert!(OpenRouterAdapter.unsupported_params().is_empty());
-    }
-
-    #[test]
     fn openrouter_max_completion_tokens_to_max_tokens() {
         let model = make_test_model("openrouter", "meta-llama/llama-3-70b");
         let mut obj = serde_json::Map::new();
         obj.insert("max_completion_tokens".into(), json!(1024));
 
-        OpenRouterAdapter.transform_request(&mut obj, &model);
+        OpenRouterAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(1024)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -58,7 +64,9 @@ mod tests {
         obj.insert("max_completion_tokens".into(), json!(1024));
         obj.insert("max_tokens".into(), json!(512));
 
-        OpenRouterAdapter.transform_request(&mut obj, &model);
+        OpenRouterAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(512)));
         assert!(!obj.contains_key("max_completion_tokens"));

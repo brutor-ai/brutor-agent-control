@@ -39,8 +39,11 @@ def boto(monkeypatch):
         calls.append((service, kwargs))
         return Client()
 
+    # Every AWS client is made by the builder (`app/services/outbound_aws.py`).
+    from app.services import outbound_aws
+
+    monkeypatch.setattr(outbound_aws, "aws_client", client)
     boto3 = types.ModuleType("boto3")
-    boto3.client = client
     botocore = types.ModuleType("botocore")
     config = types.ModuleType("botocore.config")
     config.Config = lambda **kw: kw

@@ -94,7 +94,7 @@ const sampleLevels: LogLevelListResponse = {
             is_curated: true,
             override_level: 'debug',
             override_at: '2026-06-07T11:00:00Z',
-            override_by: null,
+            override_by: 'adm-42',
         },
     ],
 };
@@ -142,6 +142,17 @@ describe('SystemLogsPane', () => {
 
         // Drift badge wasn't triggered (override matches live for mcp).
         expect(screen.queryByText(/drift/i)).not.toBeInTheDocument();
+    });
+
+    it('names who stored a level', async () => {
+        grant(['system:read']);
+        mockGetLogLevels.mockResolvedValue(sampleLevels);
+        mockOpenLogsWebSocket.mockResolvedValue(makeWsStub());
+        render(<SystemLogsPane />);
+        const stored = await screen.findByTestId('system-logs-stored-mcp-server-client');
+        expect(stored).toHaveTextContent('debug');
+        expect(stored).toHaveTextContent('set by adm-42');
+        expect(screen.queryByTestId('system-logs-stored-guardrails-service')).toBeNull();
     });
 
     it('calls setLogLevel and refetches when an operator clicks a level', async () => {

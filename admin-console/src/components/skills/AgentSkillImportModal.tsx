@@ -26,11 +26,15 @@ import type {
 } from '../../lib/agentSkillTypes';
 import { errorMessage } from '../../lib/narrow';
 import { asyncHandler } from '../../lib/asyncSafe';
+import type { ConformanceUploadReport } from '../../lib/skillAdmission';
+import { ConformanceUploadReportView } from './ConformanceDiagnostics';
 
 interface AgentSkillImportModalProps {
     onClose: () => void;
     onImport: (files: File[]) => Promise<AgentSkillImportResponse>;
     onImportComplete: () => void;
+    /** The dry-run report of the selected zips (the import's every check of the format; nothing written). */
+    onCheck?: (files: File[]) => Promise<ConformanceUploadReport>;
     /** The limits the list of skills states; null when it stated none. */
     limits?: AgentSkillLimits | null;
 }
@@ -68,12 +72,16 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
     onClose,
     onImport,
     onImportComplete,
+    onCheck,
     limits = null,
 }) => {
     const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
     const [importing, setImporting] = useState(false);
     const [results, setResults] = useState<AgentSkillImportResponse | null>(null);
     const [dragOver, setDragOver] = useState(false);
+    const [report, setReport] = useState<ConformanceUploadReport | null>(null);
+    const [reportError, setReportError] = useState('');
+    const [checking, setChecking] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const directoryInputRef = useRef<HTMLInputElement>(null);
 
@@ -81,6 +89,8 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
         const zipFiles = Array.from(newFiles).filter(f => f.name.endsWith('.zip'));
         if (zipFiles.length === 0) return;
 
+        setReport(null);
+        setReportError('');
         setSelectedFiles(prev => {
             const existingNames = new Set(prev.map(f => f.name));
             const unique = zipFiles.filter(f => !existingNames.has(f.name));
@@ -89,6 +99,8 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
     }, []);
 
     const removeFile = (index: number) => {
+        setReport(null);
+        setReportError('');
         setSelectedFiles(prev => prev.filter((_, i) => i !== index));
     };
 
@@ -99,6 +111,20 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
             addFiles(e.dataTransfer.files);
         }
     }, [addFiles]);
+
+    const handleCheck = async () => {
+        if (!onCheck || selectedFiles.length === 0) return;
+        setChecking(true);
+        setReport(null);
+        setReportError('');
+        try {
+            setReport(await onCheck(selectedFiles));
+        } catch (error) {
+            setReportError(errorMessage(error, 'The format check failed'));
+        } finally {
+            setChecking(false);
+        }
+    };
 
     const handleImport = async () => {
         if (selectedFiles.length === 0) return;
@@ -248,7 +274,7 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
                                             {selectedFiles.length} file{selectedFiles.length !== 1 ? 's' : ''} selected
                                         </h3>
                                         <button
-                                            onClick={() => setSelectedFiles([])}
+                                            onClick={() => { setSelectedFiles([]); setReport(null); setReportError(''); }}
                                             className="text-xs text-muted hover:text-red-600 transition-colors"
                                         >
                                             Clear all
@@ -278,6 +304,11 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
                                     </div>
                                 </div>
                             )}
+
+                            {reportError && (
+                                <p className="text-sm text-red-600" data-testid="skill-import-check-error">{reportError}</p>
+                            )}
+                            {report && <ConformanceUploadReportView report={report} />}
 
                             {/* Info box */}
                             <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
@@ -412,6 +443,18 @@ const AgentSkillImportModal: React.FC<AgentSkillImportModalProps> = ({
                             >
                                 Cancel
                             </button>
+                            {onCheck && (
+                                <button
+                                    onClick={asyncHandler(handleCheck, 'click')}
+                                    disabled={selectedFiles.length === 0 || checking || importing}
+                                    data-testid="skill-import-check"
+                                    title="Check the zips against the Agent Skills format without importing anything"
+                                    className="px-4 py-2 text-sm font-medium text-secondary bg-surface border border-strong rounded-lg hover:bg-surface-alt transition-colors disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center space-x-2"
+                                >
+                                    {checking && <Loader2 className="w-4 h-4 animate-spin" />}
+                                    <span>Check format</span>
+                                </button>
+                            )}
                             <button
                                 onClick={asyncHandler(handleImport, 'click')}
                                 disabled={!canImport}

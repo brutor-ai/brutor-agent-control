@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import ast
@@ -55,6 +54,7 @@ def harness():
         now = datetime.now(timezone.utc)
         for rid, tenant in (("a-1", TENANT), ("a-other", "t2")):
             s.add(ToolApprovalRequest(
+                originating_delegation_depth=0,
                 id=rid, tenant_id=tenant, server_config_id=None, server_name="apps",
                 capability_type="tool", capability_name="send_payment",
                 requester_type="agent", requester_group_id="g1", requester_display="agent-1",
@@ -125,11 +125,42 @@ def test_a_decision_is_made_by_the_core_and_audited_here(harness, core, decision
     assert _audit_actions(harness) == [f"tool_approval.{decision}"]
 
 
+@pytest.mark.parametrize("is_owner", [True, False])
+def test_an_approval_by_the_agents_owner_is_audited_as_theirs(harness, core, is_owner):
+    """An agent's owner may approve its hold (only the requesting person may
+    not): the audit row names the administrator and whether they are the
+    agent's owner, as the core decided it."""
+    calls, answer = core
+    answer["value"] = _decided("approved", approval_token="tok-1", approver_is_agent_owner=is_owner)
+    r = harness.client.post("/v1/admin/approvals/a-1/approve",
+                            json={"note": "checked"}, headers=harness.headers(TENANT))
+    assert r.status_code == 200, r.text
+    with harness.Factory() as s:
+        rows = [a for a in s.query(TenantAdminAuditLog).all() if a.action == "tool_approval.approve"]
+    assert len(rows) == 1
+    # The administrator the core was asked to decide as.
+    assert rows[0].admin_id == calls[0]["approver_id"]
+    assert rows[0].details["approver_is_agent_owner"] is is_owner
+
+
+def test_a_rejection_records_no_ownership(harness, core):
+    calls, answer = core
+    answer["value"] = _decided("rejected")
+    r = harness.client.post("/v1/admin/approvals/a-1/reject",
+                            json={"note": "no"}, headers=harness.headers(TENANT))
+    assert r.status_code == 200, r.text
+    with harness.Factory() as s:
+        (row,) = [a for a in s.query(TenantAdminAuditLog).all() if a.action == "tool_approval.reject"]
+    assert "approver_is_agent_owner" not in row.details
+
+
 @pytest.mark.parametrize("outcome,extra,expected", [
     (decisions.EXPIRED, {}, 410),
     (decisions.ALREADY_RESOLVED, {"status": "rejected"}, 409),
     (decisions.NO_LONGER_PENDING, {}, 409),
     (decisions.NOT_FOUND, {}, 404),
+    # Separation of duties: the administrator raised the request.
+    (decisions.SELF_APPROVAL_REFUSED, {}, 403),
 ])
 def test_what_the_core_refuses_is_refused_and_not_audited_as_a_decision(
         harness, core, outcome, extra, expected):
@@ -179,7 +210,8 @@ def _client_with(monkeypatch, response):
 
 
 def test_the_client_sends_the_decision_and_who_made_it(monkeypatch):
-    seen = _client_with(monkeypatch, _decided("approved", approval_token="t"))
+    seen = _client_with(monkeypatch, _decided("approved", approval_token="t",
+                                              approver_is_agent_owner=False))
     out = core_client.decide_approval("t1", "apr-1", "approve", approver_id="17",
                                       approver_username="olivia", note="ok")
     assert out["outcome"] == "approved"
@@ -194,6 +226,9 @@ def test_the_client_sends_the_decision_and_who_made_it(monkeypatch):
     {"outcome": "escalated"},                                  # an outcome nobody defined
     _decided("rejected"),                                      # asked to approve, got the other
     {"outcome": "approved", "status": "approved"},             # decided, members missing
+    _decided("approved", approval_token="t"),                  # an approval that says nothing of ownership
+    _decided("approved", approval_token="t",
+             approver_is_agent_owner="yes"),                   # ownership that is not a boolean
     {"outcome": "approved", "status": "rejected",
      "resolved_by": "admin:1", "resolved_at": RESOLVED_AT},    # outcome and status disagree
 ])
@@ -236,3 +271,4 @@ def test_the_endpoint_module_never_assigns_an_approval_status():
                  "token_used"}
     assert not (forbidden & set(written)), f"the endpoint writes {forbidden & set(written)}"
     assert "db.commit()" not in inspect.getsource(endpoint)
+

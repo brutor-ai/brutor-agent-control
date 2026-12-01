@@ -9,11 +9,15 @@
 //!   first action that carries one, among the run actor's own actions when
 //!   the actor is an agent (the same "first action" rule as the actor
 //!   itself). A delegate's declaration never becomes its caller's release.
-//! * **the implementation fingerprint** — over the first User-Agent,
-//!   the first MCP `clientInfo` name+version, and the first instruction
-//!   fingerprint among those same actions
-//!   ([`agent_impl::implementation_fingerprint`] pins the encoding). The MCP
-//!   inputs are read from rows whose release came from `clientInfo`: when a
+//! * **the implementation fingerprints** — per component of the software
+//!   surface, the distinct values those same actions presented: the
+//!   User-Agent of each surface (`user_agent.<proxy_type>`), the MCP
+//!   `clientInfo` name+version (`mcp_client`) and the instruction
+//!   fingerprint (`instructions`)
+//!   ([`agent_impl::component_fingerprint`] pins the encoding). Per
+//!   component, so the run's shape is not part of it: an LLM-only run's
+//!   components equal the LLM components of a tool run. The MCP inputs are
+//!   read from rows whose release came from `clientInfo`: when a
 //!   higher-trust carrier won, the row records that one instead.
 //! * **each segment's release** — the delegate's, from the first carrying
 //!   action in the segment's groups that is NOT the caller agent's own (the
@@ -38,13 +42,13 @@
 //! release, +1 on the new one; a new agent → +1; an agent no longer in the
 //! run → −1. Replay runs contribute nothing.
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::{FromRow, PgConnection, Postgres, Transaction};
 
 use crate::constants::agent_impl as wire;
-use crate::services::agent_impl::{implementation_fingerprint, trust_for_source};
+use crate::services::agent_impl::{ImplementationFingerprints, component, trust_for_source};
 
-/// Most distinct fingerprints kept per release.
+/// Most distinct component fingerprints kept per release.
 pub const MAX_FINGERPRINTS: i32 = 16;
 
 /// A release as stored on a run or segment.
@@ -76,9 +80,8 @@ impl RunRelease {
     }
 }
 
-/// The run-level release plus the fingerprint inputs, from the actor's
-/// actions. `$1` tenant, `$2` root, `$3` actor agent id (NULL = every
-/// action), `$4` the `mcp_client_info` source value.
+/// The run-level release, from the actor's actions. `$1` tenant, `$2`
+/// root, `$3` actor agent id (NULL = every action).
 const RUN_RELEASE_SQL: &str = r#"
 SELECT
     (ARRAY_AGG(pl.agent_impl_name ORDER BY pl.timestamp, pl.id)
@@ -88,18 +91,38 @@ SELECT
     (ARRAY_AGG(pl.agent_impl_build ORDER BY pl.timestamp, pl.id)
         FILTER (WHERE pl.agent_impl_source IS NOT NULL))[1]        AS build,
     (ARRAY_AGG(pl.agent_impl_source ORDER BY pl.timestamp, pl.id)
-        FILTER (WHERE pl.agent_impl_source IS NOT NULL))[1]        AS source,
-    (ARRAY_AGG(pl.user_agent ORDER BY pl.timestamp, pl.id)
-        FILTER (WHERE pl.user_agent IS NOT NULL))[1]               AS user_agent,
-    (ARRAY_AGG(pl.agent_impl_name ORDER BY pl.timestamp, pl.id)
-        FILTER (WHERE pl.agent_impl_source = $4::varchar))[1]      AS mcp_name,
-    (ARRAY_AGG(pl.agent_impl_version ORDER BY pl.timestamp, pl.id)
-        FILTER (WHERE pl.agent_impl_source = $4::varchar))[1]      AS mcp_version,
-    (ARRAY_AGG(pl.prompt_fingerprint ORDER BY pl.timestamp, pl.id)
-        FILTER (WHERE pl.prompt_fingerprint IS NOT NULL))[1]       AS prompt_fingerprint
+        FILTER (WHERE pl.agent_impl_source IS NOT NULL))[1]        AS source
 FROM proxy_logs pl
 WHERE pl.tenant_id = $1 AND pl.root_task_id = $2
   AND ($3::varchar IS NULL OR pl.actor_agent_id = $3::varchar)
+"#;
+
+/// Every distinct value the actor's actions presented, per component, in
+/// first-seen order. `$1` tenant, `$2` root, `$3` actor agent id (NULL =
+/// every action), `$4` the `mcp_client_info` source value, `$5` the
+/// User-Agent component prefix, `$6` / `$7` the MCP client / instructions
+/// component names.
+const RUN_PRESENTED_SQL: &str = r#"
+WITH a AS (
+    SELECT pl.id, pl.timestamp, pl.proxy_type, pl.user_agent, pl.agent_impl_source,
+           pl.agent_impl_name, pl.agent_impl_version, pl.prompt_fingerprint
+      FROM proxy_logs pl
+     WHERE pl.tenant_id = $1 AND pl.root_task_id = $2
+       AND ($3::varchar IS NULL OR pl.actor_agent_id = $3::varchar)
+)
+SELECT component, v1, v2 FROM (
+    SELECT $5::varchar || proxy_type AS component, user_agent AS v1, NULL::varchar AS v2,
+           MIN(timestamp) AS at, MIN(id) AS first_id
+      FROM a WHERE user_agent IS NOT NULL GROUP BY proxy_type, user_agent
+    UNION ALL
+    SELECT $6::varchar, agent_impl_name, agent_impl_version, MIN(timestamp), MIN(id)
+      FROM a WHERE agent_impl_source = $4::varchar
+     GROUP BY agent_impl_name, agent_impl_version
+    UNION ALL
+    SELECT $7::varchar, prompt_fingerprint, NULL::varchar, MIN(timestamp), MIN(id)
+      FROM a WHERE prompt_fingerprint IS NOT NULL GROUP BY prompt_fingerprint
+) o
+ORDER BY at, first_id, component, v1, v2
 "#;
 
 #[derive(Debug, FromRow)]
@@ -108,36 +131,45 @@ struct RunReleaseRow {
     version: Option<String>,
     build: Option<String>,
     source: Option<String>,
-    user_agent: Option<String>,
-    mcp_name: Option<String>,
-    mcp_version: Option<String>,
-    prompt_fingerprint: Option<String>,
 }
 
-/// The run's release and implementation fingerprint. Read inside the run
+/// The run's release and implementation fingerprints. Read inside the run
 /// aggregate's snapshot so it sees the same steps.
 pub async fn load_run_release(
     conn: &mut PgConnection,
     tenant_id: &str,
     root_task_id: &str,
     actor_agent_id: Option<&str>,
-) -> Result<(RunRelease, Option<String>), sqlx::Error> {
+) -> Result<(RunRelease, ImplementationFingerprints), sqlx::Error> {
     let row = sqlx::query_as::<_, RunReleaseRow>(RUN_RELEASE_SQL)
         .bind(tenant_id)
         .bind(root_task_id)
         .bind(actor_agent_id)
-        .bind(wire::source::MCP_CLIENT_INFO)
-        .fetch_one(conn)
+        .fetch_one(&mut *conn)
         .await?;
-    let fingerprint = implementation_fingerprint(
-        row.user_agent.as_deref(),
-        row.mcp_name.as_deref(),
-        row.mcp_version.as_deref(),
-        row.prompt_fingerprint.as_deref(),
-    );
+    let presented: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as(RUN_PRESENTED_SQL)
+            .bind(tenant_id)
+            .bind(root_task_id)
+            .bind(actor_agent_id)
+            .bind(wire::source::MCP_CLIENT_INFO)
+            .bind(component::USER_AGENT_PREFIX)
+            .bind(component::MCP_CLIENT)
+            .bind(component::INSTRUCTIONS)
+            .fetch_all(&mut *conn)
+            .await?;
+    let fingerprints =
+        ImplementationFingerprints::from_observations(presented.iter().map(|(c, v1, v2)| {
+            let values = if c == component::MCP_CLIENT {
+                vec![v1.as_deref(), v2.as_deref()]
+            } else {
+                vec![v1.as_deref()]
+            };
+            (c.as_str(), values)
+        }));
     Ok((
         RunRelease::from_parts(row.name, row.version, row.build, row.source.as_deref()),
-        fingerprint,
+        fingerprints,
     ))
 }
 
@@ -147,7 +179,7 @@ pub async fn load_run_release(
 pub struct PartRelease {
     pub group_id: Option<String>,
     pub actor_agent_id: Option<String>,
-    pub at: DateTime<Utc>,
+    pub at: UtcDateTime,
     pub id: String,
     pub name: Option<String>,
     pub version: Option<String>,
@@ -255,11 +287,11 @@ pub struct Contribution {
     pub key: ReleaseKey,
     /// `verified` | `declared` — the trust of the release's name/version.
     pub trust: Option<&'static str>,
-    /// The run's implementation fingerprint (the actor's only: a delegate's
-    /// software surface is not fingerprinted).
-    pub fingerprint: Option<String>,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
+    /// The run's component fingerprints, sorted (the actor's only: a
+    /// delegate's software surface is not fingerprinted).
+    pub fingerprints: Vec<String>,
+    pub first_seen: UtcDateTime,
+    pub last_seen: UtcDateTime,
 }
 
 /// What a run contributes: the actor's contribution first, then each
@@ -342,21 +374,17 @@ pub async fn lock_and_read_prior(
         Option<String>,
         Option<String>,
         Option<String>,
-        bool,
     )> = sqlx::query_as(
-        "SELECT agent_id, agent_impl_name, agent_impl_version, agent_impl_build, is_replay \
+        "SELECT agent_id, agent_impl_name, agent_impl_version, agent_impl_build \
                FROM ai_system_runs WHERE tenant_id = $1 AND root_task_id = $2",
     )
     .bind(tenant_id)
     .bind(root_task_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((agent, name, version, build, is_replay)) = run else {
+    let Some((agent, name, version, build)) = run else {
         return Ok(Vec::new());
     };
-    if is_replay {
-        return Ok(Vec::new());
-    }
     let mut prior: Vec<ReleaseKey> = ReleaseKey::of(
         agent.as_deref(),
         &RunRelease {
@@ -401,7 +429,9 @@ INSERT INTO agent_implementation_releases (
     first_seen_at, last_seen_at, run_count, fingerprints
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    CASE WHEN $11::varchar IS NULL THEN '[]'::jsonb ELSE jsonb_build_array($11::varchar) END
+    (SELECT COALESCE(jsonb_agg(n.v ORDER BY n.o), '[]'::jsonb)
+       FROM (SELECT v, o FROM unnest($11::varchar[]) WITH ORDINALITY AS u(v, o)
+              ORDER BY o LIMIT $13) n)
 )
 ON CONFLICT (tenant_id, agent_id, name, version, build) DO UPDATE SET
     first_seen_at = LEAST(agent_implementation_releases.first_seen_at, EXCLUDED.first_seen_at),
@@ -411,15 +441,23 @@ ON CONFLICT (tenant_id, agent_id, name, version, build) DO UPDATE SET
     trust = CASE WHEN agent_implementation_releases.trust = $12::varchar
                    OR EXCLUDED.trust = $12::varchar
                  THEN $12::varchar ELSE EXCLUDED.trust END,
-    -- Distinct fingerprints, capped: a release that behaves like 16
-    -- different programs has said everything a 17th could.
-    fingerprints = CASE
-        WHEN $11::varchar IS NULL
-          OR agent_implementation_releases.fingerprints ? $11::varchar
-          OR jsonb_array_length(agent_implementation_releases.fingerprints) >= $13
-        THEN agent_implementation_releases.fingerprints
-        ELSE agent_implementation_releases.fingerprints || jsonb_build_array($11::varchar)
-    END
+    -- Distinct component fingerprints, kept in first-seen order and
+    -- capped: a release that presented 16 different values has said
+    -- everything a 17th could.
+    fingerprints = (
+        SELECT COALESCE(jsonb_agg(k.v ORDER BY k.o), '[]'::jsonb) FROM (
+            SELECT v, o FROM (
+                SELECT e.v, e.o
+                  FROM jsonb_array_elements_text(agent_implementation_releases.fingerprints)
+                       WITH ORDINALITY AS e(v, o)
+                UNION ALL
+                SELECT u.v, 1000000000 + u.o
+                  FROM unnest($11::varchar[]) WITH ORDINALITY AS u(v, o)
+                 WHERE NOT agent_implementation_releases.fingerprints ? u.v
+            ) m
+            ORDER BY o LIMIT $13
+        ) k
+    )
 "#;
 
 /// Apply this run's contributions to `agent_implementation_releases`, in
@@ -469,7 +507,7 @@ pub async fn account(
             .bind(c.first_seen)
             .bind(c.last_seen)
             .bind(add)
-            .bind(c.fingerprint.as_deref())
+            .bind(&c.fingerprints)
             .bind(wire::trust::VERIFIED)
             .bind(MAX_FINGERPRINTS)
             .execute(&mut **tx)
@@ -502,9 +540,9 @@ mod tests {
         Contribution {
             key: k,
             trust: Some("declared"),
-            fingerprint: None,
-            first_seen: DateTime::from_timestamp(1, 0).unwrap(),
-            last_seen: DateTime::from_timestamp(2, 0).unwrap(),
+            fingerprints: Vec::new(),
+            first_seen: UtcDateTime::from_unix(1, 0).unwrap(),
+            last_seen: UtcDateTime::from_unix(2, 0).unwrap(),
         }
     }
 
@@ -548,7 +586,7 @@ mod tests {
         assert_eq!(
             count_moves(&[key("1.0")], &[]),
             vec![CountMove::Withdraw(key("1.0"))],
-            "a run that no longer counts (e.g. now a replay) withdraws"
+            "a run that no longer counts withdraws"
         );
     }
 
@@ -607,7 +645,7 @@ mod tests {
         PartRelease {
             group_id: Some(group.into()),
             actor_agent_id: actor.map(str::to_string),
-            at: DateTime::from_timestamp(at_s, 0).unwrap(),
+            at: UtcDateTime::from_unix(at_s, 0).unwrap(),
             id: format!("pl-{at_s}"),
             name: Some(name.into()),
             version: Some("1".into()),

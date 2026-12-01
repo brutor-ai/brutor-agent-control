@@ -1,0 +1,31 @@
+{
+  "schema": "brutor/replay-verdicts/1",
+  "comment": "Generated from core-gateway src/services/replay/diff.rs DEFINITIONS (diff::tests::the_published_definitions_are_these holds it). The Control Plane (tests/test_ai_system_replay_contract.py) and the Admin Console (src/lib/__tests__/replayVerdicts.test.ts) test their copies against this file. passes: true or false is the gate's reading; null is excluded from the pass rate.",
+  "verdicts": [
+    {
+      "verdict": "matched",
+      "meaning": "Same outcome, same governance decisions.",
+      "passes": true
+    },
+    {
+      "verdict": "policy_changed",
+      "meaning": "A governance decision differs: something is now blocked that was not, or the reverse.",
+      "passes": false
+    },
+    {
+      "verdict": "outcome_changed",
+      "meaning": "The run ended differently.",
+      "passes": false
+    },
+    {
+      "verdict": "failed",
+      "meaning": "The replay itself could not run.",
+      "passes": false
+    },
+    {
+      "verdict": "skipped",
+      "meaning": "Deliberately not evaluated (the case is marked `skip_case`).",
+      "passes": null
+    }
+  ]
+}

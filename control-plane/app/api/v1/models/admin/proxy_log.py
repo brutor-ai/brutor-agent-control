@@ -8,14 +8,17 @@ Proxy Logs Pydantic Models for API Requests/Responses
 from app.constants.proxy import ProxyTypeName
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
 
 # ============================================================================
 # REQUEST MODELS
 # ============================================================================
 
-class LogQueryRequest(BaseModel):
+class LogQueryRequest(BrutorModel):
     """Request model for querying logs - aligned with ProxyLog database fields"""
+
+    model_config = ConfigDict(extra="forbid")
 
     # Time range
     start_time: Optional[datetime] = Field(None, description="Start time (ISO format)")
@@ -213,6 +216,9 @@ class FacetsRequest(LogQueryRequest):
       * `per_field_limit`: cap on values per facet. 50 by default;
         the FacetMultiSelect uses /suggest for the long tail.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     fields: Optional[List[str]] = Field(
         None,
         description=(
@@ -226,14 +232,14 @@ class FacetsRequest(LogQueryRequest):
     )
 
 
-class FacetValue(BaseModel):
+class FacetValue(BrutorModel):
     """One row of a facet — the column value and how many proxy_log
     rows in the active filter scope carry it."""
     value: Any = Field(..., description="The column value (string / int / bool).")
     count: int = Field(..., ge=0, description="Number of matching rows in the active scope.")
 
 
-class FacetsResponse(BaseModel):
+class FacetsResponse(BrutorModel):
     """{field: [FacetValue, ...]} keyed by column name. Empty list
     means the field has zero non-null values in the active scope —
     the UI then collapses that sidebar section to a hint.
@@ -252,6 +258,9 @@ class FacetsResponse(BaseModel):
 class SuggestRequest(LogQueryRequest):
     """Request model for /suggest — extends the search envelope with
     the field + prefix the operator is typing into."""
+
+    model_config = ConfigDict(extra="forbid")
+
     field: str = Field(..., description="Column to typeahead over.")
     prefix: str = Field(..., max_length=200, description="Prefix the operator typed.")
     suggest_limit: int = Field(
@@ -260,13 +269,13 @@ class SuggestRequest(LogQueryRequest):
     )
 
 
-class SuggestResponse(BaseModel):
+class SuggestResponse(BrutorModel):
     """List of {value, count} ordered by descending count, matching
     the column's prefix in the active filter scope."""
     suggestions: List[FacetValue] = Field(default_factory=list)
 
 
-class StatsQueryRequest(BaseModel):
+class StatsQueryRequest(BrutorModel):
     """Request model for querying statistics"""
 
     # Time range
@@ -285,7 +294,7 @@ class StatsQueryRequest(BaseModel):
     idp_user_username: Optional[str] = Field(None, description="Filter by IDP username")
 
 
-class ExportRequest(BaseModel):
+class ExportRequest(BrutorModel):
     """Request model for exporting logs"""
 
     # Format
@@ -336,8 +345,11 @@ class ExportRequest(BaseModel):
     client_ip: Optional[str] = None
 
 
-class CleanupRequest(BaseModel):
+class CleanupRequest(BrutorModel):
     """Request model for log cleanup"""
+
+    model_config = ConfigDict(extra="forbid")
+
     days_to_keep: int = Field(default=90, ge=1, le=365, description="Keep logs from last N days")
 
 
@@ -345,14 +357,14 @@ class CleanupRequest(BaseModel):
 # RESPONSE MODELS
 # ============================================================================
 
-class AdminAccessInfo(BaseModel):
+class AdminAccessInfo(BrutorModel):
     """Information about the admin who accessed the resource"""
     admin_id: str
     admin_username: str
     tenant_id: str
 
 
-class ProxyLogPaginationInfo(BaseModel):
+class ProxyLogPaginationInfo(BrutorModel):
     """Pagination information"""
     total: int = Field(..., description="Total matching records")
     offset: int = Field(..., description="Current offset")
@@ -361,7 +373,7 @@ class ProxyLogPaginationInfo(BaseModel):
     has_more: bool = Field(..., description="More results available")
 
 
-class LogQueryResponse(BaseModel):
+class LogQueryResponse(BrutorModel):
     """Response model for log query"""
     logs: List[Dict[str, Any]] = Field(..., description="List of log entries")
     pagination: ProxyLogPaginationInfo
@@ -370,7 +382,7 @@ class LogQueryResponse(BaseModel):
     timestamp: str = Field(..., description="Response timestamp (ISO format)")
 
 
-class ThreadQueryResponse(BaseModel):
+class ThreadQueryResponse(BrutorModel):
     """Response model for request thread"""
     correlation_id: str = Field(..., description="Correlation ID")
     thread_length: int = Field(..., description="Number of requests in thread")
@@ -379,7 +391,7 @@ class ThreadQueryResponse(BaseModel):
     timestamp: str
 
 
-class UserActivityResponse(BaseModel):
+class UserActivityResponse(BrutorModel):
     """Response model for user activity"""
     gateway_user_id: Optional[str] = Field(None, description="Gateway User ID")
     idp_user_id: Optional[str] = Field(None, description="IDP User ID")
@@ -394,7 +406,7 @@ class UserActivityResponse(BaseModel):
     timestamp: str
 
 
-class MCPStats(BaseModel):
+class MCPStats(BrutorModel):
     """MCP-specific statistics"""
     total_requests: int
     successful_requests: int
@@ -405,7 +417,7 @@ class MCPStats(BaseModel):
     top_capabilities: Optional[List[Dict[str, Any]]] = None  
 
 
-class LLMStats(BaseModel):
+class LLMStats(BrutorModel):
     """LLM-specific statistics"""
     total_requests: int
     successful_requests: int
@@ -420,7 +432,7 @@ class LLMStats(BaseModel):
     by_model: Optional[Dict[str, Any]] = None
 
 
-class OAuthStats(BaseModel):
+class OAuthStats(BrutorModel):
     """OAuth-specific statistics"""
     total_requests: int
     successful_requests: int
@@ -434,7 +446,7 @@ class OAuthStats(BaseModel):
     by_idp: Optional[Dict[str, Any]] = None
 
 
-class VirtualMCPStats(BaseModel):
+class VirtualMCPStats(BrutorModel):
     """Virtual MCP-specific statistics"""
     total_requests: int
     successful_requests: int
@@ -443,7 +455,7 @@ class VirtualMCPStats(BaseModel):
     avg_duration_ms: float
 
 
-class StatsByType(BaseModel):
+class StatsByType(BrutorModel):
     """Statistics broken down by proxy type"""
     mcp: Optional[MCPStats] = None
     llm: Optional[LLMStats] = None
@@ -451,7 +463,7 @@ class StatsByType(BaseModel):
     virtual_mcp: Optional[VirtualMCPStats] = None
 
 
-class StatisticsResponse(BaseModel):
+class StatisticsResponse(BrutorModel):
     """Response model for statistics"""
     period_start: str = Field(..., description="Period start (ISO format)")
     period_end: str = Field(..., description="Period end (ISO format)")
@@ -467,7 +479,7 @@ class StatisticsResponse(BaseModel):
     timestamp: str
 
 
-class ExportResponse(BaseModel):
+class ExportResponse(BrutorModel):
     """Response model for log export"""
     message: str = Field(..., description="Status message")
     format: Literal['csv', 'json'] = Field(..., description="Export format")
@@ -479,7 +491,7 @@ class ExportResponse(BaseModel):
     timestamp: str
 
 
-class CleanupResponse(BaseModel):
+class CleanupResponse(BrutorModel):
     """Response model for cleanup"""
     message: str = Field(..., description="Status message")
     deleted_count: int = Field(..., description="Number of logs deleted")
@@ -489,7 +501,7 @@ class CleanupResponse(BaseModel):
     timestamp: str
 
 
-class SystemHealthResponse(BaseModel):
+class SystemHealthResponse(BrutorModel):
     """Response model for system health"""
     status: Literal['healthy', 'degraded', 'unhealthy'] = Field(..., description="Overall health status")
     database_connection: bool = Field(..., description="Database connectivity")

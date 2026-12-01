@@ -35,7 +35,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import dataclasses
@@ -54,6 +53,7 @@ from app.api.v1.endpoints.admin.ai_system_evidence import create_ai_system_evide
 from app.api.v1.endpoints.admin.ai_system_response import create_ai_system_response_router
 from app.api.v1.endpoints.admin.ai_systems import create_ai_systems_router
 from app.api.v1.endpoints.admin.resource_groups import create_resource_groups_router
+from app.constants.risk_tier import HIGH_RISK_TIERS
 from app.core.logging_system import BrutorLogger
 from app.database.models.agent_card import AgentCard
 from app.database.models.ai_system_evidence import AISystemEvidence
@@ -174,7 +174,7 @@ def served(h, root, svc, *, outcome="answered", minutes_ago=60.0, caller=None, c
         s.add(AISystemRun(
             id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=root,
             started_at=at, ended_at=at, terminal_state="completed", **work_outcome("completed"), finalized_by="explicit",
-            is_replay=False, action_count=3, llm_call_count=3, chain_integrity="intact",
+ action_count=3, llm_call_count=3, chain_integrity="intact",
         ))
         s.flush()
         s.add(AISystemRunSegment(
@@ -452,7 +452,7 @@ class TestCatalogsCiteTheResolvers:
         art25 = fw.obligation("art25-4-supplier-agreements")
         assert [s.resolver for s in art6.evidence] == ["dependencies.contributing_assessed"]
         assert [s.resolver for s in art25.evidence] == ["dependencies.supplier_information_on_file"]
-        assert art6.risk_tiers == art25.risk_tiers == frozenset({"high"})
+        assert art6.risk_tiers == art25.risk_tiers == frozenset(HIGH_RISK_TIERS)
         assert art6.needs_review, "rests on DRAFT Commission guidance"
         iso = CATALOGS["iso-42001"].obligation("a10-third-parties")
         assert art25.evidence[0].identity in {s.identity for s in iso.evidence}
@@ -790,7 +790,7 @@ class TestAssuranceReportCompositionSection:
             direct = composition_findings(CompositionIndex(s, T1), root)
         finally:
             s.close()
-        assert REPORT_SPEC_VERSION == "1.10"  # composition.agents and judgement_exclusions
+        assert REPORT_SPEC_VERSION == "1.17"  # composition.agents and judgement_exclusions; 1.11 identity_assurance; 1.12 tool_spend; 1.13 identity findings; 1.14 delegate outcome basis; 1.15 run_policies; 1.16 consumptions; 1.17 runtime_coverage
         sec = report["composition"]
         assert sec["title"] == "Composition and dependencies"
         (e,) = sec["edges"]

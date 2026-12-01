@@ -21,7 +21,8 @@ deliberately don't redeclare them here.
 
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 # ---------------------------------------------------------------------------
 
 
-class AuditFacetValue(BaseModel):
+class AuditFacetValue(BrutorModel):
     """One (value, count) entry in the facets response.
 
     `value` is `Any` because the audit log carries multiple column
@@ -56,7 +57,7 @@ class AuditFacetValue(BaseModel):
     )
 
 
-class AuditFacetsResponse(BaseModel):
+class AuditFacetsResponse(BrutorModel):
     """GET /v1/admin/system/audit/facets body.
 
     `facets` is a {field: [values]} map. The endpoint always returns

@@ -20,10 +20,12 @@ from datetime import date
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import (
+    SealRetryState,
     SealStatus,
     client_info,
     parse_day,
@@ -36,16 +38,18 @@ from app.core.admin_user.dependencies import (
     resolve_tenant_id,
 )
 from app.core.admin_user.permissions import Permission
+from app.core.refusal import Refusal
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.assurance_check import CHECK_TIER_SEMANTIC, AssuranceCheck
 from app.database.models.assurance_check_calibration import REVIEW_STATUSES, AssuranceCheckReview
 from app.database.models.resource_mixins import actor_name
-from app.services.compliance import judged
+from app.services import admin_audit
+from app.services.compliance import judged, judged_seal
 
 
-class ReviewOut(BaseModel):
+class ReviewOut(BrutorModel):
     id: str
     tenant_id: str
     check_id: str
@@ -62,10 +66,17 @@ class ReviewOut(BaseModel):
     reviewer_id: Optional[str] = None
     reviewed_at: Optional[str] = None
     adjudication_record_id: Optional[str] = None
+    adjudication_seal: Optional[SealRetryState] = Field(
+        None, description="Where the seal of the grade's adjudication record stands; null until graded"
+    )
     created_at: Optional[str] = None
 
 
-class AgreementOut(BaseModel):
+def review_out(review: AssuranceCheckReview, *, reveal_judged: bool) -> ReviewOut:
+    return ReviewOut(**review.to_dict(reveal_judged=reveal_judged), adjudication_seal=judged_seal.seal_view(review))
+
+
+class AgreementOut(BrutorModel):
     """Judge–human agreement for `(check, evaluator_fingerprint)` over 30
     days of graded blind reviews (`compliance.agreement.summarize`)."""
 
@@ -86,26 +97,32 @@ class AgreementOut(BaseModel):
     label: Optional[str] = Field(None, description="e.g. 'human agreement 0.92 [0.83–0.97], n = 34, blind'")
 
 
-class ReviewListResponse(BaseModel):
+class ReviewListResponse(BrutorModel):
+    """One page of the review queue, latest week first."""
+
     items: List[ReviewOut]
-    total: int
+    total: int = Field(description="Every review matching the status filter, not only this page's.")
+    limit: int
+    offset: int
     counts: Dict[str, int]
     agreement: AgreementOut
 
 
-class ReviewGradeRequest(BaseModel):
+class ReviewGradeRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     human_result: str = Field(..., description="met | not_met | n/a")
     human_score: Optional[float] = Field(None, ge=0.0, le=1.0)
 
 
-class ReviewGradeResponse(BaseModel):
+class ReviewGradeResponse(BrutorModel):
     review: ReviewOut
     agrees_with_judge: bool
     seal: SealStatus
     agreement: AgreementOut
 
 
-class SampleResponse(BaseModel):
+class SampleResponse(BrutorModel):
     check_id: str
     week: str
     created: int
@@ -132,6 +149,7 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
         check_id: str,
         status: Optional[str] = Query(None, description="pending | graded | skipped"),
         limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -147,13 +165,21 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
         )
         if status:
             q = q.filter(AssuranceCheckReview.status == status)
-        rows = q.order_by(AssuranceCheckReview.week.desc(), AssuranceCheckReview.id).limit(limit).all()
+        total = q.count()
+        rows = (
+            q.order_by(AssuranceCheckReview.week.desc(), AssuranceCheckReview.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
         counts = judged.queue_counts(db, tenant, [check.id]).get(
             check.id, {"pending": 0, "graded": 0, "skipped": 0}
         )
         return ReviewListResponse(
-            items=[ReviewOut(**r.to_dict(reveal_judged=False)) for r in rows],
-            total=len(rows),
+            items=[review_out(r, reveal_judged=False) for r in rows],
+            total=total,
+            limit=limit,
+            offset=offset,
             counts=counts,
             agreement=agreement_out(judged.agreement_for(db, check)),
         )
@@ -161,6 +187,7 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
     @router.post("/{check_id}/reviews/sample", response_model=SampleResponse,
                  summary="Draw a week's deterministic blind sample now (idempotent)")
     def draw_sample(
+        request: Request,
         check_id: str,
         week: Optional[str] = Query(None, description="Any day of the week (default: last week)"),
         tenant_id: Optional[str] = Query(None),
@@ -180,12 +207,18 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
         )
         monday = judged.week_start(day)
         created = judged.sample_week(db, check, monday)
+        if created:
+            admin_audit.record(
+                request, db, admin, admin_type, action="assurance_review_sample_draw",
+                resource_type="assurance_check", resource_id=check.id, tenant_id=tenant,
+                after={"week": monday.isoformat(), "review_ids": [r.id for r in created]},
+            )
         db.commit()
         return SampleResponse(
             check_id=check.id,
             week=monday.isoformat(),
             created=len(created),
-            items=[ReviewOut(**r.to_dict(reveal_judged=False)) for r in created],
+            items=[review_out(r, reveal_judged=False) for r in created],
         )
 
     @router.post("/{check_id}/reviews/{review_id}", response_model=ReviewGradeResponse,
@@ -213,7 +246,16 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
                 reviewer=actor_name(admin),
             )
         except judged.ReviewError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            # A grade refused over its seal raised an Inbox item: keep it.
+            db.commit()
+            if exc.error is None:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            context: Dict[str, Any] = {"seal_error": exc.seal_error}
+            headers = None
+            if exc.retry_after is not None:
+                context["retry_after_seconds"] = exc.retry_after
+                headers = {"Retry-After": str(exc.retry_after)}
+            raise Refusal(exc.status_code, exc.error, str(exc), headers=headers, **context) from exc
         # A grade can move agreement across the threshold either way.
         judged.evaluate_calibration(db, check)
         db.commit()
@@ -235,7 +277,7 @@ def create_assurance_check_reviews_router(logger: BrutorLogger) -> APIRouter:
             **client_info(request),
         )
         return ReviewGradeResponse(
-            review=ReviewOut(**review.to_dict(reveal_judged=True)),
+            review=review_out(review, reveal_judged=True),
             agrees_with_judge=grade.agrees,
             seal=seal_status(grade.seal),
             agreement=agreement_out(judged.agreement_for(db, check, fingerprint=review.evaluator_fingerprint)),

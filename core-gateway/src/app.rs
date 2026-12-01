@@ -40,6 +40,42 @@ pub fn router_with(
     extension_routes: Vec<Router<SharedState>>,
     document: serde_json::Value,
 ) -> anyhow::Result<Router> {
+    assemble(state, extension_routes, document, Router::new())
+}
+
+/// The mTLS listener's application: [`router_with`]'s, plus the routes that
+/// are served on the mTLS listener alone, inside the same middleware stack.
+/// Today that is the partner findings route (`routes::integrations`): a
+/// partner authenticates there with its X.509-SVID, which only that
+/// listener verifies. Never merged into the public application
+/// (`tests/integration_route_listener_guard.rs`).
+pub fn mtls_router_with(
+    state: SharedState,
+    extension_routes: Vec<Router<SharedState>>,
+    document: serde_json::Value,
+) -> anyhow::Result<Router> {
+    assemble(
+        state,
+        extension_routes,
+        document,
+        routes::integrations::router(),
+    )
+}
+
+/// [`mtls_router_with`] with no extension and the built-in document.
+pub fn mtls_router(state: SharedState) -> anyhow::Result<Router> {
+    mtls_router_with(state, Vec::new(), openapi::document()?)
+}
+
+/// The application: the built-in routes, the extensions', then
+/// `listener_routes` (the routes of one listener alone), all inside the
+/// middleware stack.
+fn assemble(
+    state: SharedState,
+    extension_routes: Vec<Router<SharedState>>,
+    document: serde_json::Value,
+    listener_routes: Router<SharedState>,
+) -> anyhow::Result<Router> {
     let mut extensions = Router::new();
     for routes in extension_routes {
         extensions = extensions.merge(routes);
@@ -78,11 +114,21 @@ pub fn router_with(
             routes::evidence::router().merge(routes::evidence_aac::router()),
         )
         .nest("/.well-known", routes::evidence::well_known_router())
+        // The governed MCP and vMCP routes' protected-resource metadata in
+        // its root-level form (the per-route form is under each route).
+        .nest(
+            "/.well-known/oauth-protected-resource",
+            routes::mcp::protected_resource_router(),
+        )
         .nest("/v1/runs", routes::runs::router())
         // OpenTelemetry GenAI inlet: reported evidence, kept apart from witnessed.
         .nest("/v1/ingest/otel", routes::otel_ingest::router())
-        // CP-called compile/backtest for tier-A checks.
-        .nest("/v1/assurance", routes::assurance_checks::router())
+        // CP-called compile/backtest for tier-A checks, and the run-policy
+        // backtest jobs and proposals.
+        .nest(
+            "/v1/assurance",
+            routes::assurance_checks::router().merge(routes::run_policy_assurance::router()),
+        )
         // Tool approvals: Community, outside the portal prefix.
         // Agents poll `/v1/approvals/{id}/poll`; the decision routes take a
         // portal session (a credential only where the Portal extension is
@@ -102,8 +148,14 @@ pub fn router_with(
         // the credential (`routes::media`).
         .nest("/v1/media", routes::media::router())
         .merge(routes::gateway::router())
+        // The token exchange and the control plane's token verification.
+        .merge(routes::identity_routes())
+        // The administrator's guardrail Test (platform service key).
+        .merge(routes::guardrails_internal::router())
         // An extension's routes, inside the same middleware stack.
         .merge(extensions)
+        // The routes of one listener alone (`mtls_router_with`).
+        .merge(listener_routes)
         // Swagger UI + the document (see `openapi::docs_router`).
         .merge(openapi::docs_router(document))
         // No `/metrics` here: it is served on its own listener, from
@@ -121,6 +173,27 @@ pub fn router_with(
         // dashboards' ERROR signal honest — an Anthropic blip no
         // longer pages on-call.
         .layer(TraceLayer::new_for_http().on_failure(DefaultOnFailure::new().level(Level::WARN)))
+        // Audit admission (`services::audit_admission`): a governed call
+        // takes a slot of the audit writer, and its intent is on the device,
+        // before its handler runs; or it is refused with 503 and Retry-After.
+        // Inside the tenant layer, so the intent names the resolved tenant,
+        // and inside the maintenance gate, so a call that gate refuses takes
+        // no slot. Around every handler, so the slot is in scope where the
+        // call's audit rows are built.
+        .layer(crate::services::audit_admission::AuditAdmissionLayer::new(
+            state.clone(),
+        ))
+        // A tenant whose own evidence key does not sign
+        // (`services::evidence::key_availability`): its governed calls are
+        // refused with 503 `evidence_key_unavailable` and Retry-After, that
+        // tenant only. Inside the tenant layer (it reads the resolved tenant)
+        // and the maintenance gate, outside the audit admission: a refused
+        // call takes no audit slot and nothing of it goes upstream.
+        .layer(
+            crate::services::evidence::key_availability::EvidenceKeyAdmissionLayer::new(
+                state.clone(),
+            ),
+        )
         // The tenant maintenance gate. Added BEFORE
         // TenantLayer, which in tower's stack semantics puts it INSIDE it:
         // the gate reads `TenantContext` from the request extensions, so it
@@ -133,13 +206,29 @@ pub fn router_with(
         // the console writes and nothing reads: an operator could set
         // `paused` during an incident, see it stored, and watch every proxy
         // request keep succeeding.
+        // What a proof-of-possession refusal adds to whichever surface's
+        // answer (`services::dpop::pop_answers`): the DPoP-Nonce of every
+        // answer to a DPoP request, the RFC 9449 challenges, Retry-After of
+        // the possession outages, the credential binding member. Inside the
+        // tenant layer: a nonce is per tenant.
+        .layer(axum::middleware::from_fn_with_state(
+            state.pop.clone(),
+            crate::services::dpop::pop_answers,
+        ))
         .layer(middleware::maintenance::MaintenanceLayer::new(
             state.clone(),
             state.maintenance_cache.clone(),
         ))
         .layer(middleware::tenant::TenantLayer::new(state.clone()))
-        // Protocol routes open to any origin, everything else to
-        // BRUTOR_CORS_ORIGINS only, never credentials. See middleware/cors.rs.
+        // Every 401, the tenant layer's included, answers its own RFC 6750
+        // challenge: the refusal's sentence in `error_description`, or no
+        // error for a request that carried no credential.
+        .layer(axum::middleware::from_fn(
+            middleware::bearer_challenge::bearer_challenges,
+        ))
+        // BRUTOR_CORS_ORIGINS with credentials on every route; any other
+        // origin the protocol routes only, never with credentials. See
+        // middleware/cors.rs.
         .layer(middleware::cors::layer(&state.config.cors_origins))
         // Outermost layer (added LAST → applied FIRST per
         // axum's tower-stack semantics) so total request duration

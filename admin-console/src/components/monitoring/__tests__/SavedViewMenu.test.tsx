@@ -127,7 +127,7 @@ describe('SavedViewMenu', () => {
             }),
         );
         await waitFor(() => expect(gatewayClient.listSavedLogViews).toHaveBeenCalledTimes(2));
-        expect(screen.queryByPlaceholderText('View name')).toBeNull();
+        await waitFor(() => expect(screen.queryByPlaceholderText('View name')).toBeNull());
     });
 
     it('Enter saves, Escape dismisses, and a blank name sends nothing', async () => {
@@ -198,6 +198,9 @@ describe('SavedViewMenu', () => {
 
         gatewayClient.updateSavedLogView.mockRejectedValueOnce({});
         await waitFor(() => expect(gatewayClient.listSavedLogViews).toHaveBeenCalledTimes(2));
+        // The menu closes once the update has settled; opening it again before
+        // that would toggle it shut.
+        await waitFor(() => expect(screen.queryByText('Share with tenant')).toBeNull());
         fireEvent.click(kebab('My errors').getByText('Share with tenant'));
         await waitFor(() => expect(alertSpy).toHaveBeenCalledWith('Failed to update sharing'));
     });

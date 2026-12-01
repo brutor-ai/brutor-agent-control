@@ -35,6 +35,7 @@ from app.database import get_db
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.api.v1.models.admin.system_ops import (
+    AcknowledgedActionResponse,
     CounterEntry,
     CounterKind,
     CounterListResponse,
@@ -47,10 +48,12 @@ from app.database.models.system_operation_log import (
     ACTION_COOLDOWN_RELEASE,
     ACTION_COUNTER_RESET,
 )
+from app.services.system_ops import replica_ack
 from app.services.system_ops.audit_row import write_system_operation
-from app.services.system_ops.counters import list_counters
+from app.services.system_ops.counters import list_counters, subject_in_tenant
 from app.services.system_ops.notify import (
     CHANNEL_COUNTERS_RESET,
+    CHANNEL_REDIS_RECYCLE,
     publish_system_notify,
 )
 from app.services.system_ops.overview import build_overview
@@ -138,6 +141,17 @@ from app.database.models.system_operation_log import (
     ACTION_FORCE_LOGOUT,
     SCOPE_SESSION,
 )
+
+# Usage dead letters: usage records the gateway set aside.
+from fastapi.responses import JSONResponse
+from app.api.v1.models.admin.system_ops_usage_dead_letters import (
+    UsageDeadLetterDetail,
+    UsageDeadLetterListResponse,
+    UsageDeadLetterReinsertRequest,
+    UsageDeadLetterReinsertResponse,
+)
+from app.core.admin_user.dependencies import is_installation_operator
+from app.services.system_ops import usage_dead_letters as udl
 
 
 SCHEDULER_ACTION_WHO = (
@@ -288,16 +302,70 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 detail="Failed to list counters",
             )
 
+    def acknowledged_action(
+        *,
+        request: Request,
+        db: Session,
+        admin,
+        tenant_id: str,
+        action: str,
+        scope_kind: str,
+        scope_id: str,
+        body_payload: dict,
+        channel: str,
+        wire: dict,
+    ) -> dict:
+        """Send an action every live gateway replica must carry out, collect
+        their acknowledgements, and only then write the audit row, with the
+        count. Nothing could be sent: 503 and no audit row (nothing
+        happened)."""
+        try:
+            result = replica_ack.collect_sync(channel, wire)
+        except replica_ack.AcknowledgementUnavailable as exc:
+            logger.error(
+                "System Operations action not sent",
+                context={"action": action, "tenant_id": tenant_id, "error": str(exc)},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The action could not be sent to the gateway replicas; nothing was changed.",
+            )
+        summary = result.summary()
+        write_system_operation(
+            db=db,
+            action=action,
+            actor=admin,
+            tenant_id=tenant_id,
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            payload={**body_payload, "acknowledgement": summary},
+            request=request,
+        )
+        return summary
+
+    ack_description = (
+        " Every live gateway replica carries the action out and acknowledges it: "
+        "the replicas are counted first (the application names of their listener "
+        "connections), the action is sent, and their answers are collected until each "
+        "answered or the deadline (5 s) passed. The audit row is written after that, "
+        "with the count. `status` is `applied` when every live replica carried it "
+        "out, `partial` when some did (`acknowledgement.missing` names those that did "
+        "not answer, `failed` those that answered without carrying it out), "
+        "`not_applied` when none did. 404 for a subject that is not the caller's "
+        "tenant's; 503, and no audit row, when the action could not be sent. "
+        "Requires `system:operate`."
+    )
+
     @router.post(
         "/counters/reset",
         summary="Reset a counter bucket",
         description=(
-            "Publishes a NOTIFY on `brutor:counters:reset` that every "
-            "gateway-core replica consumes. Writes an audit row before "
-            "publishing, so the action is durable even if NOTIFY delivery "
-            "fails. Requires `system:operate`."
+            "Resets the subject's rate-limit state (the kinds in `limit_types`, "
+            "or every kind): one atomic script on the shared counters in Redis, "
+            "and each replica's own state." + ack_description
         ),
-        status_code=status.HTTP_202_ACCEPTED,
+        response_model=AcknowledgedActionResponse,
+        status_code=status.HTTP_200_OK,
     )
     def reset_counter(
         request: Request,
@@ -311,57 +379,40 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         ),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        payload = body.model_dump(mode="json")
-        try:
-            write_system_operation(
-                db=db,
-                action=ACTION_COUNTER_RESET,
-                actor=admin,
-                tenant_id=tenant_id,
-                scope_kind=body.scope,
-                scope_id=body.id,
-                payload=payload,
-                request=request,
-            )
-            wire = publish_system_notify(
-                db=db,
-                channel=CHANNEL_COUNTERS_RESET,
-                payload={
-                    "tenant_id": tenant_id,
-                    "scope": body.scope,
-                    "id": body.id,
-                    "limit_types": body.limit_types,
-                },
-            )
-            return {"status": "queued", "channel": CHANNEL_COUNTERS_RESET, "payload": wire}
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.error(
-                "Counter reset failed",
-                context={
-                    "tenant_id": tenant_id,
-                    "admin_id": getattr(admin, "id", None),
-                    "error": str(exc),
-                },
-                exc_info=True,
-            )
+        if not subject_in_tenant(db, tenant_id, body.scope, body.id):
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to reset counter",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No {body.scope} {body.id!r} in this tenant.",
             )
+        summary = acknowledged_action(
+            request=request,
+            db=db,
+            admin=admin,
+            tenant_id=tenant_id,
+            action=ACTION_COUNTER_RESET,
+            scope_kind=body.scope,
+            scope_id=body.id,
+            body_payload=body.model_dump(mode="json"),
+            channel=CHANNEL_COUNTERS_RESET,
+            wire={
+                "tenant_id": tenant_id,
+                "scope": body.scope,
+                "id": body.id,
+                "limit_types": body.limit_types,
+            },
+        )
+        return {"status": summary["outcome"], "acknowledgement": summary}
 
     @router.post(
         "/counters/release-cooldown",
         summary="Release a counter cooldown",
         description=(
-            "Tells the proxy to clear a cooldown for a specific scope. "
-            "Same audit + NOTIFY shape as reset; cooldown release uses "
-            "the same channel — the proxy distinguishes by payload "
-            "structure (`scope` + `id` with no `limit_types` means "
-            "release cooldown). Requires `system:operate`."
+            "Ends every cooldown of the subject: on the shared counters in one "
+            "atomic script and in each replica's own state (for a model, the "
+            "router's cooldown too)." + ack_description
         ),
-        status_code=status.HTTP_202_ACCEPTED,
+        response_model=AcknowledgedActionResponse,
+        status_code=status.HTTP_200_OK,
     )
     def release_cooldown(
         request: Request,
@@ -375,45 +426,29 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         ),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        payload = body.model_dump(mode="json")
-        try:
-            write_system_operation(
-                db=db,
-                action=ACTION_COOLDOWN_RELEASE,
-                actor=admin,
-                tenant_id=tenant_id,
-                scope_kind=body.scope,
-                scope_id=body.id,
-                payload=payload,
-                request=request,
-            )
-            wire = publish_system_notify(
-                db=db,
-                channel=CHANNEL_COUNTERS_RESET,
-                payload={
-                    "tenant_id": tenant_id,
-                    "scope": body.scope,
-                    "id": body.id,
-                    "release_cooldown": True,
-                },
-            )
-            return {"status": "queued", "channel": CHANNEL_COUNTERS_RESET, "payload": wire}
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.error(
-                "Counter cooldown release failed",
-                context={
-                    "tenant_id": tenant_id,
-                    "admin_id": getattr(admin, "id", None),
-                    "error": str(exc),
-                },
-                exc_info=True,
-            )
+        if not subject_in_tenant(db, tenant_id, body.scope, body.id):
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to release cooldown",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No {body.scope} {body.id!r} in this tenant.",
             )
+        summary = acknowledged_action(
+            request=request,
+            db=db,
+            admin=admin,
+            tenant_id=tenant_id,
+            action=ACTION_COOLDOWN_RELEASE,
+            scope_kind=body.scope,
+            scope_id=body.id,
+            body_payload=body.model_dump(mode="json"),
+            channel=CHANNEL_COUNTERS_RESET,
+            wire={
+                "tenant_id": tenant_id,
+                "scope": body.scope,
+                "id": body.id,
+                "release_cooldown": True,
+            },
+        )
+        return {"status": summary["outcome"], "acknowledgement": summary}
 
 
     # ─── caches ───
@@ -849,12 +884,16 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         "/connections/recycle",
         summary="Recycle an outbound connection pool",
         description=(
-            "Disposes the named pool so the next checkout opens a fresh "
-            "connection. Only `postgres` and `redis` are accepted — the "
-            "Rust proxy's pools are out of scope for this endpoint. "
-            "Audits with ACTION_POOL_RECONNECT BEFORE attempting the "
-            "dispose so an operator click is durable even if dispose "
-            "itself raises. Requires `system:operate`."
+            "`postgres` disposes the Control Plane's pool so the next "
+            "checkout opens a fresh connection (audited with "
+            "ACTION_POOL_RECONNECT before the dispose, so a click is durable "
+            "even if the dispose raises). `redis`: every live gateway replica "
+            "closes its Redis connection on the server and opens a new one, "
+            "and acknowledges; the Control Plane holds no Redis connection "
+            "between calls. The answer's `acknowledgement` and the audit row, "
+            "written after the acknowledgements, say how many replicas did "
+            "(as for a counter reset; `status` is `applied`, `partial` or "
+            "`not_applied`). Requires `system:operate`."
         ),
         status_code=status.HTTP_200_OK,
     )
@@ -871,6 +910,31 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
     ):
         admin, tenant_id, _admin_type = admin_and_tenant
         payload = body.model_dump(mode="json")
+        if body.kind == "redis":
+            # The Control Plane holds no Redis connection between calls;
+            # the gateway replicas each hold one. Each reopens its own and
+            # acknowledges; the audit row follows, with the count.
+            summary = acknowledged_action(
+                request=request,
+                db=db,
+                admin=admin,
+                tenant_id=tenant_id,
+                action=ACTION_POOL_RECONNECT,
+                scope_kind="pool",
+                scope_id=body.kind,
+                body_payload=payload,
+                channel=CHANNEL_REDIS_RECYCLE,
+                wire={},
+            )
+            return {
+                "kind": body.kind,
+                "status": summary["outcome"],
+                "detail": (
+                    f"{summary['applied']} of {summary['replicas']} gateway replicas "
+                    "reopened their Redis connection."
+                ),
+                "acknowledgement": summary,
+            }
         try:
             # Audit first — the operator's intent is durable even if
             # the dispose itself errors. The audit row's `payload`
@@ -1100,13 +1164,15 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             "`admin` reads tenant_admin_sessions; `portal` aggregates the "
             "last 24h of proxy_log activity (there is no portal session "
             "table); `api_key` lists keys that pass auth right now. "
-            "Requires `system:read`."
+            "One page, most recent first: `limit` (1 to 500) sessions from "
+            "`offset`, with the `total` of the kind. Requires `system:read`."
         ),
     )
     def list_sessions(
         request: Request,
         kind: str = Query(..., pattern="^(admin|portal|api_key)$"),
         limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
@@ -1117,17 +1183,19 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
     ) -> SessionListResponse:
         admin, tenant_id, _admin_type = admin_and_tenant
         try:
-            if kind == KIND_ADMIN:
-                rows = list_admin_sessions(db, tenant_id, limit=limit)
-            elif kind == KIND_PORTAL:
-                rows = list_portal_sessions(db, tenant_id, limit=limit)
-            else:
-                rows = list_api_keys(db, tenant_id, limit=limit)
+            lister = {
+                KIND_ADMIN: list_admin_sessions,
+                KIND_PORTAL: list_portal_sessions,
+            }.get(kind, list_api_keys)
+            rows, total = lister(db, tenant_id, limit=limit, offset=offset)
             return SessionListResponse(
                 tenant_id=tenant_id,
                 kind=kind,
                 generated_at=datetime.now(timezone.utc).isoformat(),
                 items=[SessionEntry(**r) for r in rows],
+                total=total,
+                limit=limit,
+                offset=offset,
             )
         except HTTPException:
             raise
@@ -1280,11 +1348,11 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
         response_model=SetLogLevelResponse,
         summary="Set a module's runtime log level",
         description=(
-            "Mutates `logging.getLogger(module).level` on the receiving "
-            "replica and persists the override. When `scope='all'`, also "
-            "publishes a NOTIFY on `brutor:log_level` so peer replicas pick "
-            "up the change without a restart. Writes an audit row before "
-            "publishing. Requires `system:operate`."
+            "Sets `logging.getLogger(module).level` on the receiving "
+            "replica. With `scope='all'` the level is also stored: every "
+            "Control Plane replica applies it within seconds and at each "
+            "start, and a NOTIFY on `brutor:log_level` tells the other "
+            "services. Writes an audit row first. Requires `system:operate`."
         ),
         status_code=status.HTTP_200_OK,
     )
@@ -1317,6 +1385,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 module=body.module,
                 level=body.level,
                 actor_id=getattr(admin, "id", None),
+                persist=body.scope == "all",
             )
             if body.scope == "all":
                 publish_system_notify(
@@ -1562,5 +1631,116 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
                 detail="Failed to run VACUUM ANALYZE",
             )
 
+    # =========================================================================
+    # Usage dead letters
+    # =========================================================================
+
+    def _unattributed_allowed(admin_type, unattributed: bool) -> None:
+        if unattributed and not is_installation_operator(admin_type):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Records of no known tenant are the installation operator's",
+            )
+
+    @router.get(
+        "/usage-dead-letters",
+        response_model=UsageDeadLetterListResponse,
+        summary="List usage records set aside as dead letters",
+        description=(
+            "Usage records the database kept refusing, which the Core Gateway set aside in "
+            "`usage_log_dead_letters` instead of the usage ledger, newest first. `status` is "
+            "`open` (default), `resolved` or `all`. `unattributed=true` lists the records whose "
+            "tenant could not be read (installation operator only). Requires `system:read`."
+        ),
+    )
+    def list_usage_dead_letters(
+        status_filter: str = Query(default="open", alias="status", pattern="^(open|resolved|all)$"),
+        unattributed: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        admin_and_tenant: tuple = Depends(
+            require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
+        ),
+        db: Session = Depends(get_db),
+        _perm: AdminPrincipal = Depends(require_permission(Permission.SYSTEM_READ)),
+    ) -> UsageDeadLetterListResponse:
+        _admin, tenant_id, admin_type = admin_and_tenant
+        _unattributed_allowed(admin_type, unattributed)
+        return UsageDeadLetterListResponse(**udl.list_dead_letters(
+            db, tenant_id=tenant_id, unattributed=unattributed,
+            status=status_filter, limit=limit, offset=offset,
+        ))
+
+    @router.get(
+        "/usage-dead-letters/{dead_letter_id}",
+        response_model=UsageDeadLetterDetail,
+        summary="Inspect one usage dead letter",
+        description=(
+            "The record as the gateway spooled it, the database's last refusal, its resolution, "
+            "and whether the usage ledger already holds its request_id. Requires `system:read`."
+        ),
+    )
+    def get_usage_dead_letter(
+        dead_letter_id: str,
+        admin_and_tenant: tuple = Depends(
+            require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
+        ),
+        db: Session = Depends(get_db),
+        _perm: AdminPrincipal = Depends(require_permission(Permission.SYSTEM_READ)),
+    ) -> UsageDeadLetterDetail:
+        _admin, tenant_id, admin_type = admin_and_tenant
+        try:
+            dl = udl.get_dead_letter(
+                db, dead_letter_id, tenant_id=tenant_id,
+                operator=is_installation_operator(admin_type),
+            )
+        except udl.DeadLetterNotFound:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such usage dead letter")
+        return UsageDeadLetterDetail(**udl.detail(dl, db))
+
+    @router.post(
+        "/usage-dead-letters/{dead_letter_id}/reinsert",
+        response_model=UsageDeadLetterReinsertResponse,
+        summary="Re-insert a usage dead letter into the usage ledger",
+        description=(
+            "Inserts the record, with any `corrections`, into `usage_logs` and resolves the dead "
+            "letter, in one transaction with its System audit row. Idempotent: a record whose "
+            "request_id is already in the ledger resolves as `already_in_ledger` and inserts "
+            "nothing; a resolved dead letter answers `already_resolved`. A record the database "
+            "refuses again answers 422 with `outcome: refused` and the refusal, and stays open. "
+            "Every attempt is audited. Requires `system:operate`."
+        ),
+        responses={422: {"model": UsageDeadLetterReinsertResponse}},
+    )
+    def reinsert_usage_dead_letter(
+        request: Request,
+        dead_letter_id: str,
+        body: UsageDeadLetterReinsertRequest = Body(...),
+        admin_and_tenant: tuple = Depends(
+            require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
+        ),
+        db: Session = Depends(get_db),
+        _perm: AdminPrincipal = Depends(require_permission(Permission.SYSTEM_OPERATE)),
+    ):
+        admin, tenant_id, admin_type = admin_and_tenant
+        try:
+            result = udl.reinsert(
+                db, dead_letter_id,
+                tenant_id=tenant_id,
+                operator=is_installation_operator(admin_type),
+                actor=admin,
+                corrections=body.corrections,
+                reason=body.reason,
+                request=request,
+            )
+        except udl.DeadLetterNotFound:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such usage dead letter")
+        except udl.InvalidCorrection as exc:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        response = UsageDeadLetterReinsertResponse(**result)
+        if response.outcome == udl.OUTCOME_REFUSED:
+            return JSONResponse(status_code=422, content=response.model_dump(mode="json"))
+        return response
 
     return router

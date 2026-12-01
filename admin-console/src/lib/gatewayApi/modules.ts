@@ -28,6 +28,7 @@ import { AiAssetsApi } from './aiAssets';
 import { EvidenceApi } from './evidence';
 import { ComplianceApi } from './compliance';
 import { AgentSkillsApi } from './agentSkills';
+import { CurrencyRatesApi } from './currencyRates';
 import { McpServersApi } from './mcpServers';
 import { HealthApi } from './health';
 import { AdminUsersApi } from './adminUsers';
@@ -50,6 +51,9 @@ import { A2aApi } from './a2a';
 import { SystemOpsApi } from './systemOps';
 import { ToolApprovalsApi } from './toolApprovals';
 import { IdentityApi } from './identity';
+import { KeyringApi } from './keyring';
+import { IntegrationsApi } from './integrations';
+import { RunPoliciesApi } from './runPolicies';
 
 /** A class whose prototype methods are installed on the client. */
 export type ApiMixin = abstract new (...args: never[]) => GatewayApiBase;
@@ -94,6 +98,10 @@ export const BUILTIN_API_MODULES = [
     { name: 'systemOps', feature: null, mixin: SystemOpsApi },
     { name: 'toolApprovals', feature: null, mixin: ToolApprovalsApi },
     { name: 'identity', feature: null, mixin: IdentityApi },
+    { name: 'keyring', feature: null, mixin: KeyringApi },
+    { name: 'integrations', feature: null, mixin: IntegrationsApi },
+    { name: 'currencyRates', feature: null, mixin: CurrencyRatesApi },
+    { name: 'runPolicies', feature: null, mixin: RunPoliciesApi },
 ] as const satisfies readonly ApiModuleSpec[];
 
 type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void ? I : never;

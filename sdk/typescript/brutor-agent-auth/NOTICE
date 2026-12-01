@@ -1,0 +1,24 @@
+@brutor-ai/agent-auth (Brutor Agent Control)
+Copyright 2026 Brutor AI Ltd.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"Brutor" and the Brutor logos are trademarks of Brutor AI Ltd. The Apache
+License does not grant permission to use them (Section 6).
+
+The helper's SPIFFE Workload API client encodes the messages it exchanges with
+the field numbers of the SPIFFE Workload API definition, workload.proto, from
+github.com/spiffe/go-spiffe (tag v2.9.0), Copyright the SPIFFE authors,
+Apache License, Version 2.0. The file is not distributed in this package.
+
+This package has no runtime dependency. Its optional peer packages are not
+distributed with it; each is installed by the user and is under its own
+license:
+
+  @grpc/grpc-js, for the spiffe source and mutual TLS
+    https://github.com/grpc/grpc-node
+    Apache License, Version 2.0.
+
+  @aws-sdk/credential-providers and @smithy/signature-v4, for the aws source
+    https://github.com/aws/aws-sdk-js-v3 and https://github.com/smithy-lang/smithy-typescript
+    Apache License, Version 2.0.

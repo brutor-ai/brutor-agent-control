@@ -34,7 +34,11 @@ import { useToast } from '../../../../common/Toast';
 import { OAuthTokenInfo, OAuthTokenStatus, OAuthTokensSummary } from '../../../../../lib/groupTypes';
 import { TABLE_TH_TYPE, TABLE_THEAD } from '../../../../ui/tableStyles';
 import { errorMessage, groupedReasons } from '../../../../../lib/narrow';
+import { Pagination } from '../../../../ui/Pagination';
 import { asyncHandler, runBackground } from '../../../../../lib/asyncSafe';
+
+/** Tokens per page; the server pages the list (`limit` + `offset` against `total`). */
+const PAGE_SIZE = 50;
 
 // ---------------------------------------------------------------------------
 // Status → UI mapping. Kept in one place so a typo in a Tailwind class
@@ -135,6 +139,8 @@ const OAuthTokensTab: React.FC = () => {
         revoked: 0,
         idp_unavailable: 0,
     });
+    const [total, setTotal] = useState(0);
+    const [offset, setOffset] = useState(0);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -147,10 +153,10 @@ const OAuthTokensTab: React.FC = () => {
         else setLoading(true);
         setError(null);
         try {
-            const params =
-                statusFilter === 'all' ? {} : { status: statusFilter };
-            const res = await fetchOAuthTokens(params);
+            const filter = statusFilter === 'all' ? {} : { status: statusFilter };
+            const res = await fetchOAuthTokens({ ...filter, limit: PAGE_SIZE, offset });
             setTokens(res.tokens || []);
+            setTotal(typeof res.total === 'number' ? res.total : 0);
             setSummary(res.summary || {
                 total: 0,
                 active: 0,
@@ -165,16 +171,14 @@ const OAuthTokensTab: React.FC = () => {
             setLoading(false);
             setRefreshing(false);
         }
-    }, [fetchOAuthTokens, statusFilter]);
+    }, [fetchOAuthTokens, statusFilter, offset]);
 
     useEffect(() => {
         runBackground(load(), 'load');
     }, [load]);
 
-    // Client-side search against the already-fetched set (avoids a
-    // round-trip per keystroke). Backend supports filters too, but for
-    // this table the usable cardinality is tens, maybe low hundreds —
-    // doing it in memory is fine and snappier.
+    // The search narrows the page on screen (the box says so): the server
+    // pages by the status filter, and the pager reaches every page.
     const visibleTokens = useMemo(() => {
         if (!searchTerm.trim()) return tokens;
         const q = searchTerm.trim().toLowerCase();
@@ -186,6 +190,14 @@ const OAuthTokensTab: React.FC = () => {
             || (t.scopes || '').toLowerCase().includes(q),
         );
     }, [tokens, searchTerm]);
+
+    // A filter revoke reaches every matching token, not this page's: count
+    // them from the summary. A searched one revokes the rows on screen.
+    const bulkTargetCount = useMemo(() => {
+        if (searchTerm.trim()) return visibleTokens.filter(t => t.status !== 'revoked').length;
+        if (statusFilter === 'all') return summary.total - summary.revoked;
+        return statusFilter === 'revoked' ? 0 : summary[statusFilter];
+    }, [searchTerm, statusFilter, summary, visibleTokens]);
 
     // ---- Revoke handlers ----
     //
@@ -259,7 +271,7 @@ const OAuthTokensTab: React.FC = () => {
         // which the backend can honor. If a search term is active,
         // we fall through to a rows-based loop.
         const targetsByFilter = searchTerm.trim().length === 0;
-        const targetCount = visibleTokens.filter(t => t.status !== 'revoked').length;
+        const targetCount = bulkTargetCount;
 
         if (targetCount === 0) {
             toast.info('Nothing to revoke', 'All visible tokens are already revoked.');
@@ -346,6 +358,7 @@ const OAuthTokensTab: React.FC = () => {
         load,
         revokeOAuthToken,
         revokeOAuthTokensBulk,
+        bulkTargetCount,
         searchTerm,
         statusFilter,
         toast,
@@ -375,7 +388,7 @@ const OAuthTokensTab: React.FC = () => {
         return (
             <button
                 key={bucket}
-                onClick={() => setStatusFilter(active ? 'all' : bucket)}
+                onClick={() => { setStatusFilter(active ? 'all' : bucket); setOffset(0); }}
                 className={`flex items-center gap-3 p-3 rounded-lg border transition-all text-left ${
                     active
                         ? 'border-primary-500 bg-primary-50 shadow-sm'
@@ -417,7 +430,7 @@ const OAuthTokensTab: React.FC = () => {
                         nothing visible to revoke — avoids the
                         "accidentally revoke everything" footgun when
                         the table is empty due to a narrow filter. */}
-                    {visibleTokens.some(t => t.status !== 'revoked') && (
+                    {bulkTargetCount > 0 && (
                         <button
                             onClick={asyncHandler(handleBulkRevoke, 'click')}
                             disabled={bulkBusy || loading || refreshing}
@@ -427,7 +440,7 @@ const OAuthTokensTab: React.FC = () => {
                             <ShieldOff className="w-4 h-4" />
                             {bulkBusy
                                 ? 'Revoking…'
-                                : `Revoke ${visibleTokens.filter(t => t.status !== 'revoked').length}`}
+                                : `Revoke ${bulkTargetCount}`}
                         </button>
                     )}
                     <button
@@ -456,7 +469,7 @@ const OAuthTokensTab: React.FC = () => {
                     <Search className="w-4 h-4 absolute left-3 top-1/2 transform -translate-y-1/2 text-muted" />
                     <input
                         type="text"
-                        placeholder="Search by MCP server, IdP, user..."
+                        placeholder="Search this page by MCP server, IdP, user..."
                         value={searchTerm}
                         onChange={e => setSearchTerm(e.target.value)}
                         className="w-full pl-9 pr-3 py-2 border border-strong bg-surface rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500"
@@ -464,13 +477,14 @@ const OAuthTokensTab: React.FC = () => {
                 </div>
                 {statusFilter !== 'all' && (
                     <button
-                        onClick={() => setStatusFilter('all')}
+                        onClick={() => { setStatusFilter('all'); setOffset(0); }}
                         className="text-sm text-primary-600 hover:underline"
                     >
                         Clear status filter
                     </button>
                 )}
             </div>
+
 
             {/* Body */}
             {loading ? (
@@ -616,6 +630,17 @@ const OAuthTokensTab: React.FC = () => {
                         </table>
                     </div>
                 </div>
+            )}
+
+            {!loading && !error && total > 0 && (
+                <Pagination
+                    offset={offset}
+                    pageSize={PAGE_SIZE}
+                    total={total}
+                    onChange={setOffset}
+                    testIdPrefix="oauth-tokens"
+                    noun="tokens"
+                />
             )}
         </div>
     );

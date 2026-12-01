@@ -11,19 +11,18 @@
  * call them on the client, not on this class.
  */
 
-import {
+import type {
     GroupAPIKey,
     EffectiveLLModelsResponse,
     EffectiveServerConfigsResponse,
     EffectiveAgentSkillsResponse,
     GroupAPIKeyListResponse,
     GroupAPIKeyUsageResponse,
-    CreateGroupAPIKeyRequest,
     MCPCapabilityFilterResponse,
     MCPCapabilityInfo,
 } from '../groupTypes';
 import { GatewayApiBase } from './base';
-import type { ApiRequestBody } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
 
 export class GroupResourcesApi extends GatewayApiBase {
 
@@ -48,7 +47,7 @@ export class GroupResourcesApi extends GatewayApiBase {
     async addModelToGroup(groupId: string, modelId: string): Promise<void> {
         await this.request<void>(`/v1/admin/resource-groups/${groupId}/llm-models`, {
             method: 'POST',
-            body: JSON.stringify({ llm_model_id: modelId }),
+            body: JSON.stringify({ llm_model_id: modelId } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}/llm-models', 'post'>),
         });
     }
 
@@ -85,7 +84,7 @@ export class GroupResourcesApi extends GatewayApiBase {
     async addServerToGroup(groupId: string, serverId: string): Promise<void> {
         await this.request<void>(`/v1/admin/resource-groups/${groupId}/server-configs`, {
             method: 'POST',
-            body: JSON.stringify({ server_config_id: serverId }),
+            body: JSON.stringify({ server_config_id: serverId } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}/server-configs', 'post'>),
         });
     }
 
@@ -200,10 +199,9 @@ export class GroupResourcesApi extends GatewayApiBase {
     /**
      * Create a new group-scoped API key
      */
-    async createGroupAPIKey(
+    async createGroupAPIKey<Sent>(
         groupId: string,
-        data: CreateGroupAPIKeyRequest
-    ): Promise<GroupAPIKey & { key_value: string }> {
+        data: ApiBodyExactly<'/v1/admin/resource-groups/{group_id}/api-keys', 'post', Sent>): Promise<GroupAPIKey & { key_value: string }> {
         return this.request<GroupAPIKey & { key_value: string }>(
             `/v1/admin/resource-groups/${groupId}/api-keys`,
             {

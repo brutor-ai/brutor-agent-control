@@ -298,8 +298,9 @@ class TestTheRegistry:
 
 
 class TestCommunityRoutes:
-    def test_only_oidc_is_registered(self, community):
-        assert IDENTITY_PROTOCOLS.names() == ["oidc"]
+    def test_only_oidc_and_aws_iam_are_registered(self, community):
+        assert IDENTITY_PROTOCOLS.names() == ["oidc", "aws_iam"]
+        assert IDENTITY_PROTOCOLS.oauth_names() == ["oidc"]
         assert IDENTITY_PROTOCOLS.url_fields() == OIDC_PROTOCOL.url_fields
 
     def test_the_enterprise_identity_routes_are_absent(self, community):
@@ -527,7 +528,7 @@ class TestCommunityMeetsAStoredRowOfAnotherProtocol:
         r = client.request(method, f"{IDPS}/{idp_id}{suffix}", json=body, headers=tenant)
         assert r.status_code == 409, r.text
         detail = r.json()["detail"]
-        assert detail["error"] == "identity_protocol_unavailable"
+        assert detail["code"] == "identity_protocol_unavailable"
         assert detail["protocol"] == protocol
         assert "not available in this edition" in detail["message"]
         assert fetched == []

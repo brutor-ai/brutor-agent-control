@@ -36,6 +36,10 @@ const ENTERPRISE_PATHS: &[&str] = &[
     "/v1/public",
     "/v1/proxy/batch",
     "/v1/assets/connector-icons",
+    "/v1/runtime-hooks",
+    "/v1/internal/runtime-hooks",
+    "/v1/internal/prompt-cache",
+    "/v1/internal/kb",
 ];
 
 /// The one path the middleware may still name: it chooses the level of a
@@ -166,9 +170,20 @@ fn the_registrys_default_is_the_most_restrictive_rule() {
     );
     assert!(
         production.contains(
-            "pub const MOST_RESTRICTIVE: Self = Self::Resolve {\n        tenant_required: true,\n        blocked_when_suspended: true,\n    };"
+            "pub const MOST_RESTRICTIVE: Self = Self::Resolve {\n        tenant_required: true,\n    };"
         ),
-        "the most restrictive rule requires a tenant and blocks a suspended one"
+        "the most restrictive rule requires a tenant"
+    );
+    // No rule that resolves a tenant serves a suspended one.
+    assert!(
+        production.contains(
+            "pub fn blocks_suspended(self) -> bool {\n        matches!(self, Self::Resolve { .. })\n    }"
+        ),
+        "every rule that resolves a tenant blocks a suspended one"
+    );
+    assert!(
+        !production.contains("blocked_when_suspended"),
+        "a rule that resolves a tenant and serves it suspended is back"
     );
     // The only places an open or optional rule is named are the table and
     // the constants: nothing computes one.
@@ -188,10 +203,10 @@ fn the_registrys_default_is_the_most_restrictive_rule() {
 /// every one of them is under a path this guard forbids.
 #[test]
 fn the_guard_knows_every_enterprise_prefix() {
-    let Some(records) = roots::tree("edition-records") else {
+    let Some(repository) = roots::tree("repository") else {
         return; // skipped, and recorded: the file is not here
     };
-    let path = records.join("editions.yaml");
+    let path = repository.join("editions.yaml");
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("editions.yaml at {}: {e}", path.display()));
     let core = &text[text.find("\ncore_gateway:\n").expect("core_gateway")..];
@@ -297,11 +312,28 @@ fn the_guard_catches_the_old_shape() {
     assert!(!middleware_faults(&leak).is_empty());
     // An Enterprise path back in the middleware, as a comparison or a note.
     let back = good.replacen(
-        "if rule.skips_resolution() {",
-        "if rule.skips_resolution() || path.starts_with(\"/v1/portal/auth/\") {",
+        "let open = rule.skips_resolution();",
+        "let open = rule.skips_resolution() || path.starts_with(\"/v1/portal/auth/\");",
         1,
     );
     assert_ne!(back, good);
     assert!(!enterprise_paths_named(MIDDLEWARE, &back).is_empty());
     assert!(!middleware_faults(&back).is_empty());
+    // The runtime hooks' public and internal routes, each found.
+    for hooks in [
+        "/v1/runtime-hooks/decide",
+        "/v1/internal/runtime-hooks/coverage",
+    ] {
+        let back = good.replacen(
+            "let open = rule.skips_resolution();",
+            &format!("let open = rule.skips_resolution() || path.starts_with(\"{hooks}\");"),
+            1,
+        );
+        assert_ne!(back, good);
+        assert_eq!(
+            enterprise_paths_named(MIDDLEWARE, &back).len(),
+            1,
+            "{hooks}"
+        );
+    }
 }

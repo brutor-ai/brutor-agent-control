@@ -39,8 +39,8 @@ pub const BATCH: i64 = 500;
 #[serde(deny_unknown_fields)]
 pub struct BackfillRequest {
     pub tenant_id: String,
-    pub from: chrono::DateTime<chrono::Utc>,
-    pub to: chrono::DateTime<chrono::Utc>,
+    pub from: brutor_time::UtcDateTime,
+    pub to: brutor_time::UtcDateTime,
     #[serde(default = "default_limit")]
     pub limit: i64,
     /// Resume after this position — the `next_cursor` of a truncated call.
@@ -54,7 +54,7 @@ pub struct BackfillRequest {
 /// A keyset position in the scan: `(timestamp, id)` of the last row read.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackfillCursor {
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: brutor_time::UtcDateTime,
     pub id: String,
 }
 
@@ -216,7 +216,7 @@ async fn run_locked(pool: &PgPool, req: &BackfillRequest) -> Result<BackfillRepo
     let tenant = req.tenant_id.as_str();
     let mut report = BackfillReport::default();
     let mut bad_cols: HashSet<String> = HashSet::new();
-    let mut cursor: Option<(chrono::DateTime<chrono::Utc>, String)> =
+    let mut cursor: Option<(brutor_time::UtcDateTime, String)> =
         req.after.as_ref().map(|c| (c.timestamp, c.id.clone()));
     loop {
         let remaining = req.limit - report.scanned as i64;
@@ -243,7 +243,7 @@ async fn run_locked(pool: &PgPool, req: &BackfillRequest) -> Result<BackfillRepo
             break;
         }
         let take = remaining.min(BATCH);
-        let rows: Vec<(chrono::DateTime<chrono::Utc>, String, Value)> = sqlx::query_as(
+        let rows: Vec<(brutor_time::UtcDateTime, String, Value)> = sqlx::query_as(
             "SELECT p.timestamp, p.id, to_jsonb(p) FROM proxy_logs p \
              WHERE p.tenant_id = $1 AND p.record_id IS NULL \
                AND p.timestamp >= $2 AND p.timestamp < $3 \

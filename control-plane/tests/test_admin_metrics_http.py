@@ -16,7 +16,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tests.admin_endpoint_harness import build_admin_harness
+from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.edition_compositions import pg_enabled
 
 from app.api.v1.endpoints.admin.metrics import create_proxy_metrics_admin_router
 from app.core.logging_system import BrutorLogger
@@ -26,10 +27,17 @@ from app.services.proxy_metrics_service import UnifiedProxyMetricsService
 
 @pytest.fixture()
 def h():
+    """SQLite, or a throwaway Postgres database with BRUTOR_PG_TESTS=1."""
+    for url in throwaway_pg_database("admin_metrics"):
+        yield from _harness(url)
+
+
+def _harness(url):
     log = BrutorLogger("test-metrics")
     harness = build_admin_harness(
         [create_proxy_metrics_admin_router(UnifiedProxyMetricsService(log), log)],
         logger_name="test-metrics",
+        database_url=url,
     )
 
     def fn(s):
@@ -57,10 +65,11 @@ def h():
 
 # Every read surface, hit for a tenant WITH data and a tenant WITHOUT.
 #: These three run raw PostgreSQL (date_bin, ::int casts) and cannot execute
-#: on the SQLite harness. They are exercised against PG by the live suite;
-#: skipping them HERE keeps the skip visible in every test run rather than
-#: silently absent from the list.
-_PG_ONLY = pytest.mark.skip(reason="raw PostgreSQL SQL (date_bin) — not runnable on SQLite")
+#: on SQLite: they run on Postgres with BRUTOR_PG_TESTS=1, and are skipped,
+#: visibly, without it.
+_PG_ONLY = pytest.mark.skipif(
+    not pg_enabled(), reason="raw PostgreSQL SQL (date_bin): runs on Postgres with BRUTOR_PG_TESTS=1"
+)
 
 READ_PATHS = [
     "/v1/admin/metrics/performance",
@@ -83,6 +92,32 @@ READ_PATHS = [
     "/v1/admin/metrics/governance/posture",
     "/v1/admin/metrics/agents/activity",
 ]
+
+
+class TestMethodsPerformancePages:
+    def test_every_method_is_reachable_page_by_page(self, h):
+        from app.database.models.proxy_metric import ProxyMetricEntry
+        from tests.page_walk import refuses_out_of_range, walk
+
+        now = datetime.now(timezone.utc)
+
+        def fn(s):
+            # Seven methods, the last four called the same number of times
+            # (the method name ends the order).
+            for m in range(7):
+                for k in range(max(1, 5 - m)):
+                    s.add(ProxyMetricEntry(
+                        id=f"pm-{m}-{k}", tenant_id="t1", timestamp=now - timedelta(minutes=5), proxy_type="mcp",
+                        request_id=f"req-{m}-{k}", end_user_type="api_key", http_method="POST",
+                        total_duration_ms=10.0, success=True, mcp_data={"method": f"tools/m{m}"},
+                        request_hour=now.hour, request_day_of_week=now.weekday(),
+                    ))
+
+        h.seed(fn)
+        url = "/v1/admin/metrics/methods/performance"
+        keys, total = walk(h.client, url, h.headers("t1"), items="methods", limit=3, key=lambda m: m["method"])
+        assert total == 7 and keys[0] == "tools/m0"
+        refuses_out_of_range(h.client, url, h.headers("t1"), max_limit=100)
 
 
 class TestReadSurfaces:

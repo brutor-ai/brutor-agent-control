@@ -1,7 +1,6 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(clippy::collapsible_if)]
 #![forbid(unsafe_code)] // No `unsafe`, enforced by the compiler.
 
 use std::env;
@@ -718,15 +717,15 @@ async fn main() {
 
     // Output results
     std::fs::create_dir_all(&config.output_dir).ok();
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let timestamp = brutor_time::UtcDateTime::now().format("%Y%m%d-%H%M%S");
 
     // JSON results
     let json_path = format!("{}/results-{timestamp}.json", config.output_dir);
-    if let Ok(json_str) = serde_json::to_string_pretty(&all_results) {
-        if let Ok(mut f) = std::fs::File::create(&json_path) {
-            let _ = f.write_all(json_str.as_bytes());
-            println!("\nRaw results: {json_path}");
-        }
+    if let Ok(json_str) = serde_json::to_string_pretty(&all_results)
+        && let Ok(mut f) = std::fs::File::create(&json_path)
+    {
+        let _ = f.write_all(json_str.as_bytes());
+        println!("\nRaw results: {json_path}");
     }
 
     // Markdown summary

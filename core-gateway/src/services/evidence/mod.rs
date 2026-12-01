@@ -25,6 +25,9 @@
 //! before the rows are inserted, so the record can cite the row hash and
 //! the row can carry the record id in the same INSERT.
 
+/// The offline verifier, as the gateway links it (tests in either
+/// workspace verify what the gateway sealed with it).
+pub use brutor_verify as offline;
 pub mod approval;
 pub mod attribution;
 pub mod backfill;
@@ -32,6 +35,7 @@ pub mod bundle;
 pub mod chain_head;
 pub mod heads;
 pub mod key;
+pub mod key_availability;
 pub mod metrics;
 pub mod mint;
 pub mod notice;

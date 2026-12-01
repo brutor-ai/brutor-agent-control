@@ -23,8 +23,6 @@ What is worth defending:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import hashlib
@@ -41,6 +39,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.assurance_notifications import (
     create_assurance_notifications_router,
@@ -81,7 +80,6 @@ from app.services.assurance_notifications import (
     sign_payload,
 )
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -106,6 +104,17 @@ REQUIRED_TABLES = [
 
 class FakeEncryption:
     """Reversible stand-in with the same encrypt/decrypt surface."""
+
+    # The row-bound surface of the service: the row is not part of this
+    # stand-in's output (the row binding is tested on the service itself).
+    def seal_row(self, row, value):
+        return self.encrypt(value)
+
+    def open_row(self, row, value):
+        return self.decrypt(value)
+
+    def reseal_row(self, source, destination, value):
+        return self.encrypt(self.decrypt(value))
 
     def encrypt(self, plaintext: str, **_kw) -> str:
         return "enc:" + plaintext
@@ -165,6 +174,8 @@ def harness():
         cur.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -186,7 +197,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
 
     client = TestClient(app)
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -647,3 +658,42 @@ class TestEndpoints:
             ).status_code
             == 422
         )
+
+
+# ── Untrusted text: a partner's title is shown as text, never as markup ──
+
+def _untrusted_cases():
+    import pathlib
+
+    fixture = pathlib.Path(__file__).parent / "fixtures" / "external_finding_cases.json"
+    cases = json.loads(fixture.read_text(encoding="utf-8"))["untrusted_text_cases"]
+    return [c for c in cases if c["expect"]["status"] == 201]
+
+
+@pytest.mark.parametrize("case", _untrusted_cases(), ids=lambda c: c["name"])
+def test_a_partner_title_is_escaped_where_it_is_rendered(case):
+    from app.services.assurance_notifications import html_title, render_digest_slack, slack_title
+
+    item = AssuranceInboxItem(
+        id="inbox-partner", tenant_id="t1", category="external_finding", severity="warning",
+        fingerprint=f"external_finding:{case['source_name']}:x", title=case["title"], evidence={},
+        occurrence_count=1, state="open", source=f"external:{case['source_name']}", health_exempt=True,
+    )
+    assert slack_title(item) == case["expect"]["slack_mrkdwn"]
+    assert html_title(item) == case["expect"]["email_html"]
+    payload = render_slack(item, "created")
+    assert case["expect"]["slack_mrkdwn"] in payload["text"]
+    assert case["expect"]["slack_mrkdwn"] in payload["blocks"][0]["text"]["text"]
+    # The digest's breach lines take titles from items too.
+    digest = render_digest_slack({"totals": {}, "top_check_breaches": [
+        {"severity": "warning", "title": case["title"], "occurrences": 1}]})
+    lines = digest["blocks"][1]["text"]["text"]
+    assert case["title"] not in lines or not any(ch in case["title"] for ch in "<>&")
+
+
+def test_a_native_title_carries_no_source_prefix():
+    from app.services.assurance_notifications import slack_title
+
+    item = AssuranceInboxItem(id="inbox-native", tenant_id="t1", category="identity", severity="info",
+                              fingerprint="x", title="A & B", evidence={}, occurrence_count=1, state="open")
+    assert slack_title(item) == "A &amp; B"

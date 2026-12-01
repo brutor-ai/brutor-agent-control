@@ -11,17 +11,17 @@ package instead (seven containers, one command, nothing to build):
 
 - Rust: `rustup` installs the pinned toolchain (`rust-toolchain.toml`) on the first build.
 - Docker, for PostgreSQL and Redis.
-- The Control Plane, `brutor-gateway-control`, checked out beside this repository. The gateway
+- The Control Plane, `control-plane/` beside this directory in the repository. The gateway
   cannot be set up without it: the Control Plane creates the database schema, the tenant
   `default` and its administrator, and it is where a resource group, an API key and a model are
   created. The gateway only reads them.
 
 ## 1. PostgreSQL and Redis
 
-The Control Plane's repository has a Compose file for development infrastructure:
+The Control Plane (`../control-plane`) has a Compose file for development infrastructure:
 
 ```bash
-cd ../brutor-gateway-control
+cd ../control-plane
 docker compose up -d postgres redis
 ```
 
@@ -33,28 +33,31 @@ without it.
 
 ## 2. The Control Plane, once, to create the database
 
-The Control Plane and the gateway use the same database, the same Redis and the same two
-secrets. Set the four once and use the same values in both:
+The Control Plane and the gateway use the same database, the same Redis, the same
+`ENCRYPTION_KEY` and the same list of the browser pages they serve. Set the four once and use
+the same values in both (the Control Plane's own further variables are in its `.env.example`):
 
 ```bash
 export DATABASE_URL=postgresql://<user>:<password>@localhost:5432/brutor
 export REDIS_URL=redis://localhost:6379/0
-export JWT_SECRET=$(openssl rand -hex 32)
 export ENCRYPTION_KEY=$(openssl rand -hex 32)
+export BRUTOR_CORS_ORIGINS=http://localhost:3001,http://localhost:3002
 ```
 
-The gateway refuses a `JWT_SECRET` or `ENCRYPTION_KEY` that is shorter than 32 characters or
-that comes from an example file. It needs all four: without one of them it does not start, and
-says which:
+The gateway refuses an `ENCRYPTION_KEY` that is shorter than 32 characters or that comes from
+an example file. It needs all four: without one of them it does not start, and says which. It
+holds no secret shared with the Control Plane for sessions: it refuses to start with
+`JWT_SECRET` or `JWT_ALGORITHM` set, and verifies administrator and Portal sessions with the
+session issuers' public keys, read from the database.
 
 <!-- env-registry:begin (generated from src/env_vars.rs) -->
 
 | Variable | Type | Default | Edition | Description | Accepted | Example |
 |---|---|---|---|---|---|---|
 | `DATABASE_URL` (secret) | url | **required** | both | PostgreSQL connection string of the database the Control Plane created and migrated. The gateway reads its configuration there and never alters the schema. | a postgresql:// URL | `postgresql://<user>:<password>@localhost:5432/<database>` |
-| `REDIS_URL` (secret) | url | **required** | both | Redis (or Valkey) the gateway enforces every usage limit on and listens on for cache invalidation from the Control Plane. The gateway does not start without it. The Control Plane must use the same Redis. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
-| `JWT_SECRET` (secret) | string | **required** | both | Secret the gateway verifies the Control Plane's tokens with and signs its own with. Must equal the Control Plane's JWT_SECRET. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
+| `REDIS_URL` (secret) | url | **required** | both | Redis (or Valkey) the gateway enforces every usage limit on and listens on for cache invalidation from the Control Plane. The gateway does not start without it. The Control Plane must use the same Redis. rediss:// connects with TLS, verified against the system's root certificates. Run it with maxmemory-policy noeviction: an evicted counter silently resets its limit, and the gateway is not ready on any other policy. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
 | `ENCRYPTION_KEY` (secret) | string | **required** | both | Decrypts the credentials the Control Plane stored (provider keys, OAuth tokens, client secrets) and keys the gateway's own derived secrets. Must equal the Control Plane's ENCRYPTION_KEY. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
+| `BRUTOR_CORS_ORIGINS` | list | **required** | both | The installation's own browser pages (the Portal, the Admin Console): the origins that may call every route cross-origin with the browser's cookies. Any other origin may read only the protocol routes, without cookies. The Control Plane reads the same variable. No default. | comma-separated origins: http:// or https://, a lower-case host, an optional port, no path (not even /), no wildcard | `https://admin.example.com,https://portal.example.com` |
 
 <!-- env-registry:end -->
 
@@ -80,7 +83,7 @@ Leave it running: the next steps create a key through it.
 In a second terminal, with the same four variables exported:
 
 ```bash
-cd ../brutor-gateway-core
+cd ../core-gateway
 cargo run --bin brutor-gateway-core
 ```
 
@@ -96,15 +99,21 @@ listens on port 8100 (`BRUTOR_GATEWAY_LISTEN_ADDR` changes it). Its log is JSON;
 Check it:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8100/health    # 200
-curl -s localhost:8100/v1/version
+curl -s localhost:8100/health        # {"status":"healthy"}
+curl -s localhost:8100/v1/auth/info  # {"edition":"community"}
 ```
 
-`/health` needs no credential and answers within a few seconds of the start. `/v1/version`
-answers, among other fields:
+`/health` and `/v1/auth/info` need no credential and answer within a few seconds of the start;
+neither names the version (an exact version on a public route helps whoever looks for a
+deployment of a vulnerable release). `/v1/version` answers any valid credential, among other
+fields:
+
+```bash
+curl -s -H "Authorization: Bearer $BRUTOR_API_KEY" localhost:8100/v1/version
+```
 
 ```json
-{"edition":"community","service":"brutor-gateway-core","version":"0.11.32", ...}
+{"edition":"community","service":"brutor-gateway-core","version":"0.11.33", ...}
 ```
 
 The gateway refuses to send a request to a private address (loopback, the RFC 1918 ranges, link-local)

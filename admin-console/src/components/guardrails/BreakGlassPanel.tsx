@@ -269,7 +269,11 @@ const BreakGlassPanel: React.FC = () => {
                 <details className="mt-4 border-t border-default pt-3" data-testid="bg-history">
                     <summary className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-secondary">
                         <History className="w-3.5 h-3.5" />
-                        Past break-glass windows ({state.history.length})
+                        Past break-glass windows (
+                        {state.history_total > state.history.length
+                            ? `the latest ${state.history.length} of ${state.history_total}`
+                            : state.history.length}
+                        )
                     </summary>
                     <ul className="mt-2 space-y-1.5 text-xs text-muted">
                         {state.history.map((wnd) => (

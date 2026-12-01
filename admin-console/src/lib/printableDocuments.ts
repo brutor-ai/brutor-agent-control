@@ -15,6 +15,7 @@
  * disagreeing.
  */
 
+import { pageNonce } from './pageNonce';
 import {
     acceptedCallersText,
     closureDependencyContract,
@@ -35,6 +36,18 @@ import {
     supplierInformationOk,
     supplierInformationText,
 } from './compositionReport';
+import { CONSUMPTIONS_STATEMENT, CONSUMPTIONS_TITLE, consumptionLines, readConsumptions } from './consumptions';
+import {
+    REPORT_CALL_CLASSES,
+    callsByLevelRows,
+    identityFindingLabel,
+    identityAssuranceSectionOf,
+    identityAssuranceText,
+    reportClassificationText,
+    reportFindingRows,
+    type IdentityAssuranceSection,
+} from './identityPolicy';
+import { factText, readExtensionSections, readLevelCaps } from './extensionSections';
 import {
     type ClosureDependency,
     DEPENDENCY_HEALTH_LABELS,
@@ -54,6 +67,7 @@ import {
 } from './dependencyHealth';
 import { agentFindingLabel, declarationOf, declarationTerms } from './agentRelease';
 import { getString } from './narrow';
+import { BASIS_CONFORMANCES, BASIS_CONFORMANCE_LABELS, edgeBasisText, readDelegateOutcomeBasis, readEdgeBasis } from './runOutcomes';
 import {
     epochInForce,
     epochText,
@@ -119,23 +133,105 @@ function numOrNull(v: unknown): number | null {
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-function esc(v: unknown): string {
-    return str(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** Text as HTML: every character that could open markup or end an attribute, escaped. */
+export function esc(v: unknown): string {
+    return str(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/**
+ * The report's identity assurance section as printed: the same sentences as
+ * the report view. Every value is escaped: partners' source names, cloud
+ * labels and credential references are data, never markup.
+ */
+export function identityAssuranceHtml(section: IdentityAssuranceSection): string {
+    const text = identityAssuranceText(section);
+    const parts: string[] = [
+        `<h2>Identity assurance</h2>
+         <p>Minimum credential level: <strong>${esc(text.level)}</strong>${text.levelSource ? ` (${esc(text.levelSource)})` : ''}.</p>
+         <table><tr><th>Level</th><th>Calls</th></tr>${callsByLevelRows(section.calls_by_level)
+             .map((row) => `<tr><td>${esc(row.label)}</td><td>${esc(row.calls)}</td></tr>`)
+             .join('')}</table>
+         <p>${esc(text.share)}</p>
+         ${text.exceptions.length ? `<ul>${text.exceptions.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>` : `<p>${esc(text.noExceptions)}</p>`}
+         <p>${esc(text.setting)}</p>
+         <p><strong>${esc(section.statement)}</strong></p>`,
+    ];
+    if (section.findings) {
+        parts.push(
+            `<h3>Identity findings</h3><table><tr><th>Finding</th><th>Raised</th><th>Open</th><th>True positive</th><th>False positive</th><th>Expected</th><th>Fixed</th></tr>${reportFindingRows(section.findings)
+                .map(
+                    ({ label, counts }) =>
+                        `<tr><td>${esc(label)}</td><td>${esc(counts.raised)}</td><td>${esc(counts.open)}</td><td>${esc(counts.resolved.true_positive)}</td><td>${esc(counts.resolved.false_positive)}</td><td>${esc(counts.resolved.expected)}</td><td>${esc(counts.resolved.fixed)}</td></tr>`,
+                )
+                .join('')}</table>`,
+        );
+        if (section.findings.open.length) {
+            parts.push(
+                `<ul>${section.findings.open
+                    .map(
+                        (item) =>
+                            `<li>${esc(item.severity)}: ${esc(identityFindingLabel(item.finding))}${item.credential_ref ? ` ${esc(item.credential_ref)}` : ''}${item.guarded_key ? ' (network finding on a network-bound production key, always on)' : ''}</li>`,
+                    )
+                    .join('')}</ul>`,
+            );
+        }
+    }
+    if (section.network_findings_guardrail?.applies) parts.push(`<p><strong>${esc(section.network_findings_guardrail.statement)}</strong></p>`);
+    const networks = section.networks;
+    if (networks) {
+        parts.push(
+            `<h3>Networks</h3><p>Calls by network class: ${REPORT_CALL_CLASSES.map((cls) => `${esc(cls === 'unknown' ? 'no client address' : cls)}: ${esc(networks.calls_by_class[cls])}`).join(' · ')}.</p>
+             <p>${esc(networks.distinct_source_networks)} distinct source networks${networks.runs_source_network_count.max !== null ? `; networks per run: median ${esc(networks.runs_source_network_count.p50 ?? 0)}, at most ${esc(networks.runs_source_network_count.max)}` : ''}.</p>
+             ${networks.top_cloud_labels.length ? `<p>Cloud labels: ${networks.top_cloud_labels.map((l) => `${esc(l.label)} (${esc(l.calls)})`).join(', ')}.</p>` : ''}
+             <p>${esc(reportClassificationText(networks))}</p>`,
+        );
+    }
+    const external = section.external_findings;
+    if (external) {
+        const sources = Object.entries(external.by_source);
+        parts.push(
+            `<h3>Partner findings</h3>${sources.length
+                ? `<ul>${sources
+                      .map(
+                          ([source, c]) =>
+                              `<li>${esc(source)}: ${esc(c.raised)} raised, ${esc(c.open)} open, ${esc(c.capped)} capped to ${esc(c.max_severity ?? 'its maximum')}; ${c.affects_health ? 'affects health' : 'does not affect health'}.</li>`,
+                      )
+                      .join('')}</ul>`
+                : '<p>No partner reported a finding about this system in the period.</p>'}<p><strong>${esc(external.statement)}</strong></p>`,
+        );
+    }
+    return parts.join('\n');
+}
+
+/**
+ * The printable page of a document, opened in a new window for the print
+ * dialog. It is a document of its own (a `blob:` address of this origin, so
+ * under the console's Content-Security-Policy): its one style element carries
+ * the page's nonce, and it has no script. Nothing is written into another
+ * document as markup, which Trusted Types would refuse.
+ */
+export function printablePage(title: string, body: string, nonce: string): string {
+    return (
+        `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>` +
+        `<style nonce="${esc(nonce)}">${STYLE}</style></head><body>${body}` +
+        `<div class="footer">Generated by Brutor · ${esc(new Date().toISOString())} · ` +
+        `The canonical, schema-validated artifact is the JSON export; this page renders the same document for reading.</div>` +
+        `</body></html>`
+    );
 }
 
 function open(title: string, body: string): void {
-    const w = window.open('', '_blank');
-    if (!w) return;
-    w.document.write(
-        `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>` +
-            `<style>${STYLE}</style></head><body>${body}` +
-            `<div class="footer">Generated by Brutor · ${esc(new Date().toISOString())} · ` +
-            `The canonical, schema-validated artifact is the JSON export; this page renders the same document for reading.</div>` +
-            `</body></html>`
-    );
-    w.document.close();
-    // Give the new document a tick to lay out before the print dialog.
-    w.setTimeout(() => w.print(), 250);
+    const address = URL.createObjectURL(new Blob([printablePage(title, body, pageNonce())], { type: 'text/html' }));
+    const w = window.open(address, '_blank');
+    if (!w) {
+        URL.revokeObjectURL(address);
+        return;
+    }
+    w.addEventListener('load', () => {
+        URL.revokeObjectURL(address);
+        // Give the new document a tick to lay out before the print dialog.
+        w.setTimeout(() => w.print(), 250);
+    });
 }
 
 /**
@@ -296,6 +392,42 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
 
     // "Composition and dependencies": a report without the section
     // prints none.
+    // "Commits that relied on a delegate's verdict": a report without the section prints none.
+    const consumptions = readConsumptions(report);
+    const consumptionsHtml = consumptions
+        ? `<h2>${esc(CONSUMPTIONS_TITLE)}</h2>
+         <p>${esc(CONSUMPTIONS_STATEMENT)}</p>
+         <table><tr><th>Policy</th><th>Outcome</th><th>Period</th></tr>${consumptions
+             .map(
+                 (e) => `<tr><th>${esc(e.policyId)}${e.mode ? ` <span class="pill mut">${esc(e.mode)}</span>` : ' <span class="pill warn">deleted since</span>'}</th>
+                 <td>${esc(e.outcomeId ?? '')}${e.action ? `<br><span class="mono">${esc(e.action)}</span>` : ''}</td>
+                 <td>${consumptionLines(e).map((l) => esc(l)).join('<br>')}</td></tr>`,
+             )
+             .join('')}</table>`
+        : '';
+    const identityAssurance = identityAssuranceSectionOf(report);
+    const identityHtml = identityAssurance ? identityAssuranceHtml(identityAssurance) : '';
+    // "Delegate outcomes missing a required basis" (spec 1.14): counts only,
+    // every text escaped; a report without the section prints none.
+    const delegateBasis = readDelegateOutcomeBasis(report);
+    const delegateBasisHtml = delegateBasis
+        ? `<h2>${esc(delegateBasis.title)}</h2>
+         ${delegateBasis.statement ? `<p>${esc(delegateBasis.statement)}</p>` : ''}
+         <table>${rows([
+             ['Judged', esc(delegateBasis.segmentsJudged)],
+             ['Asking for a basis', esc(delegateBasis.requiringBasis)],
+             ['Verdicts', esc(BASIS_CONFORMANCES.filter((c) => delegateBasis.byConformance[c] > 0).map((c) => `${delegateBasis.byConformance[c]} ${BASIS_CONFORMANCE_LABELS[c]}`).join(' · ') || 'none')],
+             ['Deviations', esc(delegateBasis.deviations)],
+             ['Gateway key faults', esc(delegateBasis.keyUnavailable)],
+             ['Counted in health', delegateBasis.health.enabled ? `yes${delegateBasis.health.score === null ? ', not scored' : ', ' + esc(Math.round(delegateBasis.health.score * 100)) + '%'}` : 'no'],
+             ['Findings', `${esc(delegateBasis.inbox.open)} open · ${esc(delegateBasis.inbox.raisedInPeriod)} raised in the period`],
+         ])}</table>
+         ${delegateBasis.byOutcome.length
+             ? `<ul>${delegateBasis.byOutcome
+                   .map((o) => `<li><span class="mono">${esc(o.outcomeId)}</span>: ${esc(`${o.ok} ok · ${o.capped} capped · ${o.missing} missing · ${o.invalid} invalid`)}</li>`)
+                   .join('')}</ul>`
+             : ''}`
+        : '';
     const composition = readCompositionSection(report);
     const compositionHtml = composition
         ? `<h2>${esc(composition.title || 'Composition and dependencies')}</h2>
@@ -309,6 +441,7 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
                    .map((e) => {
                        const ok = supplierInformationOk(e.supplier_information);
                        return `<tr><td><strong>${esc(reportEdgeTarget(e))}</strong><br>${esc(reportEdgeTerms(e))}${
+                           readEdgeBasis(e.outcome_basis) ? `<br>${esc(edgeBasisText(readEdgeBasis(e.outcome_basis)))}` : ''}${
                            e.separability?.rationale ? `<br>Separability: ${esc(e.separability.rationale)}` : ''}</td>
                            <td>${esc(reportEdgeStatus(e))}${e.boundary ? `<br>At the boundary: ${esc(boundaryText(e.boundary))}` : ''}</td>
                            <td>${esc(reportEdgeContract(e))}</td>
@@ -437,6 +570,22 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
         insufficient_evidence: 'mut',
     };
 
+    // Spec 1.13: the level caps and the extension sections, generically.
+    const levelCaps = readLevelCaps(level);
+    const levelCapsHtml = levelCaps
+        ? `<p class="sub">${levelCaps.cappedBy ? `Capped at level ${esc(level?.level)} (the evidence earned ${levelCaps.uncappedLevel}) by ${esc(levelCaps.cappedBy.title)}: ${esc(levelCaps.cappedBy.reason)}` : `The evidence earned level ${levelCaps.uncappedLevel}.`}</p>
+           <ul>${levelCaps.caps.map((c) => `<li>${esc(c.title)} limits the level to ${c.maxLevel}${c.applied ? ' (applied)' : ' (not binding)'}: ${esc(c.reason)}</li>`).join('')}</ul>`
+        : '';
+    // Each section's not-covered lines are already in the report's own list.
+    const extensionHtml = readExtensionSections(report)
+        .map(
+            (s) => `<h2>${esc(s.title)}</h2>
+         ${s.summary ? `<p>${esc(s.summary)}</p>` : ''}
+         ${s.unavailable ? '<p><em>This section could not be produced for this report.</em></p>'
+           : s.facts.length ? `<table>${s.facts.map((f) => `<tr><th>${esc(f.label)}</th><td>${esc(factText(f))}</td></tr>`).join('')}</table>` : ''}`,
+        )
+        .join('');
+
     const fmtVal = (v: unknown): string =>
         v === null || v === undefined ? '—' : String(Math.round(Number(v) * 100) / 100);
     const driftRows = driftEvents
@@ -484,6 +633,7 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
            ${summary.why_it_matters ? `<tr><th>Why this matters</th><td>${esc(summary.why_it_matters)}</td></tr>` : ''}
          </table>` : `<p>${esc(summary.conclusion)}</p>`}
          ${level ? `<p class="sub">${esc((level).scale ?? 'Evidence maturity')}: ${esc(level.label)}</p>` : ''}
+         ${levelCapsHtml}
          <table>${dimensionRows}</table>` : ''}
          <h2>Verdict</h2>
          <p><span class="pill ${verdictClass}">${esc(str(verdict.status).replace(/_/g, ' '))}</span>${verdict.basis === 'observed_history' ? ' <span class="pill mut">conditional — measured against observed history</span>' : ''}</p>
@@ -510,7 +660,10 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
              ['Cost per answered call', service.cost_per_answered_call === null ? '—' : esc(`$${service.cost_per_answered_call.toFixed(4)}`)],
          ])}</table>` : ''}
          ${dependencyRows ? `<h2>Dependencies</h2><table>${dependencyRows}</table>` : ''}
+         ${delegateBasisHtml}
          ${compositionHtml}
+         ${consumptionsHtml}
+         ${identityHtml}
          ${envelope ? `<h2>Contract compliance</h2><table>${termRows}</table>` : '<h2>Contract compliance</h2><p><span class="pill mut">no operating envelope under signature</span></p>'}
          ${level ? `<h2>Evidence maturity</h2>
          <p>${(level.level as number) >= 0 ? `${esc(level.level)} — ${esc(level.label)}. ` : `${esc(level.label)}. `}${esc(level.means)}${(level).next ? ` Next: ${esc(((level).next as Dict).level)} — ${esc(((level).next as Dict).label)}: ${esc(((level).next as Dict).means)}` : ''}</p>` : ''}
@@ -532,6 +685,7 @@ export function printAssuranceReport(report: Dict, opts?: { attestation?: Dict }
          ])}</table>
          ${recommendationRows ? `<h2>Recommended controls</h2><table>${recommendationRows}</table>` : ''}
          ${exclusionsHtml}
+         ${extensionHtml}
          <h2>What this report does not cover</h2>
          <ul>${notCovered.map((g) => `<li>${esc(g)}</li>`).join('')}</ul>
          ${attestation ? `<h2>Attestation</h2><table>${rows([

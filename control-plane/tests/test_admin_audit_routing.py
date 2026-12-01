@@ -155,7 +155,7 @@ class TestWhichTableReceivesTheRow:
         assert system == []
         assert tenant == [dict(
             tenant_id="t1", admin_id=h.tenant_admin_id, action=action, resource_type="llm_models",
-            resource_id="m1", success=True, details={"k": 1}, **REQUEST,
+            resource_id="m1", success=True, details={"k": 1, "request_id": None, "outcome": "succeeded"}, **REQUEST,
         )]
         s = h.Factory()
         try:
@@ -262,7 +262,7 @@ class TestTheCommunityComposition:
         assert [x for x in system if x["resource_id"] == r.json()["id"]] == []
         mine = [x for x in tenant if x["resource_id"] == r.json()["id"]]
         assert [(x["tenant_id"], x["admin_id"], x["success"]) for x in mine] == [("t1", h.tenant_admin_id, True)]
-        assert mine[0]["details"] == {"provider_key": "openai", "model_name": "c7-audit-ce", "mode": "chat"}
+        assert mine[0]["details"] == {"provider_key": "openai", "model_name": "c7-audit-ce", "mode": "chat", "request_id": None, "outcome": "succeeded"}
 
     def test_a_global_mcp_catalog_write_is_in_the_administrators_tenant_trail(self, community, h):
         c = community.client
@@ -301,6 +301,6 @@ class TestTheCommunityComposition:
         assert system == []
         assert tenant == [dict(
             tenant_id="t1", admin_id=h.tenant_admin_id, action=action, resource_type=None,
-            resource_id=None, success=True, details={"k": 1}, **REQUEST,
+            resource_id=None, success=True, details={"k": 1, "request_id": None, "outcome": "succeeded"}, **REQUEST,
         )]
 

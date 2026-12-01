@@ -4,6 +4,17 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import ReplicaAcknowledgementNote from './ReplicaAcknowledgementNote';
+import type { ReplicaAcknowledgement } from '../../lib/replicaAcknowledgement';
+import { refusalMessage } from '../../lib/serverRefusal';
+
+/** What the last recycle of a pool answered. */
+interface RecycleOutcome {
+    status: string;
+    detail: string;
+    /** Redis: how the gateway instances answered. */
+    acknowledgement: ReplicaAcknowledgement | null;
+}
 import {
     Database,
     Server,
@@ -69,7 +80,7 @@ const SystemConnectionsPane: React.FC<Props> = () => {
     // recycles (Postgres + Redis) don't share a spinner.
     const [recycling, setRecycling] = useState<Record<string, boolean>>({});
     const [recycleResult, setRecycleResult] = useState<
-        Record<string, { status: string; detail: string }>
+        Record<string, RecycleOutcome>
     >({});
 
     const canOperate = hasPermission(PERM_OPERATE);
@@ -109,8 +120,9 @@ const SystemConnectionsPane: React.FC<Props> = () => {
                 setRecycleResult(prev => ({
                     ...prev,
                     [kind]: {
-                        status: resp.status ?? 'ok',
-                        detail: resp.detail ?? '',
+                        status: resp.status,
+                        detail: resp.detail,
+                        acknowledgement: resp.acknowledgement,
                     },
                 }));
                 // Reload pool stats so saturation reflects the new state.
@@ -120,7 +132,8 @@ const SystemConnectionsPane: React.FC<Props> = () => {
                     ...prev,
                     [kind]: {
                         status: 'error',
-                        detail: errorMessage(e) || String(e),
+                        detail: refusalMessage(e, 'The recycle failed'),
+                        acknowledgement: null,
                     },
                 }));
             } finally {
@@ -228,7 +241,7 @@ interface PoolGroupProps {
     canOperate: boolean;
     recycling: Record<string, boolean>;
     onRecycle: (kind: 'postgres' | 'redis') => void;
-    recycleResult: Record<string, { status: string; detail: string }>;
+    recycleResult: Record<string, RecycleOutcome>;
     emptyHint?: string;
 }
 
@@ -282,7 +295,7 @@ interface PoolCardProps {
     canOperate: boolean;
     busy: boolean;
     onRecycle?: () => void;
-    result?: { status: string; detail: string };
+    result?: RecycleOutcome;
 }
 
 const PoolCard: React.FC<PoolCardProps> = ({
@@ -292,19 +305,19 @@ const PoolCard: React.FC<PoolCardProps> = ({
     onRecycle,
     result,
 }) => {
-    // Recycle button is only meaningful for postgres today — redis is
-    // a noop. We surface a disabled+labelled button for redis so the
-    // operator can see the control exists but isn't wired, and a
-    // disabled+permission-tooltip for the operator-permission case.
-    const isRecyclable = pool.recyclable && pool.kind === 'postgres';
+    // Postgres: the Control Plane disposes its own pool. Redis: every
+    // live gateway instance reopens its connection and acknowledges.
+    const isRecyclable = pool.recyclable && (pool.kind === 'postgres' || pool.kind === 'redis');
     const showRecycle = pool.kind === 'postgres' || pool.kind === 'redis';
     const recycleEnabled = isRecyclable && canOperate && !busy;
     const recycleTooltip = !canOperate
         ? `Requires the ${PERM_OPERATE} permission`
         : !pool.recyclable
-        ? 'Recycle is a noop for this pool kind today'
+        ? 'This pool cannot be recycled here'
         : busy
         ? 'Recycle in progress…'
+        : pool.kind === 'redis'
+        ? 'Every live gateway instance closes its Redis connection and opens a new one.'
         : 'Dispose the pool — next checkout opens a fresh connection.';
 
     return (
@@ -330,6 +343,14 @@ const PoolCard: React.FC<PoolCardProps> = ({
             {/* Pool stats row — only meaningful when populated. */}
             <PoolStats pool={pool} />
 
+            {result?.acknowledgement && (
+                <ReplicaAcknowledgementNote
+                    what="Redis recycle"
+                    acknowledgement={result.acknowledgement}
+                    testId={`system-connections-recycle-ack-${pool.kind}`}
+                />
+            )}
+
             {/* Recycle action + result. */}
             {showRecycle && (
                 <div className="flex items-center justify-between border-t border-default pt-3">
@@ -351,7 +372,7 @@ const PoolCard: React.FC<PoolCardProps> = ({
                         />
                         Recycle
                     </button>
-                    {result && (
+                    {result && !result.acknowledgement && (
                         <div
                             data-testid={`system-connections-recycle-result-${pool.kind}`}
                             className={`text-xs ${

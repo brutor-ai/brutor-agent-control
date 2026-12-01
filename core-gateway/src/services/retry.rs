@@ -174,7 +174,7 @@ pub enum RetryError {
         attempts: u32,
     },
     /// The upstream returned a non-retryable error status (e.g. 400, 401, 403, 404).
-    NonRetryable(reqwest::Response),
+    NonRetryable(Box<reqwest::Response>),
 }
 
 /// Check if an HTTP status code is retryable.
@@ -307,23 +307,23 @@ where
 
     for attempt in 0..total_attempts {
         // For any attempt after the first, consult the retry budget.
-        if attempt > 0 {
-            if let Some(budget) = retry_budget {
-                if !budget.try_acquire(circuit_key, active_requests) {
-                    tracing::warn!(
-                        circuit_key = circuit_key,
-                        attempt,
-                        active_retries = budget.active(circuit_key),
-                        active_requests,
-                        "Retry budget exhausted — refusing further attempts"
-                    );
-                    return Err(RetryError::BudgetExhausted {
-                        last_error: last_error_msg,
-                        active_retries: budget.active(circuit_key),
-                    });
-                }
-                retry_slot_held = true;
+        if attempt > 0
+            && let Some(budget) = retry_budget
+        {
+            if !budget.try_acquire(circuit_key, active_requests) {
+                tracing::warn!(
+                    circuit_key = circuit_key,
+                    attempt,
+                    active_retries = budget.active(circuit_key),
+                    active_requests,
+                    "Retry budget exhausted — refusing further attempts"
+                );
+                return Err(RetryError::BudgetExhausted {
+                    last_error: last_error_msg,
+                    active_retries: budget.active(circuit_key),
+                });
             }
+            retry_slot_held = true;
         }
 
         let result = make_request().await;
@@ -350,7 +350,7 @@ where
                     circuit.record_success(circuit_key);
 
                     if status >= 400 {
-                        return Err(RetryError::NonRetryable(response));
+                        return Err(RetryError::NonRetryable(Box::new(response)));
                     }
                     return Ok(response);
                 }
@@ -382,7 +382,7 @@ where
                     crate::services::evidence::request::record_ambiguous_upstream(&format!(
                         "HTTP {status} after the request was sent"
                     ));
-                    return Err(RetryError::NonRetryable(response));
+                    return Err(RetryError::NonRetryable(Box::new(response)));
                 }
 
                 if attempt < total_attempts - 1 {

@@ -11,10 +11,11 @@ system_ops.py and inviting merge conflicts with parallel slices.
 
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
-class RestartRollingRequest(BaseModel):
+class RestartRollingRequest(BrutorModel):
     """POST /v1/admin/system/maintenance/restart-rolling.
 
     No process actually restarts — this is the audit / announce
@@ -35,14 +36,14 @@ class RestartRollingRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=4096)
 
 
-class RestartRollingResponse(BaseModel):
+class RestartRollingResponse(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     audit_id: str = Field(description="system_operation_log row id.")
     recorded_at: str = Field(description="ISO-8601 timestamp.")
 
 
-class DbVacuumRequest(BaseModel):
+class DbVacuumRequest(BrutorModel):
     """POST /v1/admin/system/maintenance/db-vacuum.
 
     `table` MUST be in ALLOWED_VACUUM_TABLES on the backend; the
@@ -69,7 +70,7 @@ class DbVacuumRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=4096)
 
 
-class DbVacuumResponse(BaseModel):
+class DbVacuumResponse(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     table: str

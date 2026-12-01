@@ -36,7 +36,7 @@ async fn provider() -> MockServer {
     Mock::given(method("POST"))
         .and(wm_path("/gw/v1/images/generations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "created": 1_700_000_000, "data": [{"b64_json": "aGVsbG8="}]
+            "created": 1_700_000_000, "data": [{"b64_json": "iVBORw0KGgo="}]
         })))
         .mount(&mock)
         .await;
@@ -47,12 +47,11 @@ async fn provider() -> MockServer {
         )
         .mount(&mock)
         .await;
+    // fal's queue: the submit answers a request id (no response URL), so
+    // the poll builds its URL from the base.
     Mock::given(method("POST"))
-        .and(wm_path("/gw/videos"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"id": "video_query", "status": "queued"})),
-        )
+        .and(wm_path(format!("/gw/{MODEL}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"request_id": "rq-query"})))
         .mount(&mock)
         .await;
     mock
@@ -61,7 +60,13 @@ async fn provider() -> MockServer {
 async fn seed(pool: &PgPool, mode: &str, mock: &MockServer) -> String {
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
-    common::seed_llm_provider(pool, "prov-f489", T, "openai").await;
+    // Video is fal's (OpenAI's video API was shut down); the rest OpenAI's.
+    let provider = if mode == "video_generation" {
+        "fal_ai"
+    } else {
+        "openai"
+    };
+    common::seed_llm_provider(pool, "prov-f489", T, provider).await;
     // A trailing slash before the query, as pasted.
     let api_url = format!("{}/gw/?{QUERY}", mock.uri());
     common::seed_llm_model_with_api_url(pool, MODEL, T, "prov-f489", MODEL, &api_url).await;
@@ -187,9 +192,9 @@ async fn video_keeps_the_query_of_the_api_url(pool: PgPool) {
     assert_eq!(
         reached,
         [
-            ("/gw/videos".to_string(), Some(QUERY.to_string())),
+            (format!("/gw/{MODEL}"), Some(QUERY.to_string())),
             (
-                "/gw/videos/video_query".to_string(),
+                format!("/gw/{MODEL}/requests/rq-query/status"),
                 Some(QUERY.to_string())
             ),
         ]

@@ -9,9 +9,9 @@ generated blocks in the narrative compliance pages) from
 `app/services/compliance/catalogs/`. This runs its `--check` mode, so a
 catalog change that is not regenerated into the docs fails here.
 
-Skipped when the docs checkout (`../brutor-ai-docs`) is not next to the
-control plane — CI checks out this repo alone, so there the test always
-skips; it runs on a developer machine with the platform checkout.
+The docs site is a separate repository: where `BRUTOR_DOCS_REPO` says, else
+`brutor-ai-docs` beside the repository this directory is in. Not there, the
+test is skipped (`tests/siblings.py`, `absent`).
 """
 
 from __future__ import annotations
@@ -19,18 +19,16 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-import pytest
+from tests import siblings
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "gen_framework_docs.py"
-DOCS = ROOT.parent / "brutor-ai-docs"
+DOCS = siblings.beside_repository("brutor-ai-docs", "BRUTOR_DOCS_REPO", ROOT)
 
 
-@pytest.mark.skipif(
-    not (DOCS / "src" / "content" / "docs" / "compliance" / "frameworks").is_dir(),
-    reason="brutor-ai-docs is not checked out next to the control plane (CI has no sibling checkout)",
-)
 def test_framework_docs_match_catalogs(capsys):
+    if not (DOCS / "src" / "content" / "docs" / "compliance" / "frameworks").is_dir():
+        siblings.absent(f"the docs site is not at {DOCS} (set BRUTOR_DOCS_REPO)")
     spec = importlib.util.spec_from_file_location("gen_framework_docs", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

@@ -6,13 +6,14 @@ Pydantic models for Tenant Theme
 """
 
 from typing import Optional
-from pydantic import BaseModel, Field, validator, ConfigDict
+from pydantic import Field, validator, ConfigDict
+from app.core.model_base import BrutorModel
 import re
 
 from app.constants.tenant import TenantDefaultTheme
 
 
-class TenantThemeConfig(BaseModel):
+class TenantThemeConfig(BrutorModel):
     """Theme configuration for tenant branding"""
     primary_color: str = Field(
         TenantDefaultTheme.PRIMARY_COLOR.value,
@@ -115,7 +116,7 @@ class TenantThemeConfig(BaseModel):
         }
 
 
-class TenantThemeUpdate(BaseModel):
+class TenantThemeUpdate(BrutorModel):
     """Request model for updating tenant theme"""
     theme: TenantThemeConfig = Field(
         ...,
@@ -135,7 +136,7 @@ class TenantThemeUpdate(BaseModel):
         }
 
 
-class TenantThemeResponse(BaseModel):
+class TenantThemeResponse(BrutorModel):
     """Response model for tenant theme"""
     tenant_id: str = Field(..., description="Tenant ID")
     tenant_name: str = Field(..., description="Tenant display name")
@@ -168,7 +169,7 @@ class TenantThemeResponse(BaseModel):
         }
 
 
-class TenantThemePresetResponse(BaseModel):
+class TenantThemePresetResponse(BrutorModel):
     """Response model for theme presets (for future enhancement)"""
     preset_id: str = Field(..., description="Preset identifier")
     name: str = Field(..., description="Preset display name")
@@ -209,7 +210,7 @@ class TenantThemePresetResponse(BaseModel):
 # wrapper because it's shared across all four surfaces.
 
 
-class TenantThemeVariant(BaseModel):
+class TenantThemeVariant(BrutorModel):
     """One of admin_light / admin_dark / portal_light / portal_dark."""
 
     primary_color: Optional[str] = Field(None, max_length=7)
@@ -246,7 +247,7 @@ class TenantThemeVariant(BaseModel):
         return v
 
 
-class TenantThemeVariantsPayload(BaseModel):
+class TenantThemeVariantsPayload(BrutorModel):
     """Request body for `PUT /theme-variants`. All four variants
     optional — operators can ship a partial payload (e.g. only the
     dark variants) and the missing variants stay as-is on the row.
@@ -272,7 +273,7 @@ class TenantThemeVariantsPayload(BaseModel):
         return v or None
 
 
-class TenantThemeVariantsResponse(BaseModel):
+class TenantThemeVariantsResponse(BrutorModel):
     """Response for both `GET /admin/.../theme-variants` and the
     public `GET /public/.../theme` endpoint. Shape:
 
@@ -296,7 +297,7 @@ class TenantThemeVariantsResponse(BaseModel):
         from_attributes = True
 
 
-class TenantThemeValidationResponse(BaseModel):
+class TenantThemeValidationResponse(BrutorModel):
     """Response model for theme validation (for future enhancement)"""
     is_valid: bool = Field(..., description="Whether theme is valid")
     errors: list[str] = Field(default_factory=list, description="Validation errors")

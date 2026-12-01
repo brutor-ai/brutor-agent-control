@@ -39,6 +39,8 @@ import type {
     ReachRuleSeverity,
 } from '../../lib/aiSystemTypes';
 import { errorMessage } from '../../lib/narrow';
+import { mcpToolServersOf } from '../../lib/grantConstraints';
+import { DataScopeToolField } from './DataScopeToolField';
 
 interface DataScopePanelProps {
     aiSystemId: string;
@@ -143,7 +145,7 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
     // The loaded config lives in the hook; unsaved edits are an overlay on
     // it, keyed by system so switching systems never carries a draft across.
     const { data, error, loading, reload, setData } = useKeyedLoad(aiSystemId, loader, 'Failed to load the data scope');
-    const [edit, setEdit] = useState<{ key: string; draft: DataScopeConfigBody; unscopedText: string } | null>(null);
+    const [edit, setEdit] = useState<{ key: string; draft: DataScopeConfigBody } | null>(null);
     const [saveError, setSaveError] = useState('');
     const [warnings, setWarnings] = useState<string[]>([]);
     const [saved, setSaved] = useState(false);
@@ -152,21 +154,31 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
     const stored = data?.config;
     const editing = edit?.key === aiSystemId ? edit : null;
     const draft: DataScopeConfigBody = editing?.draft ?? (stored ? bodyOf(stored) : EMPTY_CONFIG);
-    const unscopedText = editing?.unscopedText ?? (stored?.unscoped_tools ?? []).join(', ');
+    // The tenant's MCP servers and their tools, for the server-then-tool picker.
+    const servers = useMemo(() => mcpToolServersOf(stored) ?? [], [stored]);
+    // What the last save answered, else what the stored config says (a
+    // stored name without its server, for one).
+    const shownWarnings = warnings.length > 0 ? warnings : (stored?.warnings ?? []);
     const configured = stored?.configured ?? false;
     const version = stored?.version ?? 0;
     const activity = data?.activity ?? null;
     const rules = data?.rules ?? [];
+    // What the panel knows, never more: a request in flight or a failed one
+    // has not said whether a data scope is configured.
+    const statusLine = data
+        ? configured
+            ? `Version ${version}`
+            : 'Not configured — no tool call is checked against a scope.'
+        : error
+          ? 'Unknown — the data scope could not be loaded.'
+          : 'Loading the data scope…';
 
     const save = async () => {
         try {
             setBusy('save');
             setSaveError('');
             setSaved(false);
-            const unscoped_tools = unscopedText
-                .split(',')
-                .map((t) => t.trim())
-                .filter(Boolean);
+            const unscoped_tools = draft.unscoped_tools.filter(Boolean);
             const result = await updateDataScope(aiSystemId, { ...draft, unscoped_tools });
             setData((prev) => (prev ? { ...prev, config: result } : prev));
             setEdit(null);
@@ -180,9 +192,9 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
         }
     };
 
-    const patch = (p: Partial<DataScopeConfigBody>, text = unscopedText) => {
+    const patch = (p: Partial<DataScopeConfigBody>) => {
         setSaved(false);
-        setEdit({ key: aiSystemId, draft: { ...draft, ...p }, unscopedText: text });
+        setEdit({ key: aiSystemId, draft: { ...draft, ...p } });
     };
 
     const keyNames = draft.keys.map((k) => k.key).filter(Boolean);
@@ -214,240 +226,274 @@ export function DataScopePanel({ aiSystemId }: DataScopePanelProps) {
             {/* --- config ---------------------------------------------------- */}
             <div className="bg-surface border border-default rounded-lg p-4 space-y-3" data-testid="data-scope-config">
                 <p className="text-xs text-muted" data-testid="data-scope-status">
-                    {configured ? `Version ${version}` : 'Not configured — no tool call is checked against a scope.'}
+                    {statusLine}
                 </p>
 
-                <div className="flex flex-wrap gap-3">
-                    <label className="text-xs text-muted">
-                        Mode
-                        <select
-                            value={draft.mode}
-                            onChange={(e) => patch({ mode: e.target.value as DataScopeMode })}
-                            aria-label="Data scope mode"
-                            className={`ml-2 ${INPUT}`}
-                            data-testid="data-scope-mode"
-                        >
-                            {MODES.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                    {m.label}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
-                    <label className="text-xs text-muted">
-                        A record named while the run declared no scope
-                        <select
-                            value={draft.on_unbound}
-                            onChange={(e) => patch({ on_unbound: e.target.value as DataScopeOnUnbound })}
-                            aria-label="On unbound"
-                            className={`ml-2 ${INPUT}`}
-                            data-testid="data-scope-on-unbound"
-                        >
-                            {ON_UNBOUND.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                    {m.label}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
-                </div>
-
-                {/* Keys: the kinds of record a run can declare. */}
-                <div className="space-y-1.5">
-                    <p className="text-xs font-medium text-default">Record kinds (keys)</p>
-                    {draft.keys.map((k, i) => (
-                        <div key={i} className="flex flex-wrap items-center gap-2" data-testid="data-scope-key-row">
-                            <input
-                                type="text"
-                                value={k.key}
-                                placeholder="e.g. customer_id"
-                                aria-label={`Key ${i + 1}`}
-                                onChange={(e) =>
-                                    patch({ keys: draft.keys.map((x, j) => (j === i ? { ...x, key: e.target.value } : x)) })
-                                }
-                                className={`${INPUT} font-mono`}
-                                data-testid="data-scope-key-name"
-                            />
+                {/* The form only once the stored config is known: a draft
+                    built on nothing would save an empty config over it. */}
+                {data && (
+                    <>
+                    <div className="flex flex-wrap gap-3">
+                        <label className="text-xs text-muted">
+                            Mode
                             <select
-                                value={k.source}
-                                aria-label={`Key ${i + 1} source`}
-                                onChange={(e) =>
-                                    patch({
-                                        keys: draft.keys.map((x, j) =>
-                                            j === i ? { ...x, source: e.target.value as DataScopeKeySource } : x,
-                                        ),
-                                    })
-                                }
-                                className={INPUT}
-                                data-testid="data-scope-key-source"
+                                value={draft.mode}
+                                onChange={(e) => patch({ mode: e.target.value as DataScopeMode })}
+                                aria-label="Data scope mode"
+                                className={`ml-2 ${INPUT}`}
+                                data-testid="data-scope-mode"
                             >
-                                {SOURCES.map((s) => (
-                                    <option key={s.id} value={s.id}>
-                                        {s.label}
+                                {MODES.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                        {m.label}
                                     </option>
                                 ))}
                             </select>
-                            <button
-                                type="button"
-                                aria-label={`Remove key ${i + 1}`}
-                                onClick={() => patch({ keys: draft.keys.filter((_, j) => j !== i) })}
-                                className="p-1 border border-strong rounded hover:bg-surface-hover"
+                        </label>
+                        <label className="text-xs text-muted">
+                            A record named while the run declared no scope
+                            <select
+                                value={draft.on_unbound}
+                                onChange={(e) => patch({ on_unbound: e.target.value as DataScopeOnUnbound })}
+                                aria-label="On unbound"
+                                className={`ml-2 ${INPUT}`}
+                                data-testid="data-scope-on-unbound"
                             >
-                                <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                        </div>
+                                {ON_UNBOUND.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                        {m.label}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    </div>
+
+                    {/* Keys: the kinds of record a run can declare. */}
+                    <div className="space-y-1.5">
+                        <p className="text-xs font-medium text-default">Record kinds (keys)</p>
+                        {draft.keys.map((k, i) => (
+                            <div key={i} className="flex flex-wrap items-center gap-2" data-testid="data-scope-key-row">
+                                <input
+                                    type="text"
+                                    value={k.key}
+                                    placeholder="e.g. customer_id"
+                                    aria-label={`Key ${i + 1}`}
+                                    onChange={(e) =>
+                                        patch({ keys: draft.keys.map((x, j) => (j === i ? { ...x, key: e.target.value } : x)) })
+                                    }
+                                    className={`${INPUT} font-mono`}
+                                    data-testid="data-scope-key-name"
+                                />
+                                <select
+                                    value={k.source}
+                                    aria-label={`Key ${i + 1} source`}
+                                    onChange={(e) =>
+                                        patch({
+                                            keys: draft.keys.map((x, j) =>
+                                                j === i ? { ...x, source: e.target.value as DataScopeKeySource } : x,
+                                            ),
+                                        })
+                                    }
+                                    className={INPUT}
+                                    data-testid="data-scope-key-source"
+                                >
+                                    {SOURCES.map((s) => (
+                                        <option key={s.id} value={s.id}>
+                                            {s.label}
+                                        </option>
+                                    ))}
+                                </select>
+                                <button
+                                    type="button"
+                                    aria-label={`Remove key ${i + 1}`}
+                                    onClick={() => patch({ keys: draft.keys.filter((_, j) => j !== i) })}
+                                    className="p-1 border border-strong rounded hover:bg-surface-hover"
+                                >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        ))}
+                        <button
+                            type="button"
+                            onClick={() => patch({ keys: [...draft.keys, { key: '', source: 'declared' }] })}
+                            className="inline-flex items-center gap-1 text-xs text-primary-600 hover:underline"
+                            data-testid="data-scope-add-key"
+                        >
+                            <Plus className="w-3 h-3" /> Add a key
+                        </button>
+                    </div>
+
+                    {/* Rules: which tool argument names which kind of record. */}
+                    <div className="space-y-1.5">
+                        <p className="text-xs font-medium text-default">Tool arguments that name records</p>
+                        <p className="text-xs text-muted" data-testid="data-scope-tool-names">
+                            Tool: an MCP server&apos;s tool (<code className="font-mono">&lt;server id&gt;/&lt;tool&gt;</code>:
+                            a rule on one server&apos;s tool never judges another server&apos;s tool of the same name),{' '}
+                            <code className="font-mono">skill:&lt;skill name&gt;</code>,{' '}
+                            <code className="font-mono">a2a:&lt;agent card name&gt;</code>, or{' '}
+                            <code className="font-mono">model:&lt;function name&gt;</code> for a tool call the model
+                            asks for, which the agent may run outside Brutor.
+                        </p>
+                        {draft.rules.length > 0 && (
+                            <div className={TABLE_CONTAINER}>
+                                <table className="w-full text-xs">
+                                    <thead className={TABLE_THEAD}>
+                                        <tr>
+                                            <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Tool</th>
+                                            <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Argument</th>
+                                            <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Key</th>
+                                            <th className="px-2 py-1.5" />
+                                        </tr>
+                                    </thead>
+                                    <tbody className={TABLE_TBODY}>
+                                        {draft.rules.map((r, i) => {
+                                            const set = (p: Partial<typeof r>) =>
+                                                patch({ rules: draft.rules.map((x, j) => (j === i ? { ...x, ...p } : x)) });
+                                            return (
+                                                <tr key={i} data-testid="data-scope-rule-row">
+                                                    <td className="px-2 py-1">
+                                                        <DataScopeToolField
+                                                            value={r.tool}
+                                                            servers={servers}
+                                                            label={`Rule ${i + 1}`}
+                                                            onChange={(tool) => set({ tool })}
+                                                        />
+                                                    </td>
+                                                    <td className="px-2 py-1">
+                                                        <input
+                                                            type="text"
+                                                            value={r.argument}
+                                                            aria-label={`Rule ${i + 1} argument`}
+                                                            onChange={(e) => set({ argument: e.target.value })}
+                                                            className={`${INPUT} w-full font-mono`}
+                                                        />
+                                                    </td>
+                                                    <td className="px-2 py-1">
+                                                        <select
+                                                            value={r.key}
+                                                            aria-label={`Rule ${i + 1} key`}
+                                                            onChange={(e) => set({ key: e.target.value })}
+                                                            className={`${INPUT} w-full`}
+                                                        >
+                                                            {!keyNames.includes(r.key) && <option value={r.key}>{r.key || '—'}</option>}
+                                                            {keyNames.map((k) => (
+                                                                <option key={k} value={k}>
+                                                                    {k}
+                                                                </option>
+                                                            ))}
+                                                        </select>
+                                                    </td>
+                                                    <td className="px-2 py-1 text-right">
+                                                        <button
+                                                            type="button"
+                                                            aria-label={`Remove rule ${i + 1}`}
+                                                            onClick={() => patch({ rules: draft.rules.filter((_, j) => j !== i) })}
+                                                            className="p-1 border border-strong rounded hover:bg-surface-hover"
+                                                        >
+                                                            <Trash2 className="w-3.5 h-3.5" />
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => patch({ rules: [...draft.rules, { tool: '', argument: '', key: keyNames[0] ?? '' }] })}
+                            className="inline-flex items-center gap-1 text-xs text-primary-600 hover:underline"
+                            data-testid="data-scope-add-rule"
+                        >
+                            <Plus className="w-3 h-3" /> Add a rule
+                        </button>
+                    </div>
+
+                    <div className="space-y-1.5" data-testid="data-scope-unscoped">
+                        <p className="text-xs font-medium text-default">Tools that name no records</p>
+                        <p className="text-xs text-muted">
+                            A list or search tool: refused inside a run that declared its scope (enforce), recorded
+                            there (audit). Each one server&apos;s tool, like a rule.
+                        </p>
+                        {draft.unscoped_tools.map((t, i) => (
+                            <div key={i} className="flex items-start gap-2" data-testid="data-scope-unscoped-row">
+                                <div className="flex-1 min-w-0">
+                                    <DataScopeToolField
+                                        value={t}
+                                        servers={servers}
+                                        label={`Unscoped tool ${i + 1}`}
+                                        onChange={(tool) =>
+                                            patch({ unscoped_tools: draft.unscoped_tools.map((x, j) => (j === i ? tool : x)) })
+                                        }
+                                    />
+                                </div>
+                                <button
+                                    type="button"
+                                    aria-label={`Remove unscoped tool ${i + 1}`}
+                                    onClick={() => patch({ unscoped_tools: draft.unscoped_tools.filter((_, j) => j !== i) })}
+                                    className="p-1 border border-strong rounded hover:bg-surface-hover"
+                                >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        ))}
+                        <button
+                            type="button"
+                            onClick={() => patch({ unscoped_tools: [...draft.unscoped_tools, ''] })}
+                            className="inline-flex items-center gap-1 text-xs text-primary-600 hover:underline"
+                            data-testid="data-scope-add-unscoped"
+                        >
+                            <Plus className="w-3 h-3" /> Add a tool that names no records
+                        </button>
+                    </div>
+
+                    {saveError && (
+                        <p className="flex items-start gap-1.5 text-xs text-red-700" data-testid="data-scope-save-error">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            {saveError}
+                        </p>
+                    )}
+                    {shownWarnings.map((w, i) => (
+                        <p key={i} className="flex items-start gap-1.5 text-xs text-amber-800" data-testid="data-scope-warning">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            {w}
+                        </p>
                     ))}
-                    <button
-                        type="button"
-                        onClick={() => patch({ keys: [...draft.keys, { key: '', source: 'declared' }] })}
-                        className="inline-flex items-center gap-1 text-xs text-primary-600 hover:underline"
-                        data-testid="data-scope-add-key"
-                    >
-                        <Plus className="w-3 h-3" /> Add a key
-                    </button>
-                </div>
 
-                {/* Rules: which tool argument names which kind of record. */}
-                <div className="space-y-1.5">
-                    <p className="text-xs font-medium text-default">Tool arguments that name records</p>
-                    <p className="text-xs text-muted" data-testid="data-scope-tool-names">
-                        Tool: an MCP tool name, <code className="font-mono">skill:&lt;skill name&gt;</code>,{' '}
-                        <code className="font-mono">a2a:&lt;agent card name&gt;</code>, or{' '}
-                        <code className="font-mono">model:&lt;function name&gt;</code> for a tool call the model
-                        asks for, which the agent may run outside Brutor.
-                    </p>
-                    {draft.rules.length > 0 && (
-                        <div className={TABLE_CONTAINER}>
-                            <table className="w-full text-xs">
-                                <thead className={TABLE_THEAD}>
-                                    <tr>
-                                        <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Tool</th>
-                                        <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Argument</th>
-                                        <th className={`${TABLE_TH_TYPE} text-left px-2 py-1.5`}>Key</th>
-                                        <th className="px-2 py-1.5" />
-                                    </tr>
-                                </thead>
-                                <tbody className={TABLE_TBODY}>
-                                    {draft.rules.map((r, i) => {
-                                        const set = (p: Partial<typeof r>) =>
-                                            patch({ rules: draft.rules.map((x, j) => (j === i ? { ...x, ...p } : x)) });
-                                        return (
-                                            <tr key={i} data-testid="data-scope-rule-row">
-                                                <td className="px-2 py-1">
-                                                    <input
-                                                        type="text"
-                                                        value={r.tool}
-                                                        aria-label={`Rule ${i + 1} tool`}
-                                                        onChange={(e) => set({ tool: e.target.value })}
-                                                        className={`${INPUT} w-full font-mono`}
-                                                    />
-                                                </td>
-                                                <td className="px-2 py-1">
-                                                    <input
-                                                        type="text"
-                                                        value={r.argument}
-                                                        aria-label={`Rule ${i + 1} argument`}
-                                                        onChange={(e) => set({ argument: e.target.value })}
-                                                        className={`${INPUT} w-full font-mono`}
-                                                    />
-                                                </td>
-                                                <td className="px-2 py-1">
-                                                    <select
-                                                        value={r.key}
-                                                        aria-label={`Rule ${i + 1} key`}
-                                                        onChange={(e) => set({ key: e.target.value })}
-                                                        className={`${INPUT} w-full`}
-                                                    >
-                                                        {!keyNames.includes(r.key) && <option value={r.key}>{r.key || '—'}</option>}
-                                                        {keyNames.map((k) => (
-                                                            <option key={k} value={k}>
-                                                                {k}
-                                                            </option>
-                                                        ))}
-                                                    </select>
-                                                </td>
-                                                <td className="px-2 py-1 text-right">
-                                                    <button
-                                                        type="button"
-                                                        aria-label={`Remove rule ${i + 1}`}
-                                                        onClick={() => patch({ rules: draft.rules.filter((_, j) => j !== i) })}
-                                                        className="p-1 border border-strong rounded hover:bg-surface-hover"
-                                                    >
-                                                        <Trash2 className="w-3.5 h-3.5" />
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
-                        </div>
-                    )}
-                    <button
-                        type="button"
-                        onClick={() => patch({ rules: [...draft.rules, { tool: '', argument: '', key: keyNames[0] ?? '' }] })}
-                        className="inline-flex items-center gap-1 text-xs text-primary-600 hover:underline"
-                        data-testid="data-scope-add-rule"
-                    >
-                        <Plus className="w-3 h-3" /> Add a rule
-                    </button>
-                </div>
-
-                <label className="block text-xs text-muted">
-                    Tools that name no records (comma-separated)
-                    <input
-                        type="text"
-                        value={unscopedText}
-                        onChange={(e) => patch({}, e.target.value)}
-                        placeholder="e.g. search_docs, get_weather"
-                        aria-label="Unscoped tools"
-                        className={`mt-1 w-full ${INPUT} font-mono`}
-                        data-testid="data-scope-unscoped"
-                    />
-                </label>
-
-                {saveError && (
-                    <p className="flex items-start gap-1.5 text-xs text-red-700" data-testid="data-scope-save-error">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        {saveError}
-                    </p>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            disabled={busy === 'save'}
+                            onClick={() => void save()}
+                            className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded-lg disabled:opacity-50"
+                            data-testid="data-scope-save"
+                        >
+                            Save data scope
+                        </button>
+                        {saved && (
+                            <span className="text-xs text-green-700" data-testid="data-scope-saved">
+                                Saved — the gateway applies it within 30 seconds.
+                            </span>
+                        )}
+                    </div>
+                    </>
                 )}
-                {warnings.map((w, i) => (
-                    <p key={i} className="flex items-start gap-1.5 text-xs text-amber-800" data-testid="data-scope-warning">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        {w}
-                    </p>
-                ))}
-
-                <div className="flex items-center gap-2">
-                    <button
-                        type="button"
-                        disabled={busy === 'save'}
-                        onClick={() => void save()}
-                        className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded-lg disabled:opacity-50"
-                        data-testid="data-scope-save"
-                    >
-                        Save data scope
-                    </button>
-                    {saved && (
-                        <span className="text-xs text-green-700" data-testid="data-scope-saved">
-                            Saved — the gateway applies it within 30 seconds.
-                        </span>
-                    )}
-                </div>
             </div>
 
             {activity && <ActivityTable activity={activity} />}
 
-            <ReachRules
-                aiSystemId={aiSystemId}
-                rules={rules}
-                keyNames={keyNames}
-                busy={busy}
-                setBusy={setBusy}
-                reload={reload}
-                api={{ createReachRule, updateReachRule, deleteReachRule, previewReachRule }}
-            />
+            {data && (
+                <ReachRules
+                    aiSystemId={aiSystemId}
+                    rules={rules}
+                    keyNames={keyNames}
+                    busy={busy}
+                    setBusy={setBusy}
+                    reload={reload}
+                    api={{ createReachRule, updateReachRule, deleteReachRule, previewReachRule }}
+                />
+            )}
         </div>
     );
 }

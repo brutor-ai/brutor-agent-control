@@ -2,8 +2,7 @@
 /target
 
 # NOTE: Cargo.lock IS committed because this crate ships as a deployed
-# binary (the `brutor-skill-runner` container in the SaaS ECS cluster
-# and the trial bundle). The official Rust guidance: applications
+# binary (the `brutor-skill-runner` container of the packages). The official Rust guidance: applications
 # commit lockfiles, libraries don't — the security-boundary container
 # image must build from the same dependency set every time.
 

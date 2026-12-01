@@ -22,10 +22,14 @@
 //! commitment to the row chain up to `seq_end` — rewriting `proxy_logs`
 //! would have to rewrite the witnessed log too.
 //!
-//! Bounded work: only chains that appear on this tenant's rows since the
-//! previous head (with a 15-minute overlap for checkpoints written after
-//! their rows), at most [`MAX_CHAINS_PER_HEAD`] per head, deduplicated by
-//! `action_id` so a chain head is sealed into a tenant log once.
+//! Every chain due is sealed: each chain that appears on this tenant's rows
+//! since the previous head (with a 15-minute overlap for checkpoints written
+//! after their rows), deduplicated by `action_id` so a chain head is sealed
+//! into a tenant log once. There is no cap on how many: the next head's
+//! window starts after this one, so a chain left out here would never be
+//! sealed. The work is bounded by the writers, not by a number: a chain is
+//! one writer process, so a head seals one record per replica that carried
+//! the tenant's rows since the last head.
 
 use crate::services::evidence::mint::Minted;
 use brutor_evidence::record::{Disposition, RecordBuilder, Reference, approver, decision, kind};
@@ -35,7 +39,6 @@ use sqlx::{Postgres, Transaction};
 
 pub const RECORD_TYPE: &str = "ai.brutor.audit-chain-head";
 pub const SURFACE: &str = "audit_chain";
-pub const MAX_CHAINS_PER_HEAD: i64 = 32;
 /// With no previous head, look this far back for chain activity.
 const FIRST_HEAD_LOOKBACK: &str = "1 hour";
 /// Checkpoints are written after their rows; overlap the window by this.
@@ -84,7 +87,8 @@ async fn build(
 ) -> Result<Vec<Minted>, sqlx::Error> {
     // The newest checkpoint per chain that covers this tenant's newest row
     // on that chain, for chains active on the tenant since the last head.
-    let rows: Vec<(String, i64, String, String)> = sqlx::query_as(&format!(
+    // The text is built from constants only; every value is bound.
+    let rows: Vec<(String, i64, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH since AS ( \
            SELECT COALESCE(MAX(issued_at) - interval '{OVERLAP}', now() - interval '{FIRST_HEAD_LOOKBACK}') AS t \
            FROM evidence_tree_heads WHERE log_id = $2 \
@@ -93,7 +97,6 @@ async fn build(
            FROM proxy_logs p, since \
            WHERE p.tenant_id = $1 AND p.timestamp >= since.t AND p.chain_id IS NOT NULL \
            GROUP BY p.chain_id \
-           ORDER BY MAX(p.timestamp) DESC LIMIT {MAX_CHAINS_PER_HEAD} \
          ) \
          SELECT c.chain_id, k.seq_end, k.head_hash, k.signature FROM chains c \
          CROSS JOIN LATERAL ( \
@@ -102,7 +105,7 @@ async fn build(
            ORDER BY a.seq_end DESC LIMIT 1 \
          ) k \
          ORDER BY c.chain_id"
-    ))
+    )))
     .bind(tenant)
     .bind(log_id)
     .fetch_all(&mut **tx)
@@ -120,7 +123,7 @@ async fn build(
     .bind(&action_ids)
     .fetch_all(&mut **tx)
     .await?;
-    let now = chrono::Utc::now();
+    let now = brutor_time::UtcDateTime::now();
     let mut out = Vec::new();
     for (chain_id, seq_end, head_hash, signature) in rows {
         let aid = action_id(&chain_id, seq_end);
@@ -151,9 +154,9 @@ pub fn record_for(
     seq_end: i64,
     head_hash: &str,
     signature_hex: &str,
-    at: chrono::DateTime<chrono::Utc>,
+    at: brutor_time::UtcDateTime,
 ) -> Result<Minted, brutor_evidence::RecordError> {
-    let ts = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts = at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true);
     let mut b = RecordBuilder::new(action_id(chain_id, seq_end), tenant, ts);
     b.kind = kind::FYI.into();
     b.verdict = brutor_evidence::record::verdict::RECORDED.into();
@@ -218,7 +221,7 @@ mod tests {
             41,
             &"ab".repeat(32),
             &"cd".repeat(64),
-            chrono::Utc::now(),
+            brutor_time::UtcDateTime::now(),
         )
         .unwrap();
         let v = brutor_evidence::verify(&m.record, None);

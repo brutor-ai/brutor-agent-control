@@ -123,8 +123,12 @@ def test_the_engine_takes_tls_from_the_url_and_fixes_the_pool(monkeypatch):
     )
     monkeypatch.setenv("BRUTOR_CONTROL_PLANE_DB_POOL_SIZE", "7")
     monkeypatch.delenv("BRUTOR_DB_COMMAND_TIMEOUT_SECS", raising=False)
+    from app.database import stored_json
+
     engine = load_database_config().get_engine_config()
     assert engine == {
+        # Every JSON value is stored by the stored-JSON writer (`test_stored_json_numbers.py`).
+        "json_serializer": stored_json.dumps,
         "pool_pre_ping": True,
         "pool_size": 7,
         "max_overflow": 7,

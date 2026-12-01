@@ -15,12 +15,13 @@ registry; this file ONLY adds the read-side `CacheStatsResponse` shape.
 
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.system_ops import CacheLayer, CacheScope
 
 
-class CacheLayerStats(BaseModel):
+class CacheLayerStats(BrutorModel):
     """One card in the Caches page grid.
 
     All counters are best-effort — see
@@ -83,7 +84,7 @@ class CacheLayerStats(BaseModel):
     )
 
 
-class CacheStatsResponse(BaseModel):
+class CacheStatsResponse(BrutorModel):
     """GET /v1/admin/system/caches body."""
 
     model_config = ConfigDict(extra="forbid")

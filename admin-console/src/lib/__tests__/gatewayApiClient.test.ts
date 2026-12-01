@@ -17,32 +17,24 @@ import { SERVER_UPDATE_FIELDS } from '../gatewayApi/mcpServers'
 import type { MCPServerConfig } from '../types'
 import {
     GatewayApiClient,
-    TokenExpiredError,
+    SessionEndedError,
     GatewayAPIError,
-    TOKEN_EXPIRED_EVENT
+    SESSION_ENDED_EVENT
 } from '../gatewayApiClient'
 
-// Helper: create a mock JWT with configurable expiry
-function createMockJwt(exp: number): string {
-    const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
-        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-    const payload = btoa(JSON.stringify({
-        sub: 'admin-123',
-        admin_type: 'tenant',
-        tenant_id: 'default',
-        exp,
-        iat: Math.floor(Date.now() / 1000),
-    })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-    const sig = btoa('mock').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-    return `${header}.${payload}.${sig}`
+import { forgetSession, hasSession, holdSession } from '../gatewayApi/base'
+
+/** The session the Control Plane's refusal names when it has ended. */
+function sessionEnded(): Response {
+    return new Response(JSON.stringify({ detail: { code: 'session_ended', message: 'Invalid or expired token: sign in again.' } }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+    })
 }
 
-function validJwt(): string {
-    return createMockJwt(Math.floor(Date.now() / 1000) + 3600)
-}
-
-function expiredJwt(): string {
-    return createMockJwt(Math.floor(Date.now() / 1000) - 60)
+/** A signed-in page: the session's CSRF token is held. */
+function signedIn(): void {
+    holdSession('csrf-test', null)
 }
 
 describe('GatewayApiClient', () => {
@@ -63,97 +55,47 @@ describe('GatewayApiClient', () => {
             expect(c).toBeDefined()
         })
 
-        it('loads token from localStorage on construction', () => {
-            localStorage.setItem('gateway_auth_token', 'stored-token')
-            // Constructed for its side effect — the assertion is that
-            // construction reads the token rather than clearing it.
-            new GatewayApiClient('http://localhost:5000')
-            // Verify by checking localStorage is still set (token loaded internally)
-            expect(localStorage.getItem('gateway_auth_token')).toBe('stored-token')
-        })
     })
 
     // =========================================================================
-    // Token Management
+    // The session: the Control Plane's cookie, never a token of the page's
     // =========================================================================
 
-    describe('setAuthToken', () => {
-        it('stores token in localStorage', () => {
-            const token = validJwt()
-            client.setAuthToken(token)
-
-            expect(localStorage.getItem('gateway_auth_token')).toBe(token)
-        })
-    })
-
-    describe('clearAuthToken', () => {
-        it('clears token from localStorage', () => {
-            client.setAuthToken(validJwt())
-            client.clearAuthToken()
-
-            expect(localStorage.getItem('gateway_auth_token')).toBeNull()
-        })
-    })
-
-    // =========================================================================
-    // Token Expiration — Client-Side Detection
-    // =========================================================================
-
-    describe('token expiration', () => {
+    describe('the end of the session', () => {
         afterEach(() => {
             vi.restoreAllMocks()
+            forgetSession()
         })
 
-        it('throws TokenExpiredError before fetch if token is expired', async () => {
-            client.setAuthToken(expiredJwt())
+        it('throws SessionEndedError on the refusal of a dead session', async () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(sessionEnded())
+            signedIn()
 
             await expect(
-                client.request('/v1/admin/some-endpoint')
-            ).rejects.toThrow(TokenExpiredError)
+                client.request('/v1/admin/some-endpoint', { retries: 0 })
+            ).rejects.toThrow(SessionEndedError)
         })
 
-        it('clears auth state on expiration', async () => {
-            client.setAuthToken(expiredJwt())
-
-            try {
-                await client.request('/v1/admin/test')
-            } catch {
-                // expected
-            }
-
-            expect(localStorage.getItem('gateway_auth_token')).toBeNull()
-        })
-
-        it('dispatches TOKEN_EXPIRED_EVENT', async () => {
-            client.setAuthToken(expiredJwt())
+        it('dispatches SESSION_ENDED_EVENT and calls the client owner back', async () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(sessionEnded())
+            const onEnded = vi.fn()
+            const c = new GatewayApiClient('http://localhost:5000', undefined, onEnded)
+            signedIn()
             const handler = vi.fn()
-            window.addEventListener(TOKEN_EXPIRED_EVENT, handler)
+            window.addEventListener(SESSION_ENDED_EVENT, handler)
 
             try {
-                await client.request('/v1/admin/test')
+                await c.request('/v1/admin/test', { retries: 0 })
             } catch {
                 // expected
             }
 
             expect(handler).toHaveBeenCalledTimes(1)
-            window.removeEventListener(TOKEN_EXPIRED_EVENT, handler)
+            expect(onEnded).toHaveBeenCalledTimes(1)
+            window.removeEventListener(SESSION_ENDED_EVENT, handler)
         })
 
-        it('calls onTokenExpired callback', async () => {
-            const onExpired = vi.fn()
-            const c = new GatewayApiClient('http://localhost:5000', undefined, onExpired)
-            c.setAuthToken(expiredJwt())
-
-            try {
-                await c.request('/v1/admin/test')
-            } catch {
-                // expected
-            }
-
-            expect(onExpired).toHaveBeenCalledTimes(1)
-        })
-
-        it('does not throw for valid token', async () => {
+        it('answers a live session', async () => {
             vi.spyOn(globalThis, 'fetch').mockResolvedValue(
                 new Response(JSON.stringify({ ok: true }), {
                     status: 200,
@@ -161,7 +103,7 @@ describe('GatewayApiClient', () => {
                 })
             )
 
-            client.setAuthToken(validJwt())
+            signedIn()
             const result = await client.request('/v1/admin/test')
             expect(result).toEqual({ ok: true })
         })
@@ -174,9 +116,10 @@ describe('GatewayApiClient', () => {
     describe('request headers', () => {
         afterEach(() => {
             vi.restoreAllMocks()
+            forgetSession()
         })
 
-        it('includes Authorization header when token is set', async () => {
+        it('sends the cookie and never an Authorization header', async () => {
             vi.spyOn(globalThis, 'fetch').mockResolvedValue(
                 new Response(JSON.stringify({}), {
                     status: 200,
@@ -184,27 +127,12 @@ describe('GatewayApiClient', () => {
                 })
             )
 
-            const token = validJwt()
-            client.setAuthToken(token)
+            signedIn()
             await client.request('/v1/admin/test')
 
             const [, init] = vi.mocked(fetch).mock.calls[0]
             const headers = init?.headers as Record<string, string>
-            expect(headers['Authorization']).toBe(`Bearer ${token}`)
-        })
-
-        it('does not include Authorization when no token', async () => {
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({}), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-
-            await client.request('/v1/admin/test')
-
-            const [, init] = vi.mocked(fetch).mock.calls[0]
-            const headers = init?.headers as Record<string, string>
+            expect(init?.credentials).toBe('include')
             expect(headers['Authorization']).toBeUndefined()
         })
 
@@ -244,35 +172,27 @@ describe('GatewayApiClient', () => {
                 })
             )
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/missing')
             ).rejects.toThrow(GatewayAPIError)
         })
 
-        it('handles 401 with TOKEN_EXPIRED code as TokenExpiredError', async () => {
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({
-                    detail: 'Token expired',
-                    code: 'TOKEN_EXPIRED'
-                }), {
-                    status: 401,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
+        it('handles the refusal of a dead session as SessionEndedError', async () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(sessionEnded())
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { retries: 0 })
-            ).rejects.toThrow(TokenExpiredError)
+            ).rejects.toThrow(SessionEndedError)
         })
 
         it('handles network error', async () => {
             vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'))
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { retries: 0 })
@@ -284,7 +204,7 @@ describe('GatewayApiClient', () => {
                 new Response(null, { status: 204 })
             )
 
-            client.setAuthToken(validJwt())
+            signedIn()
             const result = await client.request('/v1/admin/test')
             expect(result).toBeUndefined()
         })
@@ -310,7 +230,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 }))
 
-            client.setAuthToken(validJwt())
+            signedIn()
             const result = await client.request('/v1/admin/test', { retries: 1, retryDelay: 10 })
 
             expect(result).toEqual({ ok: true })
@@ -326,7 +246,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 }))
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { method: 'POST', body: '{}', retries: 3, retryDelay: 10 })
@@ -342,7 +262,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 }))
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { method: 'DELETE', retries: 3, retryDelay: 10 })
@@ -362,7 +282,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 }))
 
-            client.setAuthToken(validJwt())
+            signedIn()
             const result = await client.request('/v1/admin/test', {
                 method: 'POST', body: '{}', idempotent: true, retries: 1, retryDelay: 10,
             })
@@ -378,7 +298,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 }))
 
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { retries: 3, retryDelay: 10 })
@@ -388,37 +308,35 @@ describe('GatewayApiClient', () => {
             expect(fetchMock).toHaveBeenCalledTimes(1)
         })
 
-        it('does NOT retry TokenExpiredError', async () => {
-            const fetchMock = vi.spyOn(globalThis, 'fetch')
-            client.setAuthToken(expiredJwt())
+        it('does NOT retry SessionEndedError', async () => {
+            const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => sessionEnded())
+            signedIn()
 
             await expect(
                 client.request('/v1/admin/test', { retries: 3 })
-            ).rejects.toThrow(TokenExpiredError)
+            ).rejects.toThrow(SessionEndedError)
 
-            // fetch should never be called (pre-request check catches it)
-            expect(fetchMock).not.toHaveBeenCalled()
+            // Asked once: a session that ended is not asked for again.
+            expect(fetchMock).toHaveBeenCalledTimes(1)
         })
     })
 
     // =========================================================================
-    // Login After Session Expiry
+    // Sign-in
     // =========================================================================
 
-    describe('login after session expiry', () => {
+    describe('sign-in', () => {
         afterEach(() => {
             vi.restoreAllMocks()
+            forgetSession()
         })
 
-        it('login clears expired token before making request', async () => {
-            // Set an expired token (simulates session timeout)
-            client.setAuthToken(expiredJwt())
-            expect(localStorage.getItem('gateway_auth_token')).not.toBeNull()
-
-            // Mock successful login response
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        it('forgets what was held, sends no credential of its own, and holds the answered session', async () => {
+            signedIn()
+            vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
                 new Response(JSON.stringify({
-                    access_token: validJwt(),
+                    csrf_token: 'csrf-new',
+                    session_expires_at: '2099-01-01T00:00:00+00:00',
                     admin: { id: 'admin-1', username: 'admin' },
                     admin_type: 'tenant',
                 }), {
@@ -427,78 +345,15 @@ describe('GatewayApiClient', () => {
                 })
             )
 
-            // Login should NOT throw TokenExpiredError
-            const result = await client.login({
-                username: 'admin',
-                password: 'Admin123!',
-               
-                tenant_id: 'default',
-            })
+            const result = await client.login({ username: 'admin', password: 'Admin123!', tenant_id: 'default' })
 
             expect(result.user).toBeDefined()
-            // Token should now be the new valid one
-            expect(localStorage.getItem('gateway_auth_token')).not.toBeNull()
-        })
-
-        it('login sends request without Authorization header', async () => {
-            client.setAuthToken(expiredJwt())
-
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({
-                    access_token: validJwt(),
-                    admin: { id: 'admin-1', username: 'admin' },
-                    admin_type: 'tenant',
-                }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-
-            await client.login({
-                username: 'admin',
-                password: 'Admin123!',
-               
-                tenant_id: 'default',
-            })
-
-            // Verify no Authorization header was sent (login is unauthenticated)
             const [, init] = vi.mocked(fetch).mock.calls[0]
             const headers = init?.headers as Record<string, string>
             expect(headers['Authorization']).toBeUndefined()
-        })
-
-        it('authenticated request includes Authorization header', async () => {
-            const token = validJwt()
-            client.setAuthToken(token)
-
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({ ok: true }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-
-            await client.request('/v1/admin/some-endpoint')
-
-            const [, init] = vi.mocked(fetch).mock.calls[0]
-            const headers = init?.headers as Record<string, string>
-            expect(headers['Authorization']).toBe(`Bearer ${token}`)
-        })
-
-        it('request without token sends no Authorization header', async () => {
-            // No token set — simulates unauthenticated request
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({ ok: true }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-
-            await client.request('/v1/admin/public-endpoint')
-
-            const [, init] = vi.mocked(fetch).mock.calls[0]
-            const headers = init?.headers as Record<string, string>
-            expect(headers['Authorization']).toBeUndefined()
+            expect(headers['X-CSRF-Token']).toBeUndefined()
+            expect(init?.credentials).toBe('include')
+            expect(localStorage.length).toBe(0)
         })
     })
 
@@ -518,7 +373,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await client.createServer({
                 name: 'Map MCP',
@@ -538,6 +393,52 @@ describe('GatewayApiClient', () => {
             expect(body.enabled).toBe(true)
         })
 
+        // The create refuses a field it does not take. The form holds an id
+        // (the Control Plane gives the server its own) and, in a server read
+        // back, what the Control Plane states about it: none of it is sent.
+        it('createServer sends only what the create accepts', async () => {
+            const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+                new Response(JSON.stringify({ server: { id: 'mcp-1' } }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                })
+            )
+            signedIn()
+
+            await client.createServer({
+                id: '',
+                name: 'Map MCP',
+                description: 'Maps',
+                version: '1.0',
+                base_url: 'http://mcp:3001',
+                mcp_endpoint_path: '/mcp',
+                auth_type: 'none',
+                timeout: 30,
+                enabled: true,
+                mcp_apps_enabled: true,
+                wants_listener: true,
+                region: '',
+                health_status: 'unknown',
+                created_by: 'admin',
+            } as unknown as Parameters<typeof client.createServer>[0], false)
+
+            const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+            expect(url).toContain('/v1/admin/mcp-servers?discover_capabilities=false')
+            expect(JSON.parse(init?.body as string)).toEqual({
+                name: 'Map MCP',
+                description: 'Maps',
+                version: '1.0',
+                base_url: 'http://mcp:3001',
+                mcp_endpoint_path: '/mcp',
+                auth_type: 'none',
+                timeout: 30,
+                enabled: true,
+                mcp_apps_enabled: true,
+                wants_listener: true,
+                region: '',
+            })
+        })
+
         it('updateServer forwards a partial mcp_apps_enabled change', async () => {
             const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
                 new Response(JSON.stringify({ id: 'mcp-1', mcp_apps_enabled: false }), {
@@ -545,7 +446,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await client.updateServer('mcp-1', { mcp_apps_enabled: false })
 
@@ -563,7 +464,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
 
             // The form holds the server as the list returned it, with what was edited.
             await client.updateServer('mcp-1', {
@@ -618,7 +519,10 @@ describe('GatewayApiClient', () => {
             const start = generated.indexOf('        ServerUpdateRequest: {')
             expect(start).toBeGreaterThan(0)
             const schema = generated.slice(start, generated.indexOf('\n        };', start))
-            const fields = [...schema.matchAll(/^ {12}([a-z_]+)\??:/gm)].map((m) => m[1]).sort()
+            // The server's fact-source trust is set on its own
+            // (`setMcpServerFactTrust`), never with the rest of the server.
+            const alone = ['trusted_fact_source']
+            const fields = [...new Set([...schema.matchAll(/^ {12}([a-z_]+)\??:/gm)].map((m) => m[1]))].filter((f) => !alone.includes(f)).sort()
             expect(fields.length).toBeGreaterThan(10)
             expect([...SERVER_UPDATE_FIELDS].sort()).toEqual(fields)
         })
@@ -630,7 +534,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
 
             await client.createServer({
                 name: 'Bare',
@@ -659,12 +563,13 @@ describe('GatewayApiClient', () => {
             vi.restoreAllMocks()
         })
 
-        // These six methods control the Accept/Content-Type header or send
+        // These methods control the Accept/Content-Type header or send
         // FormData, and must still go through request(). A direct `fetch`
-        // runs no client-side expiry pre-check, routes no server 401 through
-        // handleTokenExpired(), and sets no timeout — a hung compliance CSV
-        // export would never abort and an expired session would surface as the
-        // raw string "Export failed: 401" while the console stays "logged in".
+        // sends neither the cookie nor the CSRF token, routes no refusal of a
+        // dead session to the sign-out, and sets no timeout — a hung
+        // compliance CSV export would never abort and an ended session would
+        // surface as the raw string "Export failed: 401" while the console
+        // stays "logged in".
         const cases: Array<[string, (c: GatewayApiClient) => Promise<unknown>]> = [
             ['exportArgumentPoliciesYaml', (c) => c.exportArgumentPoliciesYaml()],
             ['importArgumentPoliciesYaml', (c) => c.importArgumentPoliciesYaml('- name: x')],
@@ -674,27 +579,20 @@ describe('GatewayApiClient', () => {
                 c.uploadProviderIcon('prov-1', new File(['x'], 'i.png', { type: 'image/png' }))],
         ]
 
-        it.each(cases)('%s refuses to send on an expired token', async (_name, call) => {
-            const fetchMock = vi.spyOn(globalThis, 'fetch')
-            client.setAuthToken(expiredJwt())
+        it.each(cases)('%s signs out on the refusal of a dead session', async (_name, call) => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(sessionEnded())
+            signedIn()
 
-            await expect(call(client)).rejects.toBeInstanceOf(TokenExpiredError)
-            // Never left the browser, and the session was torn down.
-            expect(fetchMock).not.toHaveBeenCalled()
-            expect(localStorage.getItem('gateway_auth_token')).toBeNull()
+            await expect(call(client)).rejects.toBeInstanceOf(SessionEndedError)
+            expect(hasSession()).toBe(false)
         })
 
-        it.each(cases)('%s clears the session on a server 401', async (_name, call) => {
-            vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-                new Response(JSON.stringify({ code: 'TOKEN_EXPIRED' }), {
-                    status: 401,
-                    headers: { 'Content-Type': 'application/json' },
-                })
-            )
-            client.setAuthToken(validJwt())
-
-            await expect(call(client)).rejects.toBeInstanceOf(TokenExpiredError)
-            expect(localStorage.getItem('gateway_auth_token')).toBeNull()
+        it.each(cases)('%s sends the cookie', async (_name, call) => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('x', { status: 200, headers: { 'Content-Type': 'text/plain' } }))
+            signedIn()
+            await call(client).catch(() => undefined)
+            const [, init] = vi.mocked(fetch).mock.calls[0]
+            expect(init?.credentials).toBe('include')
         })
 
         it('exportArgumentPoliciesYaml returns YAML text, not a parsed object', async () => {
@@ -704,7 +602,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/x-yaml' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
             await expect(client.exportArgumentPoliciesYaml()).resolves.toBe('- name: policy-a\n')
         })
 
@@ -716,7 +614,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
             await client.importArgumentPoliciesYaml('- name: x')
 
             const [, init] = fetchMock.mock.calls[0]
@@ -731,7 +629,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'application/json' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
             await client.uploadProviderIcon('prov-1', new File(['x'], 'i.png', { type: 'image/png' }))
 
             const [, init] = fetchMock.mock.calls[0]
@@ -748,7 +646,7 @@ describe('GatewayApiClient', () => {
                     headers: { 'Content-Type': 'text/csv' },
                 })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
             await expect(client.fetchCostFocusCsv({ period_hours: 24 })).resolves.toBe('a,b\n1,2\n')
         })
 
@@ -756,7 +654,7 @@ describe('GatewayApiClient', () => {
             vi.spyOn(globalThis, 'fetch').mockResolvedValue(
                 new Response('a,b\n', { status: 200, headers: { 'Content-Type': 'text/csv' } })
             )
-            client.setAuthToken(validJwt())
+            signedIn()
             await expect(client.downloadComplianceExportCsv('gdpr/article-30'))
                 .resolves.toBeInstanceOf(Blob)
         })
@@ -768,7 +666,7 @@ describe('GatewayApiClient', () => {
 
     describe('AbortSignal and timeout handling', () => {
         it('honours a caller-supplied AbortSignal', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const controller = new AbortController()
             // Never resolves on its own — only the abort can end it. If the
             // client's own `signal` in the fetch init overwrote the caller's,
@@ -787,7 +685,7 @@ describe('GatewayApiClient', () => {
         })
 
         it('an already-aborted signal never reaches the network', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(new Response('{}', { status: 200 })))
             vi.stubGlobal('fetch', fetchMock)
 
@@ -806,7 +704,7 @@ describe('GatewayApiClient', () => {
         })
 
         it('clears its timeout when the request fails, not only when it succeeds', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const clearSpy = vi.spyOn(globalThis, 'clearTimeout')
             vi.stubGlobal('fetch', vi.fn(() =>
                 Promise.resolve(new Response('{"detail":"nope"}', { status: 500 }))
@@ -830,7 +728,7 @@ describe('GatewayApiClient', () => {
 
     describe('retry on transient failures', () => {
         it('retries a network error', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const fetchMock = vi.fn()
                 .mockRejectedValueOnce(new TypeError('Failed to fetch'))
                 .mockResolvedValueOnce(new Response('{"ok":true}', {
@@ -850,7 +748,7 @@ describe('GatewayApiClient', () => {
         })
 
         it('retries a timeout', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const abort = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
             const fetchMock = vi.fn()
                 .mockRejectedValueOnce(abort())
@@ -869,7 +767,7 @@ describe('GatewayApiClient', () => {
         })
 
         it('does NOT retry when the caller aborted', async () => {
-            client.setAuthToken(validJwt())
+            signedIn()
             const controller = new AbortController()
             const fetchMock = vi.fn((_url: string, init: RequestInit) =>
                 new Promise((_resolve, reject) => {

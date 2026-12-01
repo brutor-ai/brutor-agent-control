@@ -17,9 +17,10 @@ the health, drift and liveness columns.
 
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.resource_group import (
     EuAiActRiskTier,
@@ -28,7 +29,7 @@ from app.api.v1.models.admin.resource_group import (
 )
 
 
-class AISystemMembers(BaseModel):
+class AISystemMembers(BrutorModel):
     """What the system is made of. `agents` counts its own member
     identities; models / MCP servers / skills count what it can reach — its
     own bindings plus those inherited from ancestors while
@@ -41,7 +42,7 @@ class AISystemMembers(BaseModel):
     skills: int = Field(0, description="Agent skills the system can reach (own + inherited, enabled)")
 
 
-class AISystemComposition(BaseModel):
+class AISystemComposition(BrutorModel):
     """The system's place in the composition: its members, what
     it depends on and what uses it."""
 
@@ -67,7 +68,7 @@ class AISystemComposition(BaseModel):
     child_groups: int = Field(0, description="Direct child resource groups")
 
 
-class AISystemLiveness(BaseModel):
+class AISystemLiveness(BrutorModel):
     """The ONE liveness verdict — same value as the liveness
     panel and the health scorer."""
 
@@ -75,13 +76,13 @@ class AISystemLiveness(BaseModel):
     reason: str
 
 
-class AISystemTierSource(BaseModel):
+class AISystemTierSource(BrutorModel):
     system_id: str
     system_name: Optional[str] = None
     tier: Optional[str] = None
 
 
-class AISystemCardAgent(BaseModel):
+class AISystemCardAgent(BrutorModel):
     """Who the agent is: its registered identity, the implementation the
     latest run reported, and the outcome catalogue and contract it runs under."""
 
@@ -97,7 +98,7 @@ class AISystemCardAgent(BaseModel):
     contract_status: Optional[str] = None
 
 
-class AISystemCardGateway(BaseModel):
+class AISystemCardGateway(BrutorModel):
     """What the gateway enforces on this system's traffic. Counts are
     EFFECTIVE: bindings on the system and every ancestor (guardrails and
     policies are additive; limits restrictive, so a key set at two levels
@@ -109,7 +110,7 @@ class AISystemCardGateway(BaseModel):
     blocks: int = Field(0, description="Guardrail blocks + policy denials in the window")
 
 
-class AISystemCardResources(BaseModel):
+class AISystemCardResources(BrutorModel):
     """What the system may reach — bindings on the system itself."""
 
     models: int = 0
@@ -118,7 +119,7 @@ class AISystemCardResources(BaseModel):
     delegate_agents: int = Field(0, description="A2A agent cards the system may delegate to")
 
 
-class AISystemCardKpis(BaseModel):
+class AISystemCardKpis(BrutorModel):
     """Observability and evaluation over the window. Every per-run figure
     is None when there is nothing to compute it over — 'no runs' and
     'zero' mean opposite things."""
@@ -135,7 +136,7 @@ class AISystemCardKpis(BaseModel):
             "the served-call classification."
         ),
     )
-    traces: int = Field(0, description="Runs (one trace each), replays excluded; served calls on the 'served_calls' basis")
+    traces: int = Field(0, description="Runs (one trace each); served calls on the 'served_calls' basis")
     spans: int = Field(0, description="Actions across those runs (LLM, tool, skill, A2A calls)")
     success_rate: Optional[float] = Field(None, description="success / (success + deviation + failed)")
     failed: int = 0
@@ -150,7 +151,7 @@ class AISystemCardKpis(BaseModel):
     last_eval_at: Optional[str] = None
 
 
-class AISystemCardFacts(BaseModel):
+class AISystemCardFacts(BrutorModel):
     """The gallery card's extra facts — attached only with `include_card=true`."""
 
     agent: AISystemCardAgent
@@ -159,7 +160,7 @@ class AISystemCardFacts(BaseModel):
     kpis: AISystemCardKpis
 
 
-class AISystemSummary(BaseModel):
+class AISystemSummary(BrutorModel):
     """One row on the fleet board."""
 
     id: str = Field(..., description="Resource group id — the AI System's identity")
@@ -206,6 +207,14 @@ class AISystemSummary(BaseModel):
             "Regulated role this tenant holds for the system: "
             "provider | deployer | provider_and_deployer | importer | "
             "distributor | product_manufacturer | authorised_representative."
+        ),
+    )
+    compliance_frameworks: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description=(
+            "The compliance profile's framework blocks (empty without a profile). "
+            "Read with the EU AI Act tier for the high-risk decision: Korea's "
+            "`classification: high_impact` counts as high risk."
         ),
     )
 
@@ -333,7 +342,7 @@ class AISystemSummary(BaseModel):
     updated_at: Optional[str] = None
 
 
-class AISystemFleetStats(BaseModel):
+class AISystemFleetStats(BrutorModel):
     """Aggregate counters across the returned fleet."""
 
     total: int = Field(0, description="AI Systems matching the filter")
@@ -345,7 +354,7 @@ class AISystemFleetStats(BaseModel):
     fully_documented: int = Field(0, description="Systems with no governance gaps")
 
 
-class AISystemFleetResponse(BaseModel):
+class AISystemFleetResponse(BrutorModel):
     """The fleet board payload."""
 
     systems: List[AISystemSummary]

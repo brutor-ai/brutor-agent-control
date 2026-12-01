@@ -19,11 +19,14 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 
 const mockFetch = vi.fn();
 const mockPut = vi.fn();
+const mockFetchGroup = vi.fn().mockResolvedValue({ id: 'sys-1', delegate_basis_health: false });
 
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => ({
         fetchAISystemOutcomes: mockFetch,
         putAISystemOutcomes: mockPut,
+        fetchResourceGroup: mockFetchGroup,
+        setDelegateBasisHealth: vi.fn(),
     }),
 }));
 

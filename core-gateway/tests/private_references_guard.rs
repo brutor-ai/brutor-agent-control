@@ -16,6 +16,8 @@
 
 use std::fs;
 
+#[path = "support/licence_header.rs"]
+mod licence_header;
 #[path = "common/private_references.rs"]
 mod private_references;
 #[path = "support/roots.rs"]
@@ -96,6 +98,74 @@ fn a_reference_outside_the_declarations_fails() {
     assert_eq!(rules::undeclared(&vector, ""), vector);
 }
 
+/// The vendored copies of published specifications are left out as whole
+/// directories, and only those: a file beside one, a directory whose name
+/// begins the same way, and a directory with the same name elsewhere are
+/// read. Checked on a tree built for it, in both workspaces' views.
+#[test]
+fn a_vendored_specification_is_left_out_and_nothing_beside_it() {
+    let root = std::env::temp_dir().join(format!(
+        "brutor-private-references-vendored-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    // Built at run time, so this file itself cites nothing.
+    let plant = format!("// as RFC {} §7.5 says\n", "00".to_string() + "21");
+    let left_out = [
+        "enterprise/tests/fixtures/acs/0.4.0-beta.2/approval.schema.json",
+        "enterprise/tests/fixtures/acs/0.4.0-beta.2/wire/verdict.schema.json",
+        "enterprise/tests/fixtures/agent_hooks/0.1/VENDORED.md",
+        "enterprise/tests/fixtures/agent_hooks/0.1/vectors/a.json",
+        "enterprise/src/runtime_hooks/schema/verdict.schema.json",
+    ];
+    let read = [
+        "enterprise/tests/fixtures/acs/0.4.0-beta.2x/approval.schema.json",
+        "enterprise/tests/fixtures/acs/0.4.0-beta.20/a.json",
+        "enterprise/tests/fixtures/acs/sibling.json",
+        "enterprise/tests/fixtures/acs_import_cases.json",
+        "enterprise/tests/fixtures/agent_hooks/0.10/a.json",
+        "enterprise/tests/fixtures/agent_hooks/0.1.md",
+        "enterprise/tests/fixtures/agent_hooks/a.json",
+        "enterprise/src/runtime_hooks/schemas/a.json",
+        "enterprise/src/runtime_hooks/schema.rs",
+        "enterprise/src/runtime_hooks/context.rs",
+        "src/runtime_hooks/schema/a.json",
+        "tests/fixtures/agent_hooks/0.1/a.json",
+    ];
+    for file in left_out.iter().chain(&read) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &plant).unwrap();
+    }
+    let reported = |failures: &[String]| -> Vec<String> {
+        let mut files: Vec<String> = failures
+            .iter()
+            .map(|f| f.split(':').next().unwrap().to_string())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    };
+    let mut expected: Vec<String> = read.iter().map(|f| (*f).to_string()).collect();
+    expected.sort();
+
+    // The Community workspace's view: the whole tree.
+    let (failures, _) = rules::check(&root, "");
+    assert_eq!(reported(&failures), expected);
+
+    // The Enterprise workspace's view: its own directory, the same entries.
+    let (failures, _) = rules::check(&root.join("enterprise"), "enterprise/");
+    let mut in_enterprise: Vec<String> = expected
+        .iter()
+        .filter(|f| f.starts_with("enterprise/"))
+        .cloned()
+        .collect();
+    in_enterprise.sort();
+    assert_eq!(reported(&failures), in_enterprise);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// The shapes this repository adds to the shared scanner, each found, and
 /// what looks like them and is not left alone.
 #[test]
@@ -145,12 +215,10 @@ fn the_reference_scanner_is_the_same_in_every_rust_repository() {
     let file = "tests/common/private_references.rs";
     let community = roots::tree("community").expect("the Community root");
     let mine = fs::read_to_string(community.join(file)).unwrap();
-    for sibling in [
-        "skill-runner",
-        "kb-uploader",
-        "kb-connector-sync",
-        "licence-library",
-    ] {
+    // This copy is the one the others are held to: the services' copies in
+    // their directories beside this one. (The licence library, a repository
+    // of its own, is held to it where its CI job checks it out.)
+    for sibling in ["skill-runner", "kb-uploader", "kb-connectors"] {
         // A sibling that is not checked out is skipped, and the skip is
         // recorded (`support/roots.rs`).
         let Some(root) = roots::tree(sibling) else {
@@ -158,6 +226,18 @@ fn the_reference_scanner_is_the_same_in_every_rust_repository() {
         };
         let theirs = fs::read_to_string(root.join(file))
             .unwrap_or_else(|e| panic!("{}: {e}", root.join(file).display()));
-        assert!(mine == theirs, "{file} differs from the copy in {sibling}");
+        // Each copy carries its directory's licence header; the rest is the same.
+        assert!(
+            licence_header::without_licence_header(&mine)
+                == licence_header::without_licence_header(&theirs),
+            "{file} differs from the copy in {sibling} (its licence header apart)"
+        );
     }
+}
+
+/// A copy is compared after its licence header, and only an exact header is
+/// taken off (`support/licence_header.rs`).
+#[test]
+fn a_copy_differs_from_the_others_only_in_its_licence_header() {
+    licence_header::check_the_headers();
 }

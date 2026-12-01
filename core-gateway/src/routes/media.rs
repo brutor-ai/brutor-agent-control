@@ -24,7 +24,7 @@
 use axum::{
     Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -32,6 +32,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::services::SharedState;
+use crate::services::url_params::{Path, Query};
 
 pub fn router() -> Router<SharedState> {
     Router::new().route("/{*key}", get(download))
@@ -242,7 +243,9 @@ mod tests {
                     max_bytes: 1_000_000,
                     public_url: config.public_url.clone(),
                 },
-                LinkSigner::from_jwt_secret(&config.jwt_secret),
+                LinkSigner::from_keyring(crate::services::encryption::EncryptionService::new(
+                    &config.encryption_key,
+                )),
             )
             .await
             .unwrap(),

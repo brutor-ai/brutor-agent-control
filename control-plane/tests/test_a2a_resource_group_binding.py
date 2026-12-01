@@ -21,8 +21,6 @@ A2A test suites.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timezone
@@ -36,6 +34,7 @@ from ulid import ULID
 from app.database import Base
 from app.database.models.agent_card import AgentCard
 from app.database.models.agent_card_capability import AgentCardCapability
+from app.database.models.agent_identity import AgentIdentity
 from app.database.models.end_user_group import (
     EndUserGroup,
     end_user_group_members,
@@ -59,6 +58,7 @@ REQUIRED_TABLES = [
     Tenant.__table__,
     ResourceGroup.__table__,
     AgentCard.__table__,
+    AgentIdentity.__table__,  # agent_cards.serving_agent_id FKs here
     AgentCardCapability.__table__,
     resource_group_agent_cards,    # association table is a Table, not a class
     # ResourceGroup.end_user_groups selectin needs these

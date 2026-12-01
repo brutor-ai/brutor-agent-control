@@ -26,7 +26,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import get_current_admin, require_permission
@@ -55,7 +56,7 @@ def _framework_or_404(framework_id: str) -> Framework:
     return offering.require(framework_id)
 
 
-class ObligationFrameworkInfo(BaseModel):
+class ObligationFrameworkInfo(BrutorModel):
     id: str
     title: str
     jurisdiction: str
@@ -63,7 +64,7 @@ class ObligationFrameworkInfo(BaseModel):
     obligation_count: int
 
 
-class EvidenceSpecOut(BaseModel):
+class EvidenceSpecOut(BrutorModel):
     """An evidence statement an obligation is shown against. The spec only — statuses are in `matrix` and in
     `/compliance/obligations/{key}`."""
 
@@ -76,7 +77,7 @@ class EvidenceSpecOut(BaseModel):
     limit: Optional[str] = None
 
 
-class ObligationResult(BaseModel):
+class ObligationResult(BrutorModel):
     key: str
     title: str
     reference: str
@@ -94,13 +95,13 @@ class ObligationResult(BaseModel):
     evidence: List[EvidenceSpecOut] = Field(default_factory=list)
 
 
-class EffectiveTierSource(BaseModel):
+class EffectiveTierSource(BrutorModel):
     system_id: str
     system_name: Optional[str] = None
     tier: Optional[str] = None
 
 
-class SystemObligationsResponse(BaseModel):
+class SystemObligationsResponse(BrutorModel):
     framework: ObligationFrameworkInfo
     system_id: str
     system_name: str
@@ -114,7 +115,7 @@ class SystemObligationsResponse(BaseModel):
     obligations: List[ObligationResult]
 
 
-class BoardSystemRef(BaseModel):
+class BoardSystemRef(BrutorModel):
     id: str
     name: str
     eu_ai_act_risk_tier: Optional[str] = None
@@ -130,7 +131,7 @@ class BoardObligation(ObligationResult):
     undetermined_count: int = 0
 
 
-class ObligationMatrixCell(BaseModel):
+class ObligationMatrixCell(BrutorModel):
     obligation_key: str
     applicability: str
     reason: Optional[str] = None
@@ -145,7 +146,7 @@ class ObligationMatrixCell(BaseModel):
     catalog_versions: List[str] = Field(default_factory=list)
 
 
-class ObligationMatrixSystem(BaseModel):
+class ObligationMatrixSystem(BrutorModel):
     ai_system_id: str
     name: str
     risk_tier: Optional[str] = Field(
@@ -158,7 +159,7 @@ class ObligationMatrixSystem(BaseModel):
     cells: List[ObligationMatrixCell]
 
 
-class ObligationMatrix(BaseModel):
+class ObligationMatrix(BrutorModel):
     """System × obligation, each cell the worst statement
     status over the window with n-of-m counts per basis."""
 
@@ -167,7 +168,7 @@ class ObligationMatrix(BaseModel):
     systems: List[ObligationMatrixSystem]
 
 
-class ObligationsBoardResponse(BaseModel):
+class ObligationsBoardResponse(BrutorModel):
     framework: ObligationFrameworkInfo
     as_of: str
     system_count: int

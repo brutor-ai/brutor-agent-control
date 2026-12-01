@@ -31,12 +31,15 @@
 //! whose backend lookup knew `vertex_ai` only.
 //!
 //! **No cloud arm where no cloud row arrives**. A Bedrock or
-//! Vertex row is refused at dispatch on the image, speech, transcription,
-//! video and batch APIs (`providers::dispatch_refusal`: the gateway has no
+//! Vertex row is refused at dispatch on the image, speech, transcription
+//! and video APIs (`providers::dispatch_refusal`: the gateway has no
 //! backend of the cloud for them), so the code of those surfaces
-//! (`NO_CLOUD_ROW_ARRIVES`) names no cloud provider. Two did: the batch
-//! adapters for Vertex AI and Bedrock, which sent a bearer token, and an
-//! arm of the image route. An arm added there for a cloud is either dead
+//! (`NO_CLOUD_ROW_ARRIVES`) names no cloud provider. On the batch API a
+//! cloud row is served by its own adapters (`batch/providers/bedrock.rs`,
+//! `vertex.rs`, with `cloud_batch`) and by no other: the batch adapters of
+//! the other providers name no cloud provider either. Earlier batch
+//! adapters for Vertex AI and Bedrock sent a bearer token, and an arm of the
+//! image route did the like. An arm added there for a cloud is either dead
 //! or sends a cloud row somewhere without the cloud's own backend.
 //!
 //! Scans `src/` (not `src/bin/`) and `enterprise/src/`, with `#[cfg(test)]`
@@ -236,7 +239,13 @@ const NO_CLOUD_ROW_ARRIVES: &[&str] = &[
     "src/routes/audio_speech.rs",
     "src/routes/audio_transcribe.rs",
     "src/routes/video.rs",
-    "enterprise/src/batch/",
+    // The batch adapters of the providers that are not clouds.
+    "enterprise/src/batch/providers/anthropic.rs",
+    "enterprise/src/batch/providers/azure.rs",
+    "enterprise/src/batch/providers/google.rs",
+    "enterprise/src/batch/providers/mistral.rs",
+    "enterprise/src/batch/providers/openai.rs",
+    "enterprise/src/batch/providers/xai.rs",
 ];
 
 /// The lines of a surface no cloud row arrives on that name a cloud
@@ -385,7 +394,7 @@ fn the_guard_finds_what_it_forbids() {
         concat!("\"bed", "rock\"")
     );
     assert_eq!(
-        cloud_arm_violations("enterprise/src/batch/provider.rs", &factory).len(),
+        cloud_arm_violations("enterprise/src/batch/providers/openai.rs", &factory).len(),
         1
     );
     let prose = "fn f() { let _ = \"Amazon bedrock and vertex are refused\"; }\n";

@@ -189,12 +189,34 @@ describe('navigation', () => {
             ),
         );
         // Breadcrumb shows the path; Estate returns to root.
-        const crumb = await screen.findByTestId('mc-breadcrumb');
-        expect(crumb).toHaveTextContent('Acme AI');
+        // The breadcrumb element can exist before the drilled-down response has rendered its path.
+        await waitFor(() => expect(screen.getByTestId('mc-breadcrumb')).toHaveTextContent('Acme AI'));
         fireEvent.click(screen.getByRole('button', { name: /estate/i }));
         await waitFor(() =>
             expect(mockFetchCards).toHaveBeenLastCalledWith(
                 expect.objectContaining({ parent_id: undefined }),
+            ),
+        );
+    });
+
+    it('pages the cards with the shared pager, and a new filter starts at the first page', async () => {
+        await renderDashboard();
+        expect(mockFetchCards).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 60, offset: 0 }));
+        expect(screen.queryByTestId('mc-cards-next')).not.toBeInTheDocument();
+        mockFetchCards.mockResolvedValue(response([card()], { total: 130 }));
+        fireEvent.click(screen.getByTestId('mc-card-grp-org'));
+        await waitFor(() => expect(screen.getByTestId('mc-cards-range')).toHaveTextContent('Showing 1–60 of 130 groups.'));
+        fireEvent.click(screen.getByTestId('mc-cards-next'));
+        await waitFor(() =>
+            expect(mockFetchCards).toHaveBeenLastCalledWith(
+                expect.objectContaining({ parent_id: 'grp-org', limit: 60, offset: 60 }),
+            ),
+        );
+        expect(await screen.findByTestId('mc-cards-page')).toHaveTextContent('Page 2 of 3');
+        fireEvent.click(screen.getByRole('button', { name: /estate/i }));
+        await waitFor(() =>
+            expect(mockFetchCards).toHaveBeenLastCalledWith(
+                expect.objectContaining({ parent_id: undefined, offset: 0 }),
             ),
         );
     });

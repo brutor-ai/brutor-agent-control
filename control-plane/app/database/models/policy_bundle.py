@@ -20,14 +20,14 @@ from typing import Dict, Any, Optional, List
 
 from sqlalchemy import (
     Column, String, Boolean, DateTime, Text, Integer,
-    Index, UniqueConstraint, ForeignKey, JSON,
+    Index, UniqueConstraint, ForeignKey, JSON, CheckConstraint,
     Enum as SQLEnum, text,
 )
 from sqlalchemy.orm import relationship, Mapped
 from sqlalchemy.sql import func
 
 from app.database import Base
-from app.constants.policy import PolicyBundleStatus, PolicyEventType
+from app.constants.policy import PolicyBundleStatus, PolicyEventType, PolicyTemplateCategory
 
 
 # ============================================
@@ -506,6 +506,12 @@ class PolicyTemplate(Base):
 
     __table_args__ = (
         UniqueConstraint("name", "tenant_id", name="uq_policy_template_name_tenant"),
+        # One of the four categories (`PolicyTemplateCategory`); the migration
+        # that creates the key table adds the same CHECK.
+        CheckConstraint(
+            "category IN (" + ", ".join(f"'{c.value}'" for c in PolicyTemplateCategory) + ")",
+            name="ck_policy_templates_category",
+        ),
         Index("ix_policy_templates_category", "category"),
         Index("ix_policy_templates_system", "is_system"),
         {

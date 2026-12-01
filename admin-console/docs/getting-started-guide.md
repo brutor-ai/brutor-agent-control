@@ -6,7 +6,7 @@ instead, use the Community package: its own guide covers that.
 
 ## What you need
 
-- Node.js `^20.19.0`, `^22.13.0` or `>=24`. `.nvmrc` pins 22.22.0
+- Node.js 26 (`package.json` `engines`: `^26.13.1`). `.nvmrc` pins 26.13.1
   (`nvm use` picks it up).
 - A Control Plane you can reach from the browser, by default at
   `http://localhost:5050`. Starting one from source is described in the
@@ -66,43 +66,53 @@ Things to know about the form:
   ("Authentication failed"). See
   [Administrator sign-in lock](#administrator-sign-in-lock).
 - If the administrator has two-factor authentication, the form asks for the
-  six-digit code (or a backup code) after the password. If the installation
+  six-digit code (or a recovery code) after the password. If the installation
   requires two-factor authentication and the administrator has none yet, the
   form leads through setting it up before it signs in.
 
-## Administrator sign-in lock
+## Wrong passwords
 
-The Control Plane locks an administrator's account after five wrong passwords
-in a row. The lock lasts 15 minutes and ends by itself. A wrong current
-password on the change-password form counts as a wrong password at sign-in
-does.
+Wrong passwords never lock an administrator's account, so nobody who can reach
+the sign-in form can keep an administrator out. Two things protect it instead.
 
-- **A lock stops new sign-ins only.** A session that is already open keeps
-  working.
-- **What the console says.** At the password step a locked account gets the
-  same words as a wrong password. After that step (the two-factor code,
-  two-factor set-up at sign-in) and on the change-password form, the console
-  says that the account is locked and until when, in your local time, or that
-  an administrator must unlock or reactivate it.
-- **Unlock in the console.** Administration → Users → Admin Users & Roles. A
-  locked administrator is marked **Locked**, and its row has an Unlock button.
-  It asks for confirmation, then clears the lock and the count of wrong
-  passwords. The button is shown to administrators whose role has the
-  `admin:user:update` permission.
-- **Unlock from the command line.** When no administrator is left who can
-  sign in, run this in the Control Plane (`brutor-gateway-control`), against
-  the same database:
+- **A wait.** From the third wrong password in a row sent from one address for
+  one account, that address waits before its next try: 1 second, then 2, 4
+  and so on, up to 15 minutes. The console says how long. The administrator
+  signing in from anywhere else does not wait.
+- **A proof of work.** From the fifth wrong answer in a row for an account,
+  from any address, every sign-in of that account first solves a small
+  challenge. The console does it by itself; the button reads **Checking...**
+  for a second or two.
+
+A completed sign-in forgets the count, and so does a day without a wrong
+answer.
+
+- **Clear failed sign-ins in the console.** Administration → Users → Admin
+  Users & Roles. An administrator with failed sign-ins has a **Clear failed
+  sign-ins** button in its row. It asks for confirmation, then forgets the
+  count, so the next sign-in needs no proof of work. The button is shown to
+  administrators whose role has the `admin:user:update` permission.
+- **Deactivation is the one state that stops an account.** A deactivated
+  account cannot sign in and its open sessions are refused; Reactivate brings
+  it back.
+- **A lost second factor.** Another administrator approves a reset in the
+  console. When nobody is left who could, the operator's break glass runs in
+  the Control Plane (`brutor-gateway-control`), against the same database:
 
   ```bash
-  python main.py admin-unlock USERNAME [--tenant default]
+  python main.py admin-2fa-reset USERNAME [--tenant default] --reason TEXT --witness NAME
   ```
 
-  `--tenant` is the administrator's tenant and defaults to `default`, the
-  Community Edition's one tenant. The command clears the lock and the count
-  of wrong passwords and records that in the tenant's admin audit log. It
-  does not change the password or reactivate a deactivated account. It exits
-  0 when the account is unlocked (also when it was not locked), 2 when there
-  is no such administrator, 1 when it failed.
+  It removes the second factor and every recovery code and ends the
+  administrator's sessions; the password stays as it is. It records the
+  operator, the witness and the reason, and prints no secret.
+- **Portal users (Enterprise Edition).** Administration → Users → End-Users →
+  **View Details** has a **Sign-in security** section: the user's two-factor
+  state and failed Portal sign-ins, with **Reset two-factor authentication**
+  (`enduser:mfa:reset`; a tenant administrator's request waits for a second
+  administrator's **Approve**, listed above the End-Users list) and **Clear
+  failed sign-ins** (`enduser:update`). Both ask for a reason of at least 10
+  characters. A reset ends every Portal session of the user.
 
 ## First steps
 
@@ -110,7 +120,7 @@ The console opens on **Mission Control → Overview**.
 
 1. **Change the password.** Administration → Users → Tenant Admin Profile.
    The Profile tab has the change-password form (it asks for the current
-   password; five wrong ones lock the account for 15 minutes, see above). The Security
+   password; wrong ones count as wrong passwords at sign-in do, see above). The Security
    tab sets up two-factor authentication.
 2. **Add a model.** AI Estate → Resources → AI Models: a provider under
    Providers, then a model under Configuration. Browse and Search add a model
@@ -123,10 +133,20 @@ The console opens on **Mission Control → Overview**.
 3. **Create a resource group and an API key.** AI Estate → Resource Groups.
    A group's API Keys tab issues the keys agents and applications call the
    Core Gateway with; its Resources tab says which models, MCP servers,
-   skills and agents the group may use.
+   skills and agents the group may use. Every resource is denied by
+   default: a new group reaches no model, MCP server, skill or agent until
+   one is bound to it or to a parent it inherits from.
 4. **Watch a call arrive.** Operations → Logs & Audit → Proxy Logs lists the
    calls the Core Gateway served. Actions held for a person to decide are
    under Mission Control → Approvals.
+5. **Judge a run by its history (optional).** On an AI System, Contract → Run
+   policies holds rules such as "no loan approval before the identity check
+   passed", and the fact extractors they read. A new policy starts in audit:
+   it records what it would have refused. A run's history, with the verdict
+   of each rule, is in Run details. A source's facts count only once it is
+   marked a trusted fact source (the MCP server's Policies tab, a skill's
+   Basic Info, an agent card's General tab; in the Enterprise Edition also a
+   declared host tool's Fact source column on the Runtime hooks tab).
 
 What each screen does, and how to call the Core Gateway with the key, is in
 the product documentation: <https://docs.brutor.ai>.

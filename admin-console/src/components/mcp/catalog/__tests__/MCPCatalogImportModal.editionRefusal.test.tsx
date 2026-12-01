@@ -130,7 +130,7 @@ describe('MCPCatalogImportModal: containerised install refused by the edition', 
     it('does not take a refusal that mentions a timeout for a request that timed out', async () => {
         const body = {
             detail: {
-                error: 'deployment_driver_unavailable',
+                code: 'deployment_driver_unavailable',
                 driver: 'docker',
                 implemented: true,
                 message: 'Container deployment is not available: connection timeout reaching the Docker daemon.',

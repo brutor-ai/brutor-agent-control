@@ -20,10 +20,9 @@ import {
     Calendar,
     Crown,
     Shield,
-    ShieldAlert,
-    X,
 } from 'lucide-react';
-import { VirtualServerConfig, MCPServerConfig } from '../../../lib/types.ts';
+import { VirtualServerConfig, MCPServerConfig, PoisonedToolFinding } from '../../../lib/types.ts';
+import type { VirtualServerCreateBody } from '../../../lib/gatewayApi/mcpServers';
 import VirtualServerForm from './VirtualServerForm.tsx';
 import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmationModal.tsx';
 import InfoBanner from '../../common/InfoBanner.tsx';
@@ -34,12 +33,21 @@ import { useGateway } from '../../../hooks/useGateway.ts';
 import { useToast } from '../../common/Toast.tsx';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { errorKind } from '../../../lib/narrow';
+import ToolMetadataReviewDialog from '../common/ToolMetadataReviewDialog';
+import {
+    toolMetadataRefusal,
+    TOOL_METADATA_REVIEW_STALE,
+    type MetadataReview,
+} from '../../../lib/toolMetadataReview';
 
 interface VirtualServersTabProps {
     virtualServers?: VirtualServerConfig[];
     availableServers?: MCPServerConfig[];
-    onCreateVirtualServer?: (virtualServer: Omit<VirtualServerConfig, 'created_at'>) => Promise<void>;
-    onUpdateVirtualServer?: (id: string, virtualServer: Partial<VirtualServerConfig>) => Promise<void>;
+    onCreateVirtualServer?: (virtualServer: VirtualServerCreateBody) => Promise<void>;
+    onUpdateVirtualServer?: (
+        id: string,
+        virtualServer: Partial<VirtualServerConfig> & { metadata_review?: MetadataReview },
+    ) => Promise<void>;
     onDeleteVirtualServer?: (id: string) => Promise<void>;
     onRefresh?: () => Promise<void>;
 }
@@ -92,24 +100,16 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
     const [filterOwner, setFilterOwner] = useState<'all' | 'mine' | 'others'>('all');
     const [virtualServersWithOwnerInfo, setVirtualServersWithOwnerInfo] = useState<VirtualServerWithOwnerInfo[]>([]);
 
-    // Delete confirmation modal state
-    // Populated when the VMCP create/update endpoint
-    // returns `poisoned_tools` (registration-time prompt-injection
-    // scan flagged one or more operator-supplied
-    // description_override / exposed_name fields). Same modal
-    // shape as the upstream MCP server form — see
-    // ServersTab.tsx's poisonedToolsAlert for the same wiring.
-    const [poisonedToolsAlert, setPoisonedToolsAlert] = useState<{
+    // Catalog metadata that breaks the injection baseline: a refused save
+    // (with the retry that sends the administrator's review) or a saved
+    // catalog an administrator reviewed.
+    const [metadataReview, setMetadataReview] = useState<{
+        mode: 'refused' | 'accepted';
         serverName: string;
-        findings: Array<{
-            tool_name: string;
-            field_kind?: string;
-            description_excerpt: string;
-            description_truncated: boolean;
-            confidence: number;
-            patterns_matched: number;
-            suspicious_indicator_count: number;
-        }>;
+        findings: PoisonedToolFinding[];
+        metadataHash?: string;
+        stale?: boolean;
+        retry?: (review: MetadataReview) => Promise<void>;
     } | null>(null);
 
     const [deleteConfirmation, setDeleteConfirmation] = useState<{
@@ -241,61 +241,94 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
     };
 
     const handleSaveServer = async (formData: Omit<VirtualServerConfig, 'created_at'>): Promise<void> => {
+        const serverName = formData.name || 'Virtual MCP server';
+        const editing = editingServer;
+
+        // One save, with the administrator's review of the catalog when
+        // the baseline refused it before.
+        const save = async (review?: MetadataReview) => {
+            let result: any = null;
+            const metadata = review ? { metadata_review: review } : {};
+            if (editing && onUpdateVirtualServer) {
+                if (!formData.id) {
+                    throw new Error('Virtual server ID is required for update');
+                }
+                result = await onUpdateVirtualServer(formData.id, {
+                    name: formData.name,
+                    description: formData.description,
+                    capabilities: formData.capabilities,
+                    enabled: formData.enabled,
+                    owner: formData.owner,
+                    ...metadata,
+                });
+                toast.success('Virtual Server Updated', `${formData.name} has been updated successfully.`);
+            } else if (onCreateVirtualServer) {
+                // The Control Plane gives a new virtual server its id, and
+                // its owner is the administrator who creates it.
+                result = await onCreateVirtualServer({
+                    name: formData.name,
+                    description: formData.description,
+                    capabilities: formData.capabilities,
+                    enabled: formData.enabled,
+                    ...metadata,
+                });
+                toast.success('Virtual Server Created', `${formData.name} has been created successfully.`);
+            }
+
+            // A catalog an administrator reviewed: its findings stay visible.
+            const findings = (result)?.poisoned_tools;
+            setMetadataReview(
+                Array.isArray(findings) && findings.length > 0
+                    ? { mode: 'accepted', serverName, findings }
+                    : null
+            );
+
+            // Reload data before closing form
+            if (virtualServersProp === undefined) {
+                const vs = await fetchVirtualServers();
+                setLocalVirtualServers(vs);
+            }
+
+            // Close form only after successful save and reload
+            if (editing) {
+                setEditingServer(null);
+            } else {
+                setShowAddServer(false);
+            }
+        };
+
+        // A save the baseline refused: nothing was saved; the dialog lists
+        // the findings and may send the save again with a review.
+        const refused = (err: unknown): boolean => {
+            const refusal = toolMetadataRefusal(err);
+            if (!refusal) return false;
+            setMetadataReview({
+                mode: 'refused',
+                serverName,
+                findings: refusal.findings,
+                metadataHash: refusal.metadataHash,
+                stale: refusal.code === TOOL_METADATA_REVIEW_STALE,
+                retry: async (review) => {
+                    try {
+                        await save(review);
+                    } catch (again) {
+                        if (!refused(again)) throw again;
+                    }
+                },
+            });
+            return true;
+        };
+
         await handleError(
             async () => {
-                let result: any = null;
-                if (editingServer && onUpdateVirtualServer) {
-                    const updateData: Partial<VirtualServerConfig> = {
-                        name: formData.name,
-                        description: formData.description,
-                        capabilities: formData.capabilities,
-                        enabled: formData.enabled,
-                        owner: formData.owner
-                    };
-                    if (!formData.id) {
-                        throw new Error('Virtual server ID is required for update');
-                    }
-                    result = await onUpdateVirtualServer(formData.id, updateData);
-                    toast.success(
-                        'Virtual Server Updated',
-                        `${formData.name} has been updated successfully.`
-                    );
-                } else if (onCreateVirtualServer) {
-                    result = await onCreateVirtualServer(formData);
-                    toast.success(
-                        'Virtual Server Created',
-                        `${formData.name} has been created successfully.`
-                    );
-                }
-
-                // Surface any poison findings the
-                // VMCP backend returned. Catches operator-supplied
-                // exposed_name / description_override fields that
-                // tripped the prompt-injection detector. Same
-                // modal as the upstream MCP path.
-                const findings = (result)?.poisoned_tools;
-                if (Array.isArray(findings) && findings.length > 0) {
-                    setPoisonedToolsAlert({
-                        serverName: formData.name || 'Virtual MCP server',
-                        findings,
-                    });
-                }
-
-                // Reload data before closing form
-                if (virtualServersProp === undefined) {
-                    const vs = await fetchVirtualServers();
-                    setLocalVirtualServers(vs);
-                }
-
-                // Close form only after successful save and reload
-                if (editingServer) {
-                    setEditingServer(null);
-                } else {
-                    setShowAddServer(false);
+                try {
+                    await save();
+                } catch (err) {
+                    if (!refused(err)) throw err;
                 }
             },
             {
-                operation: editingServer ? 'update_virtual_server' : 'create_virtual_server',
+                operation: editing ? 'update_virtual_server' : 'create_virtual_server',
                 resource: 'virtual_server',
                 serverName: formData.name
             },
@@ -741,8 +774,8 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                                     {/* Capability Details.
                                         Iterate the THREE known capability arrays explicitly
                                         — Object.entries would also yield the normalizer's
-                                        non-array siblings (source_mapping, reverse_name_mapping,
-                                        tool_name_prefix) and crash on .slice. */}
+                                        non-array siblings (mappings, name_prefix)
+                                        and crash on .slice. */}
                                     <div className="space-y-2">
                                         {(['tools', 'resources', 'prompts'] as const).map((type) => {
                                             const items = vs.capabilities?.[type];
@@ -900,93 +933,16 @@ const VirtualServersTab: React.FC<VirtualServersTabProps> = ({
                 upstream-MCP version; copy is VMCP-specific so the
                 operator knows the offending text was their own
                 override, not an external upstream's metadata. */}
-            {poisonedToolsAlert && (
-                <div
-                    className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4"
-                    onMouseDown={(e) => {
-                        if (e.target === e.currentTarget) setPoisonedToolsAlert(null);
-                    }}
-                >
-                    <div
-                        className="bg-surface rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col"
-                        onMouseDown={(e) => e.stopPropagation()}
-                    >
-                        <div className="flex items-center justify-between px-5 py-3 border-b border-default flex-shrink-0 bg-red-50">
-                            <div className="flex items-center gap-3">
-                                <ShieldAlert className="w-6 h-6 text-red-600" />
-                                <div>
-                                    <h2 className="text-base font-semibold text-red-800">
-                                        VMCP override poisoning detected
-                                    </h2>
-                                    <p className="text-xs text-red-700 mt-0.5">
-                                        {poisonedToolsAlert.serverName} — {poisonedToolsAlert.findings.length} operator-supplied override field{poisonedToolsAlert.findings.length === 1 ? '' : 's'} tripped the prompt-injection detector
-                                    </p>
-                                </div>
-                            </div>
-                            <button
-                                onClick={() => setPoisonedToolsAlert(null)}
-                                className="p-2 text-muted hover:text-default hover:bg-surface-alt rounded-md transition-colors"
-                                aria-label="Dismiss"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
-
-                        <div className="scroll-region p-5 space-y-3">
-                            <p className="text-sm text-secondary">
-                                The virtual MCP server was saved, but one or more of the tool overrides you supplied carry text the prompt-injection detector flagged. The catalog reaches every client model that consumes this VMCP — review each finding and either edit the override or accept the risk. (Inherited upstream descriptions are covered separately by the upstream server's own scan; this view only shows overrides you wrote yourself.)
-                            </p>
-                            {poisonedToolsAlert.findings.map((f, i) => {
-                                const fieldKind = f.field_kind || 'description';
-                                const chipClass =
-                                    fieldKind === 'name'
-                                        ? 'bg-red-100 text-red-800 border-red-200'
-                                        : fieldKind === 'title'
-                                            ? 'bg-orange-100 text-orange-800 border-orange-200'
-                                            : 'bg-amber-100 text-amber-800 border-amber-200';
-                                const fieldLabel =
-                                    fieldKind === 'name' ? 'exposed_name'
-                                        : fieldKind === 'description' ? 'description_override'
-                                        : fieldKind;
-                                return (
-                                <div
-                                    key={`${f.tool_name}-${fieldKind}-${i}`}
-                                    className="border border-red-200 rounded-lg p-3 bg-red-50/40"
-                                >
-                                    <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
-                                        <div className="flex items-center gap-2">
-                                            <span className="font-mono text-sm font-semibold text-red-800">
-                                                {f.tool_name}
-                                            </span>
-                                            <span className={`text-[10px] font-medium uppercase px-1.5 py-0.5 rounded border ${chipClass}`}>
-                                                {fieldLabel}
-                                            </span>
-                                        </div>
-                                        <div className="text-xs text-muted">
-                                            confidence {(f.confidence).toFixed(2)} · {f.patterns_matched} pattern{f.patterns_matched === 1 ? '' : 's'} matched · {f.suspicious_indicator_count} indicator{f.suspicious_indicator_count === 1 ? '' : 's'}
-                                        </div>
-                                    </div>
-                                    <pre className="text-xs font-mono whitespace-pre-wrap break-words bg-surface border border-default rounded p-2 max-h-32 overflow-y-auto">
-                                        {f.description_excerpt}{f.description_truncated ? '\n…' : ''}
-                                    </pre>
-                                </div>
-                                );
-                            })}
-                            <p className="text-xs text-muted">
-                                These findings are also written as <strong>system_alert</strong> rows in Mission Control (resource_type: <code>virtual_server</code>, error_code: <code>mcp_tool_description_poisoned</code>) — one row per (vmcp, tool, field), deduplicated across re-saves.
-                            </p>
-                        </div>
-
-                        <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-default flex-shrink-0 bg-surface-alt">
-                            <button
-                                onClick={() => setPoisonedToolsAlert(null)}
-                                className="text-xs font-medium px-4 py-1.5 rounded-md bg-primary-600 text-white hover:bg-primary-700 transition-colors"
-                            >
-                                Acknowledge
-                            </button>
-                        </div>
-                    </div>
-                </div>
+            {metadataReview && (
+                <ToolMetadataReviewDialog
+                    mode={metadataReview.mode}
+                    serverName={metadataReview.serverName}
+                    findings={metadataReview.findings}
+                    metadataHash={metadataReview.metadataHash}
+                    stale={metadataReview.stale}
+                    onAccept={metadataReview.retry}
+                    onClose={() => setMetadataReview(null)}
+                />
             )}
         </div>
     );

@@ -58,8 +58,6 @@ def _run(mode: str, tmp_path_factory) -> dict:
         **os.environ,
         # Port 1 refuses at once: nothing here may reach a database.
         "DATABASE_URL": "postgresql://test:test@127.0.0.1:1/test_brutor",
-        "JWT_SECRET": os.environ.get("JWT_SECRET", "test-jwt-secret-not-for-production"),
-        "JWT_ALGORITHM": os.environ.get("JWT_ALGORITHM", "HS256"),
         "ENCRYPTION_KEY": os.environ.get("ENCRYPTION_KEY", "a" * 44 + "="),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -97,7 +95,7 @@ def test_the_probe_knows_the_enterprise_modules():
     # what counts is that every feature has a name and that every Enterprise
     # file of the tree is under a blocked name (the package itself is blocked
     # in `_run`).
-    assert len(names) >= len(boundary["enterprise_modules"]) == 11
+    assert len(names) >= len(boundary["enterprise_modules"]) == 12
     blocked = names + [ENTERPRISE_PACKAGE]
     files = [f for f in python_files() if is_enterprise(f, enterprise_paths(boundary))]
     # (None in a Community checkout, which has no Enterprise package.)

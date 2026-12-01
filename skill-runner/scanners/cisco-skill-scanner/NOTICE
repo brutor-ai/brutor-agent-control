@@ -1,0 +1,39 @@
+The Cisco AI Defense skill-scanner 2.3.2 in the skill runner image
+==================================================================
+
+What is installed: cisco-ai-skill-scanner 2.3.2 (Apache-2.0) and every
+package it depends on, from the hash-pinned lock beside this file
+(constraints.hashes.txt), into a virtual environment of its own
+(/opt/scanners/cisco-skill-scanner/venv). The licence of each package is in
+THIRD_PARTY_LICENSES beside this file, installed in the image as
+/usr/share/licenses/cisco-skill-scanner/THIRD_PARTY_LICENSES.
+
+Left out: pcodedmp
+------------------
+
+oletools 0.60.2 (BSD-2-Clause), which the scanner depends on, declares a
+dependency on pcodedmp (>=1.2.5; 1.2.6 resolves). pcodedmp is GPL-3.0 (its
+PyPI classifier: GNU General Public License v3), and no Brutor
+image ships GPL-licensed code, so it is not installed.
+
+What that removes, verified in the pinned releases (oletools 0.60.2 wheel
+sha256 72ad8bd748fd0c4e7b5b4733af770d11543ebb2bf2697455f99f975fcd50cc96;
+cisco-ai-skill-scanner 2.3.2):
+
+* oletools' VBA P-code disassembly: olevba's VBA_Parser.extract_pcode, which
+  imports pcodedmp lazily and, when the import fails, logs it and returns an
+  empty disassembly ("we just ignore P-code").
+* With it, olevba's VBA stomping detection (VBA_Parser.detect_vba_stomping),
+  which compares the keywords of the P-code with those of the VBA source,
+  and the P-code in olevba's own output (--pcode, the JSON "pcode" field).
+  Without a disassembly it finds no stomping.
+
+What the scanner keeps: skill-scanner 2.3.2 reads Office files through
+oletools.oleid only (skill_scanner/core/analyzers/static.py and
+data/packs/core/python/external_tool_checks.py: OleID), which detects VBA
+and XLM macros and suspicious keywords in the VBA source and never calls
+extract_pcode or detect_vba_stomping. So no check the scanner runs changes.
+What no check of the scanner covers, with or without pcodedmp, is a stomped
+macro: one whose source was replaced with harmless text while its compiled
+P-code still runs. It is reported as a VBA macro (oleid's indicator), not as
+stomped.

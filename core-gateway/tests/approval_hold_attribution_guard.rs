@@ -22,7 +22,9 @@
 //!    `agent_approval::require_or_enqueue`.
 //! 2. Every `ApprovalContext {.. }` literal names its run with an expression
 //!    derived from the request, never a literal `None`, and hands the run
-//!    clock over.
+//!    clock over. The surfaces raise their holds through the action gate,
+//!    which builds the one `ApprovalContext` from the `HoldSpec` a surface
+//!    hands it: every `HoldSpec {.. }` literal names its run the same way.
 //! 3. Every hold's WINDOW comes from the one resolver,
 //!    `approval_window::resolve`: an `ApprovalContext` states only the
 //!    policy's own window (`policy_window_seconds`, never a number), the row
@@ -61,11 +63,39 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// `src` up to its first `#[cfg(test)] mod`: the production code only.
+fn without_test_modules(src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("#[cfg(test)]")
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| next.trim_start().starts_with("mod "))
+        {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// The text of every `ApprovalContext { ... }` struct literal in `src`,
 /// brace-matched so nested literals and closures stay inside their parent.
 fn approval_context_literals(src: &str) -> Vec<String> {
+    literals(src, "ApprovalContext {")
+}
+
+/// The text of every `HoldSpec { ... }` literal: what a surface hands the
+/// action gate for the hold the gate raises.
+fn hold_spec_literals(src: &str) -> Vec<String> {
+    literals(src, "HoldSpec {")
+}
+
+/// The text of every `<needle> ... }` struct literal in `src`.
+fn literals(src: &str, needle: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let needle = "ApprovalContext {";
     let mut from = 0;
     while let Some(i) = src[from..].find(needle) {
         let start = from + i;
@@ -183,20 +213,47 @@ fn the_row_writer_is_not_callable_from_a_surface() {
 #[test]
 fn every_surface_names_the_run_on_its_holds() {
     let mut sites = Vec::new();
+    let mut specs = Vec::new();
     for (path, src) in sources() {
+        // A surface's holds: a unit test's gate question names no run on
+        // purpose (it asks a gate with no store), and is no surface.
+        let src = without_test_modules(&src);
         for lit in approval_context_literals(&src) {
             sites.push((path.clone(), lit));
         }
+        // The approval lifecycle's own `HoldSpec` is another type (one hold
+        // of several it raises together), built from an ApprovalContext.
+        if path.ends_with("agent_approval.rs") {
+            continue;
+        }
+        for lit in hold_spec_literals(&src) {
+            specs.push((path.clone(), lit));
+        }
     }
-    // Today: MCP (grant + capability filter), A2A outbound, A2A v1 inbound,
-    // skills (grant + argument band). A drop means a surface stopped
-    // raising holds through the shared lifecycle — look before lowering.
+    // The action gate raises every surface's hold from one ApprovalContext.
     assert!(
-        sites.len() >= 6,
-        "expected at least 6 ApprovalContext sites, found {}: {:?}",
-        sites.len(),
-        sites.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+        !sites.is_empty(),
+        "expected the action gate's ApprovalContext, found none"
     );
+    // Today: MCP (external server, system server), A2A outbound, inbound
+    // and v1, skills. A drop means a surface stopped raising holds through
+    // the gate — look before lowering.
+    assert!(
+        specs.len() >= 6,
+        "expected at least 6 HoldSpec sites, found {}: {:?}",
+        specs.len(),
+        specs.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+    );
+    for (path, lit) in &specs {
+        let run = field_expr(lit, "run")
+            .unwrap_or_else(|| panic!("{path}: HoldSpec without a `run` field:\n{lit}"));
+        assert!(
+            run != "None",
+            "{path}: a hold is asked for with `run: None`. The ledger and the run \
+             clock find holds by their run; pass the RunScope this request \
+             derived from its call chain.\n{lit}",
+        );
+    }
     for (path, lit) in &sites {
         let run = field_expr(lit, "run")
             .unwrap_or_else(|| panic!("{path}: ApprovalContext without a `run` field:\n{lit}"));
@@ -268,8 +325,8 @@ fn every_hold_states_only_its_policys_window() {
         }
     }
     assert!(
-        sites >= 6,
-        "expected at least 6 ApprovalContext sites, found {sites}"
+        sites >= 1,
+        "expected the action gate's ApprovalContext, found {sites}"
     );
 }
 
@@ -303,8 +360,8 @@ fn the_skill_orchestrator_resolves_no_window_of_its_own() {
          policy window (`policy_window_seconds`) and require_or_enqueue resolves it",
     );
     assert!(
-        src.contains("policy_window_seconds: "),
-        "the skill gate no longer goes through an ApprovalContext",
+        src.contains("Access::Hold {"),
+        "the skill's execution mode no longer states its hold to the action gate",
     );
 }
 

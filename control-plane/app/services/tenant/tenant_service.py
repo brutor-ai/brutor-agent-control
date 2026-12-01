@@ -6,14 +6,13 @@ Tenant Context Manager
 Handles tenant isolation and context for multi-tenant requests
 """
 
-import jwt
 import hashlib
 from contextvars import ContextVar
 from typing import Optional, Any, Tuple
 from fastapi import Request, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.env_vars import JWT_SECRET
+from app.core.refusal import Refusal
 from app.constants.http import HttpHeaders
 from app.constants.tenant import TenantResourceTypes
 from app.database.models.tenant import Tenant
@@ -126,9 +125,11 @@ class TenantService:
                 return None, None
 
         # Priority 3: Parse JWT token directly to extract tenant_id from payload
-        auth_header = request.headers.get('Authorization')
-        if auth_header and auth_header.startswith('Bearer '):
-            token = auth_header.split(' ')[1]
+        # The bearer header, or else the Admin Console's session cookie.
+        from app.core.admin_user.browser_session import presented_token
+
+        token = presented_token(request)
+        if token:
 
             # Check if this is an API Key (opaque token, not a JWT), such as
             # sk_brutor_api_VPBhQgykZX2uuetrFK47gOxCa_JD3SP3fKl8bHLoLSQ
@@ -162,19 +163,13 @@ class TenantService:
                     })
                     return None, None
 
+            # The tenant of an administrator's session, verified as the
+            # session check verifies it (the `admin-session` issuer's keys);
+            # the session itself is the auth dependencies' question.
+            from app.services import issuer_keys
+
             try:
-                # Decode JWT directly to get tenant_id from payload
-                jwt_secret = JWT_SECRET.exact()
-                if not jwt_secret:
-                    return None, None
-                from app.core.jwt_settings import jwt_algorithm as configured_jwt_algorithm
-
-                jwt_algorithm = configured_jwt_algorithm()
-
-                # Decode without verification first to check the payload
-                # This is safe because we only use it for tenant_id extraction
-                # The actual authentication is done by the auth dependencies
-                payload = jwt.decode(token, jwt_secret, algorithms=[jwt_algorithm])
+                payload = issuer_keys.verify(db, issuer_keys.ADMIN_SESSION, token)
 
                 # Extract tenant_id directly from JWT payload
                 tenant_id = payload.get('tenant_id')
@@ -196,11 +191,11 @@ class TenantService:
                 })
                 return None, None
 
-            except jwt.ExpiredSignatureError:
-                logger.warning("JWT token expired", exc_info=False)
+            except issuer_keys.ExpiredToken:
+                logger.warning("Session token expired", exc_info=False)
                 return None, None
-            except jwt.InvalidTokenError as e:
-                logger.warning(f"Invalid JWT token: {e}", exc_info=False)
+            except issuer_keys.InvalidToken as e:
+                logger.warning(f"Not a session token: {e}", exc_info=False)
                 return None, None
             except Exception as e:
                 logger.error(f"Error decoding JWT for tenant_id: {e}", exc_info=True)
@@ -365,7 +360,8 @@ class TenantService:
 
         try:
             from app.database.models.agent_identity import AgentIdentity
-            count_queries['agent_identities'] = lambda: db.query(AgentIdentity).filter(AgentIdentity.tenant_id == tenant_id).count()
+            # A deleted identity (a tombstone) is not counted.
+            count_queries['agent_identities'] = lambda: db.query(AgentIdentity).filter(AgentIdentity.tenant_id == tenant_id, AgentIdentity.deleted_at.is_(None)).count()
         except ImportError:
             pass
 
@@ -439,19 +435,17 @@ class TenantService:
 
             # Structured, as the licence's 403 is (a
             # sentence alone would have to be taken apart by pattern).
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": TENANT_QUOTA_REACHED,
-                    "limit": limit_name,
-                    "maximum": max_limit,
-                    "current": current_count,
-                    "message": (
-                        f"Quota exceeded for {resource_type.replace('_', ' ')}. "
-                        f"Current: {current_count}, Maximum: {max_limit}. "
-                        f"Please upgrade your plan."
-                    ),
-                },
+            raise Refusal(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                TENANT_QUOTA_REACHED,
+                (
+                    f"Quota exceeded for {resource_type.replace('_', ' ')}. "
+                    f"Current: {current_count}, Maximum: {max_limit}. "
+                    f"Please upgrade your plan."
+                ),
+                limit=limit_name,
+                maximum=max_limit,
+                current=current_count,
             )
 
     @staticmethod

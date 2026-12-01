@@ -87,8 +87,8 @@ check_var() {
     fi
 }
 
-check_var "JWT_SECRET"
 check_var "DATABASE_URL"
+check_var "ENCRYPTION_KEY"
 check_var "GUNICORN_WORKERS"
 check_var "BRUTOR_CONTROL_PLANE_DB_POOL_SIZE"
 check_var "BRUTOR_CONTROL_PLANE_LISTEN_ADDR"
@@ -97,7 +97,7 @@ echo "----------------------------------------------------------------------"
 echo ""
 
 # Summary
-if [ -n "$JWT_SECRET" ] && [ -n "$DATABASE_URL" ]; then
+if [ -n "$ENCRYPTION_KEY" ] && [ -n "$DATABASE_URL" ]; then
     echo "✓ All critical variables are set!"
     echo ""
     echo "You can now run:"
@@ -106,8 +106,8 @@ else
     echo "✗ Some critical variables are missing!"
     echo ""
     echo "Please ensure your .env file contains:"
-    echo "  - JWT_SECRET=your-secret-here"
     echo "  - DATABASE_URL=postgresql://..."
+    echo "  - ENCRYPTION_KEY=<output of: openssl rand -hex 32>"
 fi
 
 echo ""

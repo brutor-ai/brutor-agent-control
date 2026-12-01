@@ -265,6 +265,12 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
                 status_code=409,
                 detail=f"Request already resolved with status: {result.get('status')}",
             )
+        if outcome == approval_decision.SELF_APPROVAL_REFUSED:
+            raise HTTPException(
+                status_code=403,
+                detail="You raised this request: another administrator or a member of the "
+                       "resource group must approve it",
+            )
         if outcome == approval_decision.NO_LONGER_PENDING:
             raise HTTPException(
                 status_code=409,
@@ -279,6 +285,10 @@ def create_tool_approvals_admin_router(logger: BrutorLogger) -> APIRouter:
         }
         if decision == approval_decision.REJECT:
             details["note"] = note
+        else:
+            # An agent's owner may approve the agent's hold (only the person
+            # who raised a hold may not): the record says when they did.
+            details["approver_is_agent_owner"] = result.get("approver_is_agent_owner") is True
         audit_logger.log(
             action=f"tool_approval.{decision}",
             db=db,

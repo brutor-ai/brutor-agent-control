@@ -159,8 +159,11 @@ impl S3Storage {
 }
 
 async fn build_client(cfg: &S3Config, endpoint_url: Option<String>) -> Client {
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(cfg.region.clone()));
+    // The SDK's client trusts the system's roots and BRUTOR_EXTRA_CA_FILE's: an
+    // S3-compatible store under the installation's or an operator's CA verifies.
+    let mut loader = aws_config::defaults(BehaviorVersion::latest())
+        .region(Region::new(cfg.region.clone()))
+        .http_client(crate::services::extra_ca::aws_http_client());
 
     if let Some(creds) = &cfg.static_credentials {
         let credentials = Credentials::new(
@@ -346,6 +349,53 @@ mod tests {
     //! - `BRUTOR_S3_TEST_SECRET_KEY`
 
     use super::*;
+
+    /// An S3-compatible store behind HTTPS with a certificate the
+    /// installation's CA signed: the media store's client (its start probe,
+    /// `head_bucket`) reaches it where the case's trust holds that CA and is
+    /// refused everywhere else (`test_tls::CASES`). Each case runs in a child
+    /// process, BRUTOR_EXTRA_CA_FILE read as at a start. Skipped without the
+    /// TLS fixture; a failure where the run requires it.
+    #[tokio::test]
+    async fn the_store_client_trusts_the_extra_ca_besides_the_system_roots() {
+        let Some(tls) = crate::test_tls::fixture() else {
+            return;
+        };
+        let test = crate::test_tls::test_path(
+            module_path!(),
+            "the_store_client_trusts_the_extra_ca_besides_the_system_roots",
+        );
+        let Some(case) = crate::test_tls::each_case_in_a_child(&tls, &test, &[]) else {
+            return;
+        };
+        let endpoint = crate::test_tls::https_server(&tls, "");
+        let cfg = S3Config {
+            region: "us-east-1".into(),
+            bucket: "media".into(),
+            endpoint_url: Some(endpoint),
+            signing_endpoint_url: None,
+            force_path_style: true,
+            static_credentials: Some(S3Credentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test-only".into(),
+                session_token: None,
+            }),
+        };
+        match S3Storage::new(cfg).await {
+            Ok(_) => assert!(case.trusted, "{}: reached ({})", case.name, case.why),
+            Err(refused) => {
+                assert!(
+                    !case.trusted,
+                    "{}: refused ({}): {refused}",
+                    case.name, case.why
+                );
+                assert!(
+                    refused.to_string().contains("dispatch failure"),
+                    "not refused at the connection: {refused}"
+                );
+            }
+        }
+    }
 
     fn config_from_env() -> Option<S3Config> {
         let endpoint = std::env::var("BRUTOR_S3_TEST_ENDPOINT").ok()?;

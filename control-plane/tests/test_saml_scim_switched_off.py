@@ -170,7 +170,7 @@ class TestTheProtocolIsRefused:
         for method, suffix, body in (("PATCH", "", {"name": "x"}), ("DELETE", "", None), ("POST", "/test", None)):
             r = h.loose.request(method, f"{IDPS}/idp-off-saml{suffix}", json=body, headers=h.headers("t1"))
             assert r.status_code == 409, (method, r.text)
-            assert r.json()["detail"]["error"] == "identity_protocol_unavailable"
+            assert r.json()["detail"]["code"] == "identity_protocol_unavailable"
 
 
 @pytest.mark.parametrize("name", SAML_VARIABLES)

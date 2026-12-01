@@ -90,7 +90,10 @@ def init_database(enterprise_features=None):
     """
     Initialize database — apply Alembic migrations and seed initial data.
 
-    Between the two sits the edition check
+    Before the migrations, an Enterprise composition checks that a database
+    the Community Edition ran was last run at its own release
+    (`app/services/edition/move.py`); a refused move changes nothing.
+    Between the migrations and the seed sits the edition check
     (`app/services/edition/guard.py`): once the schema is current and before
     anything else is written, an Enterprise composition writes the edition
     marker, and a Community composition refuses to go on if the Enterprise
@@ -102,7 +105,9 @@ def init_database(enterprise_features=None):
     The schema is Alembic's alone: an empty database gets the baseline
     revision and every later one (`alembic upgrade head`); a database with
     an `alembic_version` table gets the revisions it lacks; a database with
-    tables but no `alembic_version` is refused.
+    tables but no `alembic_version` is refused, unless they are the MCP
+    Registry's own (`registry_tables.py`): the registry keeps them in this
+    database and may create them before the first start here.
 
     Uses a PostgreSQL advisory lock so multiple workers starting
     simultaneously don't race on schema initialization. The unlock is
@@ -176,9 +181,15 @@ def init_database(enterprise_features=None):
                     return
                 inspector = inspect(engine)
                 existing_tables = set(inspector.get_table_names(schema="public"))
+                # The MCP Registry's own tables (Enterprise packages: the
+                # registry keeps them in this database and may create them
+                # before the first start here) do not make a database old.
+                from app.database.registry_tables import MCP_REGISTRY_TABLES
+
+                foreign_tables = existing_tables - MCP_REGISTRY_TABLES
                 if "alembic_version" in existing_tables:
                     logger.info("Running Alembic migrations (upgrade head)")
-                elif not existing_tables:
+                elif not foreign_tables:
                     # A new installation: the baseline revision creates the
                     # schema, then any later revision applies.
                     logger.info("Fresh database — creating the schema (alembic upgrade head)")
@@ -187,8 +198,15 @@ def init_database(enterprise_features=None):
                     # release made. Never adopted, never completed.
                     raise RuntimeError(
                         "The database has %d tables but no alembic_version table: it was not "
-                        "created by this release. Use an empty database." % len(existing_tables)
+                        "created by this release. Use an empty database." % len(foreign_tables)
                     )
+                # The move from the Community Edition keeps the release: an
+                # Enterprise start on a database a Community Edition of
+                # another version ran is refused here, before any migration,
+                # so that nothing is changed.
+                from app.services.edition.move import check_edition_move_at_start
+
+                check_edition_move_at_start(engine, enterprise_features)
                 _alembic_upgrade_head()
 
                 # The edition check. After the schema (one
@@ -200,6 +218,13 @@ def init_database(enterprise_features=None):
 
                 _update_schema_version()
                 seed_initial_data()
+                # Every tenant has a key that signs its Brutor tokens:
+                # after the seed (which makes the default tenant), inside
+                # the lock, idempotent.
+                _bootstrap_token_keys()
+                # Every token issuer of the control plane has a key to sign
+                # with: inside the lock, idempotent.
+                _bootstrap_issuer_keys(enterprise_features)
                 # Platform measurement changes: after
                 # the schema is current, inside the lock, once per entry per
                 # installation. Never raises; a failure retries next start.
@@ -248,6 +273,37 @@ def init_database(enterprise_features=None):
             "error": str(e)
         }, exc_info=True)
         raise
+
+
+def _bootstrap_token_keys() -> None:
+    """Give every tenant without an active Brutor token signing key one.
+    A failure stops the start, as a failed migration does: a tenant
+    without a key cannot use the token exchange."""
+    from app.services.brutor_token_keys import ensure_active_keys
+
+    db = SessionLocal()
+    try:
+        made = ensure_active_keys(db)
+        if made:
+            logger.info("Generated Brutor token signing keys", context={"tenants": len(made)})
+    finally:
+        db.close()
+
+
+def _bootstrap_issuer_keys(enterprise_features=None) -> None:
+    """Give every token issuer of this composition without a key one
+    (`app/services/issuer_keys.py`): the Portal's issuer only where the
+    Portal is. A failure stops the start: an issuer without a key cannot
+    sign anyone in."""
+    from app.services.issuer_keys import ensure_active_keys
+
+    db = SessionLocal()
+    try:
+        made = ensure_active_keys(db, enterprise_features)
+        if made:
+            logger.info("Generated token issuer signing keys", context={"issuers": made})
+    finally:
+        db.close()
 
 
 def _alembic_config():

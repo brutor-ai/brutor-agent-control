@@ -55,7 +55,10 @@ describe('AgentCardEditDialog: the source URL', () => {
         const [id, body] = client.updateA2AAgentCard.mock.calls[0] as [string, Record<string, unknown>];
         expect(id).toBe('card-1');
         expect(body).not.toHaveProperty('source_url');
-        expect(Object.keys(body).sort()).toEqual(['card_json', 'description', 'enabled', 'name', 'tenant_governance', 'tenant_limits', 'version']);
+        expect(Object.keys(body).sort()).toEqual([
+            'card_json', 'clear_require_signed_cards', 'description', 'enabled', 'name', 'region', 'skill_settings',
+            'tenant_governance', 'tenant_limits', 'version',
+        ]);
     });
 
     it('is a field of a new card', () => {
@@ -65,3 +68,6 @@ describe('AgentCardEditDialog: the source URL', () => {
         expect(screen.queryByTestId('source-url-help')).toBeNull();
     });
 });
+
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../../common/FactSourceTrustToggle', () => ({ default: () => null }));

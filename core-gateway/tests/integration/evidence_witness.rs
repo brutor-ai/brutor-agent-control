@@ -10,11 +10,14 @@
 //! only.
 
 use base64::Engine as _;
+use brutor_cose::LocalKey;
 use brutor_cose::merkle::{inclusion_path, leaf_hash, tree_hash};
 use brutor_cose::receipt::{InclusionProof, build_receipt};
-use brutor_cose::sign1::{CoseSign1, sign_ed25519};
+use brutor_cose::sign1::{CoseSign1, sign_local};
+use brutor_gateway_core::env_registry::Env;
+use brutor_gateway_core::env_vars;
 use brutor_gateway_core::services::evidence::witness;
-use ed25519_dalek::SigningKey;
+use brutor_gateway_core::services::outbound_policy::OutboundPolicy;
 use serde_json::json;
 use sqlx::PgPool;
 use wiremock::matchers::{method, path};
@@ -26,34 +29,45 @@ const T: &str = "t-witness";
 const OTHER_T: &str = "t-witness-other";
 const HEAD: &str = "head-1";
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn switch_on() {
-    // The kill switch is process-wide; SERIAL keeps this module's tests from
-    // overlapping (nextest gives each its own process anyway).
-    unsafe {
-        std::env::remove_var("BRUTOR_EVIDENCE_WITNESS_ENABLED");
-    }
-    brutor_gateway_core::env_vars::reload_for_tests();
+/// Witness registration switched on, under a policy that lets the mock
+/// witnesses (on loopback) be reached. Every test passes its egress
+/// explicitly: nothing here reads or writes the process environment, so the
+/// module is correct under `cargo test` (one process, every test) as under
+/// nextest (a process per test).
+fn on() -> witness::Egress {
+    witness::Egress::new(true, loopback())
 }
 
-fn head_key() -> SigningKey {
-    SigningKey::from_bytes(&[3u8; 32])
+/// Witness registration switched off (the kill switch).
+fn off() -> witness::Egress {
+    witness::Egress::new(false, loopback())
 }
 
-fn witness_key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+fn loopback() -> OutboundPolicy {
+    OutboundPolicy::with_allowed(&["localhost", "127.0.0.0/8", "::1"]).unwrap()
+}
+
+fn env(pairs: &[(&str, &str)]) -> Env {
+    Env::from_pairs(&env_vars::REGISTRY, pairs.iter().copied()).unwrap()
+}
+
+fn head_key() -> LocalKey {
+    LocalKey::ed25519(&[3u8; 32])
+}
+
+fn witness_key(n: u8) -> LocalKey {
+    LocalKey::ed25519(&[n; 32])
 }
 
 fn statement() -> Vec<u8> {
-    sign_ed25519(vec![], vec![], Some(b"a tree head"), &head_key())
+    sign_local(vec![], vec![], Some(b"a tree head"), &head_key())
         .unwrap()
         .encode()
         .unwrap()
 }
 
 /// A SCITT receipt over `stmt`, signed by `key`.
-fn receipt(stmt: &[u8], key: &SigningKey) -> Vec<u8> {
+fn receipt(stmt: &[u8], key: &LocalKey) -> Vec<u8> {
     let leaves = vec![leaf_hash(b"x"), leaf_hash(stmt), leaf_hash(b"y")];
     let proof = InclusionProof {
         tree_size: 3,
@@ -67,8 +81,8 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-fn pin(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn pin(key: &LocalKey) -> String {
+    key.public_key().kid_hex()
 }
 
 async fn seed_head(pool: &PgPool, id: &str, tenant: &str, stmt: &[u8]) {
@@ -89,7 +103,7 @@ type ReceiptRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
-    Option<chrono::DateTime<chrono::Utc>>,
+    Option<brutor_time::UtcDateTime>,
 );
 
 struct W<'a> {
@@ -176,14 +190,12 @@ async fn setup(pool: &PgPool) -> Vec<u8> {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_verified_receipt_from_an_independent_witness_raises_the_grade(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
 
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
 
     let (g, transparent) = grade(&pool, HEAD).await;
     assert_eq!(g, "witnessed");
@@ -201,7 +213,7 @@ async fn a_verified_receipt_from_an_independent_witness_raises_the_grade(pool: P
     // The receipt travels at label 394, and the head's own signature still holds.
     let t = CoseSign1::decode(&transparent.expect("transparent statement")).unwrap();
     assert_eq!(t.receipts().len(), 1);
-    t.verify_ed25519(&head_key().verifying_key(), None).unwrap();
+    t.verify(head_key().public_key(), None).unwrap();
 
     // What the witness received is the statement, base64 in JSON.
     let sent = &m.received_requests().await.unwrap()[0];
@@ -211,8 +223,6 @@ async fn a_verified_receipt_from_an_independent_witness_raises_the_grade(pool: P
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn two_independent_witnesses_make_a_plural_head_and_one_operator_counts_once(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let (k1, k2) = (witness_key(7), witness_key(8));
     let (m1, m2) = (
@@ -221,7 +231,7 @@ async fn two_independent_witnesses_make_a_plural_head_and_one_operator_counts_on
     );
     seed_witness(&pool, W::new("w1", &m1.uri(), Some(pin(&k1)))).await;
     seed_witness(&pool, W::new("w2", &m2.uri(), Some(pin(&k2)))).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     let (g, transparent) = grade(&pool, HEAD).await;
     assert_eq!(g, "plural");
     assert_eq!(
@@ -236,27 +246,23 @@ async fn two_independent_witnesses_make_a_plural_head_and_one_operator_counts_on
 /// A same-operator witness is not independent, however good its receipt.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_same_operator_witness_only_self_witnesses(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
     let mut w = W::new("w1", &m.uri(), Some(pin(&key)));
     w.same_operator = true;
     seed_witness(&pool, w).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(grade(&pool, HEAD).await.0, "self_witnessed");
 }
 
 /// The pin is the trust anchor: a receipt signed by anyone else proves nothing.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_receipt_under_another_key_is_invalid_and_grants_nothing(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let m = scitt_ok(receipt(&s, &witness_key(9))).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&witness_key(7))))).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     let (g, transparent) = grade(&pool, HEAD).await;
     assert_eq!(g, "standalone");
     assert!(transparent.is_none(), "an invalid receipt is not attached");
@@ -265,13 +271,11 @@ async fn a_receipt_under_another_key_is_invalid_and_grants_nothing(pool: PgPool)
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_receipt_over_another_statement_is_invalid(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(b"some other statement", &key)).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(grade(&pool, HEAD).await.0, "standalone");
     assert_eq!(verdicts(&pool, "w1").await[0].0, "invalid");
 }
@@ -279,12 +283,10 @@ async fn a_receipt_over_another_statement_is_invalid(pool: PgPool) {
 /// No pin, no trust: not evidence of forgery either.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_unpinned_witness_stays_unverified(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let m = scitt_ok(receipt(&s, &witness_key(7))).await;
     seed_witness(&pool, W::new("w1", &m.uri(), None)).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(grade(&pool, HEAD).await.0, "standalone");
     assert_eq!(verdicts(&pool, "w1").await[0].0, "unverified");
 }
@@ -293,8 +295,6 @@ async fn an_unpinned_witness_stays_unverified(pool: PgPool) {
 /// is recorded for the operator.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_failing_witness_leaves_the_head_standalone_and_says_why(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let cases: Vec<(&str, ResponseTemplate, &str)> = vec![
         (
             "w-500",
@@ -342,7 +342,7 @@ async fn a_failing_witness_leaves_the_head_standalone_and_says_why(pool: PgPool)
     unknown.kind = "weird";
     seed_witness(&pool, unknown).await;
 
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
 
     assert_eq!(grade(&pool, HEAD).await.0, "standalone");
     for (id, _, expect) in &cases {
@@ -372,27 +372,23 @@ async fn a_failing_witness_leaves_the_head_standalone_and_says_why(pool: PgPool)
 /// One bad witness does not cost the head the good one.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_failing_witness_does_not_stop_a_good_one(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let good = scitt_ok(receipt(&s, &key)).await;
     seed_witness(&pool, W::new("a-down", "http://127.0.0.1:1/", None)).await;
     seed_witness(&pool, W::new("b-good", &good.uri(), Some(pin(&key)))).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(grade(&pool, HEAD).await.0, "witnessed");
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn registration_is_idempotent_per_head_and_witness(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(m.received_requests().await.unwrap().len(), 1);
     assert_eq!(verdicts(&pool, "w1").await.len(), 1);
 }
@@ -401,8 +397,6 @@ async fn registration_is_idempotent_per_head_and_witness(pool: PgPool) {
 /// means no second submission, not a duplicate one.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_unreadable_receipts_table_submits_nothing(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
@@ -411,7 +405,7 @@ async fn an_unreadable_receipts_table_submits_nothing(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(m.received_requests().await.unwrap().len(), 0);
     let g: String = sqlx::query_scalar("SELECT grade FROM evidence_tree_heads WHERE id = $1")
         .bind(HEAD)
@@ -424,8 +418,6 @@ async fn an_unreadable_receipts_table_submits_nothing(pool: PgPool) {
 /// A tenant's witness sees its own heads only, and a disabled one sees none.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_head_goes_only_to_enabled_witnesses_in_its_scope(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
     let (mine, theirs, off, platform) = (
@@ -449,7 +441,7 @@ async fn a_head_goes_only_to_enabled_witnesses_in_its_scope(pool: PgPool) {
     )
     .await;
 
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
 
     assert_eq!(mine.received_requests().await.unwrap().len(), 1);
     assert_eq!(platform.received_requests().await.unwrap().len(), 1);
@@ -459,29 +451,26 @@ async fn a_head_goes_only_to_enabled_witnesses_in_its_scope(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_kill_switch_stops_all_egress(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
-    assert!(witness::egress_enabled(), "on by default");
+    // The switch as the environment spells it: on unless it says otherwise.
+    assert!(witness::egress_enabled_in(&env(&[])), "on by default");
+    assert!(witness::Egress::from_env(&env(&[])).enabled());
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
-    for off in ["off", "0", "false", " NO "] {
-        unsafe {
-            std::env::set_var("BRUTOR_EVIDENCE_WITNESS_ENABLED", off);
-        }
-        brutor_gateway_core::env_vars::reload_for_tests();
-        assert!(!witness::egress_enabled(), "{off}");
-        witness::register_head(pool.clone(), HEAD.into()).await;
-        witness::retry_pending(&pool).await;
+    for value in ["off", "0", "false", " NO "] {
+        let e = env(&[("BRUTOR_EVIDENCE_WITNESS_ENABLED", value)]);
+        assert!(!witness::egress_enabled_in(&e), "{value}");
+        let egress = witness::Egress::from_env(&e);
+        assert!(!egress.enabled(), "{value}");
+        witness::register_head_with(&egress, pool.clone(), HEAD.into()).await;
+        witness::retry_pending_with(&egress, &pool).await;
     }
+    witness::register_head_with(&off(), pool.clone(), HEAD.into()).await;
+    witness::retry_pending_with(&off(), &pool).await;
     assert_eq!(m.received_requests().await.unwrap().len(), 0);
-    unsafe {
-        std::env::set_var("BRUTOR_EVIDENCE_WITNESS_ENABLED", "on");
-    }
-    brutor_gateway_core::env_vars::reload_for_tests();
-    assert!(witness::egress_enabled());
-    switch_on();
+    let e = env(&[("BRUTOR_EVIDENCE_WITNESS_ENABLED", "on")]);
+    assert!(witness::egress_enabled_in(&e));
 }
 
 /// With the kill switch off a head is not merely left alone: the evidence
@@ -489,17 +478,12 @@ async fn the_kill_switch_stops_all_egress(pool: PgPool) {
 /// stays unwitnessed. Switched on again, the retry loop submits it.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_kill_switch_records_the_head_as_unwitnessed_and_says_why(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
     let s = setup(&pool).await;
     let key = witness_key(7);
     let m = scitt_ok(receipt(&s, &key)).await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
-    unsafe {
-        std::env::set_var("BRUTOR_EVIDENCE_WITNESS_ENABLED", "off");
-    }
-    brutor_gateway_core::env_vars::reload_for_tests();
-    witness::register_head(pool.clone(), HEAD.into()).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&off(), pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&off(), pool.clone(), HEAD.into()).await;
 
     assert_eq!(m.received_requests().await.unwrap().len(), 0);
     assert_eq!(grade(&pool, HEAD).await.0, "standalone");
@@ -512,19 +496,16 @@ async fn the_kill_switch_records_the_head_as_unwitnessed_and_says_why(pool: PgPo
         "{why}"
     );
 
-    switch_on();
-    witness::retry_pending(&pool).await;
+    witness::retry_pending_with(&on(), &pool).await;
     assert_eq!(m.received_requests().await.unwrap().len(), 1);
     assert_eq!(grade(&pool, HEAD).await.0, "witnessed");
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_head_that_does_not_exist_or_has_no_witness_is_a_no_op(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     setup(&pool).await;
-    witness::register_head(pool.clone(), "no-such-head".into()).await;
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), "no-such-head".into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
     assert_eq!(grade(&pool, HEAD).await.0, "standalone");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence_receipts")
         .fetch_one(&pool)
@@ -551,8 +532,6 @@ fn tsr() -> (Vec<u8>, Vec<u8>, String) {
 /// replay, even a perfectly signed one.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_tsa_reply_with_another_nonce_is_refused(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     common::seed_tenant(&pool, T).await;
     let (token, stmt, fp) = tsr();
     seed_head(&pool, HEAD, T, &stmt).await;
@@ -567,7 +546,7 @@ async fn a_tsa_reply_with_another_nonce_is_refused(pool: PgPool) {
     w.kind = "rfc3161";
     seed_witness(&pool, w).await;
 
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
 
     let v = verdicts(&pool, "w-tsa").await;
     assert_eq!(v[0].0, "invalid");
@@ -583,8 +562,6 @@ async fn a_tsa_reply_with_another_nonce_is_refused(pool: PgPool) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_tsa_error_or_garbage_is_a_failed_registration(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     common::seed_tenant(&pool, T).await;
     let (_, stmt, _) = tsr();
     seed_head(&pool, HEAD, T, &stmt).await;
@@ -612,7 +589,7 @@ async fn a_tsa_error_or_garbage_is_a_failed_registration(pool: PgPool) {
     w.kind = "rfc3161";
     seed_witness(&pool, w).await;
 
-    witness::register_head(pool.clone(), HEAD.into()).await;
+    witness::register_head_with(&on(), pool.clone(), HEAD.into()).await;
 
     for (id, _, expect) in &cases {
         let v = verdicts(&pool, id).await;
@@ -703,10 +680,41 @@ async fn a_statement_that_is_not_cose_gets_no_transparent_form(pool: PgPool) {
 
 // ── Retry ──────────────────────────────────────────────────────────────
 
+/// One pass re-drives every head due, however many: the pass took the 200
+/// oldest, so heads a witness kept refusing held those places for the
+/// whole 30-day window and no newer head was ever retried.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn one_retry_pass_redrives_every_head_due_not_the_oldest_200(pool: PgPool) {
+    const HEADS: usize = 201;
+    let s = setup(&pool).await;
+    for i in 1..HEADS {
+        seed_head(&pool, &format!("head-due-{i:03}"), T, &s).await;
+    }
+    // The newest head is the one past the old batch.
+    sqlx::query(
+        "UPDATE evidence_tree_heads SET issued_at = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(HEAD)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let key = witness_key(7);
+    let m = scitt_ok(receipt(&s, &key)).await;
+    seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
+
+    witness::retry_pending_with(&on(), &pool).await;
+
+    let (standalone,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM evidence_tree_heads WHERE grade <> 'witnessed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(standalone, 0, "every head due was re-driven in the pass");
+    assert_eq!(grade(&pool, HEAD).await.0, "witnessed");
+}
+
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_retry_redrives_unwitnessed_heads_only(pool: PgPool) {
-    let _serial = SERIAL.lock().await;
-    switch_on();
     let s = setup(&pool).await;
     let key = witness_key(7);
 
@@ -736,15 +744,15 @@ async fn the_retry_redrives_unwitnessed_heads_only(pool: PgPool) {
         .await;
     seed_witness(&pool, W::new("w1", &m.uri(), Some(pin(&key)))).await;
 
-    witness::retry_pending(&pool).await;
+    witness::retry_pending_with(&on(), &pool).await;
     assert_eq!(grade(&pool, HEAD).await.0, "standalone", "still down");
-    witness::retry_pending(&pool).await;
+    witness::retry_pending_with(&on(), &pool).await;
     assert_eq!(grade(&pool, HEAD).await.0, "witnessed", "back up");
     assert_eq!(grade(&pool, "head-old").await.0, "standalone");
 
     // Witnessed now: a further pass sends nothing.
     let before = m.received_requests().await.unwrap().len();
-    witness::retry_pending(&pool).await;
+    witness::retry_pending_with(&on(), &pool).await;
     assert_eq!(m.received_requests().await.unwrap().len(), before);
 
     // What the witness reported about its log wins over what the receipt says.

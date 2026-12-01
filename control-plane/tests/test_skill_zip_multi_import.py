@@ -93,7 +93,7 @@ def test_a_single_root_skill_md_is_one_skill(h):
 def test_files_of_no_skill_folder_are_reported_and_never_attached(h):
     body = _post(h, _zip({
         "README.md": "the bundle",
-        "alpha/SKILL.md": _skill_md("alpha2"),
+        "alpha/SKILL.md": _skill_md("alpha"),
         "loose/notes.md": "no skill here",
         "__MACOSX/alpha/._SKILL.md": "mac metadata",
     }))
@@ -102,7 +102,8 @@ def test_files_of_no_skill_folder_are_reported_and_never_attached(h):
     (archive,) = body["archives"]
     assert archive["zip_filename"] == "bundle.zip"
     assert archive["unassigned_files"] == ["README.md", "loose/notes.md"]
-    skill = h.db.query(AgentSkill).filter_by(name="alpha2").one()
+    assert archive["ignored_files"] == ["__MACOSX/alpha/._SKILL.md"]
+    skill = h.db.query(AgentSkill).filter_by(name="alpha").one()
     assert h.db.query(AgentSkillResource).filter_by(skill_id=skill.id).count() == 0
 
 
@@ -117,7 +118,7 @@ def test_each_skill_is_held_to_the_per_skill_limit(h, monkeypatch):
     assert results["small"]["status"] == "imported"
     assert results["big"]["status"] == "refused" and results["big"]["success"] is False
     assert "unpacks to" in results["big"]["error"] and "per-skill limit" in results["big"]["error"]
-    assert results["big"]["reason"] == "too_large"
+    assert results["big"]["reason"] == "archive_skill_too_large"
     assert not h.db.query(AgentSkill).filter_by(name="big").count()
     assert (body["success_count"], body["refused_count"]) == (1, 1)
 
@@ -140,7 +141,7 @@ def test_too_many_skills_refuse_the_archive_unread(h, monkeypatch):
     monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, name, *a, **k: opened.append(name) or original(self, name, *a, **k))
     body = _post(h, upload)
     (result,) = body["results"]
-    assert result["status"] == "refused" and result["reason"] == "too_many_skills"
+    assert result["status"] == "refused" and result["reason"] == "archive_too_many_skills"
     assert "3 skills" in result["error"]
     assert opened == []
     assert not h.db.query(AgentSkill).filter(AgentSkill.name.in_(["s0", "s1", "s2"])).count()
@@ -177,13 +178,13 @@ def test_a_member_larger_than_its_declared_size_is_refused(h, monkeypatch):
 
     monkeypatch.setattr(zipfile.ZipFile, "infolist", understated)
     (result,) = _post(h, ("liar.zip", buffer.getvalue(), "application/zip"))["results"]
-    assert result["status"] == "refused" and result["reason"] == "invalid_archive"
+    assert result["status"] == "refused" and result["reason"] == "archive_member_corrupt"
     assert not h.db.query(AgentSkill).filter_by(name="liar").count()
 
 
 def test_a_zip_without_any_skill_md_is_refused(h):
     (result,) = _post(h, _zip({"docs/readme.md": "x"}, filename="none.zip"))["results"]
-    assert result["status"] == "refused" and result["reason"] == "no_skill"
+    assert result["status"] == "refused" and result["reason"] == "archive_no_skill"
 
 
 def test_the_list_states_the_limits(h):
@@ -193,4 +194,7 @@ def test_the_list_states_the_limits(h):
         "skill_max_bytes": constants.SKILL_MAX_BYTES,
         "archive_max_bytes": constants.ARCHIVE_MAX_BYTES,
         "archive_max_skills": constants.ARCHIVE_MAX_SKILLS,
+        "skill_max_files": constants.SKILL_MAX_FILES,
+        "file_max_bytes": constants.FILE_MAX_BYTES,
+        "archive_max_entries": constants.ARCHIVE_MAX_ENTRIES,
     }

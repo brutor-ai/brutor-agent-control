@@ -4,10 +4,12 @@
 """
 Control Plane service information
 What the control plane says about itself: `/`, `/auth/info`, `/version`, `/health`.
+Before sign-in only `/health` (the status) and `/auth/info` (the edition and the
+sign-in routes) answer; `/` and `/version` need a signed-in administrator
+(`tests/test_unauthenticated_service_answers.py` pins the unauthenticated keys).
 Health, stats, and runtime metrics live on the proxy (control) server.
 """
 
-import time
 from datetime import datetime, timezone
 from typing import Union
 
@@ -15,11 +17,8 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.sync_bridge import block_on
 from app.constants.admin import AdminType
 from app.database import get_db
-from app.composition.principals import PRINCIPALS
-from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.mcp_server import MCPServer
 from app.database.models.virtual_server import VirtualServer
@@ -33,9 +32,35 @@ from app.core.logging_system import BrutorLogger
 from app.services.config_manager import ConfigManager
 
 
-# What `/`, `/version` and `/health` answer as `service` (the product is
+# What the signed-in `/` and `/version` answer as `service` (the product is
 # Brutor Agent Control; this is its Control Plane).
 SERVICE_NAME = "Brutor Agent Control Plane"
+
+# The administrators' sign-in routes `/auth/info` lists, each only when this
+# process serves it (the system administrator's is Enterprise only).
+SIGN_IN_ROUTES = (
+    ("tenant", "/v1/admin/users/tenant/login"),
+    ("system", "/v1/admin/users/system/login"),
+)
+
+
+def _mounted_paths(app) -> frozenset:
+    """Every path `app` serves, through its included routers."""
+    from fastapi.routing import iter_route_contexts
+
+    return frozenset(context.path for context in iter_route_contexts(app.router.routes))
+
+
+def _edition_of(request: Request) -> str:
+    """The edition the application was composed as (`app.state.edition`,
+    set by `create_app`); an app assembled without it (a test harness) is
+    asked what is composed in this process."""
+    edition = getattr(request.app.state, "edition", None)
+    if edition is None:
+        from app.composition.edition import composed_edition
+
+        edition = composed_edition()
+    return edition
 
 
 def create_service_info_router(
@@ -49,8 +74,6 @@ def create_service_info_router(
     - System admins: See platform-wide configuration
     - Tenant admins: See tenant-scoped configuration
     """
-
-    start_time = time.time()
 
     router = APIRouter(tags=["Control Plane"])
 
@@ -124,60 +147,34 @@ def create_service_info_router(
         }
 
     @router.get("/auth/info")
-    async def get_auth_info():
-        """Get authentication information - public endpoint for client discovery"""
+    async def get_auth_info(request: Request):
+        """How to sign in: public, read before anyone has signed in.
 
-        return {
-            "rbac_enabled": True,
-            "authentication_required": True,
-            "version": config_manager.get_version(),
-            "authentication_methods": ["jwt", "session"],
-            "admin_types": ["system", "tenant"],
-            "features": {
-                "jwt_auth": True,
-                "admin_authentication": True,
-                "role_based_access": True,
-                "audit_logging": True,
-                "multi_role_support": True,
-                "permission_granularity": True,
-                "device_fingerprinting": True,
-                "risk_scoring": True,
-                "session_security": True,
-                "multi_tenancy": True,
-                "tenant_isolation": True
-            },
-            "endpoints": {
-                "login": "/v1/admin/users/tenant/login",
-                "logout": "/v1/admin/users/logout",
-                "profile": "/auth/profile",
-                "refresh": "/auth/refresh"
-            },
-            "rbac": {
-                "enabled": True,
-                "admin_types": {
-                    "system": {
-                        "description": "Platform-wide access",
-                        "scope": "all tenants"
-                    },
-                    "tenant": {
-                        "description": "Tenant-scoped access",
-                        "scope": "single tenant"
-                    }
-                },
-                "roles_available": True,
-                "permissions_granular": True,
-                "device_fingerprinting": True,
-                "risk_scoring": True
-            }
-        }
+        The edition and the sign-in routes this process serves, nothing else:
+        no version, no feature list (they fingerprint the build). The
+        signed-in `/version` has the version.
+        """
+        mounted = _mounted_paths(request.app)
+        sign_in = [
+            {"method": "password", "admin_type": admin_type, "endpoint": endpoint}
+            for admin_type, endpoint in SIGN_IN_ROUTES
+            if endpoint in mounted
+        ]
+        return {"edition": _edition_of(request), "sign_in": sign_in}
 
     @router.get("/version")
-    async def get_version():
-        """Get control plane version - public endpoint"""
+    def get_version(
+        request: Request,
+        _admin: AdminPrincipal = Depends(require_permission(Permission.GATEWAY_STATUS_READ)),
+    ):
+        """The control plane's version and edition: for a signed-in
+        administrator only (an unauthenticated version helps whoever looks for
+        a deployment of a vulnerable release)."""
 
         return {
             "service": SERVICE_NAME,
             "version": config_manager.get_version(),
+            "edition": _edition_of(request),
             "features": {
                 "multi_tenancy": True,
                 "rbac": True,
@@ -192,81 +189,28 @@ def create_service_info_router(
         }
 
     @router.get("/health")
-    def control_plane_health_check(
-            request: Request,
-            db: Session = Depends(get_db),
-    ):
+    def control_plane_health_check(db: Session = Depends(get_db)):
         """
-        Control plane health check — public for Docker/load balancer probes.
-        Returns basic status without auth. With a valid admin token, returns
-        detailed component info.
+        Control plane health check: public, for Docker and load-balancer
+        probes. It answers the status, the time and (only when degraded) the
+        database, whoever asks: no component list, no tenant context, no count,
+        and no version, service name or uptime (they fingerprint the build).
+        The signed-in `/` carries the version.
         """
-        uptime_seconds = time.time() - start_time
-
-        # Basic health response (always returned, no auth required)
         basic = {
             "status": "healthy",
-            "service": SERVICE_NAME,
-            "version": config_manager.get_version(),
-            "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
-            "uptime_seconds": uptime_seconds,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
 
-        # Test database connectivity
         try:
             db.execute(text("SELECT 1"))
         except Exception as e:
+            # The text stays in the log: a database error can name the
+            # host, the user or the SQL.
+            logger.error("Health check: the database did not answer",
+                         context={"error": str(e)}, exc_info=True)
             basic["status"] = "degraded"
             basic["database"] = "unhealthy"
-            return basic
-
-        # If an admin token is present, add detailed info
-        admin = None
-        try:
-            from app.core.admin_user.dependencies import get_current_admin
-            admin = block_on(get_current_admin(request, db))
-        except Exception:
-            pass
-
-        if admin:
-            tenant_id = admin.tenant_id if hasattr(admin, 'tenant_id') else None
-            is_tenant_admin = tenant_id is not None
-
-            components = {
-                "config_manager": "healthy",
-                "rbac_system": "healthy",
-                "database": "healthy",
-            }
-
-            try:
-                if is_tenant_admin:
-                    db.query(TenantAdmin).filter(
-                        TenantAdmin.tenant_id == tenant_id
-                    ).count()
-                else:
-                    # A platform-wide administrator: the administrator
-                    # table of every registered principal answers.
-                    for principal in PRINCIPALS.specs():
-                        if principal.find_admin is not None:
-                            principal.find_admin(db, getattr(admin, "id", None))
-                components["rbac_database"] = "healthy"
-            except Exception as e:
-                components["database"] = "unhealthy"
-                components["rbac_database"] = "unhealthy"
-                components["database_error"] = str(e)
-
-            all_healthy = all(
-                status == "healthy"
-                for status in components.values()
-                if isinstance(status, str)
-            )
-
-            basic["status"] = "healthy" if all_healthy else "degraded"
-            basic["components"] = components
-            basic["tenant_context"] = {
-                "tenant_id": tenant_id,
-                "scope": "tenant" if is_tenant_admin else "platform"
-            }
 
         return basic
 

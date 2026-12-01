@@ -92,12 +92,17 @@ fn the_static_token_is_read_through_its_accessor_only() {
         .expect("`McpServer::static_token` is gone; update this guard");
     let body = &accessor[at..];
     let body = &body[..body.find("\n    }\n").expect("end of the accessor")];
+    let squeezed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        body.contains(".auth_token")
-            && body.contains("encryption.decrypt(stored)")
-            && !body.contains("open_stored("),
-        "`McpServer::static_token` must decrypt the stored value with `decrypt`, which \
-         refuses a value that is not ciphertext (`open_stored` returns it as the token)"
+        squeezed.contains(".auth_token")
+            && squeezed.contains(
+                ".decrypt_row( crate::services::encryption::Row::new( \"mcp_servers\", \"auth_token\", \
+                 &self.id, Some(&self.tenant_id), ), stored,"
+            )
+            && !squeezed.contains("open_stored"),
+        "`McpServer::static_token` must open the stored value with `decrypt_row`, for the \
+         server's own row, which refuses a value that is not ciphertext (`open_stored` \
+         returns it as the token)"
     );
     // The token is a bearer token: the accessor asks what the server's
     // `auth_type` is before it reads the stored value, so a `none` or

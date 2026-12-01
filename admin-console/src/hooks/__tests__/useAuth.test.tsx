@@ -6,10 +6,14 @@
 /**
  * Startup authentication.
  *
- * The behaviour under test is what happens when the startup token check
- * does NOT succeed, because that is where a module like this can fail
- * open: a non-expiry error (control plane unreachable, 5xx, CORS refusal)
- * must never leave a user object behind, least of all a synthetic one with
+ * The session is the Control Plane's HttpOnly cookie: on start the provider
+ * asks the client to restore it (`GET /v1/admin/session`, then `/me`), and
+ * nothing of a session is stored in the browser.
+ *
+ * The behaviour under test is what happens when that check does NOT
+ * succeed, because that is where a module like this can fail open: a
+ * non-session error (control plane unreachable, 5xx, CORS refusal) must
+ * never leave a user object behind, least of all a synthetic one with
  * `permissions: ['*']` and `admin_type: 'system'`, which would render every
  * privileged surface to a caller who has just failed to authenticate.
  *
@@ -17,7 +21,7 @@
  * against a failure path that populates a user object and derives
  * `isAuthenticated` from something else. So the assertions below
  * are specific: no user object at all, no wildcard permission, no system
- * admin type, and the stored token gone. Fail closed, provably.
+ * admin type, and nothing in storage. Fail closed, provably.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -30,16 +34,10 @@ import { AuthProvider, useAuth } from '../useAuth';
 // system administrator's principal is the Enterprise extension's; its case
 // is in `enterprise/src/host/hooks/__tests__/`.
 import { BUILTIN_SLOTS } from '../../app/builtinSlots';
+import { forgetSession, holdSession } from '../../lib/gatewayApi/base';
 import { permissionSetup, renderWithUser } from '../../test/auth/permissionProbe';
-import { mocks, seedStoredSession } from '../../test/auth/authClient';
+import { mocks, NO_SESSION, seedSession } from '../../test/auth/authClient';
 import type { PrincipalSlotItem } from '../../app/slots';
-
-const STORED_KEYS = [
-    'gateway_auth_token',
-    'gateway_user',
-    'gateway_admin_type',
-    'gateway_tenant_id',
-];
 
 /** Reports exactly what the rest of the console gates its UI on. */
 function Probe() {
@@ -63,10 +61,15 @@ function renderAuth() {
     );
 }
 
-describe('AuthProvider — startup token check', () => {
+const ADMIN = { id: 'u-1', username: 'real_admin', role_id: 'tenant_admin', permissions: ['resourcegroup:read'] };
+
+function quiet() {
     beforeEach(() => {
         localStorage.clear();
+        sessionStorage.clear();
+        forgetSession();
         vi.clearAllMocks();
+        mocks.restoreSession.mockResolvedValue(NO_SESSION);
         vi.spyOn(console, 'error').mockImplementation(() => {});
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -75,11 +78,15 @@ describe('AuthProvider — startup token check', () => {
     afterEach(() => {
         cleanup();
         vi.restoreAllMocks();
+        forgetSession();
     });
+}
+
+describe('AuthProvider — startup session check', () => {
+    quiet();
 
     it('leaves the caller anonymous when the control plane is unreachable', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockRejectedValue(new TypeError('Failed to fetch'));
+        mocks.restoreSession.mockRejectedValue(new TypeError('Failed to fetch'));
 
         renderAuth();
 
@@ -90,8 +97,7 @@ describe('AuthProvider — startup token check', () => {
     });
 
     it('never fabricates a system admin when the check fails', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockRejectedValue(new Error('500 Internal Server Error'));
+        mocks.restoreSession.mockRejectedValue(new Error('500 Internal Server Error'));
 
         renderAuth();
 
@@ -104,66 +110,18 @@ describe('AuthProvider — startup token check', () => {
         expect(screen.getByTestId('username')).not.toHaveTextContent('dev_admin');
     });
 
-    it('clears the stored session when the check fails', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockRejectedValue(new Error('CORS failure'));
-
+    it('leaves the caller anonymous when the browser holds no session', async () => {
         renderAuth();
 
         await waitFor(() =>
             expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
         );
-        for (const key of STORED_KEYS) {
-            expect(localStorage.getItem(key)).toBeNull();
-        }
-    });
-
-    it('treats an expired token the same way — anonymous, storage cleared', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockRejectedValue(new mocks.TokenExpiredError());
-
-        renderAuth();
-
-        await waitFor(() =>
-            expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
-        );
+        expect(mocks.restoreSession).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId('permissions')).toHaveTextContent('-');
-        expect(localStorage.getItem('gateway_auth_token')).toBeNull();
     });
 
-    it('leaves the caller anonymous when the server reports the token invalid', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockResolvedValue({ valid: false });
-
-        renderAuth();
-
-        await waitFor(() =>
-            expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
-        );
-        expect(localStorage.getItem('gateway_auth_token')).toBeNull();
-    });
-
-    it('does not call the server at all when nothing is stored', async () => {
-        renderAuth();
-
-        await waitFor(() =>
-            expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
-        );
-        expect(mocks.validateToken).not.toHaveBeenCalled();
-    });
-
-    it('authenticates and restores the stored admin type on a valid token', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockResolvedValue({
-            valid: true,
-            user: {
-                id: 'u-1',
-                username: 'real_admin',
-                email: 'admin@acme.test',
-                role_id: 'tenant_admin',
-                permissions: ['resourcegroup:read'],
-            },
-        });
+    it('authenticates with the session the control plane vouches for, and stores nothing', async () => {
+        seedSession({ ...ADMIN, email: 'admin@acme.test' });
 
         renderAuth();
 
@@ -173,7 +131,8 @@ describe('AuthProvider — startup token check', () => {
         expect(screen.getByTestId('username')).toHaveTextContent('real_admin');
         expect(screen.getByTestId('admin-type')).toHaveTextContent('tenant');
         expect(screen.getByTestId('permissions')).toHaveTextContent('resourcegroup:read');
-        expect(localStorage.getItem('gateway_auth_token')).toBe('stored-jwt');
+        expect(localStorage.length).toBe(0);
+        expect(sessionStorage.length).toBe(0);
     });
 });
 
@@ -184,12 +143,12 @@ describe('AuthProvider — startup token check', () => {
  * none of them are exercised by rendering a tab: every other test in the repo
  * `vi.mock`s this provider away. The three failure modes worth pinning:
  *
- *  - A session that has expired but is never noticed. `isAuthenticated` is
- *    `!!user && !isTokenExpired`, so a stale `user` object outlives its token
- *    unless something clears it. Two things do — the client's global
- *    TOKEN_EXPIRED_EVENT and the 60s local `exp` poll — and both are easy to
- *    break without any test noticing, because the UI looks identical until a
- *    request 401s.
+ *  - A session that has ended but is never noticed. `isAuthenticated` is
+ *    `!!user && !isTokenExpired`, so a stale `user` object outlives its
+ *    session unless something clears it. Two things do — the client's global
+ *    SESSION_ENDED_EVENT and the 60s poll of the session's stated end — and
+ *    both are easy to break without any test noticing, because the UI looks
+ *    identical until a request 401s.
  *  - A 2FA challenge that leaks a session. `login` must NOT authenticate when
  *    the server asks for a second factor; only `complete2FALogin` may.
  *  - `hasPermission` returning true too readily. It short-circuits when the
@@ -197,12 +156,6 @@ describe('AuthProvider — startup token check', () => {
  *    (the system administrator's: `system:admin` among its permissions), so
  *    an over-broad answer unhides every privileged surface at once.
  */
-
-/** Builds a JWT whose payload the provider's local `exp` poll can read. */
-function jwtExpiringIn(seconds: number): string {
-    const payload = { exp: Math.floor(Date.now() / 1000) + seconds };
-    return `header.${btoa(JSON.stringify(payload))}.signature`;
-}
 
 /**
  * Hands back a function that runs the provider's 60s session check once.
@@ -241,7 +194,7 @@ function ActionProbe() {
                     login('u', 'p', 'tenant', 'acme').catch((e: Error) => {
                         const el = document.createElement('span');
                         el.setAttribute('data-testid', 'login-error');
-                        el.textContent = `${e.message}:${(e as any).temp_token ?? '-'}`;
+                        el.textContent = e.message;
                         document.body.appendChild(el);
                     });
                 }}
@@ -250,7 +203,7 @@ function ActionProbe() {
                 data-testid="complete-2fa"
                 onClick={() =>
                     complete2FALogin(
-                        { token: 'second-factor-jwt', admin: { username: 'mfa_admin' }, tenant_id: 'acme' },
+                        { csrf_token: 'csrf-1', admin: { username: 'mfa_admin' }, tenant_id: 'acme' },
                         'tenant',
                     )
                 }
@@ -261,119 +214,60 @@ function ActionProbe() {
 }
 
 describe('AuthProvider — session lifecycle', () => {
-    beforeEach(() => {
-        localStorage.clear();
-        vi.clearAllMocks();
-        vi.spyOn(console, 'error').mockImplementation(() => {});
-        vi.spyOn(console, 'warn').mockImplementation(() => {});
-        vi.spyOn(console, 'log').mockImplementation(() => {});
-    });
-
-    afterEach(() => {
-        cleanup();
-        vi.restoreAllMocks();
-    });
+    quiet();
 
     async function renderAuthenticated() {
-        seedStoredSession();
-        mocks.validateToken.mockResolvedValue({
-            valid: true,
-            user: {
-                id: 'u-1',
-                username: 'real_admin',
-                role_id: 'tenant_admin',
-                permissions: ['resourcegroup:read'],
-            },
-        });
+        seedSession(ADMIN);
         renderAuth();
         await waitFor(() =>
             expect(screen.getByTestId('state')).toHaveTextContent('authenticated'),
         );
     }
 
-    it('drops the session when the client broadcasts TOKEN_EXPIRED_EVENT', async () => {
+    it('drops the session when the client broadcasts SESSION_ENDED_EVENT', async () => {
         await renderAuthenticated();
 
-        // The client dispatches this from any request that comes back with an
-        // expired token, so a session can end on a tab the user is not looking
-        // at. Without the listener the console stays visibly "logged in".
+        // The client dispatches this from any request the Control Plane
+        // refuses for want of a live session, so a session can end on a tab
+        // the user is not looking at. Without the listener the console stays
+        // visibly "logged in".
         act(() => {
-            window.dispatchEvent(new Event('gateway_token_expired'));
+            window.dispatchEvent(new Event('gateway_session_ended'));
         });
 
         await waitFor(() =>
             expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
         );
-        expect(localStorage.getItem('gateway_auth_token')).toBeNull();
-        expect(localStorage.getItem('gateway_user')).toBeNull();
     });
 
-    it('the 60s poll ends a session whose token has expired', async () => {
+    it('the 60s poll ends a session whose stated end has passed', async () => {
         const tick = captureSessionPoll();
         await renderAuthenticated();
 
-        // Expiry is local arithmetic on the stored JWT — the point of the poll
-        // is that it needs no request, so an idle console does not sit
-        // authenticated for an hour after its token died.
-        localStorage.setItem('gateway_auth_token', jwtExpiringIn(-60));
+        // The point of the poll is that it needs no request, so an idle
+        // console does not sit authenticated after its session ended.
+        holdSession('csrf-1', new Date(Date.now() - 60_000).toISOString());
         act(() => tick());
 
         await waitFor(() =>
             expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
         );
-        expect(localStorage.getItem('gateway_auth_token')).toBeNull();
     });
 
-    it('the 60s poll leaves a still-valid token alone', async () => {
+    it('the 60s poll leaves a session that has not ended alone', async () => {
         const tick = captureSessionPoll();
         await renderAuthenticated();
 
-        localStorage.setItem('gateway_auth_token', jwtExpiringIn(3600));
+        holdSession('csrf-1', new Date(Date.now() + 3_600_000).toISOString());
         act(() => tick());
         act(() => tick());
 
         expect(screen.getByTestId('state')).toHaveTextContent('authenticated');
     });
-
-    it('the 60s poll ends a session whose token vanished from storage', async () => {
-        const tick = captureSessionPoll();
-        await renderAuthenticated();
-
-        // Another tab logging out, or storage cleared under us.
-        localStorage.removeItem('gateway_auth_token');
-        act(() => tick());
-
-        await waitFor(() =>
-            expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
-        );
-    });
-
-    it('the 60s poll fails closed on a token it cannot parse', async () => {
-        const tick = captureSessionPoll();
-        await renderAuthenticated();
-
-        localStorage.setItem('gateway_auth_token', 'not-a-jwt');
-        act(() => tick());
-
-        await waitFor(() =>
-            expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
-        );
-    });
 });
 
 describe('AuthProvider — 2FA hand-off', () => {
-    beforeEach(() => {
-        localStorage.clear();
-        vi.clearAllMocks();
-        vi.spyOn(console, 'error').mockImplementation(() => {});
-        vi.spyOn(console, 'warn').mockImplementation(() => {});
-        vi.spyOn(console, 'log').mockImplementation(() => {});
-    });
-
-    afterEach(() => {
-        cleanup();
-        vi.restoreAllMocks();
-    });
+    quiet();
 
     function renderActions() {
         return render(
@@ -384,26 +278,27 @@ describe('AuthProvider — 2FA hand-off', () => {
     }
 
     it('does not authenticate when the server asks for a second factor', async () => {
-        mocks.login.mockResolvedValue({ requires_2fa: true, temp_token: 'tmp-123', tenant_id: 'acme' });
+        mocks.login.mockResolvedValue({ requires_2fa: true, tenant_id: 'acme' });
         renderActions();
-        await waitFor(() => expect(screen.getByTestId('state')).toBeInTheDocument());
+        // The action buttons render only once the startup check settled.
+        await screen.findByTestId('login');
 
         await act(async () => {
             screen.getByTestId('login').click();
         });
 
-        // A challenge is not a session. The caller gets 2FA_REQUIRED plus the
-        // temp token to exchange; nothing is stored and nobody is logged in.
+        // A challenge is not a session. The caller gets 2FA_REQUIRED; the
+        // second step's token is a cookie the page never sees.
         await waitFor(() =>
-            expect(screen.getByTestId('login-error')).toHaveTextContent('2FA_REQUIRED:tmp-123'),
+            expect(screen.getByTestId('login-error')).toHaveTextContent('2FA_REQUIRED'),
         );
         expect(screen.getByTestId('state')).toHaveTextContent('anonymous');
-        expect(localStorage.getItem('gateway_user')).toBeNull();
+        expect(localStorage.length).toBe(0);
     });
 
     it('completes the login once the second factor is accepted', async () => {
         renderActions();
-        await waitFor(() => expect(screen.getByTestId('state')).toBeInTheDocument());
+        await screen.findByTestId('complete-2fa');
 
         await act(async () => {
             screen.getByTestId('complete-2fa').click();
@@ -414,21 +309,11 @@ describe('AuthProvider — 2FA hand-off', () => {
         );
         expect(screen.getByTestId('username')).toHaveTextContent('mfa_admin');
         expect(screen.getByTestId('tenant')).toHaveTextContent('acme');
-        // The 2FA endpoint returns `token`, the login endpoint `access_token`.
-        // The provider normalises so the client is armed either way.
-        expect(mocks.setAuthToken).toHaveBeenCalledWith('second-factor-jwt');
-        expect(localStorage.getItem('gateway_admin_type')).toBe('tenant');
+        expect(localStorage.length).toBe(0);
     });
 
-    it('clears the local session even when the server logout fails', async () => {
-        localStorage.setItem('gateway_auth_token', 'stored-jwt');
-        localStorage.setItem('gateway_user', JSON.stringify({ username: 'real_admin' }));
-        localStorage.setItem('gateway_admin_type', 'tenant');
-        localStorage.setItem('gateway_tenant_id', 'acme');
-        mocks.validateToken.mockResolvedValue({
-            valid: true,
-            user: { id: 'u-1', username: 'real_admin', role_id: 'tenant_admin', permissions: [] },
-        });
+    it('clears the session even when the server logout fails', async () => {
+        seedSession({ id: 'u-1', username: 'real_admin', role_id: 'tenant_admin', permissions: [] });
         mocks.logout.mockRejectedValue(new Error('control plane unreachable'));
 
         renderActions();
@@ -440,14 +325,11 @@ describe('AuthProvider — 2FA hand-off', () => {
             screen.getByTestId('logout').click();
         });
 
-        // Leaving the token behind because the server call failed would keep a
-        // credential on the machine of someone who asked to be logged out.
+        // Someone who asked to be signed out is signed out in this page,
+        // whatever the server answered.
         await waitFor(() =>
             expect(screen.getByTestId('state')).toHaveTextContent('anonymous'),
         );
-        for (const key of STORED_KEYS) {
-            expect(localStorage.getItem(key)).toBeNull();
-        }
     });
 });
 
@@ -508,7 +390,7 @@ describe('AuthProvider — hasPermission, with a contributed principal', () => {
             landingTab: 'my-profile',
             holdsEveryPermission,
             signIn: () => Promise.reject(new Error('not used: the session is a stored one')),
-            signInForm: { icon: Nothing, hint: '', submit: '', Note: Nothing },
+            signInForm: { address: 'system', icon: Nothing, hint: '', submit: '', Note: Nothing },
             profile: { scope: '', tenant: '', SecurityNote: Nothing, PasswordNotice: Nothing },
         };
     }

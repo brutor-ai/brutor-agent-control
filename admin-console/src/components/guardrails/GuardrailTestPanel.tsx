@@ -16,29 +16,32 @@ import {
     XCircle,
     Clock,
     Info,
-    Layers,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import InfoBanner from '../common/InfoBanner';
 import { useToast } from '../common/Toast';
 import type {
+    CheckSurface,
+    GuardrailTestNote,
     GuardrailTestResponse,
     GuardrailViolation,
-    GuardrailDirection,
     GuardrailConfigResponse,
 } from '../../lib/guardrailTypes';
 import { getActionConfig, SURFACE_METADATA } from '../../lib/guardrailTypes';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { errorMessage } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 
-/**
- * Surface options for the test dialog. Per-mode tokens encode
- * direction in the name; non-LLM kinds (`mcp`, `skill`) take an
- * explicit direction. The picker hides the Direction control on
- * per-mode tokens since it's already implied.
- */
-type TestSurface = string; // any token from SURFACE_METADATA or 'mcp' / 'skill'
+/** The surface groups of the picker, in the order the Surfaces tab shows them. */
+const SURFACE_GROUPS = ['LLM Proxy', 'MCP Proxy', 'Agent Skills', 'A2A'] as const;
+
+const NOTE_LABELS: Record<GuardrailTestNote['kind'], string> = {
+    build_warning: 'Check not built',
+    degraded: 'Fallback detector',
+    skipped: 'Check skipped (fail open)',
+    surface_off: 'Surface off',
+};
 
 
 // ============================================================================
@@ -58,20 +61,18 @@ const ViolationRow: React.FC<{ violation: GuardrailViolation }> = ({ violation }
             </div>
             <div className="flex-1 min-w-0 min-h-0">
                 <div className="flex items-center space-x-2 mb-1">
-                    <span className="text-sm font-medium text-default">{violation.type}</span>
+                    <span className="text-sm font-medium text-default">{violation.check}</span>
                     <span className={`px-2 py-0.5 text-xs font-medium rounded-full ${actionCfg.bgColor} ${actionCfg.color}`}>
                         {actionCfg.label}
                     </span>
                 </div>
-                <div className="flex items-center space-x-3 text-xs text-muted">
-                    <span>Provider: <span className="font-medium">{violation.provider}</span></span>
-                    <span>Confidence: <span className="font-medium">{(violation.confidence * 100).toFixed(0)}%</span></span>
-                    {violation.config_name && (
-                        <span>Config: <span className="font-medium">{violation.config_name}</span></span>
-                    )}
-                </div>
-                {violation.detail && (
-                    <p className="text-xs text-secondary mt-1">{violation.detail}</p>
+                {violation.config_name && (
+                    <div className="text-xs text-muted">
+                        Config: <span className="font-medium">{violation.config_name}</span>
+                    </div>
+                )}
+                {violation.message && (
+                    <p className="text-xs text-secondary mt-1">{violation.message}</p>
                 )}
             </div>
         </div>
@@ -85,6 +86,7 @@ const ViolationRow: React.FC<{ violation: GuardrailViolation }> = ({ violation }
 
 const ResultDisplay: React.FC<{ result: GuardrailTestResponse }> = ({ result }) => {
     const actionCfg = getActionConfig(result.action);
+    const surfaceOff = result.notes.some((n) => n.kind === 'surface_off');
 
     return (
         <div className="space-y-4">
@@ -114,7 +116,7 @@ const ResultDisplay: React.FC<{ result: GuardrailTestResponse }> = ({ result }) 
                             }`}>
                                 {result.blocked ? 'Content Blocked' :
                                  result.violations.length > 0 ? 'Violations Detected' :
-                                result.configs_evaluated === 0 ? 'No Checks Ran' : 'Content Passed'}
+                                 surfaceOff ? 'No Checks Ran' : 'Content Passed'}
                             </span>
                             <p className={`text-sm ${
                                 result.blocked ? 'text-red-600' :
@@ -129,12 +131,6 @@ const ResultDisplay: React.FC<{ result: GuardrailTestResponse }> = ({ result }) 
                             <Clock className="w-3.5 h-3.5" />
                             <span>{result.duration_ms.toFixed(1)}ms</span>
                         </div>
-                        {result.configs_evaluated !== undefined && (
-                            <div className="flex items-center space-x-1 text-xs text-muted mt-0.5">
-                                <Layers className="w-3.5 h-3.5" />
-                                <span>{result.configs_evaluated} config{result.configs_evaluated !== 1 ? 's' : ''} evaluated</span>
-                            </div>
-                        )}
                     </div>
                 </div>
 
@@ -148,15 +144,28 @@ const ResultDisplay: React.FC<{ result: GuardrailTestResponse }> = ({ result }) 
                 )}
             </div>
 
-            {/* No configs warning */}
-            {result.configs_evaluated === 0 && result.violations.length === 0 && (
-                <InfoBanner variant="warning" title="No configs were evaluated" className="mb-0">
-                    <p className="text-xs">
-                        This usually means the selected config has the chosen surface/direction
-                        disabled, or no default config exists. Try selecting a specific config above,
-                        or check that the config has the correct surface toggles enabled.
-                    </p>
+            {/* How the verdict was reached */}
+            {result.notes.length > 0 && (
+                <InfoBanner variant="warning" title="How this verdict was reached" className="mb-0">
+                    <ul className="text-xs space-y-1">
+                        {result.notes.map((n, i) => (
+                            <li key={i}>
+                                <span className="font-medium">{NOTE_LABELS[n.kind]}</span>
+                                {n.check ? ` (${n.check})` : ''}: {n.message}
+                            </li>
+                        ))}
+                    </ul>
                 </InfoBanner>
+            )}
+
+            {/* The content as the gateway would forward it */}
+            {result.redacted_content != null && (
+                <div>
+                    <h4 className="text-sm font-semibold text-secondary mb-1">Forwarded as</h4>
+                    <pre className="text-xs font-mono whitespace-pre-wrap break-words bg-surface-alt border border-default rounded p-2 max-h-40 overflow-y-auto">
+                        {result.redacted_content}
+                    </pre>
+                </div>
             )}
 
             {/* Violations */}
@@ -172,7 +181,7 @@ const ResultDisplay: React.FC<{ result: GuardrailTestResponse }> = ({ result }) 
             )}
 
             {/* No violations */}
-            {result.violations.length === 0 && result.configs_evaluated > 0 && (
+            {result.violations.length === 0 && !surfaceOff && (
                 <div className="text-center py-4">
                     <CheckCircle className="w-8 h-8 text-green-400 mx-auto mb-2" />
                     <p className="text-sm text-secondary">No violations detected in the test content.</p>
@@ -197,12 +206,7 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
     const toast = useToast();
 
     const [content, setContent] = useState('');
-    const [surface, setSurface] = useState<TestSurface>('chat_input');
-    const [direction, setDirection] = useState<GuardrailDirection>('input');
-    // Per-mode tokens (chat_input, chat_output, embeddings_input …)
-    // and a2a_inbound/outbound encode direction in the name. The mcp
-    // and skill kinds still need an explicit direction picker.
-    const surfaceImpliesDirection = surface !== 'mcp' && surface !== 'skill';
+    const [surface, setSurface] = useState<CheckSurface>('chat_input');
     const [configId, setConfigId] = useState<string>(initialConfigId || '');
     const [testing, setTesting] = useState(false);
     const [result, setResult] = useState<GuardrailTestResponse | null>(null);
@@ -220,8 +224,8 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
             try {
                 const resp = await listGuardrailConfigs();
                 setConfigs(resp.configs);
-                // Auto-select the first config if none specified and only one exists
-                if (!initialConfigId && resp.configs.length === 1) {
+                // A test runs one saved configuration: start on the first.
+                if (!initialConfigId && resp.configs.length > 0) {
                     setConfigId(resp.configs[0].id);
                 }
                 reads.loaded('configs');
@@ -243,8 +247,8 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
     ];
 
     const handleTest = async () => {
-        if (!content.trim()) {
-            toast.error('Empty Content', 'Please enter some content to test.');
+        if (!content.trim() || !configId) {
+            toast.error('Nothing to test', 'Enter some content and choose a configuration.');
             return;
         }
 
@@ -256,14 +260,13 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
             const resp = await testGuardrails({
                 content: content.trim(),
                 surface,
-                direction,
-                config_id: configId || undefined,
+                config_id: configId,
             });
             setResult(resp);
-        } catch (err: any) {
-            const msg = err.response?.data?.detail || err.message || 'Test failed';
-            setError(typeof msg === 'string' ? msg : JSON.stringify(msg));
-            toast.error('Test Failed', typeof msg === 'string' ? msg : 'Unable to run guardrail test');
+        } catch (err) {
+            const msg = errorMessage(err, 'Test failed');
+            setError(msg);
+            toast.error('Test Failed', msg);
         } finally {
             setTesting(false);
         }
@@ -279,7 +282,7 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                         <TestTube className="w-6 h-6 text-primary-600" />
                         <div>
                             <h2 className="text-lg font-semibold text-default">Test Guardrails</h2>
-                            <p className="text-sm text-muted">Check content against your configured guardrail rules</p>
+                            <p className="text-sm text-muted">Run a saved configuration in the gateway, as production traffic would be checked</p>
                         </div>
                     </div>
                     <button
@@ -349,7 +352,6 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                                         onChange={e => { setConfigId(e.target.value); setResult(null); }}
                                         className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
                                     >
-                                        <option value="">Auto-resolve (tenant defaults only)</option>
                                         {configs.map(c => (
                                             <option key={c.id} value={c.id}>
                                                 {c.name}
@@ -358,71 +360,34 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                                             </option>
                                         ))}
                                     </select>
-                                    {!configId && (
-                                        <p className="text-xs text-amber-600 mt-1">
-                                            <AlertTriangle className="w-3 h-3 inline mr-0.5" />
-                                            Auto-resolve only tests tenant defaults. Select a specific config to test group-specific or disabled configs.
-                                        </p>
-                                    )}
                                 </>
                             )}
                         </div>
 
-                        <div className="grid grid-cols-2 gap-4">
-                            <div>
-                                <label className="block text-xs font-medium text-secondary mb-1">Surface</label>
-                                <select
-                                    value={surface}
-                                    onChange={e => setSurface(e.target.value)}
-                                    className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
-                                >
-                                    {/* Per-mode LLM surfaces — direction implied. */}
-                                    <optgroup label="LLM Proxy">
+                        <div>
+                            <label className="block text-xs font-medium text-secondary mb-1">Surface</label>
+                            <select
+                                value={surface}
+                                onChange={e => { setSurface(e.target.value as CheckSurface); setResult(null); }}
+                                className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
+                            >
+                                {SURFACE_GROUPS.map(group => (
+                                    <optgroup key={group} label={group}>
                                         {SURFACE_METADATA
-                                            .filter(m => m.proxyType === 'LLM Proxy')
+                                            .filter(m => m.proxyType === group)
                                             .map(m => (
-                                                <option key={m.surface} value={m.surface}>
-                                                    {m.label}
-                                                </option>
+                                                <option key={m.surface} value={m.surface}>{m.label}</option>
                                             ))}
                                     </optgroup>
-                                    {/* MCP / Skill kinds still need a direction. */}
-                                    <optgroup label="MCP Proxy">
-                                        <option value="mcp">MCP (Input or Output)</option>
-                                    </optgroup>
-                                    <optgroup label="Agent Skills">
-                                        <option value="skill">Skill (Input or Output)</option>
-                                    </optgroup>
-                                    <optgroup label="A2A">
-                                        <option value="a2a_inbound">A2A inbound</option>
-                                        <option value="a2a_outbound">A2A outbound</option>
-                                    </optgroup>
-                                </select>
-                            </div>
-                            <div>
-                                <label className="block text-xs font-medium text-secondary mb-1">
-                                    Direction
-                                </label>
-                                <select
-                                    value={direction}
-                                    onChange={e => setDirection(e.target.value as GuardrailDirection)}
-                                    disabled={surfaceImpliesDirection}
-                                    className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface disabled:opacity-50 disabled:cursor-not-allowed"
-                                    title={surfaceImpliesDirection
-                                        ? 'Direction is implied by the surface name (e.g. chat_input).'
-                                        : ''}
-                                >
-                                    <option value="input">Input (before provider)</option>
-                                    <option value="output">Output (from provider)</option>
-                                </select>
-                            </div>
+                                ))}
+                            </select>
                         </div>
                     </div>
 
                     {/* Run button */}
                     <button
                         onClick={asyncHandler(handleTest, 'click')}
-                        disabled={testing || !content.trim()}
+                        disabled={testing || !content.trim() || !configId}
                         className="w-full flex items-center justify-center space-x-2 px-4 py-3 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         {testing ? (
@@ -453,9 +418,9 @@ const GuardrailTestPanel: React.FC<GuardrailTestPanelProps> = ({ onClose, initia
                         <div className="flex items-start space-x-2">
                             <Info className="w-4 h-4 text-primary-500 mt-0.5 flex-shrink-0" />
                             <p className="text-xs text-primary-700">
-                                Tests run against the saved guardrail configuration. Select a specific
-                                config to test it directly — even disabled configs can be tested this way.
-                                Unsaved changes must be saved before they take effect in tests.
+                                The Core Gateway runs the saved configuration with its own detectors and
+                                providers, so the verdict is the one production traffic on this surface would
+                                get. Disabled configurations can be tested; save changes before testing them.
                             </p>
                         </div>
                     </div>

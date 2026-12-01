@@ -62,6 +62,7 @@ describe('TenantSettingsTab — with nothing contributed', () => {
             'Data Residency',
             'Data Retention',
             'AI System Assurance',
+            'Agent Skills',
             'Workload Identity',
             'Evidence',
         ]);
@@ -117,6 +118,7 @@ describe('TenantSettingsTab — with stand-in sub-tabs contributed', () => {
             'Data Residency',
             'Data Retention',
             'AI System Assurance',
+            'Agent Skills',
             'Workload Identity',
             'Evidence',
             'Fake last',

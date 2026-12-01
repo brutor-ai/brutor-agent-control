@@ -13,17 +13,14 @@
 
 import type {
     AISystemCompositionView,
-    DependencyDraft,
     DependencyEdge,
     DependencyListResponse,
     AISystemContract,
     ContractListResponse,
     MintContractResponse,
     LifecycleResponse,
-    TransitionRequest,
     AISystemEvidenceItem,
     EnvelopeResponse,
-    EvidenceCreateRequest,
     EvidenceListResponse,
     ResponsePolicy,
     ResponsePolicyListResponse,
@@ -33,16 +30,24 @@ import type {
     DataScopeConfig,
     ReachPreview,
     ReachRule,
-    ReachRuleBody,
     ReachRuleList,
-    BuildSuiteRequest,
     BuildSuiteResponse,
+    ReplayCaseList,
+    ReplayCase,
+    ChangeOp,
+    ChangeOptions,
+    ChangePreview,
+    ChangePreviewList,
+    PreviewReplayRequested,
+    ReplayCriticality,
     ReplayStatus,
     RequestRunResponse,
 } from '../aiSystemTypes';
 import type { OutcomesResponse } from '../runOutcomes';
 import { GatewayApiBase } from './base';
+import { pageQuery } from '../paging';
 import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
+import { parseRunContinuity, type RunContinuitySettings, type RunContinuityValue } from '../runContinuity';
 
 export class LifecycleApi extends GatewayApiBase {
 
@@ -76,10 +81,9 @@ export class LifecycleApi extends GatewayApiBase {
     }
 
     /** Declare an edge. 422 on the validation rules, 409 on a duplicate. */
-    async createAISystemDependency(
+    async createAISystemDependency<Sent>(
         aiSystemId: string,
-        draft: DependencyDraft
-    ): Promise<DependencyEdge> {
+        draft: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/dependencies', 'post', Sent>): Promise<DependencyEdge> {
         return this.request<DependencyEdge>(
             `/v1/admin/ai-systems/${encodeURIComponent(aiSystemId)}/dependencies`,
             { method: 'POST', body: JSON.stringify(draft) }
@@ -160,14 +164,14 @@ export class LifecycleApi extends GatewayApiBase {
     async approveContract(contractId: string): Promise<AISystemContract> {
         return this.request<AISystemContract>(
             `/v1/admin/contracts/${contractId}/approve`,
-            { method: 'POST', body: JSON.stringify({}) }
+            { method: 'POST', body: JSON.stringify({} satisfies ApiRequestBody<'/v1/admin/contracts/{contract_id}/approve', 'post'>) }
         );
     }
 
     async rejectContract(contractId: string, reason: string): Promise<AISystemContract> {
         return this.request<AISystemContract>(
             `/v1/admin/contracts/${contractId}/reject`,
-            { method: 'POST', body: JSON.stringify({ reason }) }
+            { method: 'POST', body: JSON.stringify({ reason } satisfies ApiRequestBody<'/v1/admin/contracts/{contract_id}/reject', 'post'>) }
         );
     }
 
@@ -216,10 +220,9 @@ export class LifecycleApi extends GatewayApiBase {
         );
     }
 
-    async transitionAISystemLifecycle(
+    async transitionAISystemLifecycle<Sent>(
         aiSystemId: string,
-        payload: TransitionRequest
-    ): Promise<unknown> {
+        payload: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/lifecycle', 'post', Sent>): Promise<unknown> {
         return this.request<unknown>(
             `/v1/admin/ai-systems/${aiSystemId}/lifecycle`,
             { method: 'POST', body: JSON.stringify(payload) }
@@ -239,7 +242,8 @@ export class LifecycleApi extends GatewayApiBase {
 
     async putAISystemEnvelope(
         aiSystemId: string,
-        envelope: Record<string, number> | null
+        /** A flag term (`require_tool_prices`) is `true`; a map term is a ceiling per action or surface; an undeclared one is left out. */
+        envelope: Record<string, number | true | Record<string, number>> | null
     ): Promise<EnvelopeResponse> {
         return this.request<EnvelopeResponse>(
             `/v1/admin/ai-systems/${aiSystemId}/envelope`,
@@ -247,6 +251,29 @@ export class LifecycleApi extends GatewayApiBase {
                 method: 'PUT',
                 body: JSON.stringify({ operating_envelope: envelope } satisfies ApiRequestBody<'/v1/admin/ai-systems/{ai_system_id}/envelope', 'put'>),
             }
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Run continuity: how strictly the system asks its callers to keep
+    // their steps in one gateway run, and the principal ceilings that
+    // follow from it.
+    // -----------------------------------------------------------------
+
+    /** The declared and effective run continuity, the protected actions and the principal ceilings. */
+    async fetchAISystemRunContinuity(aiSystemId: string): Promise<RunContinuitySettings> {
+        return parseRunContinuity(
+            await this.request<unknown>(`/v1/admin/ai-systems/${encodeURIComponent(aiSystemId)}/run-continuity`),
+        );
+    }
+
+    /** Declare the run continuity (full replace); 422 `run_continuity_invalid` for a value it does not take. */
+    async putAISystemRunContinuity(aiSystemId: string, value: RunContinuityValue): Promise<RunContinuitySettings> {
+        return parseRunContinuity(
+            await this.request<unknown>(`/v1/admin/ai-systems/${encodeURIComponent(aiSystemId)}/run-continuity`, {
+                method: 'PUT',
+                body: JSON.stringify({ run_continuity: value } satisfies ApiRequestBody<'/v1/admin/ai-systems/{ai_system_id}/run-continuity', 'put'>),
+            }),
         );
     }
 
@@ -302,10 +329,9 @@ export class LifecycleApi extends GatewayApiBase {
         );
     }
 
-    async createAISystemEvidence(
+    async createAISystemEvidence<Sent>(
         aiSystemId: string,
-        payload: EvidenceCreateRequest
-    ): Promise<AISystemEvidenceItem> {
+        payload: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/evidence', 'post', Sent>): Promise<AISystemEvidenceItem> {
         return this.request<AISystemEvidenceItem>(
             `/v1/admin/ai-systems/${aiSystemId}/evidence`,
             { method: 'POST', body: JSON.stringify(payload) }
@@ -335,10 +361,9 @@ export class LifecycleApi extends GatewayApiBase {
         );
     }
 
-    async createResponsePolicy(
+    async createResponsePolicy<Sent>(
         aiSystemId: string,
-        body: Record<string, unknown>
-    ): Promise<ResponsePolicy> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/response-policies', 'post', Sent>): Promise<ResponsePolicy> {
         return this.request<ResponsePolicy>(
             `/v1/admin/ai-systems/${aiSystemId}/response-policies`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -350,10 +375,9 @@ export class LifecycleApi extends GatewayApiBase {
      * fetched *before* arming, because autonomy resolves min-wins down the
      * tree and a policy on a parent restricts every inheriting child.
      */
-    async previewResponsePolicy(
+    async previewResponsePolicy<Sent>(
         aiSystemId: string,
-        body: Record<string, unknown>
-    ): Promise<PolicyPreview> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/response-policies/preview', 'post', Sent>): Promise<PolicyPreview> {
         return this.request<PolicyPreview>(
             `/v1/admin/ai-systems/${aiSystemId}/response-policies/preview`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -377,16 +401,16 @@ export class LifecycleApi extends GatewayApiBase {
     }
 
     /** What the closed loop did, and what it refused to do. */
-    async fetchResponseHistory(aiSystemId: string): Promise<ResponseHistory> {
+    /** One page of the findings and what the loop did (limit 1 to 200); the counts are over every finding. */
+    async fetchResponseHistory(aiSystemId: string, page?: { limit?: number; offset?: number }): Promise<ResponseHistory> {
         return this.request<ResponseHistory>(
-            `/v1/admin/ai-systems/${aiSystemId}/responses`
+            `/v1/admin/ai-systems/${aiSystemId}/responses${pageQuery(page)}`
         );
     }
 
-    async restoreAutonomy(
+    async restoreAutonomy<Sent>(
         aiSystemId: string,
-        body: Record<string, unknown>
-    ): Promise<unknown> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/restore', 'post', Sent>): Promise<unknown> {
         return this.request<unknown>(
             `/v1/admin/ai-systems/${aiSystemId}/restore`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -430,10 +454,9 @@ export class LifecycleApi extends GatewayApiBase {
         );
     }
 
-    async createReachRule(
+    async createReachRule<Sent>(
         aiSystemId: string,
-        body: ReachRuleBody
-    ): Promise<ReachRule> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/reach-rules', 'post', Sent>): Promise<ReachRule> {
         return this.request<ReachRule>(
             `/v1/admin/ai-systems/${aiSystemId}/reach-rules`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -459,10 +482,9 @@ export class LifecycleApi extends GatewayApiBase {
     }
 
     /** How a draft limit compares with the last 30 days. Read-only. */
-    async previewReachRule(
+    async previewReachRule<Sent>(
         aiSystemId: string,
-        body: ReachRuleBody
-    ): Promise<ReachPreview> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/reach-rules/preview', 'post', Sent>): Promise<ReachPreview> {
         return this.request<ReachPreview>(
             `/v1/admin/ai-systems/${aiSystemId}/reach-rules/preview`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -482,10 +504,9 @@ export class LifecycleApi extends GatewayApiBase {
         );
     }
 
-    async buildReplaySuite(
+    async buildReplaySuite<Sent>(
         aiSystemId: string,
-        body: BuildSuiteRequest
-    ): Promise<BuildSuiteResponse> {
+        body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/replay/suite', 'post', Sent>): Promise<BuildSuiteResponse> {
         return this.request<BuildSuiteResponse>(
             `/v1/admin/ai-systems/${aiSystemId}/replay/suite`,
             { method: 'POST', body: JSON.stringify(body) }
@@ -502,6 +523,88 @@ export class LifecycleApi extends GatewayApiBase {
         return this.request<RequestRunResponse>(
             `/v1/admin/ai-systems/${aiSystemId}/replay/run${qs}`,
             { method: 'POST' }
+        );
+    }
+
+    /** The cases of a suite, with which are critical. */
+    async listReplayCases(aiSystemId: string, suiteId: string): Promise<ReplayCaseList> {
+        return this.request<ReplayCaseList>(
+            `/v1/admin/ai-systems/${aiSystemId}/replay/suites/${encodeURIComponent(suiteId)}/cases`
+        );
+    }
+
+    /** Mark a case critical or normal (recorded in the admin audit). */
+    async updateReplayCase(
+        aiSystemId: string,
+        suiteId: string,
+        caseId: string,
+        criticality: ReplayCriticality
+    ): Promise<ReplayCase> {
+        return this.request<ReplayCase>(
+            `/v1/admin/ai-systems/${aiSystemId}/replay/suites/${encodeURIComponent(suiteId)}/cases/${encodeURIComponent(caseId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify({ criticality } satisfies ApiRequestBody<'/v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases/{case_id}', 'patch'>),
+            }
+        );
+    }
+
+    /** Accept a stale suite without the cases removed from it (erasure or
+     *  retention). Audited; the gate then counts only a later run. */
+    async acceptRemovedReplayCases(aiSystemId: string, suiteId: string): Promise<ReplayStatus> {
+        return this.request<ReplayStatus>(
+            `/v1/admin/ai-systems/${aiSystemId}/replay/suites/${encodeURIComponent(suiteId)}/accept-removed-cases`,
+            { method: 'POST' }
+        );
+    }
+
+    /** What a drafted change to the AI System can name. */
+    async getChangeOptions(aiSystemId: string): Promise<ChangeOptions> {
+        return this.request<ChangeOptions>(`/v1/admin/ai-systems/${aiSystemId}/change-previews/options`);
+    }
+
+    /** Build a preview of a drafted change: nothing is written. */
+    async createChangePreview(aiSystemId: string, changes: ChangeOp[], note?: string): Promise<ChangePreview> {
+        return this.request<ChangePreview>(`/v1/admin/ai-systems/${aiSystemId}/change-previews`, {
+            method: 'POST',
+            body: JSON.stringify({ changes, note: note || null } satisfies ApiRequestBody<'/v1/admin/ai-systems/{ai_system_id}/change-previews', 'post'>),
+        });
+    }
+
+    /** The AI System's previews that have not expired. */
+    async listChangePreviews(aiSystemId: string): Promise<ChangePreviewList> {
+        return this.request<ChangePreviewList>(`/v1/admin/ai-systems/${aiSystemId}/change-previews`);
+    }
+
+    /** One preview, with its latest replay compared case by case. */
+    async getChangePreview(aiSystemId: string, previewId: string): Promise<ChangePreview> {
+        return this.request<ChangePreview>(
+            `/v1/admin/ai-systems/${aiSystemId}/change-previews/${encodeURIComponent(previewId)}`
+        );
+    }
+
+    /** Replay a suite (default: the one bound to the gate) against the
+     *  preview's base and draft. Asynchronous, like a contract's replay. */
+    async replayChangePreview(aiSystemId: string, previewId: string, suiteId?: string): Promise<PreviewReplayRequested> {
+        const qs = suiteId ? `?suite_id=${encodeURIComponent(suiteId)}` : '';
+        return this.request<PreviewReplayRequested>(
+            `/v1/admin/ai-systems/${aiSystemId}/change-previews/${encodeURIComponent(previewId)}/replay${qs}`,
+            { method: 'POST' }
+        );
+    }
+
+    /** Apply the previewed change: a separate, deliberate step. */
+    async applyChangePreview(aiSystemId: string, previewId: string): Promise<ChangePreview> {
+        return this.request<ChangePreview>(
+            `/v1/admin/ai-systems/${aiSystemId}/change-previews/${encodeURIComponent(previewId)}/apply`,
+            { method: 'POST' }
+        );
+    }
+
+    async discardChangePreview(aiSystemId: string, previewId: string): Promise<void> {
+        await this.request<void>(
+            `/v1/admin/ai-systems/${aiSystemId}/change-previews/${encodeURIComponent(previewId)}`,
+            { method: 'DELETE' }
         );
     }
 

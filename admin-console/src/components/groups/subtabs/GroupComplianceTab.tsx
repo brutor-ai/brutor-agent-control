@@ -21,16 +21,29 @@
  * Act — the field would persist but the tagging engine would never
  * emit a tag for it. We surface that gap explicitly rather than let
  * the operator wonder why their tier choice "did nothing."
+ *
+ * A tier of high or unacceptable also makes the group high risk: an AI
+ * System of its chain in production gets the credential floor of workload
+ * with proof of possession at once. The tab says so at the field, and a save
+ * that changes the tier is previewed first (a dry run of the same update):
+ * when the floor would rise, the credentials the gateway would refuse from
+ * then on (`identity_floor_change`) are shown and nothing is written until
+ * the operator confirms. An AI System's Korea AI Basic Act classification
+ * (in its compliance profile) is the other input of the high-risk rule
+ * here; a change of it is previewed the same way.
  */
 
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Save, Loader, Info, AlertTriangle } from 'lucide-react';
 import { useGateway } from '../../../hooks/useGateway';
 import { useToast } from '../../common/Toast';
-import { ResourceGroup, EU_AI_ACT_RISK_TIERS } from '../../../lib/groupTypes';
+import { ResourceGroup, EU_AI_ACT_RISK_TIERS, GroupType } from '../../../lib/groupTypes';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { HelpTip } from '../../ui/HelpTip';
+import { becomesHighRisk } from '../../../lib/identityFloorChange';
+import { useIdentityFloorPreview } from '../../identity/useIdentityFloorPreview';
+import KoreaClassificationField from './KoreaClassificationField';
 
 interface Props {
     group: ResourceGroup;
@@ -92,6 +105,8 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
     const [phi, setPhi] = useState<boolean>(group.phi_resource ?? false);
     const [sensitive, setSensitive] = useState<boolean>(group.sensitive_data ?? false);
     const [saving, setSaving] = useState(false);
+    // A change of the risk tier is previewed before it is written.
+    const floorPreview = useIdentityFloorPreview();
 
     // Tenant compliance frameworks — fetched once on mount. Drives
     // the "this tier will / will not produce tags" hint.
@@ -135,30 +150,46 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
     const euAiActDeclared = frameworks?.includes('eu_ai_act') ?? false;
     const hipaaDeclared = frameworks?.includes('hipaa') ?? false;
 
-    const handleSave = async () => {
+    // Explicit null clears the field (the backend's `model_fields_set`
+    // branch in update_resource_group preserves the intent over
+    // `exclude_none=True`). The sensitive flag is sent only when changed, so
+    // a save on a CP without the field is not refused for an untouched toggle.
+    const body = () => ({
+        eu_ai_act_risk_tier: tier === '' ? null : (tier as 'minimal' | 'limited' | 'high' | 'unacceptable'),
+        phi_resource: phi,
+        ...(sensitive !== initialSensitive ? { sensitive_data: sensitive } : {}),
+    });
+
+    /** The update; answers whether it was written (a failure is shown). */
+    const write = async (): Promise<boolean> => {
         setSaving(true);
         try {
-            // Explicit null clears the field (the backend's
-            // `model_fields_set` branch in update_resource_group
-            // preserves the intent over `exclude_none=True`).
-            await updateResourceGroup(group.id, {
-                eu_ai_act_risk_tier:
-                    tier === '' ? null : (tier as 'minimal' | 'limited' | 'high' | 'unacceptable'),
-                phi_resource: phi,
-                // Sent only when changed, so a save on a CP without the
-                // field is not refused for an untouched toggle.
-                ...(sensitive !== initialSensitive ? { sensitive_data: sensitive } : {}),
-            });
+            await updateResourceGroup(group.id, body());
             toast.success(
                 'Compliance posture saved',
                 'New audit rows for this group will reflect the updated classification.',
             );
             onUpdate();
+            return true;
         } catch (err) {
             toast.error('Save failed', errorMessage(err, 'Unknown error'));
+            return false;
         } finally {
             setSaving(false);
         }
+    };
+
+    /**
+     * A change of the risk tier is previewed first: a dry run of the same
+     * update says whether it raises the credential floor of an AI System in
+     * production, and the operator confirms before anything is written.
+     */
+    const handleSave = async () => {
+        if (tier === initialTier) {
+            await write();
+            return;
+        }
+        await floorPreview.guard(() => gatewayClient.previewResourceGroupUpdate(group.id, body()), write);
     };
 
     const handleReset = () => {
@@ -252,6 +283,12 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
                         </option>
                     ))}
                 </select>
+                {becomesHighRisk(initialTier || null, tier || null, null) && (
+                    <p className="text-xs text-secondary" data-testid="rg-identity-floor-note">
+                        High risk: if an AI System of this group&apos;s chain is in production, its credential floor rises to Workload + proof of possession at once,
+                        and the gateway refuses its lower credentials from its next refresh. Before the save, the credentials that would be refused are previewed.
+                    </p>
+                )}
                 {tier && TIER_LABELS[tier] && (
                     <div
                         className={`text-xs p-2 rounded border ${SEVERITY_CLASSES[TIER_LABELS[tier].severity]}`}
@@ -261,6 +298,9 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
                     </div>
                 )}
             </section>
+
+            {/* Korea AI Basic Act classification: of an AI System, in its compliance profile */}
+            {group.group_type === GroupType.AI_SYSTEM && <KoreaClassificationField aiSystemId={group.id} declared={frameworks?.includes('korea') ?? null} />}
 
             {/* HIPAA PHI flag */}
             <section className="bg-surface border border-default rounded-md p-4 space-y-3">
@@ -336,13 +376,14 @@ const GroupComplianceTab: React.FC<Props> = ({ group, onUpdate }) => {
                 <button
                     type="button"
                     onClick={asyncHandler(handleSave, 'click')}
-                    disabled={!isDirty || saving}
+                    disabled={!isDirty || saving || floorPreview.busy}
                     className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-primary-500 text-white rounded-md hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                     {saving ? <Loader className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                     Save compliance posture
                 </button>
             </div>
+            {floorPreview.element}
         </div>
     );
 };

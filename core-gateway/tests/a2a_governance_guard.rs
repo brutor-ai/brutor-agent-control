@@ -17,9 +17,12 @@
 //! were written out in two routes and missing from the third, which
 //! dispatched work for an agent with no grant and for a suspended system.
 //!
-//! The evaluations are `services::a2a_governance::enforce` (the policy) and
-//! `services::a2a_governance::authorize_actor` (the caller's plane). This
-//! guard pins:
+//! Both are judged by the action gate (`services::action_gate::decide`): the
+//! caller's plane is its autonomy-and-grants step, and the policy is the
+//! access plane a route hands it (`Access::A2aPolicy`), judged in the same
+//! step and held with it as one hold. A route reaches the caller's plane by
+//! asking the gate, and the policy by handing it to the gate. This guard
+//! pins:
 //!
 //! 1. every handler an A2A router registers is in `ROUTES`, with how it
 //!    reaches EACH of the two (it calls it, it goes through the v1.0 prelude
@@ -42,8 +45,8 @@ mod roots;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ENFORCE: &str = "a2a_governance::enforce(";
-const AUTHORIZE: &str = "a2a_governance::authorize_actor(";
+const ENFORCE: &str = "Access::A2aPolicy";
+const AUTHORIZE: &str = "action_gate::decide(";
 
 /// One of the two evaluations a route must reach.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,7 +70,7 @@ const ACTOR: Evaluation = Evaluation {
 };
 
 /// What a route file must not call itself: the two gates
-/// `a2a_governance::authorize_actor` is made of.
+/// the action gate's autonomy-and-grants step is made of.
 const ACTOR_GATES: [&str; 4] = [
     "decide_for_agent(",
     "decide_for_agent_with(",
@@ -405,7 +408,7 @@ fn own_actor_gates(file: &str, code: &str) -> Vec<String> {
         if calls(code, name) {
             problems.push(format!(
                 "{file}: calls `{name}` itself; an A2A route reaches the caller's grants and \
-                 autonomy through `a2a_governance::authorize_actor`"
+                 autonomy through `action_gate::decide`"
             ));
         }
     }
@@ -559,8 +562,8 @@ fn every_a2a_route_is_judged_by_the_one_evaluation() {
     assert!(
         problems.is_empty(),
         "an A2A route must be judged by the A2A policy of the caller's group chain and of the \
-         card (`services::a2a_governance::enforce`) and by the caller's own grants and autonomy \
-         (`services::a2a_governance::authorize_actor`), and tests/a2a_governance_guard.rs must \
+         card (handed to `services::action_gate::decide` as `Access::A2aPolicy`) and by the caller's own grants and autonomy \
+         (`services::action_gate::decide`), and tests/a2a_governance_guard.rs must \
          say how it reaches each:\n{}",
         problems.join("\n")
     );
@@ -602,7 +605,9 @@ fn the_a2a_routes_live_where_this_guard_looks() {
                     line.trim()
                 ));
             }
-            if line.contains(ENFORCE) || line.contains(AUTHORIZE) {
+            // The gate judges every surface; only an A2A route hands it the
+            // A2A policy.
+            if line.contains(ENFORCE) && file != "src/services/action_gate.rs" {
                 problems.push(format!(
                     "{file}: calls the A2A evaluation from outside an A2A route"
                 ));
@@ -684,7 +689,7 @@ pub fn router() -> Router<SharedState> {
 }
 
 async fn resolve_request(state: &SharedState) -> Result<Ctx, A2aError> {
-    match a2a_governance::enforce(state, &policy, call).await {
+    match Access::A2aPolicy(state, &policy, call).await {
         _ => {}
     }
 }
@@ -735,7 +740,7 @@ fn the_guard_catches_a_route_that_is_not_listed_and_one_that_skips_the_evaluatio
 
 #[test]
 fn the_guard_catches_a_prelude_that_stops_calling_the_evaluation() {
-    let gutted = SAMPLE.replace("a2a_governance::enforce(", "a2a_governance::judge_only(");
+    let gutted = SAMPLE.replace("Access::A2aPolicy", "a2a_governance::judge_only(");
     let problems = problems_in("sample.rs", &gutted, &sample_reach);
     assert!(
         problems
@@ -804,15 +809,15 @@ pub fn router() -> Router<SharedState> {
     Router::new().route("/outbound", post(outbound)).route("/inbound", post(inbound))
 }
 pub(crate) async fn outbound(State(state): State<SharedState>) -> Response {
-    let approved = match a2a_governance::authorize_actor(&state, actor).await {
+    let approved = match action_gate::decide(&state, actor).await {
         _ => false,
     };
-    match a2a_governance::enforce(&state, &policy, call).await {
+    match Access::A2aPolicy(&state, &policy, call).await {
         _ => {}
     }
 }
 pub(crate) async fn inbound(State(state): State<SharedState>) -> Response {
-    match a2a_governance::enforce(&state, &policy, call).await {
+    match Access::A2aPolicy(&state, &policy, call).await {
         _ => {}
     }
 }
@@ -842,9 +847,9 @@ fn the_guard_catches_a_route_that_skips_the_callers_grant_and_autonomy_gate() {
 #[test]
 fn the_guard_catches_a_prelude_that_stops_calling_the_callers_gate() {
     let with_gate = SAMPLE.replace(
-        "    match a2a_governance::enforce(state, &policy, call).await {",
-        "    let approved = a2a_governance::authorize_actor(state, actor).await;\n    \
-         match a2a_governance::enforce(state, &policy, call).await {",
+        "    match Access::A2aPolicy(state, &policy, call).await {",
+        "    let approved = action_gate::decide(state, actor).await;\n    \
+         match Access::A2aPolicy(state, &policy, call).await {",
     );
     assert_ne!(with_gate, SAMPLE, "the sample prelude calls the evaluation");
     // The problem is stated once for each handler that goes through the
@@ -869,10 +874,10 @@ fn the_guard_catches_the_policy_judged_before_the_callers_gate() {
     assert!(out_of_order("sample.rs", INBOUND_WITHOUT_ITS_ACTOR_GATE).is_empty());
     let swapped = r#"
 pub(crate) async fn inbound(State(state): State<SharedState>) -> Response {
-    match a2a_governance::enforce(&state, &policy, call).await {
+    match Access::A2aPolicy(&state, &policy, call).await {
         _ => {}
     }
-    let approved = a2a_governance::authorize_actor(&state, actor).await;
+    let approved = action_gate::decide(&state, actor).await;
 }
 "#;
     assert_eq!(
@@ -902,9 +907,9 @@ pub(crate) async fn outbound(State(state): State<SharedState>) -> Response {
         own_actor_gates("sample.rs", written_out),
         [
             "sample.rs: calls `decide_for_agent` itself; an A2A route reaches the caller's \
-             grants and autonomy through `a2a_governance::authorize_actor`",
+             grants and autonomy through `action_gate::decide`",
             "sample.rs: calls `enforce_for_group` itself; an A2A route reaches the caller's \
-             grants and autonomy through `a2a_governance::authorize_actor`",
+             grants and autonomy through `action_gate::decide`",
         ]
     );
     assert!(own_actor_gates("sample.rs", INBOUND_WITHOUT_ITS_ACTOR_GATE).is_empty());
@@ -916,14 +921,24 @@ pub(crate) async fn outbound(State(state): State<SharedState>) -> Response {
 
 /// The steps of the inbound route that decide and the ones that cost, in the
 /// order they must run: the caller's own plane, the policy, the rate
-/// limits (under a hold), the input guardrail, and only then the commit.
+/// limits (under a hold), the input guardrail, and only then the step is
+/// dispatched (`step.split()`, [`DISPATCHED_STEP`]).
 const INBOUND_ORDER: [&str; 5] = [
-    "a2a_governance::authorize_actor(",
-    "a2a_governance::enforce(",
+    "action_gate::decide(",
+    "Access::A2aPolicy",
     "usage::admit_a2a_limits(",
     "a2a_guardrail::check(",
-    "step.commit().await",
+    "step.split()",
 ];
+
+/// How the step the gate admitted is dispatched, whitespace removed: split
+/// into the action's hold and the task's price, the hold committed (the
+/// run's action stays counted) and the price marked dispatched (settled on
+/// the answer), at once. A split whose hold is not committed gives the
+/// action back when it drops: a dispatched call the run never counted.
+const DISPATCHED_STEP: &str = "let(step_hold,muttask_charge)=step.split();\
+     ifletSome(hold)=step_hold{hold.commit().await;}\
+     task_charge.dispatched();";
 
 /// What is wrong with the order of an inbound handler's body.
 fn inbound_order_problems(body: &str) -> Vec<String> {
@@ -937,8 +952,17 @@ fn inbound_order_problems(body: &str) -> Vec<String> {
     }
     if problems.is_empty() && !at.windows(2).all(|w| w[0] < w[1]) {
         problems.push(format!(
-            "the steps are out of order (authorisation, policy, limits, guardrail, commit): {at:?}"
+            "the steps are out of order (authorisation, policy, limits, guardrail, dispatch): \
+             {at:?}"
         ));
+    }
+    let flat: String = body.split_whitespace().collect();
+    if body.contains("step.split()") && !flat.contains(DISPATCHED_STEP) {
+        problems.push(
+            "the dispatched step is split without committing its action and marking its price \
+             dispatched at once"
+                .to_string(),
+        );
     }
     if body.contains("usage::enforce_a2a_limits(") {
         problems.push(
@@ -1006,8 +1030,8 @@ fn v1_order_problems(code: &str) -> Vec<String> {
         None => problems.push("`resolve_request` is gone".to_string()),
         Some(prelude) => {
             match (
-                prelude.find("a2a_governance::authorize_actor("),
-                prelude.find("a2a_governance::enforce("),
+                prelude.find("action_gate::decide("),
+                prelude.find("Access::A2aPolicy"),
             ) {
                 (Some(actor), Some(policy)) if actor < policy => {}
                 _ => problems.push(
@@ -1062,8 +1086,8 @@ fn the_v1_message_verbs_judge_before_they_charge() {
 
 #[test]
 fn the_v1_order_guard_catches_the_orders_that_charged_first() {
-    let prelude = "async fn resolve_request() {\n    a2a_governance::authorize_actor(x);\n    \
-                   a2a_governance::enforce(x);\n}\n";
+    let prelude = "async fn resolve_request() {\n    action_gate::decide(x);\n    \
+                   Access::A2aPolicy(x);\n}\n";
     let admit = "async fn admit_v1_a2a_limits() {\n    usage::admit_a2a_limits(x);\n}\n";
     let verb = |name: &str, body: &str| format!("async fn {name}() {{\n    {body}\n}}\n");
     let judged = "resolve_request(x); admit_v1_a2a_limits(x); a2a_guardrail::check(x); \
@@ -1101,24 +1125,57 @@ fn the_v1_order_guard_catches_the_orders_that_charged_first() {
     assert_eq!(v1_order_problems(&early).len(), 1);
 
     // The outbound shape that shipped.
-    let outbound = "a2a_governance::authorize_actor(x); a2a_governance::enforce(x); \
-                    usage::enforce_a2a_limits(x); a2a_guardrail::check(x); step.commit().await;";
-    assert_eq!(inbound_order_problems(outbound).len(), 2);
+    let outbound = format!(
+        "action_gate::decide(x); Access::A2aPolicy(x); usage::enforce_a2a_limits(x); \
+         a2a_guardrail::check(x); {DISPATCH}"
+    );
+    assert_eq!(inbound_order_problems(&outbound).len(), 2);
 }
 
 #[test]
 fn the_inbound_order_guard_catches_the_orders_that_charged_first() {
-    let judged_first = "a2a_governance::authorize_actor(x); a2a_governance::enforce(x); \
-                        usage::admit_a2a_limits(x); a2a_guardrail::check(x); step.commit().await;";
-    assert!(inbound_order_problems(judged_first).is_empty());
-    let charged_first = "usage::admit_a2a_limits(x); a2a_guardrail::check(x); \
-                         a2a_governance::authorize_actor(x); a2a_governance::enforce(x); \
-                         step.commit().await;";
-    assert_eq!(inbound_order_problems(charged_first).len(), 1);
-    let for_good = "a2a_governance::authorize_actor(x); a2a_governance::enforce(x); \
-                    usage::enforce_a2a_limits(x); a2a_guardrail::check(x); step.commit().await;";
-    assert_eq!(inbound_order_problems(for_good).len(), 2);
+    let judged_first = format!(
+        "action_gate::decide(x); Access::A2aPolicy(x); usage::admit_a2a_limits(x); \
+         a2a_guardrail::check(x); {DISPATCH}"
+    );
+    assert!(inbound_order_problems(&judged_first).is_empty());
+    let charged_first = format!(
+        "usage::admit_a2a_limits(x); a2a_guardrail::check(x); action_gate::decide(x); \
+         Access::A2aPolicy(x); {DISPATCH}"
+    );
+    assert_eq!(inbound_order_problems(&charged_first).len(), 1);
+    let for_good = format!(
+        "action_gate::decide(x); Access::A2aPolicy(x); usage::enforce_a2a_limits(x); \
+         a2a_guardrail::check(x); {DISPATCH}"
+    );
+    assert_eq!(inbound_order_problems(&for_good).len(), 2);
+    // Dispatched before the guardrail judged: the allowance a blocked call
+    // spent.
+    let dispatched_first = format!(
+        "action_gate::decide(x); Access::A2aPolicy(x); usage::admit_a2a_limits(x); \
+         {DISPATCH} a2a_guardrail::check(x);"
+    );
+    assert_eq!(inbound_order_problems(&dispatched_first).len(), 1);
+    // Split, but the action's hold dropped (given back) or the price never
+    // marked dispatched.
+    let dropped = "action_gate::decide(x); Access::A2aPolicy(x); usage::admit_a2a_limits(x); \
+                   a2a_guardrail::check(x); let (_hold, mut task_charge) = step.split(); \
+                   task_charge.dispatched();";
+    assert_eq!(inbound_order_problems(dropped).len(), 1);
+    let unmarked = "action_gate::decide(x); Access::A2aPolicy(x); usage::admit_a2a_limits(x); \
+                    a2a_guardrail::check(x); let (step_hold, mut task_charge) = step.split(); \
+                    if let Some(hold) = step_hold { hold.commit().await; }";
+    assert_eq!(inbound_order_problems(unmarked).len(), 1);
+    // The step never dispatched.
+    let undispatched = "action_gate::decide(x); Access::A2aPolicy(x); \
+                        usage::admit_a2a_limits(x); a2a_guardrail::check(x);";
+    assert_eq!(inbound_order_problems(undispatched).len(), 1);
 }
+
+/// The dispatch of an admitted step, as the routes write it.
+const DISPATCH: &str = "let (step_hold, mut task_charge) = step.split(); \
+                        if let Some(hold) = step_hold { hold.commit().await; } \
+                        task_charge.dispatched();";
 
 // ---------------------------------------------------------------------------
 // The agent card cache reads one schema

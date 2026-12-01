@@ -71,12 +71,16 @@ const MODES: ModeDef[] = [
         icon: Speaker,
         fields: [
             { name: 'daily_budget_usd', label: 'Daily budget (USD)', type: 'number', min: 0 },
-            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0, available: false },
+            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0 },
             { name: 'daily_requests', label: 'Daily requests', type: 'number', min: 0 },
-            { name: 'monthly_requests', label: 'Monthly requests', type: 'number', min: 0, available: false },
+            { name: 'monthly_requests', label: 'Monthly requests', type: 'number', min: 0 },
             { name: 'daily_characters', label: 'Daily input characters synthesized', type: 'number', min: 0,
               help: 'OpenAI TTS bills per character — this is the cost-shaping axis.' },
-            { name: 'monthly_characters', label: 'Monthly input characters', type: 'number', min: 0, available: false },
+            { name: 'monthly_characters', label: 'Monthly input characters', type: 'number', min: 0 },
+            { name: 'daily_warning_percent', label: 'Daily warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a daily limit (0: no warning).' },
+            { name: 'monthly_warning_percent', label: 'Monthly warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a monthly limit (0: no warning).' },
         ],
     },
     {
@@ -85,11 +89,15 @@ const MODES: ModeDef[] = [
         icon: Mic,
         fields: [
             { name: 'daily_budget_usd', label: 'Daily budget (USD)', type: 'number', min: 0 },
-            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0, available: false },
+            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0 },
             { name: 'daily_requests', label: 'Daily requests', type: 'number', min: 0 },
-            { name: 'monthly_requests', label: 'Monthly requests', type: 'number', min: 0, available: false },
+            { name: 'monthly_requests', label: 'Monthly requests', type: 'number', min: 0 },
             { name: 'daily_audio_seconds', label: 'Daily audio seconds transcribed', type: 'number', min: 0 },
-            { name: 'monthly_audio_seconds', label: 'Monthly audio seconds', type: 'number', min: 0, available: false },
+            { name: 'monthly_audio_seconds', label: 'Monthly audio seconds', type: 'number', min: 0 },
+            { name: 'daily_warning_percent', label: 'Daily warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a daily limit (0: no warning).' },
+            { name: 'monthly_warning_percent', label: 'Monthly warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a monthly limit (0: no warning).' },
         ],
     },
     {
@@ -98,9 +106,13 @@ const MODES: ModeDef[] = [
         icon: ImageIcon,
         fields: [
             { name: 'daily_budget_usd', label: 'Daily budget (USD)', type: 'number', min: 0 },
-            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0, available: false },
+            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0 },
             { name: 'daily_images', label: 'Daily images', type: 'number', min: 0 },
-            { name: 'monthly_images', label: 'Monthly images', type: 'number', min: 0, available: false },
+            { name: 'monthly_images', label: 'Monthly images', type: 'number', min: 0 },
+            { name: 'daily_warning_percent', label: 'Daily warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a daily limit (0: no warning).' },
+            { name: 'monthly_warning_percent', label: 'Monthly warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a monthly limit (0: no warning).' },
         ],
     },
     {
@@ -109,10 +121,15 @@ const MODES: ModeDef[] = [
         icon: Film,
         fields: [
             { name: 'daily_budget_usd', label: 'Daily budget (USD)', type: 'number', min: 0 },
-            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0, available: false },
+            { name: 'monthly_budget_usd', label: 'Monthly budget (USD)', type: 'number', min: 0 },
             { name: 'daily_video_seconds', label: 'Daily video seconds', type: 'number', min: 0 },
-            { name: 'monthly_video_seconds', label: 'Monthly video seconds', type: 'number', min: 0, available: false },
+            { name: 'monthly_video_seconds', label: 'Monthly video seconds', type: 'number', min: 0 },
             { name: 'daily_requests', label: 'Daily requests', type: 'number', min: 0 },
+            { name: 'monthly_requests', label: 'Monthly requests', type: 'number', min: 0 },
+            { name: 'daily_warning_percent', label: 'Daily warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a daily limit (0: no warning).' },
+            { name: 'monthly_warning_percent', label: 'Monthly warning (%)', type: 'number', min: 0, max: 100,
+              help: 'An alert is raised at this share of a monthly limit (0: no warning).' },
         ],
     },
     {
@@ -144,8 +161,8 @@ interface MediaLimitsFormProps {
 
 /**
  * The media limits the gateway does not act on in this release, and the
- * Control Plane refuses: every monthly limit, and every limit of embeddings
- * (the group's LLM limits bound those).
+ * Control Plane refuses: every limit of embeddings (the group's LLM limits
+ * bound those).
  */
 export const MEDIA_LIMITS_NOT_AVAILABLE: readonly UnavailableSetting[] = MODES.flatMap((m) =>
     m.fields.filter((f) => f.available === false).map((f) => ({ path: [m.id, f.name], label: `${m.label}: ${f.label}` })),

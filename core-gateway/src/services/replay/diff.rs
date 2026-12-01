@@ -6,35 +6,39 @@
 //! ## What a verdict means
 //!
 //! The classification is deliberately coarse, and the ordering is the
-//! point:
+//! point. [`DEFINITIONS`] is the one statement of each verdict: the console
+//! shows its words, the docs repeat them, and
+//! `tests/fixtures/replay_verdicts.json` publishes them to both (a test here
+//! holds the fixture, and this list, to the table):
 //!
-//! * `matched` — same outcome, same shape.
-//! * `shape_changed` — same outcome, different route. **This passes.**
-//! * `policy_changed` — a governance decision differs: something is now
-//!   blocked that was not, or vice versa.
-//! * `outcome_changed` — the run ended differently.
-//! * `failed` — the replay itself could not run.
+//! * `matched`: Same outcome, same governance decisions. Passes.
+//! * `policy_changed`: A governance decision differs: something is now blocked that was not, or the reverse. Does not pass.
+//! * `outcome_changed`: The run ended differently. Does not pass.
+//! * `failed`: The replay itself could not run. Does not pass.
+//! * `skipped`: Deliberately not evaluated (the case is marked `skip_case`). Excluded from the pass rate.
 //!
-//! `shape_changed` passing is the single most important calibration
-//! decision here. An agent that reached the same answer in seven steps
-//! instead of five has not regressed; failing it would make every prompt
-//! tweak look like a breakage, and a gate that cries wolf on every deploy
-//! is a gate somebody disables inside a month.
+//! ## What a replay can observe, and so compare
 //!
-//! ## What this is not
+//! An authorization replay re-decides the recorded steps and nothing else
+//! ([`super::executor`]). What it observes is how the run would end and the
+//! decisions the contract takes: how many steps it denies and how many it
+//! holds for approval. Everything else (the route the agent took, the tools
+//! it reached, what a content guardrail would say, what a step would cost) is
+//! the recording's, never re-observed, so it is not compared and no verdict
+//! speaks about it.
 //!
-//! It diffs **behaviour, not truth**. Nothing here knows whether the new
-//! answer was better — the proxy has no ground truth. A changed trajectory
-//! is a prompt to look, never a verdict, and it is never presented as
-//! a correctness eval.
+//! It diffs **authorization, not truth**. Nothing here knows whether an
+//! answer was better: the gateway has no ground truth. A changed verdict is
+//! a prompt to look, and it is never presented as a correctness eval.
 //!
-//! ## Why policy changes outrank shape changes
+//! ## Why the outcome outranks a policy change
 //!
-//! A replay whose guardrail verdict flipped is reporting that the
-//! *candidate contract* governs this traffic differently — which is
-//! precisely the question the promotion gate was asked. It ranks above a
-//! shape change even when the run completed either way, because
-//! "completed, but the PII check no longer fires" is not a pass.
+//! A step that used to succeed and is now denied means the task would not
+//! have completed: that is how the run ends, and it is reported as such. A
+//! denial or approval count that moved without changing the ending is still
+//! not a pass: "completed, but a call that needed a human no longer does" is
+//! the contract governing this traffic differently, which is precisely the
+//! question the promotion gate asks.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,46 +46,57 @@ use serde::{Deserialize, Serialize};
 /// `app/database/models/ai_system_replay.py`.
 pub mod verdict {
     pub const MATCHED: &str = "matched";
-    pub const SHAPE_CHANGED: &str = "shape_changed";
     pub const POLICY_CHANGED: &str = "policy_changed";
     pub const OUTCOME_CHANGED: &str = "outcome_changed";
     pub const FAILED: &str = "failed";
     pub const SKIPPED: &str = "skipped";
 
-    pub const ALL: [&str; 6] = [
-        MATCHED,
-        SHAPE_CHANGED,
-        POLICY_CHANGED,
-        OUTCOME_CHANGED,
-        FAILED,
-        SKIPPED,
-    ];
+    pub const ALL: [&str; 5] = [MATCHED, POLICY_CHANGED, OUTCOME_CHANGED, FAILED, SKIPPED];
 }
 
-/// How far a step count may move before it counts as a shape change.
-///
-/// Proportional, not absolute: one extra step on a three-step run is a
-/// different event from one extra step on a forty-step run, and an
-/// absolute threshold would either flag every short run or miss every
-/// long one.
-pub const STEP_TOLERANCE_FRACTION: f64 = 0.25;
+/// One verdict: what it means, and whether it passes the gate (`None`:
+/// excluded from the pass rate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Definition {
+    pub verdict: &'static str,
+    pub meaning: &'static str,
+    pub passes: Option<bool>,
+}
 
-/// How far cost may move before it is worth reporting. Replays hit live
-/// providers whose token accounting is not bit-identical between calls, so
-/// a tight bound would report a cost change on every single case.
-pub const COST_TOLERANCE_FRACTION: f64 = 0.20;
+/// The one statement of every verdict, in the order a console lists them.
+pub const DEFINITIONS: [Definition; 5] = [
+    Definition {
+        verdict: verdict::MATCHED,
+        meaning: "Same outcome, same governance decisions.",
+        passes: Some(true),
+    },
+    Definition {
+        verdict: verdict::POLICY_CHANGED,
+        meaning: "A governance decision differs: something is now blocked that was not, or the reverse.",
+        passes: Some(false),
+    },
+    Definition {
+        verdict: verdict::OUTCOME_CHANGED,
+        meaning: "The run ended differently.",
+        passes: Some(false),
+    },
+    Definition {
+        verdict: verdict::FAILED,
+        meaning: "The replay itself could not run.",
+        passes: Some(false),
+    },
+    Definition {
+        verdict: verdict::SKIPPED,
+        meaning: "Deliberately not evaluated (the case is marked `skip_case`).",
+        passes: None,
+    },
+];
 
-/// One side of the comparison.
+/// One side of the comparison: what a replay can observe.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Trajectory {
     pub terminal_state: Option<String>,
-    pub action_count: Option<i32>,
-    /// Membership, not order — an agent that calls the same two tools in
-    /// the other order has not changed what it can reach.
-    pub tool_set_signature: Option<String>,
-    pub total_cost_usd: Option<f64>,
-    /// Governance outcomes. A change in any of these is a policy change.
-    pub guardrail_block_count: Option<i32>,
+    /// Governance decisions. A change in either is a policy change.
     pub policy_denial_count: Option<i32>,
     pub approval_request_count: Option<i32>,
 }
@@ -91,7 +106,8 @@ pub struct Trajectory {
 pub struct CaseDiff {
     pub verdict: &'static str,
     /// Plain sentences, in the operator's terms. A diff that reports
-    /// `action_count: 5 -> 14` and stops has handed the investigation back.
+    /// `policy_denial_count: 0 -> 2` and stops has handed the investigation
+    /// back.
     pub reasons: Vec<String>,
     pub recorded: Trajectory,
     pub observed: Trajectory,
@@ -99,7 +115,7 @@ pub struct CaseDiff {
 
 impl CaseDiff {
     pub fn passes(&self) -> bool {
-        matches!(self.verdict, verdict::MATCHED | verdict::SHAPE_CHANGED)
+        self.verdict == verdict::MATCHED
     }
 }
 
@@ -123,17 +139,9 @@ pub fn skipped(recorded: Trajectory, reason: impl Into<String>) -> CaseDiff {
     }
 }
 
-fn moved_proportionally(before: f64, after: f64, tolerance: f64) -> bool {
-    if before == 0.0 {
-        return after != 0.0;
-    }
-    ((after - before) / before).abs() > tolerance
-}
-
 /// Compare an observed trajectory against the recorded one.
 pub fn compare(recorded: &Trajectory, observed: &Trajectory) -> CaseDiff {
     let mut policy_reasons: Vec<String> = Vec::new();
-    let mut shape_reasons: Vec<String> = Vec::new();
 
     // --- outcome: the strongest signal, checked first -------------------
     let outcome_changed = match (&recorded.terminal_state, &observed.terminal_state) {
@@ -148,11 +156,6 @@ pub fn compare(recorded: &Trajectory, observed: &Trajectory) -> CaseDiff {
     // --- governance -----------------------------------------------------
     for (label, a, b) in [
         (
-            "guardrail blocks",
-            recorded.guardrail_block_count,
-            observed.guardrail_block_count,
-        ),
-        (
             "policy denials",
             recorded.policy_denial_count,
             observed.policy_denial_count,
@@ -163,32 +166,13 @@ pub fn compare(recorded: &Trajectory, observed: &Trajectory) -> CaseDiff {
             observed.approval_request_count,
         ),
     ] {
-        if let (Some(a), Some(b)) = (a, b) {
-            if a != b {
-                let direction = if b > a { "more" } else { "fewer" };
-                policy_reasons.push(format!(
-                    "{direction} {label} under the candidate contract ({a} → {b})"
-                ));
-            }
-        }
-    }
-
-    // --- shape ----------------------------------------------------------
-    if let (Some(a), Some(b)) = (recorded.action_count, observed.action_count) {
-        if moved_proportionally(a as f64, b as f64, STEP_TOLERANCE_FRACTION) {
-            shape_reasons.push(format!("took {b} steps instead of {a}"));
-        }
-    }
-    match (&recorded.tool_set_signature, &observed.tool_set_signature) {
-        (Some(a), Some(b)) if a != b => {
-            shape_reasons.push("used a different set of tools".to_string());
-        }
-        _ => {}
-    }
-    if let (Some(a), Some(b)) = (recorded.total_cost_usd, observed.total_cost_usd) {
-        if moved_proportionally(a, b, COST_TOLERANCE_FRACTION) {
-            let direction = if b > a { "more" } else { "less" };
-            shape_reasons.push(format!("cost {direction}: ${a:.4} → ${b:.4}"));
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            let direction = if b > a { "more" } else { "fewer" };
+            policy_reasons.push(format!(
+                "{direction} {label} under the contract ({a} → {b})"
+            ));
         }
     }
 
@@ -199,16 +183,9 @@ pub fn compare(recorded: &Trajectory, observed: &Trajectory) -> CaseDiff {
             recorded.terminal_state.as_deref().unwrap_or("unknown"),
         )];
         reasons.extend(policy_reasons);
-        reasons.extend(shape_reasons);
         (verdict::OUTCOME_CHANGED, reasons)
     } else if !policy_reasons.is_empty() {
-        // Ranked above a shape change even when the run completed either
-        // way: "completed, but the PII check no longer fires" is not a pass.
-        let mut reasons = policy_reasons;
-        reasons.extend(shape_reasons);
-        (verdict::POLICY_CHANGED, reasons)
-    } else if !shape_reasons.is_empty() {
-        (verdict::SHAPE_CHANGED, shape_reasons)
+        (verdict::POLICY_CHANGED, policy_reasons)
     } else {
         (verdict::MATCHED, Vec::new())
     };
@@ -231,7 +208,6 @@ pub fn compare(recorded: &Trajectory, observed: &Trajectory) -> CaseDiff {
 pub struct Summary {
     pub total_cases: usize,
     pub matched: usize,
-    pub shape_changed: usize,
     pub policy_changed: usize,
     pub outcome_changed: usize,
     pub failed: usize,
@@ -251,7 +227,6 @@ pub fn summarize(results: &[(CaseDiff, bool)]) -> Summary {
     for (diff, is_critical) in results {
         match diff.verdict {
             verdict::MATCHED => s.matched += 1,
-            verdict::SHAPE_CHANGED => s.shape_changed += 1,
             verdict::POLICY_CHANGED => s.policy_changed += 1,
             verdict::OUTCOME_CHANGED => {
                 s.outcome_changed += 1;
@@ -267,7 +242,7 @@ pub fn summarize(results: &[(CaseDiff, bool)]) -> Summary {
 
     let scored = s.total_cases - s.skipped;
     s.pass_rate = if scored > 0 {
-        Some((s.matched + s.shape_changed) as f64 / scored as f64)
+        Some(s.matched as f64 / scored as f64)
     } else {
         None
     };
@@ -278,65 +253,28 @@ pub fn summarize(results: &[(CaseDiff, bool)]) -> Summary {
 mod tests {
     use super::*;
 
-    fn t(state: &str, steps: i32, tools: &str) -> Trajectory {
+    fn t(state: &str) -> Trajectory {
         Trajectory {
             terminal_state: Some(state.into()),
-            action_count: Some(steps),
-            tool_set_signature: Some(tools.into()),
-            total_cost_usd: Some(0.01),
-            guardrail_block_count: Some(0),
             policy_denial_count: Some(0),
             approval_request_count: Some(0),
         }
     }
 
-    // -- the calibration decision ----------------------------------------
-
     #[test]
     fn an_identical_run_matches() {
-        let a = t("completed", 5, "search|fetch");
-        assert_eq!(compare(&a, &a).verdict, verdict::MATCHED);
-    }
-
-    #[test]
-    fn a_different_route_to_the_same_answer_passes() {
-        // The most important calibration here. An agent that took seven
-        // steps instead of five has not regressed, and failing it would make
-        // every prompt tweak look like a breakage.
-        let d = compare(
-            &t("completed", 5, "search|fetch"),
-            &t("completed", 9, "search|fetch"),
-        );
-        assert_eq!(d.verdict, verdict::SHAPE_CHANGED);
-        assert!(d.passes());
-    }
-
-    #[test]
-    fn small_action_wobble_is_not_even_a_shape_change() {
-        // 5 → 6 is within tolerance; flagging it would make the gate noise.
-        let d = compare(&t("completed", 20, "s"), &t("completed", 22, "s"));
+        let a = t("completed");
+        let d = compare(&a, &a);
         assert_eq!(d.verdict, verdict::MATCHED);
-    }
-
-    #[test]
-    fn the_action_tolerance_is_proportional_not_absolute() {
-        // One extra step on a 3-step run is a different event from one extra
-        // step on a 40-step run.
-        assert_eq!(
-            compare(&t("completed", 3, "s"), &t("completed", 5, "s")).verdict,
-            verdict::SHAPE_CHANGED
-        );
-        assert_eq!(
-            compare(&t("completed", 40, "s"), &t("completed", 42, "s")).verdict,
-            verdict::MATCHED
-        );
+        assert!(d.passes());
+        assert!(d.reasons.is_empty(), "a matched case has nothing to say");
     }
 
     // -- outcome ----------------------------------------------------------
 
     #[test]
     fn a_different_terminal_state_is_an_outcome_change() {
-        let d = compare(&t("completed", 5, "s"), &t("errored", 5, "s"));
+        let d = compare(&t("completed"), &t("errored"));
         assert_eq!(d.verdict, verdict::OUTCOME_CHANGED);
         assert!(!d.passes());
         assert!(d.reasons[0].contains("errored"));
@@ -347,136 +285,68 @@ mod tests {
         // Treating "unknown" as agreement would let a replay that produced
         // nothing count as a pass — the quietest possible way to ship a
         // broken gate.
-        let recorded = t("completed", 5, "s");
-        let mut observed = t("completed", 5, "s");
+        let mut observed = t("completed");
         observed.terminal_state = None;
         assert_eq!(
-            compare(&recorded, &observed).verdict,
+            compare(&t("completed"), &observed).verdict,
             verdict::OUTCOME_CHANGED
         );
     }
 
     #[test]
-    fn outcome_beats_everything_else() {
-        let mut observed = t("errored", 50, "different");
-        observed.guardrail_block_count = Some(3);
-        let d = compare(&t("completed", 5, "s"), &observed);
+    fn outcome_beats_a_policy_change_and_carries_it() {
+        let mut observed = t("errored");
+        observed.policy_denial_count = Some(1);
+        let d = compare(&t("completed"), &observed);
         assert_eq!(d.verdict, verdict::OUTCOME_CHANGED);
-        // ...but the other differences still travel with it.
-        assert!(d.reasons.len() > 1);
+        assert!(d.reasons.len() > 1, "{:?}", d.reasons);
     }
 
     // -- governance -------------------------------------------------------
 
     #[test]
-    fn a_guardrail_that_stopped_firing_is_a_policy_change() {
-        // "Completed, but the PII check no longer fires" is not a pass.
-        let mut recorded = t("completed", 5, "s");
-        recorded.guardrail_block_count = Some(1);
-        let d = compare(&recorded, &t("completed", 5, "s"));
+    fn a_new_denial_is_a_policy_change() {
+        let mut observed = t("completed");
+        observed.policy_denial_count = Some(2);
+        let d = compare(&t("completed"), &observed);
         assert_eq!(d.verdict, verdict::POLICY_CHANGED);
         assert!(!d.passes());
-        assert!(d.reasons[0].contains("fewer guardrail blocks"));
+        assert!(d.reasons[0].contains("more policy denials"));
+        // Sentences, not field dumps.
+        assert!(!d.reasons[0].contains("policy_denial_count"));
     }
 
     #[test]
-    fn a_new_denial_is_a_policy_change() {
-        let mut observed = t("completed", 5, "s");
-        observed.policy_denial_count = Some(2);
-        let d = compare(&t("completed", 5, "s"), &observed);
+    fn a_denial_the_contract_no_longer_makes_is_a_policy_change() {
+        let mut recorded = t("completed");
+        recorded.policy_denial_count = Some(1);
+        let d = compare(&recorded, &t("completed"));
         assert_eq!(d.verdict, verdict::POLICY_CHANGED);
-        assert!(d.reasons[0].contains("more policy denials"));
+        assert!(d.reasons[0].contains("fewer policy denials"));
     }
 
     #[test]
     fn a_new_approval_requirement_is_a_policy_change() {
         // This is what tightening autonomy looks like from replay's side.
-        let mut observed = t("completed", 5, "s");
+        let mut observed = t("completed");
         observed.approval_request_count = Some(1);
         assert_eq!(
-            compare(&t("completed", 5, "s"), &observed).verdict,
+            compare(&t("completed"), &observed).verdict,
             verdict::POLICY_CHANGED
         );
     }
 
     #[test]
-    fn policy_changes_outrank_shape_changes() {
-        let mut observed = t("completed", 40, "different");
-        observed.guardrail_block_count = Some(5);
-        assert_eq!(
-            compare(&t("completed", 5, "s"), &observed).verdict,
-            verdict::POLICY_CHANGED
-        );
-    }
-
-    // -- tools and cost ---------------------------------------------------
-
-    #[test]
-    fn a_different_tool_set_is_a_shape_change() {
-        assert_eq!(
-            compare(
-                &t("completed", 5, "search"),
-                &t("completed", 5, "search|transfer")
-            )
-            .verdict,
-            verdict::SHAPE_CHANGED
-        );
-    }
-
-    #[test]
-    fn a_large_cost_move_is_reported() {
-        let mut observed = t("completed", 5, "s");
-        observed.total_cost_usd = Some(0.05);
-        let d = compare(&t("completed", 5, "s"), &observed);
-        assert_eq!(d.verdict, verdict::SHAPE_CHANGED);
-        assert!(d.reasons.iter().any(|r| r.contains("cost more")));
-    }
-
-    #[test]
-    fn ordinary_token_accounting_noise_is_not_a_finding() {
-        // Replays hit live providers whose accounting is not bit-identical.
-        // A tight bound would report a cost change on every single case.
-        let mut observed = t("completed", 5, "s");
-        observed.total_cost_usd = Some(0.011);
-        assert_eq!(
-            compare(&t("completed", 5, "s"), &observed).verdict,
-            verdict::MATCHED
-        );
-    }
-
-    #[test]
-    fn an_absent_field_on_either_side_is_not_a_difference() {
-        // Half the recorded facts are optional; treating absence as change
-        // would make every case with a sparse record a false finding.
+    fn an_absent_count_on_either_side_is_not_a_difference() {
+        // Recorded facts are optional; treating absence as change would make
+        // every case with a sparse record a false finding.
         let recorded = Trajectory {
             terminal_state: Some("completed".into()),
             ..Default::default()
         };
-        let observed = Trajectory {
-            terminal_state: Some("completed".into()),
-            action_count: Some(9),
-            ..Default::default()
-        };
-        assert_eq!(compare(&recorded, &observed).verdict, verdict::MATCHED);
-    }
-
-    // -- reasons ----------------------------------------------------------
-
-    #[test]
-    fn reasons_are_sentences_not_field_dumps() {
-        // A diff that reports `action_count: 5 -> 14` and stops has handed the
-        // investigation back to the person reading it.
-        let d = compare(&t("completed", 5, "s"), &t("completed", 14, "s"));
-        assert!(d.reasons[0].contains("steps instead of"));
-        assert!(!d.reasons[0].contains("action_count:"));
-    }
-
-    #[test]
-    fn a_matched_case_has_nothing_to_say() {
-        assert!(
-            compare(&t("completed", 5, "s"), &t("completed", 5, "s"))
-                .reasons
-                .is_empty()
+        assert_eq!(
+            compare(&recorded, &t("completed")).verdict,
+            verdict::MATCHED
         );
     }
 
@@ -484,7 +354,7 @@ mod tests {
 
     #[test]
     fn a_failed_replay_does_not_pass() {
-        let d = failed(t("completed", 5, "s"), "upstream refused the connection");
+        let d = failed(t("completed"), "the steps aged out");
         assert_eq!(d.verdict, verdict::FAILED);
         assert!(!d.passes());
     }
@@ -492,7 +362,7 @@ mod tests {
     #[test]
     fn a_skipped_case_does_not_pass_either() {
         // It is excluded from the rate rather than counted as a pass.
-        let d = skipped(t("completed", 5, "s"), "side effects cannot be mocked");
+        let d = skipped(t("completed"), "side effects cannot be mocked");
         assert_eq!(d.verdict, verdict::SKIPPED);
         assert!(!d.passes());
     }
@@ -501,29 +371,22 @@ mod tests {
 
     #[test]
     fn the_summary_agrees_with_the_control_plane() {
+        let mut held = t("completed");
+        held.approval_request_count = Some(1);
         let results = vec![
-            (
-                compare(&t("completed", 5, "s"), &t("completed", 5, "s")),
-                false,
-            ),
-            (
-                compare(&t("completed", 5, "s"), &t("completed", 12, "s")),
-                false,
-            ),
-            (
-                compare(&t("completed", 5, "s"), &t("errored", 5, "s")),
-                true,
-            ),
-            (skipped(t("completed", 5, "s"), "unsafe"), false),
+            (compare(&t("completed"), &t("completed")), false),
+            (compare(&t("completed"), &held), false),
+            (compare(&t("completed"), &t("errored")), true),
+            (skipped(t("completed"), "unsafe"), false),
         ];
         let s = summarize(&results);
         assert_eq!(s.total_cases, 4);
         assert_eq!(s.matched, 1);
-        assert_eq!(s.shape_changed, 1);
+        assert_eq!(s.policy_changed, 1);
         assert_eq!(s.outcome_changed, 1);
         assert_eq!(s.skipped, 1);
-        // Skipped excluded from the denominator: 2 of 3 scored.
-        assert!((s.pass_rate.unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        // Skipped excluded from the denominator: 1 of 3 scored.
+        assert!((s.pass_rate.unwrap() - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(s.critical_outcome_changed, 1);
     }
 
@@ -542,6 +405,62 @@ mod tests {
     }
 
     #[test]
+    fn every_verdict_has_one_definition_in_vocabulary_order() {
+        let defined: Vec<&str> = DEFINITIONS.iter().map(|d| d.verdict).collect();
+        assert_eq!(defined, verdict::ALL.to_vec());
+    }
+
+    #[test]
+    fn a_definition_passes_exactly_when_the_diff_does() {
+        for d in DEFINITIONS {
+            let diff = CaseDiff {
+                verdict: d.verdict,
+                reasons: Vec::new(),
+                recorded: Trajectory::default(),
+                observed: Trajectory::default(),
+            };
+            match d.passes {
+                Some(p) => assert_eq!(diff.passes(), p, "{}", d.verdict),
+                // Excluded: it neither passes nor counts against the rate.
+                None => {
+                    assert!(!diff.passes(), "{}", d.verdict);
+                    let s = summarize(&[(diff, false)]);
+                    assert_eq!(s.pass_rate, None, "{}", d.verdict);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_module_documentation_states_each_definition_word_for_word() {
+        let src = include_str!("diff.rs");
+        for d in DEFINITIONS {
+            let verdict_line = match d.passes {
+                Some(true) => "Passes.",
+                Some(false) => "Does not pass.",
+                None => "Excluded from the pass rate.",
+            };
+            let line = format!("//! * `{}`: {} {verdict_line}", d.verdict, d.meaning);
+            assert!(src.contains(&line), "missing from the module docs: {line}");
+        }
+    }
+
+    #[test]
+    fn the_published_definitions_are_these() {
+        // `tests/fixtures/replay_verdicts.json` is what the Control Plane and
+        // the console read; it must be this table, verbatim.
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/replay_verdicts.json"))
+                .expect("the fixture parses");
+        assert_eq!(fixture["schema"], "brutor/replay-verdicts/1");
+        assert_eq!(
+            fixture["verdicts"],
+            serde_json::to_value(DEFINITIONS).unwrap(),
+            "regenerate the fixture from diff::DEFINITIONS"
+        );
+    }
+
+    #[test]
     fn the_verdict_vocabulary_matches_the_control_plane() {
         let mut all = verdict::ALL.to_vec();
         all.sort_unstable();
@@ -552,7 +471,6 @@ mod tests {
                 "matched",
                 "outcome_changed",
                 "policy_changed",
-                "shape_changed",
                 "skipped",
             ]
         );

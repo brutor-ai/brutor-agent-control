@@ -46,6 +46,7 @@ from app.database.models.resource_group import (
 from app.database.models.server_config import ServerConfig
 from app.database.models.resource_mixins import SYSTEM_ACTOR
 from app.database.seed_icons import ICON_MAP
+from app.services.mcp.server import server_token
 from app import env_registry
 from app.env_vars import BRUTOR_SHARED_MCP_SERVERS
 
@@ -73,15 +74,23 @@ def _load_spec() -> List[Dict[str, Any]]:
     return [s for s in json.loads(raw) if s.get("slug")]
 
 
+class SharedServerGroupMissing(ValueError):
+    """A spec entry names a resource group the tenant does not have."""
+
+
 def seed_shared_mcp_servers(
     db: Session,
     tenant_id: str,
-    default_group_id: Optional[str],
     logger: BrutorLogger,
     encryption_service: Any = None,
 ) -> None:
     """Seed each spec entry into MCPServer + ServerConfig + group
     binding. Idempotent — safe to call on every startup.
+
+    MCP servers are denied by default, so each server is granted to the
+    group its entry names (`default_group`, else "Default"), and to no
+    other. An entry naming a group the tenant does not have is refused with
+    an error naming the entry and the group, and nothing of it is written.
 
     `encryption_service` encrypts a spec's `auth_token` before it is
     stored (the installation's own by default). A token that cannot be
@@ -99,7 +108,12 @@ def seed_shared_mcp_servers(
 
     for spec in specs:
         try:
-            _seed_one(db, tenant_id, default_group_id, spec, logger, encryption_service)
+            _seed_one(db, tenant_id, spec, logger, encryption_service)
+        except SharedServerGroupMissing as e:
+            logger.error(
+                str(e),
+                context={"slug": spec.get("slug"), "tenant_id": tenant_id},
+            )
         except Exception as e:
             # Don't let one bad spec block the others. The seed
             # framework's outer retry catches operational errors;
@@ -132,7 +146,6 @@ def _installation_encryption_service(logger: BrutorLogger) -> Any:
 def _seed_one(
     db: Session,
     tenant_id: str,
-    default_group_id: Optional[str],
     spec: Dict[str, Any],
     logger: BrutorLogger,
     encryption_service: Any = None,
@@ -152,6 +165,19 @@ def _seed_one(
             context={"slug": slug, "tenant_id": tenant_id},
         )
         return
+
+    # The group the server is granted to, resolved before anything is
+    # written: an entry naming a group the tenant does not have is refused,
+    # never granted to another group, and leaves no server that reaches no
+    # one.
+    target_group_name = str(spec.get("default_group") or "Default").strip()
+    target_group_id = _resolve_group_id(db, tenant_id, target_group_name)
+    if target_group_id is None:
+        raise SharedServerGroupMissing(
+            f"Shared MCP server '{slug}' names the resource group '{target_group_name}', which tenant "
+            f"'{tenant_id}' does not have; the server is not registered. Create the group, or set "
+            f"\"default_group\" in {ENV_VAR} to a group the tenant has."
+        )
 
     auth_type = str(spec.get("auth_type") or "none").lower()
     # auth_token may carry a `${NAME}` placeholder, so that a hosted
@@ -185,7 +211,9 @@ def _seed_one(
             context={"slug": slug, "tenant_id": tenant_id},
         )
         return
-    stored_token = encryption_service.encrypt(auth_token) if auth_token else None
+    stored_token = (
+        encryption_service.seal_row(server_token.row(server_id, tenant_id), auth_token) if auth_token else None
+    )
     timeout = float(spec.get("timeout") or 30.0)
     icon = spec.get("icon")  # Optional emoji or icon URL
 
@@ -286,21 +314,7 @@ def _seed_one(
             },
         )
 
-    # ── 3. Bind to the requested resource group ───────────────────────
-    target_group_name = str(spec.get("default_group") or "Default").strip()
-    target_group_id = _resolve_group_id(
-        db, tenant_id, target_group_name, default_group_id
-    )
-    if target_group_id is None:
-        logger.warning(
-            "No matching resource group for shared MCP server binding; skipping bind",
-            context={
-                "slug": slug,
-                "tenant_id": tenant_id,
-                "target_group": target_group_name,
-            },
-        )
-        return
+    # ── 3. Bind to the requested resource group (resolved above) ──────
 
     existing_binding = db.execute(
         resource_group_server_configs.select().where(
@@ -334,11 +348,8 @@ def _resolve_group_id(
     db: Session,
     tenant_id: str,
     group_name: str,
-    default_group_id: Optional[str],
 ) -> Optional[str]:
-    """Find the group by name within the tenant. Falls back to the
-    provisioner-supplied default_group_id when name resolution
-    misses (covers Default, which uses a stable id elsewhere)."""
+    """The id of the tenant's group of that name, `None` when it has none."""
     row = (
         db.query(ResourceGroup)
         .filter(
@@ -347,6 +358,4 @@ def _resolve_group_id(
         )
         .first()
     )
-    if row is not None:
-        return row.id
-    return default_group_id
+    return row.id if row is not None else None

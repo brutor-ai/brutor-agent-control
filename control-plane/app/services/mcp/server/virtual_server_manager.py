@@ -104,25 +104,13 @@ class VirtualServerManager:
         Returns:
             Created virtual server
         """
-        # Normalize the caller-supplied capabilities through the
-        # vmcp_normalizer: snapshots upstream tool defs, computes
-        # source_mapping + reverse_name_mapping, validates
-        # exposed_name collisions. See vmcp_normalizer.py for the
-        # input/output shape. Raises VMCPNormalizationError on bad
-        # input — the API endpoint catches it and returns 400.
-        if capabilities:
-            normalized = normalize_capabilities(
-                db=db, tenant_id=tenant_id,
-                capabilities_input=capabilities,
-            )
-        else:
-            normalized = {
-                "tools": [],
-                "resources": [],
-                "prompts": [],
-                "source_mapping": {},
-                "reverse_name_mapping": {},
-            }
+        # The stored shape is always the normalizer's (vmcp_normalizer.py):
+        # snapshots, exposed names, the per-kind routing maps, collisions
+        # refused (VMCPNormalizationError, a 400 at the API).
+        normalized = normalize_capabilities(
+            db=db, tenant_id=tenant_id,
+            capabilities_input=capabilities or {},
+        )
 
         server = VirtualServer(
             id=server_id,
@@ -178,10 +166,8 @@ class VirtualServerManager:
         if "enabled" in updates:
             server.enabled = updates["enabled"]
         if "capabilities" in updates:
-            # Re-normalize on every capabilities update so
-            # source_mapping / reverse_name_mapping stay in sync
-            # with the operator's intent. See create_virtual_server
-            # for rationale.
+            # Re-normalized on every update: the routing maps follow the
+            # operator's intent (see create_virtual_server).
             server.capabilities = normalize_capabilities(
                 db=db,
                 tenant_id=server.tenant_id,

@@ -365,9 +365,10 @@ async fn skill_discovery_disabled_by_an_ancestor_closes_the_catalog(pool: PgPool
     common::set_rg_skill_governance(&pool, &org, json!({"discovery_enabled": false})).await;
 
     let auth = auth_for_group(&team);
-    let result =
-        brutor_gateway_core::services::skill_orchestrator::get_catalog(&pool, &auth, T, None, None)
-            .await;
+    let result = brutor_gateway_core::services::skill_orchestrator::get_catalog(
+        &pool, &auth, T, None, None, 0,
+    )
+    .await;
 
     assert!(
         result.is_err(),
@@ -381,9 +382,10 @@ async fn skill_discovery_stays_open_when_no_ancestor_closed_it(pool: PgPool) {
     common::set_rg_skill_governance(&pool, &org, json!({"discovery_enabled": true})).await;
 
     let auth = auth_for_group(&team);
-    let result =
-        brutor_gateway_core::services::skill_orchestrator::get_catalog(&pool, &auth, T, None, None)
-            .await;
+    let result = brutor_gateway_core::services::skill_orchestrator::get_catalog(
+        &pool, &auth, T, None, None, 0,
+    )
+    .await;
 
     assert!(result.is_ok(), "discovery left on must not be blocked");
 }
@@ -395,9 +397,10 @@ async fn a_child_cannot_reopen_discovery_its_parent_closed(pool: PgPool) {
     common::set_rg_skill_governance(&pool, &team, json!({"discovery_enabled": true})).await;
 
     let auth = auth_for_group(&team);
-    let result =
-        brutor_gateway_core::services::skill_orchestrator::get_catalog(&pool, &auth, T, None, None)
-            .await;
+    let result = brutor_gateway_core::services::skill_orchestrator::get_catalog(
+        &pool, &auth, T, None, None, 0,
+    )
+    .await;
 
     assert!(
         result.is_err(),

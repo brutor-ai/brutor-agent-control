@@ -33,8 +33,6 @@ from pathlib import Path
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin.proxy_logs import create_unified_proxy_logs_admin_router

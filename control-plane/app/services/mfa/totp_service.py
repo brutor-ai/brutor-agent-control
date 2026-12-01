@@ -9,18 +9,18 @@ Compatible with Google Authenticator, Authy, 1Password, etc.
 """
 
 import base64
-import hashlib
 import io
 import logging
-import secrets
+import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import List, Optional
+from typing import Any, Optional
 
-import bcrypt
 import pyotp
 import qrcode
+from sqlalchemy import or_
 
+from app.services.keyring.context import Row
 from app.services.config_manager import ConfigManager
 from app.services.oauth.encryption_service import EncryptionService
 
@@ -33,13 +33,6 @@ class TotpSetupResult:
     secret: str  # Base32-encoded TOTP secret
     provisioning_uri: str  # otpauth:// URI for QR code
     qr_code_base64: str  # PNG QR code as base64 data URI
-
-
-@dataclass
-class TotpVerifyResult:
-    """Result of 2FA verification and activation."""
-    success: bool
-    backup_codes: List[str]  # Plaintext (shown once), hashed versions stored in DB
 
 
 def generate_totp_setup(
@@ -80,50 +73,76 @@ def _encryption() -> EncryptionService:
     return EncryptionService(config_manager=ConfigManager())
 
 
-def seal_totp_secret(secret: str) -> str:
-    """Encrypt a TOTP secret for storage. Whoever reads it can mint codes."""
-    return _encryption().encrypt(secret)
+def totp_row(admin: Any) -> Row:
+    """The row an administrator's TOTP secret is sealed for: its table
+    (`tenant_admins` or `system_admins`), its id and, for a tenant's
+    administrator, its tenant."""
+    return Row(admin.__tablename__, "totp_secret", str(admin.id), getattr(admin, "tenant_id", None))
 
 
-def verify_sealed_totp_code(sealed: str, code: str) -> bool:
-    """Verify a code against a stored secret. An unreadable secret fails closed."""
+def seal_totp_secret(admin: Any, secret: str) -> str:
+    """Encrypt a TOTP secret for `admin`'s row. Whoever reads it can mint
+    codes."""
+    return _encryption().seal_row(totp_row(admin), secret)
+
+
+def verify_sealed_totp_code(admin: Any, code: str, db: Any, *, now: Optional[float] = None) -> bool:
+    """Verify a code against `admin`'s stored secret, once: the code's time
+    step must be later than the last one accepted for the account
+    (`totp_last_step`, RFC 6238 §5.2), and is recorded as it in the same
+    step. A code seen by someone else cannot be used again inside its
+    window. An unreadable secret (another key, another row) fails closed."""
     try:
-        secret = _encryption().decrypt(sealed)
+        secret = _encryption().open_row(totp_row(admin), admin.totp_secret)
     except Exception as e:
         log.error("Stored TOTP secret could not be decrypted: %s", type(e).__name__)
         return False
-    return verify_totp_code(secret, code)
+    step = matching_totp_step(secret, code, now=now)
+    if step is None:
+        return False
+    return accept_totp_step(db, admin, step)
+
+
+def _now() -> float:
+    """The clock codes are checked against (a seam for the tests' clock)."""
+    return time.time()
+
+
+def matching_totp_step(secret: str, code: str, *, now: Optional[float] = None) -> Optional[int]:
+    """The time step whose code `code` is, within one step of drift either
+    way, or None."""
+    totp = pyotp.TOTP(secret)
+    at = _now() if now is None else now
+    for drift in (0, -1, 1):
+        moment = at + drift * totp.interval
+        if totp.verify(code, for_time=moment, valid_window=0):
+            return int(moment // totp.interval)
+    return None
+
+
+def accept_totp_step(db: Any, account: Any, step: int) -> bool:
+    """Record `step` as the account's last accepted TOTP step, and say whether
+    it was later than the one before. One conditional UPDATE: of two requests
+    with the same code, one wins (the other waits for its row lock and then
+    finds the step taken)."""
+    model = type(account)
+    taken = (
+        db.query(model)
+        .filter(
+            model.id == account.id,
+            or_(model.totp_last_step.is_(None), model.totp_last_step < step),
+        )
+        .update({model.totp_last_step: step}, synchronize_session=False)
+    )
+    if taken != 1:
+        log.warning("A TOTP code was refused: its time step was used already")
+        return False
+    account.totp_last_step = step
+    return True
 
 
 def verify_totp_code(secret: str, code: str) -> bool:
-    """Verify a 6-digit TOTP code against a secret. Allows 1 window of drift."""
-    totp = pyotp.TOTP(secret)
-    return totp.verify(code, valid_window=1)
-
-
-def generate_backup_codes(count: int = 10) -> tuple[list[str], list[str]]:
-    """
-    Generate one-time backup codes.
-
-    Returns (plaintext_codes, hashed_codes).
-    Plaintext shown to user once; hashed versions stored in DB.
-    """
-    plaintext = [secrets.token_hex(4).upper() for _ in range(count)]  # e.g. "A1B2C3D4"
-    hashed = [
-        bcrypt.hashpw(code.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-        for code in plaintext
-    ]
-    return plaintext, hashed
-
-
-def verify_backup_code(code: str, hashed_codes: list[str]) -> Optional[int]:
-    """
-    Verify a backup code against the stored hashed codes.
-
-    Returns the index of the matching code (so it can be removed), or None.
-    """
-    code_bytes = code.strip().upper().encode("utf-8")
-    for i, hashed in enumerate(hashed_codes):
-        if bcrypt.checkpw(code_bytes, hashed.encode("utf-8")):
-            return i
-    return None
+    """Verify a 6-digit TOTP code against a secret. Allows 1 window of drift.
+    Says nothing of reuse: an account's code goes through
+    `verify_sealed_totp_code`."""
+    return matching_totp_step(secret, code) is not None

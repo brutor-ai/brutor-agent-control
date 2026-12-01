@@ -12,7 +12,6 @@
  */
 
 import type {
-    VideoJobQueryRequest,
     VideoJobListResponse,
     VideoJobDetailResponse,
     VideoJobCancelResponse,
@@ -20,6 +19,7 @@ import type {
     VideoStatisticsResponse,
 } from '../videoGenJobTypes';
 import { GatewayApiBase } from './base';
+import type { ApiBodyExactly } from '../api/controlPlaneTypes';
 
 export class VideoJobsApi extends GatewayApiBase {
 
@@ -27,7 +27,7 @@ export class VideoJobsApi extends GatewayApiBase {
     // Video Generation Jobs Admin API
     // =========================================================================
 
-    async queryVideoGenJobs(query: VideoJobQueryRequest): Promise<VideoJobListResponse> {
+    async queryVideoGenJobs<Sent>(query: ApiBodyExactly<'/v1/admin/video-generation-jobs/query', 'post', Sent>): Promise<VideoJobListResponse> {
         return this.request<VideoJobListResponse>('/v1/admin/video-generation-jobs/query', {
             method: 'POST',
             body: JSON.stringify(query),

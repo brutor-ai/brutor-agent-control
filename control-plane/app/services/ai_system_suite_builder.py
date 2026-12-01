@@ -12,16 +12,21 @@ write the suite and its cases.
 
 The same exclusions a baseline uses, and for the same reason: a case frozen
 from a run the gateway only partly observed encodes a trajectory that never
-happened, and every future replay would diff against fiction. So replays,
-broken chains and heavily-reopened runs are all out.
+happened, and every future replay would diff against fiction. So broken
+chains and heavily-reopened runs are out.
 
-## The recorded request is a retention surface
+## The recorded request is a retention and erasure surface
 
-A case stores the request body as it was sent. That is what makes replay
-possible at all, and it means a suite is a **copy of production data with a
-different lifetime** — it outlives the run it came from by design, because
-otherwise retention would silently hollow out every suite. Worth stating
-plainly rather than discovering during a DPIA.
+A case stores the root request as it was sent, and the run's recorded facts:
+a **copy of production data**. It is held to the lifetime of what it copies
+(`app/services/replay_data.py`): the body goes when the source body would,
+the case goes with its source run or any of its recorded steps, and a data
+subject erasure deletes it. So the builder stores, with the copy, when the
+source request was made (`recorded_at`, where the body window starts) and
+the pseudonymous keys of who made it (`subject_*`, the email only as its
+SHA-256), which is what lets an erasure reach the case after the source rows
+are gone. A suite that loses cases says so (it turns stale) rather than
+gating on less evidence than it shows.
 """
 
 from __future__ import annotations
@@ -38,11 +43,15 @@ from ulid import ULID
 from app.database.models.ai_system_replay import (
     AISystemReplayCase,
     AISystemReplaySuite,
+    CRITICALITY_CRITICAL,
     DEFAULT_SIDE_EFFECT_POLICY,
     DEFAULT_TARGET_CASE_COUNT,
 )
+from app.services.governed_calls import is_call_sql
+from app.services.replay_data import email_sha256
 from app.services.ai_system_replay_service import (
     RunRecord,
+    case_criticality,
     coverage,
     coverage_gaps,
     select_cases,
@@ -63,14 +72,12 @@ _ELIGIBLE_SQL = text(
         r.terminal_state    AS terminal_state,
         r.action_count      AS action_count,
         r.tool_set_signature AS tool_set_signature,
-        CAST(r.total_cost_usd AS DOUBLE PRECISION) AS cost,
         r.guardrail_block_count AS guardrail_block_count,
         r.policy_denial_count   AS policy_denial_count,
         r.approval_request_count AS approval_request_count
     FROM ai_system_runs r
     WHERE r.tenant_id = :tenant_id
       AND r.ai_system_id = :ai_system_id
-      AND NOT r.is_replay
       -- Every complete observation is eligible; provenance (signed vs
       -- asserted) is disclosed on the suite, not used to exclude. See
       -- CHAIN_OBSERVED_COMPLETE in the run model.
@@ -81,14 +88,18 @@ _ELIGIBLE_SQL = text(
     """
 )
 
+# The run's request is its first CALL's: an opening (`POST /v1/runs`) is
+# the run's start, not a request to replay.
 _REQUEST_SQL = text(
     """
-    SELECT pl.http_method, pl.endpoint, pl.request_body_preview
+    SELECT pl.http_method, pl.endpoint, pl.request_body_preview, pl.timestamp,
+           pl.gateway_user_id, pl.idp_user_id, pl.subject_id, pl.idp_user_email
       FROM proxy_logs pl
      WHERE pl.tenant_id = :tenant_id AND pl.root_task_id = :root_task_id
+       AND __IS_CALL__
      ORDER BY pl.timestamp ASC, pl.id ASC
      LIMIT 1
-    """
+    """.replace("__IS_CALL__", is_call_sql("pl"))
 )
 
 
@@ -115,7 +126,6 @@ def eligible_runs(
             terminal_state=r["terminal_state"],
             action_count=r["action_count"],
             tool_set_signature=r["tool_set_signature"],
-            total_cost_usd=float(r["cost"] or 0.0),
             extra={
                 "guardrail_block_count": r["guardrail_block_count"],
                 "policy_denial_count": r["policy_denial_count"],
@@ -126,12 +136,25 @@ def eligible_runs(
     ]
 
 
-def _recorded_request(db: Session, tenant_id: str, root_task_id: str) -> Dict[str, Any]:
+def _recorded_request(db: Session, tenant_id: str, root_task_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The root request as sent, and what the case stores of its source:
+    when it was made and the pseudonymous keys of who made it."""
     row = db.execute(
         _REQUEST_SQL, {"tenant_id": tenant_id, "root_task_id": root_task_id}
     ).mappings().first()
     if row is None:
-        return {}
+        return {}, {}
+    recorded_at = row["timestamp"]
+    if isinstance(recorded_at, str):
+        # Raw SQL on the SQLite test harness hands the timestamp back as text.
+        recorded_at = datetime.fromisoformat(recorded_at)
+    source = {
+        "recorded_at": recorded_at,
+        "subject_gateway_user_id": row["gateway_user_id"],
+        "subject_idp_user_id": row["idp_user_id"],
+        "subject_id": row["subject_id"],
+        "subject_email_sha256": email_sha256(row["idp_user_email"]),
+    }
 
     body: Any = row["request_body_preview"]
     if isinstance(body, str):
@@ -143,7 +166,7 @@ def _recorded_request(db: Session, tenant_id: str, root_task_id: str) -> Dict[st
             # the case silently less faithful than it looks.
             pass
 
-    return {"method": row["http_method"], "endpoint": row["endpoint"], "body": body}
+    return {"method": row["http_method"], "endpoint": row["endpoint"], "body": body}, source
 
 
 def build_suite(
@@ -185,6 +208,9 @@ def build_suite(
     for case in selected:
         run = case.run
         trajectory = trajectory_of(run)
+        request, source = _recorded_request(db, tenant_id, run.root_task_id)
+        if source.get("recorded_at") is None:
+            source.pop("recorded_at", None)
         db.add(
             AISystemReplayCase(
                 id=f"rpc-{ULID()}",
@@ -192,13 +218,15 @@ def build_suite(
                 suite_id=suite.id,
                 source_run_id=run.run_id,
                 source_root_task_id=run.root_task_id,
-                recorded_request=_recorded_request(db, tenant_id, run.root_task_id),
+                recorded_request=request,
+                **source,
                 recorded_trajectory=trajectory,
                 recorded_terminal_state=run.terminal_state,
                 recorded_action_count=run.action_count,
                 recorded_tool_signature=run.tool_set_signature,
                 stratum=case.stratum,
                 side_effect_policy=DEFAULT_SIDE_EFFECT_POLICY,
+                criticality=case_criticality(run),
             )
         )
     db.flush()
@@ -208,6 +236,9 @@ def build_suite(
         "cases_created": len(selected),
         "coverage": coverage(selected),
         "coverage_gaps": coverage_gaps(runs, selected),
+        "critical_cases": sum(
+            1 for c in selected if case_criticality(c.run) == CRITICALITY_CRITICAL
+        ),
         "window_days": window_days,
     }
     log.info(

@@ -10,7 +10,6 @@ require_permission), SQLite session.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -27,7 +26,9 @@ from app.database import Base, get_db
 from app.database.models.agent_identity import (
     AgentGrant, AgentIdentity, ResourceGroupAgentMember,
 )
+from app.database.models.agent_certificate_denial import AgentCertificateDenial
 from app.database.models.agent_identity_approval_history import AgentIdentityApprovalHistory
+from app.database.models.mcp_server import MCPServer
 from app.database.models.tenant import Tenant
 
 TENANT = "t-agent"
@@ -35,8 +36,11 @@ TENANT = "t-agent"
 # max_agent_identities quota — check_quota loads the
 # tenant row before counting.
 # a193_approval_window_epochs — identity create/PATCH writes its approved_versions period (the one writer).
+# agent_certificate_denials — every answer counts the identity's live certificate denials.
 REQUIRED = [Tenant.__table__, AgentIdentity.__table__, AgentGrant.__table__, ResourceGroupAgentMember.__table__,
-            AgentIdentityApprovalHistory.__table__]
+            AgentIdentityApprovalHistory.__table__, AgentCertificateDenial.__table__,
+            # mcp_servers — the grant list answers the servers and tools an mcp_tool grant can name.
+            MCPServer.__table__]
 
 
 class _FakeAdmin:
@@ -116,7 +120,7 @@ def test_agent_crud_lifecycle(client):
 def test_grants_crud(client):
     aid = client.post("/v1/admin/agent-identities", json={"name": "bot"}).json()["id"]
     r = client.post(f"/v1/admin/agent-identities/{aid}/grants",
-                    json={"action_type": "mcp_tool", "target": "shell.*", "effect": "deny"})
+                    json={"action_type": "mcp_tool", "target": "mcp-01/shell.*", "effect": "deny"})
     assert r.status_code == 201, r.text
     gid = r.json()["id"]
     assert r.json()["effect"] == "deny"

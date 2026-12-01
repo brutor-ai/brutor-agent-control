@@ -22,11 +22,14 @@
 //!      gateway, then exchanges the stashed upstream code with the IdP
 //!      using the gateway client's credentials + PKCE.
 //!
-//! Non-CIMD client ids pass through `…/authorize` untouched (302 to the
-//! IdP with the original query), so existing registered clients keep
-//! their exact flow.
+//! A client the IdP knows (registered through the facade's `/register`,
+//! or an OAuth App Client of the tenant) is bridged the same way with its
+//! own client id: the gateway's callback, the gateway's PKCE and the
+//! gateway's `state` go upstream, so every authorization response passes
+//! through the gateway, which checks the IdP's `iss` and names its own
+//! ([`BridgedClient`]).
 
-use std::net::IpAddr;
+use crate::services::cache::usage_state::store::StoreConn;
 
 use base64::Engine as _;
 use rand::Rng as _;
@@ -92,12 +95,11 @@ pub fn validate_doc(url: &str, doc: &Value) -> Result<CimdDoc, String> {
     if let Some(method) = doc
         .get("token_endpoint_auth_method")
         .and_then(|v| v.as_str())
+        && method != "none"
     {
-        if method != "none" {
-            return Err(format!(
-                "CIMD clients are public clients; token_endpoint_auth_method '{method}' is not supported"
-            ));
-        }
+        return Err(format!(
+            "CIMD clients are public clients; token_endpoint_auth_method '{method}' is not supported"
+        ));
     }
     Ok(CimdDoc {
         client_id: doc_client_id.to_string(),
@@ -109,90 +111,78 @@ pub fn validate_doc(url: &str, doc: &Value) -> Result<CimdDoc, String> {
     })
 }
 
-/// SSRF guard: addresses a CIMD document must never resolve to.
-/// Loopback, RFC 1918, link-local (incl. 169.254.169.254 metadata),
-/// CGNAT 100.64/10, multicast/broadcast/unspecified, and their IPv6
-/// analogues (incl. IPv4-mapped forms).
-pub fn ip_blocked(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                // CGNAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return ip_blocked(IpAddr::V4(mapped));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // link-local fe80::/10
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // unique-local fc00::/7
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
+/// The policy a CIMD fetch is judged by: public destinations only. The
+/// fetch runs on the unauthenticated authorize endpoint for a URL anyone may
+/// name, and a client's metadata document is public by definition, so the
+/// operator's allow-list (`BRUTOR_OUTBOUND_ALLOW_HOSTS`) does not open an
+/// internal destination to it. The address classes are the outbound
+/// policy's (`services::outbound_policy`).
+fn fetch_policy() -> crate::services::outbound_policy::OutboundPolicy {
+    crate::services::outbound_policy::OutboundPolicy::default()
 }
 
-/// Fetch a CIMD document with SSRF protections: https only, DNS
-/// pre-resolved with every address vetted and the connection pinned to
-/// a vetted address (no rebinding window), no redirects, 10s timeout,
-/// 64 KiB cap, JSON body.
+/// The client every CIMD fetch uses: built through the outbound policy
+/// (its resolver judges every address a name resolves to, its connector
+/// every address it connects to), no redirects, quick to give up. `Err`
+/// when it cannot be built, and every fetch fails.
+fn fetch_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::services::outbound_policy::client_builder_with(fetch_policy())
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("HTTP client build failed: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Fetch a CIMD document with SSRF protections: https only, a public
+/// destination only ([`fetch_policy`], judged on the URL, on every address
+/// the name resolves to and on the address connected to), no redirects,
+/// 10 s timeout, a body read with the 64 KiB cap as it streams, JSON.
+/// The error says why, for the log; the caller answers a fixed text.
 pub async fn fetch_document(url: &str) -> Result<Value, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid CIMD URL: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("CIMD client_id must be an https URL".into());
     }
-    let host = parsed.host_str().ok_or("CIMD URL has no host")?.to_string();
-    let port = parsed.port_or_known_default().unwrap_or(443);
+    fetch_policy()
+        .check_url(parsed.as_str())
+        .map_err(|denied| denied.to_string())?;
+    fetch_with(fetch_client()?, parsed.as_str()).await
+}
 
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|e| format!("CIMD host resolution failed: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err("CIMD host resolved to no addresses".into());
-    }
-    if let Some(bad) = addrs.iter().find(|a| ip_blocked(a.ip())) {
-        return Err(format!(
-            "CIMD host resolves to a blocked address ({}) — refusing to fetch",
-            bad.ip()
-        ));
-    }
-
-    let client = crate::services::outbound_policy::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        // Pin the connection to the vetted address — DNS can't rebind
-        // between the check and the request.
-        .resolve(&host, addrs[0])
-        .build()
-        .map_err(|e| format!("HTTP client build failed: {e}"))?;
-
+/// GET `url` with `client`, and read the answer as a CIMD document: a
+/// success status, at most [`MAX_DOC_BYTES`] (refused on its
+/// `Content-Length`, or as soon as the streamed body passes it), JSON.
+async fn fetch_with(client: &reqwest::Client, url: &str) -> Result<Value, String> {
     let resp = client
-        .get(parsed)
+        .get(url)
         .header("accept", "application/json")
         .send()
         .await
         .map_err(|e| format!("CIMD document fetch failed: {e}"))?;
-
     if !resp.status().is_success() {
         return Err(format!("CIMD document fetch returned {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::services::mcp_limits::read_capped(resp, Some(MAX_DOC_BYTES), None)
         .await
-        .map_err(|e| format!("CIMD document read failed: {e}"))?;
-    if bytes.len() > MAX_DOC_BYTES {
-        return Err(format!("CIMD document exceeds {MAX_DOC_BYTES} byte limit"));
-    }
+        .map_err(|e| match e {
+            crate::services::mcp_limits::BodyReadError::TooLarge(_) => {
+                format!("CIMD document exceeds {MAX_DOC_BYTES} byte limit")
+            }
+            crate::services::mcp_limits::BodyReadError::Upstream(e) => {
+                format!("CIMD document read failed: {e}")
+            }
+            crate::services::mcp_limits::BodyReadError::Deadline => {
+                "CIMD document read timed out".to_string()
+            }
+        })?;
     serde_json::from_slice(&bytes).map_err(|e| format!("CIMD document is not valid JSON: {e}"))
 }
 
@@ -217,22 +207,55 @@ pub fn verify_s256(verifier: &str, challenge: &str) -> bool {
 
 // ── Bridge state (Redis-persisted between the three legs) ──────────────
 
+/// Which client a bridged flow is for, and what the token leg needs of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BridgedClient {
+    /// A CIMD client (its client id is its metadata document's URL),
+    /// bridged with the gateway-owned IdP client of that document.
+    Cimd {
+        cimd_url: String,
+        /// The `oauth_cimd_clients` row the secret is sealed for.
+        cimd_client_row: String,
+        /// Sealed for that row with the installation keyring; None for IdPs
+        /// that issued a public gateway client.
+        idp_client_secret_enc: Option<String>,
+    },
+    /// A client the IdP knows by the client id it presents (registered
+    /// through the facade, or an OAuth App Client of the tenant). It
+    /// authenticates at the facade's token endpoint as it would at the IdP's.
+    Registered,
+}
+
 /// Everything the callback + token legs need, written at authorize time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeState {
     pub tenant_id: String,
     pub mcp_server_id: String,
     pub idp_server_id: String,
-    pub cimd_url: String,
+    /// The client id the client presented at the facade (and must present
+    /// again at its token endpoint).
+    pub client_id: String,
+    pub client: BridgedClient,
     pub client_redirect_uri: String,
     pub client_state: Option<String>,
-    pub client_code_challenge: String,
+    /// The client's S256 challenge, required of every client at the
+    /// authorize step.
+    pub client_code_challenge: Option<String>,
+    /// The client was confidential when the flow started (a facade-registered
+    /// client with a secret, or an OAuth App Client of type `confidential`):
+    /// it authenticates at the token endpoint, as it does when it is
+    /// confidential then.
+    #[serde(default)]
+    pub client_confidential: bool,
     pub gateway_verifier: String,
     pub gateway_callback: String,
+    /// The client id the gateway presents to the IdP.
     pub idp_client_id: String,
-    /// Encrypted with the platform EncryptionService; None for IdPs
-    /// that issued a public gateway client.
-    pub idp_client_secret_enc: Option<String>,
+    /// The resource (RFC 8707) the client asked authorization for, checked
+    /// at authorize to be one this facade issues tokens for; its token
+    /// request may name it again, never another one.
+    pub resource: Option<String>,
 }
 
 /// BridgeState + the IdP's authorization code, written at callback time
@@ -241,10 +264,20 @@ pub struct BridgeState {
 pub struct CodeState {
     pub bridge: BridgeState,
     pub upstream_code: String,
+    /// When the code stops being redeemable (Unix seconds): a code put back
+    /// after a failed upstream exchange keeps its first deadline.
+    pub expires_at: i64,
+}
+
+impl CodeState {
+    /// Seconds left before [`Self::expires_at`], if any.
+    pub fn remaining_secs(&self, now: i64) -> Option<u64> {
+        u64::try_from(self.expires_at - now).ok().filter(|s| *s > 0)
+    }
 }
 
 pub async fn redis_put_json<T: Serialize>(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut StoreConn,
     key: &str,
     value: &T,
     ttl_secs: u64,
@@ -262,7 +295,7 @@ pub async fn redis_put_json<T: Serialize>(
 
 /// Single-use read: GETDEL so a replayed code/state finds nothing.
 pub async fn redis_take_json<T: for<'de> Deserialize<'de>>(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut StoreConn,
     key: &str,
 ) -> Result<Option<T>, String> {
     let raw: Option<String> = redis::cmd("GETDEL")
@@ -341,14 +374,21 @@ mod tests {
         );
     }
 
+    /// A CIMD document is fetched from a public destination only, judged by
+    /// the outbound policy's address classes (IPv4 carried in IPv6 as the
+    /// address it carries); the operator's allow-list does not apply to this
+    /// unauthenticated fetch. Nothing is sent to a refused address.
     #[test]
     fn ssrf_ip_matrix() {
+        let policy = fetch_policy();
         let blocked = [
             "127.0.0.1",
             "10.0.0.8",
             "172.16.4.2",
             "192.168.1.1",
             "169.254.169.254", // cloud metadata
+            "168.63.129.16",   // Azure WireServer
+            "100.100.100.200", // Alibaba Cloud metadata
             "100.64.0.1",      // CGNAT
             "0.0.0.0",
             "255.255.255.255",
@@ -358,9 +398,17 @@ mod tests {
             "fd00::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "64:ff9b::a00:5",     // NAT64 of 10.0.0.5
+            "64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254
+            "64:ff9b:1::a00:5",   // local-use NAT64
+            "2002:a9fe:a9fe::1",  // 6to4 of 169.254.169.254
+            "::169.254.169.254",  // IPv4-compatible
         ];
         for ip in blocked {
-            assert!(ip_blocked(ip.parse().unwrap()), "{ip} should be blocked");
+            assert!(
+                policy.check_ip(ip.parse().unwrap()).is_err(),
+                "{ip} should be blocked"
+            );
         }
         let allowed = [
             "93.184.216.34",
@@ -368,8 +416,85 @@ mod tests {
             "2606:2800:220:1:248:1893:25c8:1946",
         ];
         for ip in allowed {
-            assert!(!ip_blocked(ip.parse().unwrap()), "{ip} should be allowed");
+            assert!(
+                policy.check_ip(ip.parse().unwrap()).is_ok(),
+                "{ip} should be allowed"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn a_document_at_a_refused_address_is_never_fetched() {
+        for url in [
+            "https://127.0.0.1/c.json",
+            "https://127.1/c.json",
+            "https://2130706433/c.json",
+            "https://[::1]/c.json",
+            "https://[64:ff9b::a00:5]/c.json",
+            "https://[64:ff9b::a9fe:a9fe]/c.json",
+            "https://[2002:a9fe:a9fe::1]/c.json",
+            "https://[::169.254.169.254]/c.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost/c.json",
+            "http://cli.example.com/c.json",
+        ] {
+            assert!(fetch_document(url).await.is_err(), "{url}");
+        }
+    }
+
+    /// The body is read with the 64 KiB cap as it streams: an answer that
+    /// says it is larger is refused before any of it is read, and one that
+    /// does not say (chunked) is cut off at the cap, never read to its end.
+    #[tokio::test]
+    async fn the_document_body_is_read_with_the_cap() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let client = reqwest::Client::new();
+
+        let declared = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                MAX_DOC_BYTES
+                    + 1
+            ]))
+            .mount(&declared)
+            .await;
+        let err = fetch_with(&client, &format!("{}/c.json", declared.uri()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+
+        // A chunked answer that never ends: the reader stops at the cap.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let chunk = format!("{:x}\r\n{}\r\n", 4096, " ".repeat(4096));
+            let mut sent = 0usize;
+            while sock.write_all(chunk.as_bytes()).await.is_ok() {
+                sent += 4096;
+                if sent > 64 * 1024 * 1024 {
+                    break;
+                }
+            }
+            sent
+        });
+        let err = fetch_with(&client, &format!("http://{addr}/c.json"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let sent = server.await.unwrap();
+        assert!(
+            sent < 16 * 1024 * 1024,
+            "the reader stopped near the cap; the server sent {sent} bytes"
+        );
     }
 
     #[test]
@@ -387,20 +512,35 @@ mod tests {
 
     #[test]
     fn bridge_state_serde_round_trip() {
-        let b = BridgeState {
-            tenant_id: "t".into(),
-            mcp_server_id: "m".into(),
-            idp_server_id: "i".into(),
-            cimd_url: "https://cli.example.com/client.json".into(),
-            client_redirect_uri: "http://127.0.0.1:1/cb".into(),
-            client_state: Some("s".into()),
-            client_code_challenge: "c".into(),
-            gateway_verifier: "v".into(),
-            gateway_callback: "https://gw/cb".into(),
-            idp_client_id: "idp-client".into(),
-            idp_client_secret_enc: None,
-        };
-        let round: BridgeState = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
-        assert_eq!(round.cimd_url, b.cimd_url);
+        for client in [
+            BridgedClient::Cimd {
+                cimd_url: "https://cli.example.com/client.json".into(),
+                cimd_client_row: "cimd-row".into(),
+                idp_client_secret_enc: None,
+            },
+            BridgedClient::Registered,
+        ] {
+            let b = BridgeState {
+                tenant_id: "t".into(),
+                mcp_server_id: "m".into(),
+                idp_server_id: "i".into(),
+                client_id: "client".into(),
+                client,
+                client_redirect_uri: "http://127.0.0.1:1/cb".into(),
+                client_state: Some("s".into()),
+                client_code_challenge: Some("c".into()),
+                client_confidential: false,
+                gateway_verifier: "v".into(),
+                gateway_callback: "https://gw/cb".into(),
+                idp_client_id: "idp-client".into(),
+                resource: Some("https://gw/v1/proxy/vmcp/vs".into()),
+            };
+            let round: BridgeState =
+                serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&round).unwrap(),
+                serde_json::to_value(&b).unwrap()
+            );
+        }
     }
 }

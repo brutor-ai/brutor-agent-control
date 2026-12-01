@@ -92,6 +92,7 @@ describe('TenantSettingsTab — no key of the tenant\'s own', () => {
             'Data Residency',
             'Data Retention',
             'AI System Assurance',
+            'Agent Skills',
             'Workload Identity',
             'Evidence',
         ]);
@@ -111,7 +112,7 @@ describe('TenantSettingsTab — no key of the tenant\'s own', () => {
             const fields = Array.from(document.body.querySelectorAll<HTMLInputElement>('input, textarea'));
             shown.push([document.body.textContent ?? '', ...fields.map((field) => field.value)].join('\n'));
         }
-        expect(shown).toHaveLength(9);
+        expect(shown).toHaveLength(10);
         expect(shown.filter((text) => OFFERS_A_KEY.test(text))).toEqual([]);
     });
 });

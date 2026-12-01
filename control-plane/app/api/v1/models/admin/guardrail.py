@@ -7,8 +7,13 @@ With tenant isolation and comprehensive content policy configuration
 """
 
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import Field, field_validator, model_validator, ConfigDict
+from app.core.model_base import BrutorModel
+from pydantic_core import PydanticCustomError
 
+from fastapi import HTTPException
+
+from app.composition.hooks import GUARDRAIL_SURFACES, community_values, vocabulary
 from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES, unknown_surfaces_message
 
 
@@ -17,25 +22,6 @@ from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES, unknown_s
 # =============================================================================
 
 ALLOWED_ACTIONS = ["block", "redact", "warn", "allow"]
-# Surfaces accepted by the test endpoint. Includes the per-mode LLM
-# tokens (chat_input, embeddings_input, …) plus the non-LLM surface
-# kinds (mcp, skill) which still take a direction.
-ALLOWED_SURFACES = [
-    # Per-mode LLM surfaces — direction encoded in the name.
-    "chat_input", "chat_output",
-    "embeddings_input",
-    "image_gen_input", "image_gen_output",
-    "audio_tts_input", "audio_tts_output",
-    "audio_stt_input", "audio_stt_output",
-    "video_gen_input", "video_gen_output",
-    "batch_input", "batch_output",
-    "moderation_input",
-    # Non-LLM surface kinds — paired with a direction.
-    "mcp", "skill",
-    # A2A surfaces — direction encoded in the name.
-    "a2a_inbound", "a2a_outbound",
-]
-ALLOWED_DIRECTIONS = ["input", "output"]
 ALLOWED_PROVIDERS = [
     "lakera", "openai_moderation", "presidio", "bedrock", "custom"
 ]
@@ -71,8 +57,66 @@ ALLOWED_BANNED_MATCH_MODES = ["substring", "word_boundary"]
 ALLOWED_BANNED_ENTRY_ACTIONS = ["block", "warn"]
 
 # The surfaces a check can be put on: the names the gateway asks a check's
-# surface list for (`app.constants.guardrail_surfaces`).
-ALLOWED_CHECK_SURFACES = list(GUARDRAIL_CHECK_SURFACES)
+# surface list for (`app.constants.guardrail_surfaces`). The Community ones
+# only, whatever an extension registered: a surface an extension adds is
+# written through its own routes.
+ALLOWED_CHECK_SURFACES = list(community_values(GUARDRAIL_SURFACES))
+
+# The fields of a configuration that name check surfaces: the lists a check
+# runs on, and the maps of per-surface overrides keyed by surface.
+CHECK_SURFACE_LIST_FIELDS = (
+    "pii_surfaces",
+    "prompt_injection_surfaces",
+    "jailbreak_surfaces",
+    "toxic_content_surfaces",
+    "banned_words_surfaces",
+    "banned_patterns_surfaces",
+    "secrets_surfaces",
+)
+CHECK_PER_SURFACE_FIELDS = (
+    "pii_per_surface",
+    "prompt_injection_per_surface",
+    "jailbreak_per_surface",
+    "toxic_content_per_surface",
+    "secrets_per_surface",
+    "banned_words_per_surface",
+    "banned_patterns_per_surface",
+)
+
+
+def stored_check_surfaces() -> List[str]:
+    """Every surface a stored check may name: the Community ones, then the
+    ones an extension registered."""
+    return list(vocabulary(GUARDRAIL_SURFACES).all)
+
+
+def refuse_surfaces_not_kept(builtin: Optional["GuardrailBuiltinConfig"], stored: Any = None) -> None:
+    """A save through these routes names a surface an extension registered
+    only where the stored configuration (`stored`, None for a new one) names
+    it already, in the same field: such a surface is kept by a full
+    replacement and never added. It is written through the extension's own
+    routes."""
+    if builtin is None:
+        return
+    registered = set(vocabulary(GUARDRAIL_SURFACES).registered)
+    if not registered:
+        return
+    added = []
+    for field in CHECK_SURFACE_LIST_FIELDS + CHECK_PER_SURFACE_FIELDS:
+        sent = getattr(builtin, field)
+        if not sent:
+            continue
+        kept = set((getattr(stored, field, None) or ()) if stored is not None else ())
+        added += [f"{field}: {surface!r}" for surface in sent if surface in registered and surface not in kept]
+    if added:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "A surface of an Enterprise feature can be kept here but not added: "
+                + "; ".join(added)
+                + f". A check runs only on: {', '.join(ALLOWED_CHECK_SURFACES)}."
+            ),
+        )
 
 # Secrets categories. Must match the
 # Rust `SecretsDetector::known_categories()` exactly. Adding a
@@ -196,7 +240,7 @@ def _validate_per_surface_override(
     """Shape + content validator for a `<check>_per_surface` JSONB.
 
     Rejects:
-      - surface tokens outside ALLOWED_CHECK_SURFACES
+      - surface tokens no stored check may name (`stored_check_surfaces`)
       - keys outside the per-check allow-list (catches typos like
         `provdier` and rejects `provider` on secrets where it's
         ignored at runtime — better to fail loud than silently
@@ -214,7 +258,7 @@ def _validate_per_surface_override(
     allowed_keys = _PER_SURFACE_ALLOWED_KEYS[check_name]
     cleaned: Dict[str, Dict[str, Any]] = {}
     for surface_token, override in v.items():
-        if surface_token not in ALLOWED_CHECK_SURFACES:
+        if surface_token not in stored_check_surfaces():
             raise ValueError(
                 f"{check_name}_per_surface: unknown surface token "
                 f"{surface_token!r}. Allowed: {', '.join(ALLOWED_CHECK_SURFACES)}"
@@ -251,34 +295,59 @@ def _validate_per_surface_override(
 # Nested Configuration Models (used in both Request and Response)
 # =============================================================================
 
-class GuardrailSurfaceToggles(BaseModel):
+class GuardrailSurfaceToggles(BrutorModel):
     """Surface-level enable/disable toggles.
 
     One switch per surface: each kind of model request (chat, embeddings,
-    images, audio and so on) and the MCP, skill and A2A surfaces. Defaults match the DB column defaults so a partial PATCH
-    (omitting the field entirely) leaves the existing value untouched,
-    but a fresh POST that sends the full block lands the operator's
-    intent verbatim.
+    images, audio and so on) and the MCP, skill and A2A surfaces. The map is
+    complete or refused: no switch has a default, because a default filled
+    into a partial map turns on surfaces the operator never named. A create
+    sends the whole map; an update either sends the whole map or leaves
+    `surfaces` out (then no switch changes). The refusal of an incomplete
+    map is one validation error of type `guardrail_surfaces_incomplete`
+    whose context lists the `missing` surfaces and the `unknown` names.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _complete_map(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        names = list(cls.model_fields)
+        missing = [n for n in names if n not in value]
+        unknown = sorted(k for k in value if k not in cls.model_fields)
+        if missing or unknown:
+            parts = []
+            if missing:
+                parts.append(f"missing: {', '.join(missing)}")
+            if unknown:
+                parts.append(f"not a surface: {', '.join(unknown)}")
+            raise PydanticCustomError(
+                "guardrail_surfaces_incomplete",
+                "The surfaces map must name every surface, each true or false ({detail}).",
+                {"detail": "; ".join(parts), "missing": missing, "unknown": unknown},
+            )
+        return value
 
     # Per-mode LLM surfaces. Each token matches a single
     # operational route in the Rust proxy — see SURFACE_METADATA in
     # the admin UI for the human labels.
-    chat_input: bool = Field(True, description="Scan user prompts before chat/completions/responses/messages")
-    chat_output: bool = Field(False, description="Scan model responses before returning to client; streamed responses follow streaming_output_mode")
-    embeddings_input: bool = Field(True, description="Scan documents before embedding")
-    image_gen_input: bool = Field(True, description="Scan prompts before image generation")
-    image_gen_output: bool = Field(False, description="Scan generated images (reserved for future NSFW classifier)")
-    audio_tts_input: bool = Field(True, description="Scan text before voice synthesis")
-    audio_tts_output: bool = Field(False, description="Scan synthesised audio (reserved for future NSFW classifier)")
-    audio_stt_input: bool = Field(True, description="Scan optional context prompt before transcription")
-    audio_stt_output: bool = Field(True, description="Scan transcribed text")
-    video_gen_input: bool = Field(True, description="Scan prompts before video generation")
-    video_gen_output: bool = Field(False, description="Scan generated video (reserved for future NSFW classifier)")
-    batch_input: bool = Field(True, description="Scan inputs of async batch jobs")
-    batch_output: bool = Field(False, description="Scan outputs of async batch jobs")
+    chat_input: bool = Field(description="Scan user prompts before chat/completions/responses/messages")
+    chat_output: bool = Field(description="Scan model responses before returning to client; streamed responses follow streaming_output_mode")
+    embeddings_input: bool = Field(description="Scan documents before embedding")
+    image_gen_input: bool = Field(description="Scan prompts before image generation")
+    image_gen_output: bool = Field(description="Scan generated images (reserved for future NSFW classifier)")
+    audio_tts_input: bool = Field(description="Scan text before voice synthesis")
+    audio_tts_output: bool = Field(description="Scan synthesised audio (reserved for future NSFW classifier)")
+    audio_stt_input: bool = Field(description="Scan optional context prompt before transcription")
+    audio_stt_output: bool = Field(description="Scan transcribed text")
+    video_gen_input: bool = Field(description="Scan prompts before video generation")
+    video_gen_output: bool = Field(description="Scan generated video (reserved for future NSFW classifier)")
+    batch_input: bool = Field(description="Scan inputs of async batch jobs")
+    batch_output: bool = Field(description="Scan outputs of async batch jobs")
     moderation_input: bool = Field(
-        True,
         description=(
             "Scan moderation request bodies. Jailbreak / injection / "
             "toxic-content are auto-bypassed at the orchestrator on this "
@@ -288,20 +357,11 @@ class GuardrailSurfaceToggles(BaseModel):
     )
 
     # MCP / skill / A2A — non-LLM surfaces.
-    mcp_input: bool = Field(True, description="Check MCP tool call arguments")
-    mcp_output: bool = Field(True, description="Check MCP tool call results")
-    mcp_registration: bool = Field(
-        True,
-        description=(
-            "Scan tool descriptions from MCP servers' tools/list "
-            "responses for prompt-injection payloads at server "
-            "registration and on every catalog refresh."
-        ),
-    )
-    skill_input: bool = Field(True, description="Check skill execution inputs")
-    skill_output: bool = Field(True, description="Check skill script output and template renders")
+    mcp_input: bool = Field(description="Check MCP tool call arguments")
+    mcp_output: bool = Field(description="Check MCP tool call results")
+    skill_input: bool = Field(description="Check skill execution inputs")
+    skill_output: bool = Field(description="Check skill script output and template renders")
     a2a_inbound: bool = Field(
-        False,
         description=(
             "Check incoming A2A v1.0 message bodies (tasks.send / "
             "message.send) against this guardrail. Default off — "
@@ -310,7 +370,6 @@ class GuardrailSurfaceToggles(BaseModel):
         ),
     )
     a2a_outbound: bool = Field(
-        False,
         description=(
             "Check outgoing A2A delegations (the payload Brutor sends "
             "when one of its hosted agents calls a peer agent). On "
@@ -320,7 +379,7 @@ class GuardrailSurfaceToggles(BaseModel):
     )
 
 
-class GuardrailBuiltinConfig(BaseModel):
+class GuardrailBuiltinConfig(BrutorModel):
     """Configuration for built-in regex-based content checks"""
 
     # PII Detection
@@ -585,7 +644,8 @@ class GuardrailBuiltinConfig(BaseModel):
     def _validate_check_surfaces(cls, v: Optional[List[str]]) -> Optional[List[str]]:
         if v is None:
             return v
-        bad = [s for s in v if s not in ALLOWED_CHECK_SURFACES]
+        known = stored_check_surfaces()
+        bad = [s for s in v if s not in known]
         if bad:
             raise ValueError(unknown_surfaces_message(bad))
         seen = set()
@@ -728,7 +788,7 @@ class GuardrailBuiltinConfig(BaseModel):
         return v
 
 
-class GuardrailProviderConfig(BaseModel):
+class GuardrailProviderConfig(BrutorModel):
     """Configuration for an external guardrail provider.
 
     A provider has no `mode` and no `surfaces` of its own: a standalone
@@ -765,7 +825,7 @@ class GuardrailProviderConfig(BaseModel):
 # Request Models
 # =============================================================================
 
-class GuardrailConfigUpdate(BaseModel):
+class GuardrailConfigUpdate(BrutorModel):
     """
     Request model for updating an existing guardrail configuration.
 
@@ -773,6 +833,15 @@ class GuardrailConfigUpdate(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    revision: Optional[int] = Field(
+        None,
+        ge=1,
+        description=(
+            "The revision of the configuration this change was made against (the `revision` it was "
+            "read with); required when the configuration exists. A configuration changed since is "
+            "not overwritten: 409 `stale_revision`."
+        ),
+    )
     name: Optional[str] = Field(None, min_length=1, max_length=255, description="Human-readable name")
     description: Optional[str] = Field(None, max_length=1024, description="Admin-facing description")
     is_default: Optional[bool] = Field(None, description="Whether this is the tenant default config")
@@ -790,7 +859,10 @@ class GuardrailConfigUpdate(BaseModel):
         description="If set, this config only applies to tools/call where params.name matches.",
     )
     enabled: bool = Field(False, description="Master switch — False disables ALL guardrails for this config")
-    surfaces: Optional[GuardrailSurfaceToggles] = Field(None, description="Surface-level toggles")
+    surfaces: Optional[GuardrailSurfaceToggles] = Field(
+        None,
+        description="Surface-level toggles: every surface, each true or false; leave out to change none",
+    )
     streaming_output_mode: Optional[Literal["auto", "sync", "async"]] = Field(
         None,
         description=(
@@ -855,7 +927,7 @@ class GuardrailConfigUpdate(BaseModel):
         return v
 
 
-class BreakGlassActivateRequest(BaseModel):
+class BreakGlassActivateRequest(BrutorModel):
     """Declare a guardrail outage window.
 
     `reason` is required and non-trivial on purpose. An unexplained
@@ -863,6 +935,8 @@ class BreakGlassActivateRequest(BaseModel):
     reviews the audit trail three months later, and the whole value of this
     record over a hardcoded fail-open is that it carries the why.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(
         ...,
@@ -884,11 +958,14 @@ class BreakGlassActivateRequest(BaseModel):
     )
 
 
-class GuardrailConfigCreateRequest(BaseModel):
+class GuardrailConfigCreateRequest(BrutorModel):
     """
     Request model for creating a new guardrail configuration.
     Requires name; other fields have sensible defaults.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255, description="Human-readable name (unique within tenant)")
     description: Optional[str] = Field(None, max_length=1024, description="Admin-facing description")
     is_default: bool = Field(False, description="Whether this is the tenant default config")
@@ -904,7 +981,7 @@ class GuardrailConfigCreateRequest(BaseModel):
         description="If set, this config only applies to tools/call where params.name matches.",
     )
     enabled: bool = Field(False, description="Master switch — False disables ALL guardrails for this config")
-    surfaces: Optional[GuardrailSurfaceToggles] = Field(None, description="Surface-level toggles")
+    surfaces: GuardrailSurfaceToggles = Field(..., description="Surface-level toggles: every surface, each true or false")
     streaming_output_mode: Optional[Literal["auto", "sync", "async"]] = Field(
         None,
         description=(
@@ -950,64 +1027,56 @@ class GuardrailConfigCreateRequest(BaseModel):
         return v
 
 
-class GuardrailGroupAssociationRequest(BaseModel):
+class GuardrailGroupAssociationRequest(BrutorModel):
     """Request model for setting resource group associations"""
 
     model_config = ConfigDict(extra="forbid")
+    revision: int = Field(
+        ...,
+        ge=1,
+        description=(
+            "The revision of the configuration this change was made against. A configuration "
+            "changed since is not overwritten: 409 `stale_revision`."
+        ),
+    )
     group_ids: List[str] = Field(..., description="Resource group IDs to associate with this config")
 
 
-class GuardrailTestRequest(BaseModel):
-    """Request model for testing content against configured guardrails"""
+class GuardrailTestRequest(BrutorModel):
+    """One saved configuration, run by the gateway against `content` on one
+    check surface."""
+
+    model_config = ConfigDict(extra="forbid")
+
     content: str = Field(
         ...,
         min_length=1,
         max_length=100000,
-        description="Content to check against guardrails"
+        description="Content to check, as the gateway would see it on `surface`",
     )
     surface: str = Field(
         "chat_input",
-        description=(
-            "Surface to simulate. Per-mode LLM tokens (chat_input, chat_output, "
-            "embeddings_input, …) encode direction in the name; non-LLM kinds "
-            "(mcp, skill) take a direction."
-        ),
+        description="The check surface the content arrives on (each names its direction, e.g. `mcp_output`)",
     )
-    direction: str = Field(
-        "input",
-        description=(
-            "Direction: input or output. Ignored when `surface` is a per-mode "
-            "token that already encodes direction."
-        ),
-    )
-    config_id: Optional[str] = Field(
-        None,
-        description="Specific guardrail config ID to test against. "
-                    "When provided, bypasses user/group resolution and tests "
-                    "this config directly (even if disabled). "
-                    "When omitted, falls back to tenant default resolution."
+    config_id: str = Field(
+        ...,
+        min_length=1,
+        description="The saved guardrail configuration to run (a disabled one can be tested)",
     )
 
     @field_validator('surface')
     @classmethod
     def validate_surface(cls, v: str) -> str:
-        if v.lower() not in ALLOWED_SURFACES:
-            raise ValueError(f"Surface must be one of: {', '.join(ALLOWED_SURFACES)}")
-        return v.lower()
-
-    @field_validator('direction')
-    @classmethod
-    def validate_direction(cls, v: str) -> str:
-        if v.lower() not in ALLOWED_DIRECTIONS:
-            raise ValueError(f"Direction must be one of: {', '.join(ALLOWED_DIRECTIONS)}")
-        return v.lower()
+        if v not in GUARDRAIL_CHECK_SURFACES:
+            raise ValueError(unknown_surfaces_message([v]))
+        return v
 
 
 # =============================================================================
 # Response Models — Nested
 # =============================================================================
 
-class GuardrailSurfaceResponse(BaseModel):
+class GuardrailSurfaceResponse(BrutorModel):
     """Surface toggles in response.
 
     Mirrors `GuardrailSurfaceToggles` (request) — every `*_enabled`
@@ -1038,14 +1107,13 @@ class GuardrailSurfaceResponse(BaseModel):
     # Older configs predate the registration-time scan; default True so
     # the field is always present in API responses without needing a
     # back-population migration.
-    mcp_registration: bool = True
     skill_input: bool = True
     skill_output: bool = True
     a2a_inbound: bool = False
     a2a_outbound: bool = False
 
 
-class GuardrailPiiResponse(BaseModel):
+class GuardrailPiiResponse(BrutorModel):
     """PII detection settings in response"""
     enabled: bool
     action: str
@@ -1059,7 +1127,7 @@ class GuardrailPiiResponse(BaseModel):
     per_surface: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-class GuardrailPromptInjectionResponse(BaseModel):
+class GuardrailPromptInjectionResponse(BrutorModel):
     """Prompt injection detection settings in response"""
     enabled: bool
     action: str
@@ -1069,7 +1137,7 @@ class GuardrailPromptInjectionResponse(BaseModel):
     per_surface: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-class GuardrailJailbreakResponse(BaseModel):
+class GuardrailJailbreakResponse(BrutorModel):
     """Jailbreak detection settings in response"""
     enabled: bool
     action: str
@@ -1078,7 +1146,7 @@ class GuardrailJailbreakResponse(BaseModel):
     per_surface: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-class GuardrailToxicContentResponse(BaseModel):
+class GuardrailToxicContentResponse(BrutorModel):
     """Toxic content detection settings in response"""
     enabled: bool
     action: str
@@ -1089,7 +1157,7 @@ class GuardrailToxicContentResponse(BaseModel):
     per_surface: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-class GuardrailSecretsResponse(BaseModel):
+class GuardrailSecretsResponse(BrutorModel):
     """Secrets detection settings in response"""
     enabled: bool
     action: str
@@ -1099,7 +1167,7 @@ class GuardrailSecretsResponse(BaseModel):
     per_surface: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-class GuardrailBuiltinResponse(BaseModel):
+class GuardrailBuiltinResponse(BrutorModel):
     """Built-in checks in response"""
     pii: GuardrailPiiResponse
     prompt_injection: GuardrailPromptInjectionResponse
@@ -1119,7 +1187,7 @@ class GuardrailBuiltinResponse(BaseModel):
     secrets: Optional[GuardrailSecretsResponse] = None
 
 
-class GuardrailProviderResponse(BaseModel):
+class GuardrailProviderResponse(BrutorModel):
     """A provider entry as it is answered: without `api_key` and without
     the secrets of `config`. A provider has no `mode` and no `surfaces` of
     its own: a standalone provider (`custom`, `bedrock`) runs on every
@@ -1144,7 +1212,7 @@ class GuardrailProviderResponse(BaseModel):
     # Note: api_key and the secrets of `config` are NOT included in the response
 
 
-class GuardrailGroupInfo(BaseModel):
+class GuardrailGroupInfo(BrutorModel):
     """Minimal group info for guardrail config responses"""
     id: str
     name: str
@@ -1157,7 +1225,7 @@ class GuardrailGroupInfo(BaseModel):
 # Full Configuration Response
 # =============================================================================
 
-class GuardrailConfigResponse(BaseModel):
+class GuardrailConfigResponse(BrutorModel):
     """
     Response model for guardrail configuration.
     Includes all fields except secrets.
@@ -1168,6 +1236,13 @@ class GuardrailConfigResponse(BaseModel):
     description: Optional[str] = Field(None, description="Admin-facing description")
     is_default: bool = Field(False, description="Whether this is the tenant default config")
     priority: int = Field(0, description="Priority (higher = runs first)")
+    revision: Optional[int] = Field(
+        None,
+        description=(
+            "1 when created, one more on every change; absent for a configuration not saved yet "
+            "(the tenant default shown before its first save)"
+        ),
+    )
     # Per-call scope filters surfaced on responses so
     # the admin UI can show "this guardrail only runs on tool X" at
     # a glance.
@@ -1202,12 +1277,29 @@ class GuardrailConfigResponse(BaseModel):
 # Detail Response Wrapper (matches LLModelDetailResponse pattern)
 # =============================================================================
 
-class GuardrailConfigDetailResponse(BaseModel):
+class GuardrailCheckSurfaces(BrutorModel):
+    """The surfaces a check of a configuration may name, answered beside
+    the configurations so that a client lists what the server accepts."""
+
+    check_surfaces: List[str] = Field(
+        default_factory=stored_check_surfaces,
+        description=(
+            "Every surface a check's surface list or per-surface overrides may name in a stored "
+            "configuration. A save keeps each of them that the configuration already names."
+        ),
+    )
+    selectable_check_surfaces: List[str] = Field(
+        default_factory=lambda: list(ALLOWED_CHECK_SURFACES),
+        description="The surfaces a save may add to a check's surface list or per-surface overrides.",
+    )
+
+
+class GuardrailConfigDetailResponse(GuardrailCheckSurfaces):
     """Response model for the guardrail config detail"""
     config: GuardrailConfigResponse = Field(..., description="Guardrail configuration")
 
 
-class GuardrailConfigListResponse(BaseModel):
+class GuardrailConfigListResponse(GuardrailCheckSurfaces):
     """Response model for listing multiple guardrail configurations"""
     configs: List[GuardrailConfigResponse] = Field(default_factory=list, description="Guardrail configurations")
     total: int = Field(0, description="Total number of configs")
@@ -1217,35 +1309,51 @@ class GuardrailConfigListResponse(BaseModel):
 # Test Response Models
 # =============================================================================
 
-class GuardrailViolationResponse(BaseModel):
-    """A single content policy violation"""
-    type: str = Field(..., description="Violation type, e.g. prompt_injection, pii")
-    provider: str = Field(..., description="Provider that detected it: builtin, lakera, etc.")
-    confidence: float = Field(..., description="Detection confidence 0.0–1.0")
-    action: str = Field(..., description="Action taken: block, redact, warn, allow")
-    detail: Optional[str] = Field(None, description="Human-readable explanation")
-    config_id: Optional[str] = Field(None, description="Config that triggered this violation")
-    config_name: Optional[str] = Field(None, description="Config name that triggered this violation")
+class GuardrailTestViolation(BrutorModel):
+    """What one check of the configuration found, as the gateway reports it."""
+    check: str = Field(..., description="The check that fired, e.g. pii, prompt_injection, bedrock")
+    action: str = Field(..., description="What the check did: block, redact or warn")
+    message: Optional[str] = Field(None, description="The gateway's explanation")
+    config_id: Optional[str] = Field(None, description="The configuration the check belongs to")
+    config_name: Optional[str] = Field(None, description="Its name")
+    surface: Optional[str] = Field(None, description="The surface it ran on")
 
 
-class GuardrailTestResponse(BaseModel):
-    """Response from testing content against guardrails"""
-    action: str = Field(..., description="Final action taken: block, redact, warn, allow")
+class GuardrailTestNote(BrutorModel):
+    """Something the operator must know about how the verdict was reached."""
+    kind: Literal["build_warning", "degraded", "skipped", "surface_off"] = Field(
+        ...,
+        description=(
+            "build_warning: a check of the configuration cannot be built and does not run; "
+            "degraded: a check answered through its fallback detector; "
+            "skipped: a check failed and fail_open let the content through unchecked by it; "
+            "surface_off: the configuration does not run on this surface, so nothing ran"
+        ),
+    )
+    check: Optional[str] = Field(None, description="The check concerned")
+    message: str = Field(..., description="The gateway's explanation")
+
+
+class GuardrailTestResponse(BrutorModel):
+    """The gateway's verdict on the test content."""
+    action: Literal["allow", "warn", "redact", "block"] = Field(..., description="The verdict")
     blocked: bool = Field(..., description="Whether the content was blocked")
-    violations: List[GuardrailViolationResponse] = Field(default_factory=list)
-    duration_ms: float = Field(..., description="Check duration in milliseconds")
+    violations: List[GuardrailTestViolation] = Field(default_factory=list)
+    redacted_content: Optional[str] = Field(
+        None, description="The content as it would be forwarded, when the verdict is redact"
+    )
+    notes: List[GuardrailTestNote] = Field(default_factory=list)
+    duration_ms: float = Field(..., description="Time the gateway took, in milliseconds")
     surface: str = Field(..., description="Surface that was checked")
-    direction: str = Field(..., description="Direction: input or output")
-    configs_evaluated: int = Field(0, description="Number of configs evaluated")
-    config_id: Optional[str] = Field(None, description="Config ID tested (when specific config requested)")
-    config_name: Optional[str] = Field(None, description="Config name tested (when specific config requested)")
+    config_id: str = Field(..., description="Configuration tested")
+    config_name: str = Field(..., description="Its name")
 
 
 # =============================================================================
 # Provider Test-Connection (reachability + auth probe)
 # =============================================================================
 
-class GuardrailProviderTestRequest(BaseModel):
+class GuardrailProviderTestRequest(BrutorModel):
     """Probe an external guardrail provider for reachability + auth.
 
     The operator may be editing unsaved form values, so the provider
@@ -1255,6 +1363,9 @@ class GuardrailProviderTestRequest(BaseModel):
     omitted the probe falls back to the saved key for
     (`config_id`, `provider`), read from the stored `providers[]` JSON.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     provider: str = Field(..., description="presidio, bedrock, custom, openai_moderation, lakera")
     endpoint: Optional[str] = Field(None, description="Provider endpoint URL (as entered in the form)")
     api_key: Optional[str] = Field(None, description="Provider API key; if omitted, the saved key for config_id+provider is used")
@@ -1269,7 +1380,7 @@ class GuardrailProviderTestRequest(BaseModel):
         return v.lower()
 
 
-class GuardrailProviderTestResponse(BaseModel):
+class GuardrailProviderTestResponse(BrutorModel):
     """Result of a provider reachability + auth probe.
 
     `status` mirrors the LLM model health-check vocabulary so the admin
@@ -1290,7 +1401,7 @@ class GuardrailProviderTestResponse(BaseModel):
 # Provider Info Response
 # =============================================================================
 
-class GuardrailProviderInfo(BaseModel):
+class GuardrailProviderInfo(BrutorModel):
     """Information about an available guardrail provider"""
     id: str = Field(..., description="Provider identifier")
     name: str = Field(..., description="Display name")
@@ -1299,6 +1410,6 @@ class GuardrailProviderInfo(BaseModel):
     requires_api_key: bool = Field(..., description="Whether an API key is required")
 
 
-class GuardrailProviderListResponse(BaseModel):
+class GuardrailProviderListResponse(BrutorModel):
     """Response for listing available guardrail providers"""
     providers: List[GuardrailProviderInfo] = Field(..., description="Available guardrail providers")

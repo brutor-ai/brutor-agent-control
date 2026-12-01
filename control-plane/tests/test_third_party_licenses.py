@@ -273,7 +273,7 @@ def test_the_lock_satisfies_the_package_definition():
 # built for. A lock frozen on macOS arm64 missed greenlet, which SQLAlchemy
 # needs on x86_64 and aarch64 only, and the image's licence step refused the
 # build ("greenlet ... is installed but not in the lock"). The resolutions are
-# recorded in python:3.13-slim by `scripts/record_linux_resolution.sh`
+# recorded in python:3.14-slim-trixie by `scripts/record_linux_resolution.sh`
 # (Docker, the network), and the lock is held equal to each of them here.
 # ---------------------------------------------------------------------------
 IMAGE_ARCHITECTURES = ("amd64", "arm64")
@@ -309,7 +309,10 @@ def hold_the_lock_to_linux(directory: Path, edition: str) -> None:
     for arch in IMAGE_ARCHITECTURES:
         path = directory / f"{arch}.txt"
         head = path.read_text("utf-8").splitlines()[0]
-        assert f"the {edition} image's install resolves to on linux/{arch} (python:{CFG.python}-slim, Python {CFG.python}." in head, head
+        # Recorded in the image the Dockerfiles build from (its tag, the digest aside).
+        base = re.search(r"^FROM (python:[\w.-]+)@sha256:", (REPO / "Dockerfile").read_text("utf-8"), re.M).group(1)
+        assert base.startswith(f"python:{CFG.python}-"), base
+        assert f"the {edition} image's install resolves to on linux/{arch} ({base}, Python {CFG.python}." in head, head
         assert lock_faults(pins, linux_resolution(path)) == [], arch
 
 
@@ -355,25 +358,32 @@ def stages(dockerfile: str) -> list[list[str]]:
 def hold_the_image(dockerfile: str, edition: str, constraints: list[str]) -> None:
     builder, final = stages(dockerfile)[0], stages(dockerfile)[-1]
     build = "\n".join(builder)
-    # The lock is installed: every pip install of the builder names it.
-    flags = " ".join(f"-c {c}" for c in constraints)
+    # The lock is installed, hashed: every pip install of the builder is
+    # either the hashed lock of the constraints (every file checked against its
+    # sha256, nothing resolved) or the package's own source, built with the
+    # setuptools the lock installed (no isolated build that fetches its own).
+    locks = [c.replace(".txt", ".hashes.txt") for c in constraints]
     installs = [i for i in builder if i.startswith("RUN ") and "pip install" in i]
+    lock_install = " ".join(f"-r {lock}" for lock in locks)
+    assert any(lock_install in i and "--require-hashes" in i for i in installs), lock_install
     for ins in installs:
         for part in ins.split("&&"):
             if "pip install" in part and "/opt/pip-licenses/" not in part:
-                assert flags in part, part
+                assert "--no-deps" in part, part
+                assert "--require-hashes" in part or "--no-build-isolation" in part, part
+                assert " -c " not in part, part
     # The generator: pinned, with hashes, in a virtual environment of its own;
     # it runs on the environment the final stage copies.
     assert "python -m venv /opt/pip-licenses" in build
     assert ("/opt/pip-licenses/bin/pip install --no-cache-dir --no-deps --require-hashes "
             "-r scripts/third_party_licenses_tool.txt") in build
     assert (f"python scripts/third_party_licenses.py generate {edition} "
-            "--site-packages /usr/local/lib/python3.13/site-packages "
+            "--site-packages /usr/local/lib/python3.14/site-packages "
             "--pip-licenses /opt/pip-licenses/bin/pip-licenses --out /build/THIRD_PARTY_LICENSES") in build
     assert build.index("pip-licenses --out") > max(build.index(i) for i in installs if "-e ." in i)
     shipped = "\n".join(final)
     assert "/opt/pip-licenses" not in shipped
-    assert "COPY --from=builder /usr/local/lib/python3.13/site-packages /usr/local/lib/python3.13/site-packages" in shipped
+    assert "COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages" in shipped
     assert f"COPY --from=builder /build/THIRD_PARTY_LICENSES {IMAGE_PATH}" in shipped
     copy_app = next(i for i, ins in enumerate(final) if ins.startswith("COPY --chown=brutor:brutor . ."))
     beside = next(i for i, ins in enumerate(final) if ins == "COPY --from=builder /build/THIRD_PARTY_LICENSES /app/THIRD_PARTY_LICENSES")
@@ -398,7 +408,8 @@ def test_ci_regenerates_both_files_on_linux_and_fails_on_a_difference():
     the Community one, the only one it has."""
     workflow = yaml.safe_load(workflows.workflow_text("ci.yml"))
     job = workflow["jobs"]["third-party-licences"]
-    assert job["runs-on"] == "ubuntu-latest"
+    # A pinned image: the floating label moves to a new release under the job.
+    assert job["runs-on"] == "ubuntu-24.04"
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "python scripts/third_party_licenses.py regenerate community --check" in runs
     if workflows.layout() == workflows.REPOSITORY:
@@ -445,7 +456,7 @@ def test_regenerate_builds_the_source_packages_and_installs_the_rest_as_linux_wh
         if command[1:4] == ["-m", "pip", "wheel"]:
             out = Path(command[command.index("-w") + 1])
             out.mkdir(parents=True, exist_ok=True)
-            (out / "psycopg2-2.9.13-cp313-cp313-built.whl").write_text("")
+            (out / "psycopg2-2.9.13-cp314-cp314-built.whl").write_text("")
 
         class Done:
             returncode = 0
@@ -473,8 +484,8 @@ def hold_the_driver_build(dockerfile: str) -> None:
     build, shipped = "\n".join(builder), "\n".join(final)
     apt = next(i for i in builder if "apt-get install" in i)
     assert "libpq-dev" in apt and "gcc" in apt
-    package_install = next(i for i in builder if "pip install --no-cache-dir -e . " in i)
-    assert "--no-binary psycopg2" in package_install
+    lock_install = next(i for i in builder if "--require-hashes --no-build-isolation" in i and "-r constraints.hashes.txt" in i)
+    assert "--no-binary psycopg2" in lock_install
     assert "libpq.so.5" in build and "psycopg2" in build.split("libpq.so.5")[0].rsplit("RUN ", 1)[-1]
     runtime_apt = next(i for i in final if "apt-get install" in i)
     assert "libpq5" in runtime_apt

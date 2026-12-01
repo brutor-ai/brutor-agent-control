@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from sqlalchemy.engine import make_url
 
 from app import env_vars
+from app.database import stored_json
 
 
 # The PostgreSQL driver this image ships (pyproject: psycopg2-binary).
@@ -93,6 +94,8 @@ class DatabaseConfig:
             "max_overflow": self.max_overflow,
             "pool_timeout": POOL_TIMEOUT_SECS,
             "pool_recycle": POOL_RECYCLE_SECS,
+            # Every JSON value is stored so that it reads back as written.
+            **stored_json.ENGINE_OPTIONS,
         }
 
         # What the URL's query states. The driver gets `connect_args` after

@@ -33,8 +33,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Union
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import get_current_admin, require_permission
@@ -52,6 +54,7 @@ from app.api.v1.models.admin.drift_resolution import (
 )
 from app.constants.drift_resolution import KIND_FALSE_POSITIVE
 from app.database.models.ai_system_drift import (
+    CAUSE_UNEXPLAINED,
     DRIFT_ACKNOWLEDGED,
     DRIFT_ACTIVE,
     DRIFT_CLASSES,
@@ -60,6 +63,7 @@ from app.database.models.ai_system_drift import (
     AISystemDriftEvent,
 )
 from app.database.models.ai_system_drift_resolution import AISystemBaselineEpoch
+from app.services import admin_audit
 from app.services import drift_resolution
 from app.services.ai_system_judgement_exclusion import (
     epoch_covers,
@@ -68,7 +72,7 @@ from app.services.ai_system_judgement_exclusion import (
 )
 
 
-class BaselineResponse(BaseModel):
+class BaselineResponse(BrutorModel):
     id: str
     ai_system_id: str
     metric_key: str
@@ -98,7 +102,7 @@ class BaselineResponse(BaseModel):
     )
 
 
-class BaselineListResponse(BaseModel):
+class BaselineListResponse(BrutorModel):
     baselines: List[BaselineResponse]
     total: int
     learning: int = Field(
@@ -111,7 +115,7 @@ class BaselineListResponse(BaseModel):
     )
 
 
-class DriftEventResponse(BaseModel):
+class DriftEventResponse(BrutorModel):
     id: str
     ai_system_id: str
     actor_id: Optional[str] = None
@@ -161,9 +165,13 @@ class DriftResolutionResponse(DriftEventResponse):
     seal: SealStatus
 
 
-class DriftListResponse(BaseModel):
+class DriftListResponse(BrutorModel):
+    """Drift findings; the counts are over every finding matching."""
+
     events: List[DriftEventResponse]
-    total: int
+    total: int = Field(description="Every finding the filters match, not only this page's.")
+    limit: Optional[int] = Field(None, description="The page size; absent when the answer is every finding.")
+    offset: int = 0
     open_count: int = 0
     unexplained_count: int = Field(
         0,
@@ -176,7 +184,9 @@ class DriftListResponse(BaseModel):
     )
 
 
-class AckRequest(BaseModel):
+class AckRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     note: Optional[str] = Field(None, max_length=2000)
 
 
@@ -289,7 +299,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
                 AISystemDriftEvent.detected_at
                 >= datetime.now(timezone.utc) - timedelta(hours=period_hours)
             )
-        return q.order_by(AISystemDriftEvent.detected_at.desc())
+        return q
 
     def _validate_filters(status: Optional[str], drift_class: Optional[str]) -> None:
         if status is not None and status not in DRIFT_STATUSES:
@@ -302,12 +312,29 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
                 detail=f"drift_class must be one of {sorted(DRIFT_CLASSES)}",
             )
 
-    def _list_response(rows: List[AISystemDriftEvent]) -> DriftListResponse:
+    def _list_response(q, limit: Optional[int] = None, offset: int = 0) -> DriftListResponse:
+        """The findings `q` matches (one page of them when `limit` is given),
+        and the counts of every finding it matches."""
+        is_open = AISystemDriftEvent.status.in_((DRIFT_ACTIVE, DRIFT_ACKNOWLEDGED))
+        total, open_count, unexplained = (
+            q.order_by(None)
+            .with_entities(
+                func.count(AISystemDriftEvent.id),
+                func.count(case((is_open, 1))),
+                func.count(case((is_open & (AISystemDriftEvent.attributed_cause == CAUSE_UNEXPLAINED), 1))),
+            )
+            .one()
+        )
+        page = q.order_by(AISystemDriftEvent.detected_at.desc(), AISystemDriftEvent.id)
+        if limit is not None:
+            page = page.offset(offset).limit(limit)
         return DriftListResponse(
-            events=[DriftEventResponse(**e.to_dict()) for e in rows],
-            total=len(rows),
-            open_count=sum(1 for e in rows if e.is_open),
-            unexplained_count=sum(1 for e in rows if e.is_open and not e.is_explained),
+            events=[DriftEventResponse(**e.to_dict()) for e in page.all()],
+            total=int(total),
+            limit=limit,
+            offset=offset,
+            open_count=int(open_count),
+            unexplained_count=int(unexplained),
         )
 
     @router.get(
@@ -328,9 +355,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _validate_filters(status, drift_class)
-        return _list_response(
-            _query(db, resolved, ai_system_id, status, drift_class, period_hours).all()
-        )
+        return _list_response(_query(db, resolved, ai_system_id, status, drift_class, period_hours))
 
     @router.get(
         "/admin/drift",
@@ -343,6 +368,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         drift_class: Optional[str] = Query(None),
         period_hours: int = Query(720, ge=0, le=8760),
         limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -351,7 +377,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _validate_filters(status, drift_class)
         return _list_response(
-            _query(db, resolved, None, status, drift_class, period_hours).limit(limit).all()
+            _query(db, resolved, None, status, drift_class, period_hours), limit, offset
         )
 
     # ------------------------------------------------------------------
@@ -371,8 +397,10 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Drift event {event_id!r} not found")
         return e
 
-    def _close(db, admin, tenant_id, event_id, payload: CloseDriftRequest) -> DriftResolutionResponse:
+    def _close(request, db, admin, admin_type, tenant_id, event_id,
+               payload: CloseDriftRequest) -> DriftResolutionResponse:
         event = _load(db, tenant_id, event_id)
+        before = admin_audit.snapshot(event)
         try:
             outcome = drift_resolution.resolve_finding(
                 db,
@@ -390,6 +418,15 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except drift_resolution.ResolutionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        admin_audit.record(
+            request, db, admin, admin_type, action="drift_event_resolve", resource_type="drift_event",
+            before=before, after=outcome.event,
+            details={
+                "kind": payload.kind,
+                "baseline_epoch_id": getattr(outcome.baseline_epoch, "id", None),
+                "incident_window_id": getattr(outcome.incident_window, "id", None),
+            },
+        )
         epoch = outcome.baseline_epoch
         window = outcome.incident_window
         return DriftResolutionResponse(
@@ -412,6 +449,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         summary="Acknowledge a drift finding",
     )
     def ack(
+        request: Request,
         event_id: str,
         tenant_id: Optional[str] = Query(None),
         payload: AckRequest = Body(default=AckRequest()),
@@ -426,9 +464,12 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(
                 status_code=409, detail=f"Drift event {event_id!r} is already closed"
             )
+        before = admin_audit.snapshot(event)
         event.status = DRIFT_ACKNOWLEDGED
         if payload.note:
             event.resolution_note = payload.note
+        admin_audit.record(request, db, admin, admin_type, action="drift_event_acknowledge",
+                           resource_type="drift_event", before=before, after=event)
         db.commit()
         db.refresh(event)
         return DriftEventResponse(**event.to_dict())
@@ -445,6 +486,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def resolve(
+        request: Request,
         event_id: str,
         payload: CloseDriftRequest,
         tenant_id: Optional[str] = Query(None),
@@ -454,7 +496,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
     ) -> DriftResolutionResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        return _close(db, admin, resolved, event_id, payload)
+        return _close(request, db, admin, admin_type, resolved, event_id, payload)
 
     @router.post(
         "/admin/drift/{event_id}/false-positive",
@@ -471,6 +513,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def false_positive(
+        request: Request,
         event_id: str,
         payload: CloseDriftRequest,
         tenant_id: Optional[str] = Query(None),
@@ -485,7 +528,7 @@ def create_ai_system_drift_router(logger: BrutorLogger) -> APIRouter:
                 status_code=422,
                 detail="kind must be false_positive on this route; use /resolve for the others",
             )
-        result = _close(db, admin, resolved, event_id, payload)
+        result = _close(request, db, admin, admin_type, resolved, event_id, payload)
         logger.info(
             "Drift finding marked false positive",
             context={

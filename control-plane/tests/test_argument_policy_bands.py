@@ -45,7 +45,7 @@ from app.database.models.argument_policy import (
 BASE = dict(
     name="payments-threshold",
     surface="mcp_input",
-    target="transfer_funds",
+    target="payments/transfer_funds",
     argument_key="*",
     analyzer="json",
 )

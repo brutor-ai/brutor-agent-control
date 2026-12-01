@@ -26,24 +26,30 @@
 //! background task drives `pending` rows through `submitted` →
 //! terminal status. This module ships the foundation.
 
+use crate::services::json_body::JsonBody;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Instant;
 
 use crate::middleware::tenant::TenantContext;
 use crate::services::SharedState;
+use crate::services::llm_preflight::{
+    self,
+    chat_view::{MediaShape, ResponseFormat},
+};
 use crate::services::multimodal_pipeline::{
-    MediaUnitCounters, MultimodalOutcome, acquire_gate, multimodal_preflight,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, acquire_gate, multimodal_preflight,
     record_multimodal_outcome,
 };
+use crate::services::url_params::Path;
 
 pub fn router() -> Router<SharedState> {
     Router::new().route("/", post(submit_job))
@@ -53,7 +59,7 @@ pub fn jobs_router() -> Router<SharedState> {
     Router::new().route("/{job_id}", get(get_job).delete(cancel_job))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct SubmitRequest {
     model: String,
     prompt: String,
@@ -69,6 +75,16 @@ struct SubmitRequest {
     /// Opaque chat-id tag for "delete this chat" fanout.
     #[serde(default)]
     chat_id: Option<String>,
+}
+
+/// What the policy attachments read of a video request: its prompt and
+/// the parameters that shape the clip.
+impl MediaRequest for SubmitRequest {
+    const SHAPE: MediaShape = MediaShape {
+        prompt: "prompt",
+        prompt_required: true,
+        parameters: &["resolution", "duration_seconds"],
+    };
 }
 
 #[derive(Debug, Serialize)]
@@ -88,27 +104,61 @@ struct JobResponse {
     updated_at: String,
 }
 
+/// The route: a governed media response returns its run
+/// (`X-Brutor-Run-Id`), stamped here on whatever [`submit_job_in_run`] answers
+/// once its run is resolved.
 async fn submit_job(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut req): Json<SubmitRequest>,
+    body: JsonBody<SubmitRequest>,
+) -> Response {
+    let mut resolved = None;
+    let mut response = submit_job_in_run(
+        state.clone(),
+        client_addr,
+        headers,
+        tenant,
+        body,
+        &mut resolved,
+    )
+    .await;
+    if let Some((run, acting_group)) = resolved {
+        crate::services::run_identity::stamp(
+            &state,
+            response.headers_mut(),
+            &run,
+            acting_group.as_deref(),
+        )
+        .await;
+    }
+    response
+}
+
+/// [`submit_job`]'s work. Once the preflight resolves the request's run, it is
+/// left in `resolved` with the acting group, for the route to stamp.
+async fn submit_job_in_run(
+    state: SharedState,
+    client_addr: crate::routes::request::Caller,
+    headers: HeaderMap,
+    tenant: Option<axum::Extension<TenantContext>>,
+    JsonBody(mut req): JsonBody<SubmitRequest>,
+    resolved: &mut Option<(crate::services::run_identity::RunResolution, Option<String>)>,
 ) -> Response {
     let started = Instant::now();
-    let client_ip = client_addr.ip();
 
     let (tenant_id, user_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip.clone(),
+        &client_addr,
         crate::routes::request::Preflight::Follows,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     if req.prompt.trim().is_empty() {
@@ -119,26 +169,34 @@ async fn submit_job(
     // ($-per-second), so quota enforcement + audit trail are
     // critical here — a runaway loop without these would burn
     // through monthly budget in minutes.
+    let model_name = req.model.clone();
     let mut pre = match multimodal_preflight(
         &state,
         &headers,
         &tenant_id,
-        &req.model,
+        &model_name,
         "video_generation",
-        Some(req.prompt.as_str()),
-        client_ip.clone(),
-        |s, m| error_resp(s, m),
+        // Judged, and rewritten in place by a policy transform or an
+        // input-guardrail redaction: the job is queued with what was judged.
+        &mut req,
+        // The approval is bound to the request as forwarded.
+        None,
+        &client_addr,
+        // Of the request as forwarded (a transform's included).
+        &|m: &crate::models::db::LlmModel, r: &SubmitRequest| {
+            m.cost_per_video_second.unwrap_or(0.0) * r.duration_seconds.unwrap_or(0) as f64
+        },
+        error_resp,
     )
     .await
     {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
-    // Honour input-guardrail Redacted outcome — splice the redacted
-    // prompt back in before the video upstream sees it.
-    if let Some(redacted) = &pre.redacted_prompt {
-        req.prompt = redacted.clone();
-    }
+    *resolved = Some((
+        pre.run.clone(),
+        pre.target_group.as_ref().map(|g| g.id.clone()),
+    ));
 
     // Data residency. Block before any upstream
     // provider call (no gate acquired yet, so nothing to abandon).
@@ -151,7 +209,7 @@ async fn submit_job(
     .await
     {
         Ok(d) => d,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let model = std::sync::Arc::new(pre.model.clone());
@@ -159,7 +217,7 @@ async fn submit_job(
     // Step 5: resilience gate.
     let gate_guard = match acquire_gate(&state, &pre).await {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let mut gate_guard = Some(gate_guard);
 
@@ -167,13 +225,12 @@ async fn submit_job(
     if let (Some(res), Some(allowed)) = (
         &req.resolution,
         jsonb_string_array(&model.supported_video_resolutions),
-    ) {
-        if !allowed.iter().any(|r| r == res) {
-            return error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!("resolution {res:?} not in whitelist {allowed:?}"),
-            );
-        }
+    ) && !allowed.iter().any(|r| r == res)
+    {
+        return error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!("resolution {res:?} not in whitelist {allowed:?}"),
+        );
     }
 
     // Duration whitelist + ceiling.
@@ -191,21 +248,21 @@ async fn submit_job(
             }
             return error_resp(StatusCode::BAD_REQUEST, "duration_seconds must be positive");
         }
-        if let Some(cap) = model.max_video_duration_seconds {
-            if d > cap {
-                return error_resp(
-                    StatusCode::BAD_REQUEST,
-                    &format!("duration_seconds {d} exceeds the model's {cap}s cap"),
-                );
-            }
+        if let Some(cap) = model.max_video_duration_seconds
+            && d > cap
+        {
+            return error_resp(
+                StatusCode::BAD_REQUEST,
+                &format!("duration_seconds {d} exceeds the model's {cap}s cap"),
+            );
         }
-        if let Some(allowed) = jsonb_int_array(&model.supported_video_durations) {
-            if !allowed.contains(&(d as i64)) {
-                return error_resp(
-                    StatusCode::BAD_REQUEST,
-                    &format!("duration_seconds {d} not in whitelist {allowed:?}"),
-                );
-            }
+        if let Some(allowed) = jsonb_int_array(&model.supported_video_durations)
+            && !allowed.contains(&(d as i64))
+        {
+            return error_resp(
+                StatusCode::BAD_REQUEST,
+                &format!("duration_seconds {d} not in whitelist {allowed:?}"),
+            );
         }
     }
 
@@ -276,15 +333,51 @@ async fn submit_job(
                     &state,
                     &headers,
                     "/v1/proxy/llm/video/generations",
-                    &format!("quota: {reason}"),
+                    &reason,
                     error_resp,
                 );
             }
         }
     }
 
+    // The policy attachments judge the answer, the accepted job, before it
+    // is queued: a refused one is never sent to the provider. A job carries
+    // no text (the clip is made later, from what was judged here): the
+    // view's content is null, so a transform can only leave it as it is.
+    if let Err(resp) = llm_preflight::judge_model_response(
+        &state,
+        &pre.refusal_scope(&headers, "/v1/proxy/llm/video/generations"),
+        pre.attachments.as_ref(),
+        ResponseFormat::Textless,
+        &mut json!({}),
+        error_resp,
+    )
+    .await
+    {
+        record_multimodal_outcome(
+            &state,
+            &pre,
+            &MultimodalOutcome {
+                status_code: resp.status().as_u16(),
+                duration_ms: started.elapsed().as_millis() as f64,
+                success: false,
+                error: Some("policy attachment refusal"),
+                cost_usd: 0.0,
+                endpoint: "/v1/proxy/llm/video/generations",
+                request_summary: None,
+                // Never queued: no work to count.
+                media_units: MediaUnitCounters::default(),
+                pii_detected: false,
+                residency: Some(&residency),
+            },
+            &headers,
+            gate_guard.take(),
+        );
+        return resp.into();
+    }
+
     let job_id = format!("vjob_{}", ulid::Ulid::new());
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let res = sqlx::query(
         r#"
         INSERT INTO video_generation_jobs (
@@ -406,24 +499,22 @@ async fn submit_job(
 
 async fn get_job(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(job_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
-
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     #[derive(sqlx::FromRow)]
@@ -434,8 +525,8 @@ async fn get_job(
         output_file_id: Option<String>,
         error: Option<String>,
         cost_usd: Option<f64>,
-        created_at: chrono::DateTime<Utc>,
-        updated_at: chrono::DateTime<Utc>,
+        created_at: UtcDateTime,
+        updated_at: UtcDateTime,
     }
 
     let row: Result<Option<Row>, sqlx::Error> = sqlx::query_as(concat!(
@@ -475,39 +566,32 @@ async fn get_job(
 
 /// Cancel an in-flight video job.
 ///
-/// **Scope:** marks the DB row as `cancelled` so the portal stops
-/// polling and the user is immediately unblocked. The upstream
-/// (fal / Sora / Luma) is NOT cancelled provider-side here — that
-/// requires provider-specific endpoints (`POST {queue}/{id}/cancel`
-/// on fal, no equivalent on OpenAI Sora today). For Sora the
-/// upstream will run to completion and the tenant will still be
-/// billed for the clip; for fal a follow-up `VideoProvider::cancel`
-/// trait method can issue the queue-cancel best-effort once that
-/// plumbing lands.
+/// A job not yet sent to the provider is `cancelled` at once. A job the
+/// provider has becomes `cancelling`, and the pipeline cancels it there
+/// (`video_pipeline::drive_cancelling`): it ends `cancelled` once the
+/// provider has stopped it, or `succeeded` when the provider had already made
+/// the clip (it was billed, and is kept).
 ///
-/// Idempotent: cancelling an already-terminal row (succeeded /
-/// failed / cancelled) returns the row's current state without
-/// re-stamping `updated_at`.
+/// Idempotent: cancelling a job that is cancelling or terminal returns its
+/// current state without changing it.
 async fn cancel_job(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(job_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
-
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     #[derive(sqlx::FromRow)]
@@ -518,35 +602,29 @@ async fn cancel_job(
         output_file_id: Option<String>,
         error: Option<String>,
         cost_usd: Option<f64>,
-        created_at: chrono::DateTime<Utc>,
-        updated_at: chrono::DateTime<Utc>,
+        created_at: UtcDateTime,
+        updated_at: UtcDateTime,
     }
 
-    // Single statement: flip status to cancelled iff it's still
-    // in a non-terminal state. The RETURNING clause lets the
+    // Single statement: cancel iff the job is still in flight
+    // (`video_pipeline::CANCEL_SET_SQL`). The RETURNING clause lets the
     // portal see the post-update row in one round-trip — no
     // SELECT-then-UPDATE race where two browser tabs both press
     // cancel at the same moment.
-    let row: Result<Option<Row>, sqlx::Error> = sqlx::query_as(concat!(
-        r#"
-        UPDATE video_generation_jobs
-        SET status = 'cancelled',
-            updated_at = NOW(),
-            error = COALESCE(error, 'cancelled by user')
-        WHERE id = $1
-          AND "#,
+    let sql = format!(
+        "UPDATE video_generation_jobs SET {} \
+          WHERE id = $1 AND {} AND status IN ('pending', 'submitted') \
+          RETURNING id, model_id, status, output_file_id, error, cost_usd, created_at, updated_at",
+        crate::services::video_pipeline::CANCEL_SET_SQL,
         crate::written_by_caller_sql!(),
-        r#"
-          AND status NOT IN ('succeeded', 'failed', 'cancelled')
-        RETURNING id, model_id, status, output_file_id, error, cost_usd,
-                  created_at, updated_at
-        "#,
-    ))
-    .bind(&job_id)
-    .bind(&tenant_id)
-    .bind(&actor_id)
-    .fetch_optional(&state.db)
-    .await;
+    );
+    // The text is built from constants only; every value is bound.
+    let row: Result<Option<Row>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(&job_id)
+        .bind(&tenant_id)
+        .bind(&actor_id)
+        .fetch_optional(&state.db)
+        .await;
     // A failed cancel is a 503, never "already terminal".
     let row = match row {
         Ok(r) => r,

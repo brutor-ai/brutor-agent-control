@@ -19,14 +19,15 @@ import { BUILTIN_API_MODULES, installApiModules } from './gatewayApi/modules';
 import type { ApiModuleMethods } from './gatewayApi/modules';
 
 export {
-    TOKEN_EXPIRED_EVENT,
+    SESSION_ENDED_EVENT,
     PASSWORD_CHANGE_REQUIRED_EVENT,
-    GATEWAY_AUTH_TOKEN_KEY,
-    isJwtExpired,
-    notifyTokenExpired,
+    hasSession,
+    notifySessionEnded,
+    withSession,
+    isSessionRefusal,
     healthCheckTimeoutMs,
     BULK_HEALTH_CHECK_TIMEOUT_MS,
-    TokenExpiredError,
+    SessionEndedError,
     GatewayAPIError,
 } from './gatewayApi/base';
 export type { ErrorContext, ErrorReporter } from './gatewayApi/base';

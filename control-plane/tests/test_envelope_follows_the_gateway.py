@@ -39,6 +39,9 @@ def _gateway_terms() -> set:
 def test_every_term_the_gateway_enforces_is_declarable_and_marked_enforced():
     terms = _gateway_terms()
     assert {"max_actions_per_run", "max_new_runs_per_window", "new_runs_window_seconds"} <= terms
+    # The two price requirements: the gateway refuses an unpriced call of a
+    # covered kind under exactly these names.
+    assert {env.TERM_REQUIRE_TOOL_PRICES, env.TERM_REQUIRE_RESOURCE_PRICES} <= terms
     assert terms | ENFORCED_ELSEWHERE == set(env.ENFORCED_TERMS)
     for term in terms:
         assert env.ENVELOPE_TERMS[term]["enforced"] is True
@@ -88,7 +91,9 @@ def test_the_help_says_what_is_counted():
         assert counted in actions
     assert "model call" in actions and "max_llm_calls_per_run" in actions
     runs = env.ENVELOPE_TERMS["max_new_runs_per_window"]["help"]
-    assert "credential" in runs and "start" in runs
+    assert "principal" in runs and "start" in runs and "200" in runs
+    open_runs = env.ENVELOPE_TERMS["max_open_runs_per_principal"]["help"]
+    assert "open" in open_runs and "POST /v1/runs" in open_runs and "50" in open_runs
     window = env.ENVELOPE_TERMS["new_runs_window_seconds"]["help"]
     assert "3600" in window or "an hour" in window
 
@@ -96,7 +101,8 @@ def test_the_help_says_what_is_counted():
 def test_a_term_with_no_recorded_fact_is_enforced_only():
     """The report grades a term against a fact of the run ledger. A term
     without one says so, and is neither met nor breached nor unevaluable."""
-    for term in ("max_actions_per_run", "max_new_runs_per_window", "new_runs_window_seconds", env.TERM_MAX_COST_PER_SESSION):
+    for term in ("max_actions_per_run", "max_new_runs_per_window", "new_runs_window_seconds",
+                 "max_open_runs_per_principal", env.TERM_MAX_COST_PER_SESSION):
         assert term in env.ENFORCED_ONLY_TERMS
     assert env.ENFORCED_ONLY_TERMS <= env.ENFORCED_TERMS
     graded = set(env.ENFORCED_TERMS) - set(env.ENFORCED_ONLY_TERMS)
@@ -114,12 +120,39 @@ def _accepts(envelope) -> bool:
         return False
 
 
+def accepts_flag(term) -> bool:
+    return env.validate_envelope({term: True}) == {term: True}
+
+
+def test_a_price_requirement_is_true_or_absent():
+    for term in (env.TERM_REQUIRE_TOOL_PRICES, env.TERM_REQUIRE_RESOURCE_PRICES):
+        assert env.validate_envelope({term: True}) == {term: True}
+        with pytest.raises(env.EnvelopeValidationError, match="either true or absent: omit the term"):
+            env.validate_envelope({term: False})
+        assert term in env.ENFORCED_ONLY_TERMS
+    assert set(env.REQUIREMENT_KINDS[env.TERM_REQUIRE_TOOL_PRICES]) == {"tool", "skill", "a2a_task"}
+    assert set(env.REQUIREMENT_KINDS[env.TERM_REQUIRE_RESOURCE_PRICES]) == {"resource", "prompt"}
+
+
 def test_the_answered_bounds_are_the_validators():
     from app.api.v1.endpoints.admin.ai_system_contracts import EnvelopeTerm
 
     terms = {term: EnvelopeTerm.model_validate(spec) for term, spec in env.known_terms().items()}
     assert set(terms) == set(env.ENVELOPE_TERMS)
     for term, spec in terms.items():
+        if spec.unit == "flag":
+            # A flag's one value is true: false, a number, a string are refused.
+            assert accepts_flag(term), term
+            for bad in (False, 1, 1.0, "true", None, 0):
+                assert not _accepts({term: bad}), (term, bad)
+            assert spec.minimum is spec.maximum is spec.exclusive_minimum is None, term
+            assert spec.graded is False and spec.enforced is True, term
+            continue
+        if spec.unit == "map":
+            # An object of whole numbers by key: `tests/test_envelope_map_terms.py`.
+            assert spec.map_keys in ("action", "surface") and spec.max_entries == 50, term
+            assert spec.graded is False and spec.enforced is True, term
+            continue
         key = f"{term}:refund" if spec.parameterized else term
         with_ = {spec.requires: 5} if spec.requires else {}
 

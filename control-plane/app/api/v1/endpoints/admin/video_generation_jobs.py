@@ -20,7 +20,7 @@ from typing import Optional, Tuple
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, status
-from sqlalchemy import func as sa_func, desc, asc, case
+from sqlalchemy import func as sa_func, desc, asc, case, text as sa_text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -45,6 +45,8 @@ from app.api.v1.models.admin.video_generation_job import (
     VideoStatusCount,
     VideoModelStats,
     VideoJobPaginationInfo,
+    VIDEO_JOB_CANCEL_SET_SQL,
+    VIDEO_JOB_CANCELLABLE_STATUSES,
     VIDEO_JOB_TERMINAL_STATUSES,
 )
 from app.core.logging_system import BrutorLogger
@@ -235,7 +237,9 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
         return VideoJobDetailResponse(job=_row_to_detail(row, db))
 
     # =========================================================================
-    # CANCEL — flips a non-terminal row to `cancelled`. Idempotent.
+    # CANCEL — a job not yet sent becomes `cancelled`; a job the provider has
+    # becomes `cancelling`, and the gateway's video pipeline cancels it at
+    # the provider. Idempotent.
     # =========================================================================
 
     @router.post(
@@ -250,25 +254,31 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
         admin=Depends(require_permission(Permission.AI_MODEL_UPDATE)),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
-        # Note: this only flips the gateway's row to `cancelled` — it
-        # does NOT call the upstream provider's cancel API. For fal
-        # / Sora that means the upstream may still bill for the
-        # clip; we just stop polling and unblock the caller. The
-        # Rust proxy's DELETE endpoint has the same contract — see
-        # `routes/video.rs::cancel_job`.
-        row = _get_or_404(db, acting_tenant_id(request, admin), job_id)
+        tenant_id = acting_tenant_id(request, admin)
+        row = _get_or_404(db, tenant_id, job_id)
+        prior_status = row.status
 
-        if row.status in VIDEO_JOB_TERMINAL_STATUSES:
+        if row.status not in VIDEO_JOB_CANCELLABLE_STATUSES:
             return VideoJobCancelResponse(
                 job_id=row.id,
                 new_status=row.status,
-                message=f"Job already in terminal state: {row.status}",
+                message=(
+                    "The cancel is already being sent to the provider"
+                    if row.status == "cancelling"
+                    else f"Job already in terminal state: {row.status}"
+                ),
             )
 
-        row.status = "cancelled"
-        row.error = (row.error or "cancelled by admin")
-        row.updated_at = datetime.now(timezone.utc)
-        row.completed_at = datetime.now(timezone.utc)
+        # The gateway's own statement (`video_pipeline::CANCEL_SET_SQL`),
+        # in one UPDATE, so a job the pipeline is sending at this moment is
+        # cancelled at the provider rather than left running there.
+        db.execute(
+            sa_text(
+                f"UPDATE video_generation_jobs SET {VIDEO_JOB_CANCEL_SET_SQL} "
+                "WHERE id = :id AND tenant_id = :tenant AND status IN ('pending', 'submitted')"
+            ),
+            {"id": row.id, "tenant": tenant_id},
+        )
         db.commit()
         db.refresh(row)
 
@@ -281,7 +291,7 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
             resource_type="video_generation_job",
             resource_id=row.id,
             tenant_id=row.tenant_id,
-            details={"prior_status": row.status},
+            details={"prior_status": prior_status, "new_status": row.status},
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
             request_method=request.method,
@@ -291,7 +301,12 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
         return VideoJobCancelResponse(
             job_id=row.id,
             new_status=row.status,
-            message="Cancelled by admin",
+            message=(
+                "Cancelled. The job had not been sent to the provider."
+                if row.status == "cancelled"
+                else "Cancel requested. The gateway cancels the job at the provider; it ends "
+                "cancelled, or succeeded if the provider had already made the clip."
+            ),
         )
 
     # =========================================================================
@@ -460,7 +475,8 @@ def create_video_generation_jobs_admin_router(logger: BrutorLogger) -> APIRouter
             failed_count=int(status_counts.get("failed", 0)),
             cancelled_count=int(status_counts.get("cancelled", 0)),
             in_flight_count=int(status_counts.get("pending", 0))
-            + int(status_counts.get("submitted", 0)),
+            + int(status_counts.get("submitted", 0))
+            + int(status_counts.get("cancelling", 0)),
             avg_duration_seconds=float(avg_dur) if avg_dur is not None else None,
             avg_completion_seconds=float(avg_completion) if avg_completion is not None else None,
             by_model=by_model,

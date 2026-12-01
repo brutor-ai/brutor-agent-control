@@ -84,10 +84,10 @@ impl RoutingRequestContext {
         // Anthropic carries the system prompt as a top-level field; OpenAI
         // carries it as a message role. Collect both shapes.
         let mut system_parts: Vec<String> = Vec::new();
-        if let Some(sys) = json.get("system") {
-            if let Some(s) = content_to_text(sys) {
-                system_parts.push(s);
-            }
+        if let Some(sys) = json.get("system")
+            && let Some(s) = content_to_text(sys)
+        {
+            system_parts.push(s);
         }
 
         let mut user_text: Option<String> = None;
@@ -227,7 +227,13 @@ pub fn open_model_credentials(model: &mut LlmModel, encryption: &EncryptionServi
         let Some(stored) = field.as_deref().filter(|v| !v.is_empty()) else {
             continue;
         };
-        match encryption.decrypt(stored) {
+        let row = crate::services::encryption::Row::new(
+            "llm_model",
+            name,
+            &model.id,
+            Some(&model.tenant_id),
+        );
+        match encryption.decrypt_row(row, stored) {
             Ok(plain) => *field = Some(plain),
             Err(e) => {
                 tracing::error!(
@@ -416,14 +422,14 @@ async fn resolve_model_unchecked(
                 // ModelCache already decrypts api_key on load.
                 // Routing-virtual models still need to redirect
                 // to a real member — see `redirect_if_routing`.
-                return redirect_if_routing(
+                return Box::pin(redirect_if_routing(
                     model.as_ref().clone(),
                     db,
                     tenant_id,
                     router_state,
                     encryption,
                     provider_cache,
-                )
+                ))
                 .await;
             }
             return Err(LlmRouterError::ModelNotFound(id.to_string()));
@@ -454,14 +460,14 @@ async fn resolve_model_unchecked(
         if let Some(enc) = encryption {
             open_model_credentials(&mut model, enc);
         }
-        return redirect_if_routing(
+        return Box::pin(redirect_if_routing(
             model,
             db,
             tenant_id,
             router_state,
             encryption,
             provider_cache,
-        )
+        ))
         .await;
     }
 
@@ -509,14 +515,14 @@ async fn resolve_model_unchecked(
                     cached = true,
                     "Resolved model by name (cached)"
                 );
-                return redirect_if_routing(
+                return Box::pin(redirect_if_routing(
                     model.as_ref().clone(),
                     db,
                     tenant_id,
                     router_state,
                     encryption,
                     provider_cache,
-                )
+                ))
                 .await;
             }
             return Err(LlmRouterError::ModelNotFound(name.to_string()));
@@ -574,14 +580,14 @@ async fn resolve_model_unchecked(
         if let Some(enc) = encryption {
             open_model_credentials(&mut model, enc);
         }
-        return redirect_if_routing(
+        return Box::pin(redirect_if_routing(
             model,
             db,
             tenant_id,
             router_state,
             encryption,
             provider_cache,
-        )
+        ))
         .await;
     }
 
@@ -673,17 +679,18 @@ async fn select_from_routing_group(
     {
         let before = models.len();
         models.retain(|m| {
-            if let Some(rpm_limit) = m.rate_limit_rpm {
-                if rpm_limit > 0 && router_state.check_rpm(&m.id, rpm_limit) {
-                    tracing::debug!(
-                        model = %m.model_name,
-                        rpm_limit,
-                        current_rpm = router_state.get_rpm(&m.id),
-                        "Model excluded: RPM limit reached"
-                    );
-                    available_in.push(RouterState::seconds_until_rate_window_ends());
-                    return false;
-                }
+            if let Some(rpm_limit) = m.rate_limit_rpm
+                && rpm_limit > 0
+                && router_state.check_rpm(&m.id, rpm_limit)
+            {
+                tracing::debug!(
+                    model = %m.model_name,
+                    rpm_limit,
+                    current_rpm = router_state.get_rpm(&m.id),
+                    "Model excluded: RPM limit reached"
+                );
+                available_in.push(router_state.seconds_until_rate_window_ends());
+                return false;
             }
             true
         });
@@ -697,17 +704,18 @@ async fn select_from_routing_group(
     {
         let before = models.len();
         models.retain(|m| {
-            if let Some(tpm_limit) = m.rate_limit_tpm {
-                if tpm_limit > 0 && router_state.check_tpm(&m.id, tpm_limit) {
-                    tracing::debug!(
-                        model = %m.model_name,
-                        tpm_limit,
-                        current_tpm = router_state.get_tpm(&m.id),
-                        "Model excluded: TPM limit reached"
-                    );
-                    available_in.push(RouterState::seconds_until_rate_window_ends());
-                    return false;
-                }
+            if let Some(tpm_limit) = m.rate_limit_tpm
+                && tpm_limit > 0
+                && router_state.check_tpm(&m.id, tpm_limit)
+            {
+                tracing::debug!(
+                    model = %m.model_name,
+                    tpm_limit,
+                    current_tpm = router_state.get_tpm(&m.id),
+                    "Model excluded: TPM limit reached"
+                );
+                available_in.push(router_state.seconds_until_rate_window_ends());
+                return false;
             }
             true
         });
@@ -942,7 +950,7 @@ pub fn select_usage_based(
 
         if ratio < best_ratio
             || (ratio == best_ratio
-                && best.map_or(true, |b| {
+                && best.is_none_or(|b| {
                     model.routing_weight.unwrap_or(1) > b.routing_weight.unwrap_or(1)
                 }))
         {
@@ -966,7 +974,7 @@ pub fn select_least_busy(
         let active = router_state.get_active_requests(&model.id);
         if active < min_active
             || (active == min_active
-                && best.map_or(true, |b| {
+                && best.is_none_or(|b| {
                     model.routing_weight.unwrap_or(1) > b.routing_weight.unwrap_or(1)
                 }))
         {
@@ -1088,10 +1096,11 @@ fn complexity_config_for(group: &LlmRoutingGroup) -> crate::services::complexity
 
     if let Some(w) = raw.get("weights") {
         let set = |key: &str, target: &mut f64| {
-            if let Some(v) = w.get(key).and_then(|x| x.as_f64()) {
-                if v.is_finite() && v >= 0.0 {
-                    *target = v;
-                }
+            if let Some(v) = w.get(key).and_then(|x| x.as_f64())
+                && v.is_finite()
+                && v >= 0.0
+            {
+                *target = v;
             }
         };
         set("token_count", &mut cfg.weights.token_count);
@@ -1457,6 +1466,10 @@ async fn forward_chat_completion_impl(
     if let Some(refusal) = providers::dispatch_refusal(model, providers::ProviderApi::ChatForward) {
         return Err(LlmRouterError::UpstreamError(refusal.reason));
     }
+    // Its credential ready (a Microsoft Entra ID row signs in).
+    if let Err(refusal) = providers::authorize(client, model).await {
+        return Err(LlmRouterError::UpstreamError(refusal.reason));
+    }
     // A Bedrock row served through Converse (`bedrock_runtime`): its own
     // URL, a SigV4 signature in place of the adapter's headers, and the
     // body translated once it is final. No cloud credential of a row is
@@ -1476,7 +1489,7 @@ async fn forward_chat_completion_impl(
     // `prepare_request` runs the full pipeline including
     // `inject_system_prompt` (which now merges server + caller systems
     // rather than skipping when a caller-supplied system is present).
-    providers::prepare_request(&mut body, model);
+    providers::prepare_request(&mut body, model).map_err(LlmRouterError::UnsupportedParameter)?;
 
     // Provider-side prompt caching, when the caller opened a session for
     // it (`services::prompt_caching`). Asked AFTER `prepare_request`, so
@@ -1513,10 +1526,8 @@ async fn forward_chat_completion_impl(
     // body field is both redundant and harmful here.
     let body_takes_stream_flag =
         !converse && !matches!(model.provider.as_str(), "gemini" | "google_ai_studio");
-    if body_takes_stream_flag {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("stream".into(), Value::Bool(stream));
-        }
+    if body_takes_stream_flag && let Some(obj) = body.as_object_mut() {
+        obj.insert("stream".into(), Value::Bool(stream));
     }
 
     tracing::debug!(
@@ -1524,8 +1535,8 @@ async fn forward_chat_completion_impl(
         model_name = %model.model_name,
         url = %url,
         stream,
-        has_tools = body.get("tools").and_then(|t| t.as_array()).map_or(false, |a| !a.is_empty()),
-        has_system = body.get("messages").and_then(|m| m.as_array()).map_or(false, |msgs| {
+        has_tools = body.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty()),
+        has_system = body.get("messages").and_then(|m| m.as_array()).is_some_and(|msgs| {
             msgs.iter().any(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
         }),
         max_tokens = ?body.get("max_tokens").and_then(|v| v.as_i64()),
@@ -1538,7 +1549,7 @@ async fn forward_chat_completion_impl(
     // moves on to the next candidate.
     let signed_body: Option<Vec<u8>> = if converse {
         let wire = crate::services::bedrock_runtime::converse::to_converse(&body, model, false)
-            .map_err(LlmRouterError::UpstreamError)?;
+            .map_err(LlmRouterError::from_converse)?;
         let call = crate::services::bedrock_runtime::signed_call(model, "converse", &wire)
             .map_err(LlmRouterError::UpstreamError)?;
         url = call.url;
@@ -1712,7 +1723,8 @@ async fn forward_chat_completion_impl(
     }
     if (200..300).contains(&status) {
         if !converse {
-            providers::normalize_response(&model.provider, &mut resp_body);
+            providers::normalize_response(&model.provider, &mut resp_body)
+                .map_err(LlmRouterError::UnmappableResponse)?;
         }
 
         let usage = resp_body.get("usage");
@@ -1755,9 +1767,35 @@ async fn forward_chat_completion_impl(
             error = %resp_body.to_string().chars().take(500).collect::<String>(),
             "Upstream response error"
         );
+        if let Some(refused) = provider_refused_parameter(model, status, &resp_body) {
+            return Err(refused);
+        }
     }
 
     Ok((resp_body, status))
+}
+
+/// A provider `400` that names a parameter it does not take: the caller's
+/// parameter, not the model's health. Answered as the gateway's own
+/// `unsupported_parameter` (one shape whatever the provider), and logged for
+/// the administrator, who can add the parameter to the model's dropped list.
+fn provider_refused_parameter(
+    model: &LlmModel,
+    status: u16,
+    body: &Value,
+) -> Option<LlmRouterError> {
+    let (param, message) = crate::services::llm_adapter::rejected_parameter(status, body)?;
+    tracing::warn!(
+        provider = %model.provider,
+        model_name = %model.model_name,
+        param = %param,
+        "The provider refused a request parameter; answered 400 unsupported_parameter"
+    );
+    Some(LlmRouterError::UnsupportedParameter(
+        crate::services::llm_adapter::UnsupportedParameter::rejected_by_provider(
+            &param, model, &message,
+        ),
+    ))
 }
 
 // =========================================================================
@@ -2431,6 +2469,15 @@ pub async fn forward_with_fallbacks(
                     }
                     return Ok((body, status, primary_model.clone(), false));
                 }
+                // The caller's parameter, not the model's health: no retry,
+                // no fallback (the request is the same everywhere it goes),
+                // nothing for the breaker.
+                Err(LlmRouterError::UnsupportedParameter(p)) => {
+                    if let Some(Ok(guard)) = primary_gate {
+                        guard.abandon();
+                    }
+                    return Err(LlmRouterError::UnsupportedParameter(p));
+                }
                 result => {
                     // After an outcome that may have been billed, do
                     // not buy it again from the same model.
@@ -2542,53 +2589,47 @@ pub async fn forward_with_fallbacks(
             // A direct/non-routed call to an unreachable model now relies
             // on the per-model circuit breaker + the HTTP `connect_timeout`
             // to fail fast — only routing groups carry fallback config.
-            if is_context_error {
-                if let Some(ref group) = routing_group {
-                    if let Some(ref cwf) = group.context_window_fallbacks {
-                        if let Some(result) = try_fallback_list(
-                            client,
-                            db,
-                            tenant_id,
-                            cwf,
-                            request,
-                            stream,
-                            max_fallbacks,
-                            router_state,
-                            provider_cache_for_fallbacks,
-                            encryption_for_fallbacks,
-                            residency_profile_ref,
-                        )
-                        .await
-                        {
-                            return Ok((result.0, result.1, result.2, true));
-                        }
-                    }
-                }
+            if is_context_error
+                && let Some(ref group) = routing_group
+                && let Some(ref cwf) = group.context_window_fallbacks
+                && let Some(result) = try_fallback_list(
+                    client,
+                    db,
+                    tenant_id,
+                    cwf,
+                    request,
+                    stream,
+                    max_fallbacks,
+                    router_state,
+                    provider_cache_for_fallbacks,
+                    encryption_for_fallbacks,
+                    residency_profile_ref,
+                )
+                .await
+            {
+                return Ok((result.0, result.1, result.2, true));
             }
 
             // 2. Content policy fallbacks (routing group-level)
-            if is_content_policy_error {
-                if let Some(ref group) = routing_group {
-                    if let Some(ref cpf) = group.content_policy_fallbacks {
-                        if let Some(result) = try_fallback_list(
-                            client,
-                            db,
-                            tenant_id,
-                            cpf,
-                            request,
-                            stream,
-                            max_fallbacks,
-                            router_state,
-                            provider_cache_for_fallbacks,
-                            encryption_for_fallbacks,
-                            residency_profile_ref,
-                        )
-                        .await
-                        {
-                            return Ok((result.0, result.1, result.2, true));
-                        }
-                    }
-                }
+            if is_content_policy_error
+                && let Some(ref group) = routing_group
+                && let Some(ref cpf) = group.content_policy_fallbacks
+                && let Some(result) = try_fallback_list(
+                    client,
+                    db,
+                    tenant_id,
+                    cpf,
+                    request,
+                    stream,
+                    max_fallbacks,
+                    router_state,
+                    provider_cache_for_fallbacks,
+                    encryption_for_fallbacks,
+                    residency_profile_ref,
+                )
+                .await
+            {
+                return Ok((result.0, result.1, result.2, true));
             }
 
             // 3a. Model-level fallback chain — the primary model's OWN
@@ -2598,82 +2639,9 @@ pub async fn forward_with_fallbacks(
             // Only fire on an availability error: a 400/422 is a malformed
             // request every model rejects, so don't burn the chain (matches the
             // non-chat `send_first_success` path).
-            if is_fallback_worthy(status) {
-                if let Some(ref mfb) = primary_model.fallback_models {
-                    if let Some(result) = try_fallback_list(
-                        client,
-                        db,
-                        tenant_id,
-                        mfb,
-                        request,
-                        stream,
-                        max_fallbacks,
-                        router_state,
-                        provider_cache_for_fallbacks,
-                        encryption_for_fallbacks,
-                        residency_profile_ref,
-                    )
-                    .await
-                    {
-                        return Ok((result.0, result.1, result.2, true));
-                    }
-                }
-            }
-
-            // 3. Routing group fallback_models (group-level fallback groups)
-            if let Some(ref group) = routing_group {
-                if let Some(ref gfb) = group.fallback_models {
-                    if let Some(result) = try_fallback_list(
-                        client,
-                        db,
-                        tenant_id,
-                        gfb,
-                        request,
-                        stream,
-                        max_fallbacks,
-                        router_state,
-                        provider_cache_for_fallbacks,
-                        encryption_for_fallbacks,
-                        residency_profile_ref,
-                    )
-                    .await
-                    {
-                        return Ok((result.0, result.1, result.2, true));
-                    }
-                }
-            }
-
-            // 4. Default fallbacks (routing group-level)
-            if let Some(ref group) = routing_group {
-                if let Some(ref dfb) = group.default_fallbacks {
-                    if let Some(result) = try_fallback_list(
-                        client,
-                        db,
-                        tenant_id,
-                        dfb,
-                        request,
-                        stream,
-                        max_fallbacks,
-                        router_state,
-                        provider_cache_for_fallbacks,
-                        encryption_for_fallbacks,
-                        residency_profile_ref,
-                    )
-                    .await
-                    {
-                        return Ok((result.0, result.1, result.2, true));
-                    }
-                }
-            }
-
-            // All fallbacks exhausted — return primary error
-            Ok((body, status, primary_model.clone(), false))
-        }
-        Some(Err(e)) => {
-            // Transport error (connection refused / DNS / timeout). Try the
-            // model's OWN fallback chain first, then routing-group lists.
-            if let Some(ref mfb) = primary_model.fallback_models {
-                if let Some(result) = try_fallback_list(
+            if is_fallback_worthy(status)
+                && let Some(ref mfb) = primary_model.fallback_models
+                && let Some(result) = try_fallback_list(
                     client,
                     db,
                     tenant_id,
@@ -2687,13 +2655,79 @@ pub async fn forward_with_fallbacks(
                     residency_profile_ref,
                 )
                 .await
-                {
-                    return Ok((result.0, result.1, result.2, true));
-                }
+            {
+                return Ok((result.0, result.1, result.2, true));
+            }
+
+            // 3. Routing group fallback_models (group-level fallback groups)
+            if let Some(ref group) = routing_group
+                && let Some(ref gfb) = group.fallback_models
+                && let Some(result) = try_fallback_list(
+                    client,
+                    db,
+                    tenant_id,
+                    gfb,
+                    request,
+                    stream,
+                    max_fallbacks,
+                    router_state,
+                    provider_cache_for_fallbacks,
+                    encryption_for_fallbacks,
+                    residency_profile_ref,
+                )
+                .await
+            {
+                return Ok((result.0, result.1, result.2, true));
+            }
+
+            // 4. Default fallbacks (routing group-level)
+            if let Some(ref group) = routing_group
+                && let Some(ref dfb) = group.default_fallbacks
+                && let Some(result) = try_fallback_list(
+                    client,
+                    db,
+                    tenant_id,
+                    dfb,
+                    request,
+                    stream,
+                    max_fallbacks,
+                    router_state,
+                    provider_cache_for_fallbacks,
+                    encryption_for_fallbacks,
+                    residency_profile_ref,
+                )
+                .await
+            {
+                return Ok((result.0, result.1, result.2, true));
+            }
+
+            // All fallbacks exhausted — return primary error
+            Ok((body, status, primary_model.clone(), false))
+        }
+        Some(Err(e)) => {
+            // Transport error (connection refused / DNS / timeout). Try the
+            // model's OWN fallback chain first, then routing-group lists.
+            if let Some(ref mfb) = primary_model.fallback_models
+                && let Some(result) = try_fallback_list(
+                    client,
+                    db,
+                    tenant_id,
+                    mfb,
+                    request,
+                    stream,
+                    max_fallbacks,
+                    router_state,
+                    provider_cache_for_fallbacks,
+                    encryption_for_fallbacks,
+                    residency_profile_ref,
+                )
+                .await
+            {
+                return Ok((result.0, result.1, result.2, true));
             }
             if let Some(ref group) = routing_group {
-                if let Some(ref gfb) = group.fallback_models {
-                    if let Some(result) = try_fallback_list(
+                if let Some(ref gfb) = group.fallback_models
+                    && let Some(result) = try_fallback_list(
                         client,
                         db,
                         tenant_id,
@@ -2707,12 +2741,11 @@ pub async fn forward_with_fallbacks(
                         residency_profile_ref,
                     )
                     .await
-                    {
-                        return Ok((result.0, result.1, result.2, true));
-                    }
+                {
+                    return Ok((result.0, result.1, result.2, true));
                 }
-                if let Some(ref dfb) = group.default_fallbacks {
-                    if let Some(result) = try_fallback_list(
+                if let Some(ref dfb) = group.default_fallbacks
+                    && let Some(result) = try_fallback_list(
                         client,
                         db,
                         tenant_id,
@@ -2726,9 +2759,8 @@ pub async fn forward_with_fallbacks(
                         residency_profile_ref,
                     )
                     .await
-                    {
-                        return Ok((result.0, result.1, result.2, true));
-                    }
+                {
+                    return Ok((result.0, result.1, result.2, true));
                 }
             }
 
@@ -2771,9 +2803,12 @@ pub async fn forward_streaming_with_model_fallback(
                 LlmRouterError::UpstreamHttpError { status, .. } => *status,
                 _ => 0,
             };
-            // A malformed-request status (400/422) won't be helped by
-            // another model — surface it immediately.
-            if status != 0 && !is_fallback_worthy(status) {
+            // A malformed-request status (400/422), or a parameter the
+            // caller chose that this model cannot take, won't be helped by
+            // another model — surface it immediately, unrecorded.
+            if (status != 0 && !is_fallback_worthy(status))
+                || matches!(e, LlmRouterError::UnsupportedParameter(_))
+            {
                 return Err(e);
             }
             state.router_state.record_failure(
@@ -2821,12 +2856,16 @@ pub async fn forward_streaming_with_model_fallback(
                     LlmRouterError::UpstreamHttpError { status, .. } => *status,
                     _ => 0,
                 };
-                state.router_state.record_failure(
-                    &cand.id,
-                    status,
-                    60,
-                    "streaming model-level fallback",
-                );
+                // A fallback that cannot take the caller's parameters is not
+                // unhealthy.
+                if !matches!(e, LlmRouterError::UnsupportedParameter(_)) {
+                    state.router_state.record_failure(
+                        &cand.id,
+                        status,
+                        60,
+                        "streaming model-level fallback",
+                    );
+                }
                 last_err = e;
             }
         }
@@ -2841,6 +2880,10 @@ pub async fn forward_chat_completion_streaming(
     router_state: &RouterState,
 ) -> Result<reqwest::Response, LlmRouterError> {
     if let Some(refusal) = providers::dispatch_refusal(model, providers::ProviderApi::ChatForward) {
+        return Err(LlmRouterError::UpstreamError(refusal.reason));
+    }
+    // Its credential ready (a Microsoft Entra ID row signs in).
+    if let Err(refusal) = providers::authorize(client, model).await {
         return Err(LlmRouterError::UpstreamError(refusal.reason));
     }
     // A Bedrock row served through ConverseStream: see the non-streaming
@@ -2858,7 +2901,7 @@ pub async fn forward_chat_completion_streaming(
 
     // `prepare_request` injects the model's system prompt (merging
     // with any caller-supplied system messages).
-    providers::prepare_request(&mut body, model);
+    providers::prepare_request(&mut body, model).map_err(LlmRouterError::UnsupportedParameter)?;
 
     // Force streaming on and request usage in final chunk
     // (OpenAI-compatible providers).
@@ -2869,21 +2912,19 @@ pub async fn forward_chat_completion_streaming(
     // non-streaming dispatcher above.
     let body_takes_stream_flag =
         !converse && !matches!(model.provider.as_str(), "gemini" | "google_ai_studio");
-    if body_takes_stream_flag {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("stream".into(), Value::Bool(true));
-            if !providers::needs_stream_normalization(&model.provider) {
-                obj.insert(
-                    "stream_options".into(),
-                    serde_json::json!({"include_usage": true}),
-                );
-            }
+    if body_takes_stream_flag && let Some(obj) = body.as_object_mut() {
+        obj.insert("stream".into(), Value::Bool(true));
+        if !providers::needs_stream_normalization(&model.provider) {
+            obj.insert(
+                "stream_options".into(),
+                serde_json::json!({"include_usage": true}),
+            );
         }
     }
 
     let signed_body: Option<Vec<u8>> = if converse {
         let wire = crate::services::bedrock_runtime::converse::to_converse(&body, model, true)
-            .map_err(LlmRouterError::UpstreamError)?;
+            .map_err(LlmRouterError::from_converse)?;
         let call = crate::services::bedrock_runtime::signed_call(model, "converse-stream", &wire)
             .map_err(LlmRouterError::UpstreamError)?;
         url = call.url;
@@ -2988,6 +3029,9 @@ pub async fn forward_chat_completion_streaming(
         if converse {
             body =
                 crate::services::bedrock_runtime::error_body(status, &body, error_type.as_deref());
+        }
+        if let Some(refused) = provider_refused_parameter(model, status, &body) {
+            return Err(refused);
         }
         return Err(LlmRouterError::UpstreamHttpError { status, body });
     }
@@ -3119,6 +3163,35 @@ pub enum LlmRouterError {
     /// The model's endpoint is refused by the outbound policy.
     #[error("Model endpoint refused by outbound policy: {0}")]
     OutboundDenied(String),
+    /// The caller asked for a parameter this model's provider cannot take.
+    /// Nothing was sent; the caller is answered `400 unsupported_parameter`.
+    #[error("{0}")]
+    UnsupportedParameter(crate::services::llm_adapter::UnsupportedParameter),
+    /// The provider answered with something the OpenAI shape cannot hold.
+    #[error("{0}")]
+    UnmappableResponse(crate::services::llm_adapter::UnmappableResponse),
+}
+
+impl LlmRouterError {
+    /// The response for an error that is the caller's, not the provider's:
+    /// `400 unsupported_parameter` in the OpenAI error shape. `None` for
+    /// every other error.
+    /// A request the Converse translation refused: a parameter the model
+    /// cannot take is the caller's `400`; anything else is not sent.
+    pub fn from_converse(e: crate::services::bedrock_runtime::converse::ConverseError) -> Self {
+        use crate::services::bedrock_runtime::converse::ConverseError;
+        match e {
+            ConverseError::Parameter(p) => Self::UnsupportedParameter(p),
+            ConverseError::Request(reason) => Self::UpstreamError(reason),
+        }
+    }
+
+    pub fn caller_error(&self) -> Option<(u16, Value)> {
+        match self {
+            Self::UnsupportedParameter(p) => Some((400, p.body())),
+            _ => None,
+        }
+    }
 }
 
 // =========================================================================
@@ -3270,7 +3343,9 @@ mod tests {
     fn open_model_credentials_decrypts_the_key_in_place() {
         let enc = EncryptionService::new("regression-test-key");
         let plaintext = "sk_brutor_api_some-real-looking-value-123";
-        let ciphertext = enc.encrypt(plaintext).unwrap();
+        let ciphertext = enc
+            .encrypt_row(model_row("llm-1", "api_key"), plaintext)
+            .unwrap();
 
         let mut model = make_test_model("llm-1", "test-model", "openai");
         model.api_key = Some(ciphertext);
@@ -3310,7 +3385,10 @@ mod tests {
     fn open_model_credentials_opens_a_row_once() {
         let enc = EncryptionService::new("any-key");
         let mut model = make_test_model("llm-2", "test-model", "openai");
-        model.api_key = Some(enc.encrypt("sk-made-up").unwrap());
+        model.api_key = Some(
+            enc.encrypt_row(model_row("llm-2", "api_key"), "sk-made-up")
+                .unwrap(),
+        );
         open_model_credentials(&mut model, &enc);
         open_model_credentials(&mut model, &enc);
         assert_eq!(model.api_key.as_deref(), Some("sk-made-up"));
@@ -3330,7 +3408,9 @@ mod tests {
     fn open_model_credentials_removes_a_ciphertext_that_does_not_decrypt() {
         let enc = EncryptionService::new("this-gateways-key");
         let other = EncryptionService::new("another-installations-key");
-        let token = other.encrypt("sk-made-up").unwrap();
+        let token = other
+            .encrypt_row(model_row("llm-2", "api_key"), "sk-made-up")
+            .unwrap();
         for stored in [
             token.clone(),
             format!("BAEv1:aws_kms:YWJjZA:{token}"),
@@ -3370,6 +3450,34 @@ mod tests {
 
         open_model_credentials(&mut model, &enc);
         assert!(model.api_key.is_none());
+    }
+
+    /// The row of a `make_test_model` model's `column`.
+    fn model_row<'a>(id: &'a str, column: &'a str) -> crate::services::encryption::Row<'a> {
+        crate::services::encryption::Row::new("llm_model", column, id, Some("tenant-1"))
+    }
+
+    /// A key sealed for another model, column or tenant is not this
+    /// model's: it does not open, and the model is refused.
+    #[test]
+    fn open_model_credentials_refuses_a_key_sealed_for_another_row() {
+        let enc = EncryptionService::new("this-gateways-key");
+        for other in [
+            model_row("llm-other", "api_key"),
+            model_row("llm-1", "provider_config"),
+            crate::services::encryption::Row::new(
+                "llm_model",
+                "api_key",
+                "llm-1",
+                Some("tenant-2"),
+            ),
+        ] {
+            let mut model = make_test_model("llm-1", "test-model", "openai");
+            model.api_key = Some(enc.encrypt_row(other, "sk-made-up").unwrap());
+            open_model_credentials(&mut model, &enc);
+            assert_eq!(model.api_key, None);
+            assert!(model.credential_unreadable);
+        }
     }
 
     fn make_test_model(id: &str, model_name: &str, provider: &str) -> LlmModel {
@@ -3474,7 +3582,7 @@ mod tests {
     #[test]
     fn simple_shuffle_single_model_returns_that_model() {
         let m = make_test_model("m1", "gpt-4o", "openai");
-        let result = select_simple_shuffle(&[m.clone()]).unwrap();
+        let result = select_simple_shuffle(std::slice::from_ref(&m)).unwrap();
         assert_eq!(result.id, "m1");
     }
 
@@ -3820,25 +3928,36 @@ mod tests {
         assert_eq!(refusal_type(&model), Some("provider_auth_unsupported"));
     }
 
+    /// An Azure OpenAI row with `azure_ad` signs in with Microsoft Entra ID:
+    /// it is dispatched with a usable configuration (and sent with its token,
+    /// `azure_entra`), refused with one it cannot use, and its client secret
+    /// and API key are in no header. A row of another provider with
+    /// `azure_ad` is refused, an API key beside it or not.
     #[test]
-    fn an_azure_ad_row_is_refused_without_an_api_key_and_sent_with_one() {
-        let mut model = cloud_auth_row(
-            "azure_ad",
-            serde_json::json!({
-                "azure_client_id": "app-id",
-                "azure_client_secret": "client-secret-1",
-                "azure_tenant_id": "tenant"
-            }),
-        );
-        model.api_key = None;
-        assert_eq!(refusal_type(&model), Some("provider_auth_unsupported"));
-        model.api_key = Some("  ".into());
-        assert_eq!(refusal_type(&model), Some("provider_auth_unsupported"));
-        // With the resource's own API key the row is sent with that key,
-        // and the client secret stays in the gateway.
+    fn an_azure_ad_row_signs_in_with_entra_and_another_providers_is_refused() {
+        let entra = serde_json::json!({
+            "azure_auth_method": "client_secret",
+            "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "azure_client_secret": "client-secret-1",
+            "azure_tenant_id": "11111111-2222-3333-4444-555555555555"
+        });
+        let mut model = cloud_auth_row("azure_ad", entra.clone());
+        model.provider = "azure".into();
+        model.api_url = Some("https://res.openai.azure.com/openai/deployments/d".into());
         model.api_key = Some("azure-api-key".into());
         assert_eq!(refusal_type(&model), None);
         assert!(!headers_carry(&model, "client-secret-1"));
+        assert!(!headers_carry(&model, "azure-api-key"));
+
+        let mut half = entra.clone();
+        half.as_object_mut().unwrap().remove("azure_client_secret");
+        let mut model = cloud_auth_row("azure_ad", half);
+        model.provider = "azure".into();
+        assert_eq!(refusal_type(&model), Some("provider_credential_missing"));
+
+        let mut other = cloud_auth_row("azure_ad", entra);
+        other.api_key = Some("sk-beside".into());
+        assert_eq!(refusal_type(&other), Some("provider_auth_unsupported"));
     }
 
     #[test]
@@ -3855,6 +3974,50 @@ mod tests {
         assert!(!headers_carry(&model, "sa-key"));
         model.api_key = Some("sk-beside".into());
         assert_eq!(refusal_type(&model), Some("provider_auth_unsupported"));
+    }
+
+    /// Google Cloud Speech-to-Text authenticates with the row's own service
+    /// account on the transcription route (and needs it for long audio,
+    /// which goes through Cloud Storage): it is not refused there, for
+    /// `google`, `google_cloud` and `google-cloud`, and its key goes in no
+    /// header. Every other route, and every other provider, still refuses
+    /// the auth type (`provider_auth_unsupported`).
+    #[test]
+    fn a_google_speech_to_text_row_with_a_service_account_is_served_on_the_transcription_route_only()
+     {
+        let config = serde_json::json!({
+            "gcp_credentials_json": "{\"type\":\"service_account\",\"private_key\":\"sa-key\"}"
+        });
+        let on =
+            |model: &LlmModel, api| providers::dispatch_refusal(model, api).map(|r| r.error_type);
+        for provider in ["google", "google_cloud", "google-cloud", "Google"] {
+            let mut model = cloud_auth_row("gcp_service_account", config.clone());
+            model.provider = provider.into();
+            model.model_name = "latest_long".into();
+            assert_eq!(
+                on(&model, providers::ProviderApi::Transcription),
+                None,
+                "{provider}"
+            );
+            assert!(!headers_carry(&model, "sa-key"), "{provider}");
+            for api in [
+                providers::ProviderApi::ChatForward,
+                providers::ProviderApi::Embeddings,
+                providers::ProviderApi::Speech,
+            ] {
+                assert_eq!(
+                    on(&model, api),
+                    Some("provider_auth_unsupported"),
+                    "{provider} {api:?}"
+                );
+            }
+        }
+        let mut other = cloud_auth_row("gcp_service_account", config);
+        other.provider = "openai".into();
+        assert_eq!(
+            on(&other, providers::ProviderApi::Transcription),
+            Some("provider_auth_unsupported")
+        );
     }
 
     #[test]
@@ -3896,7 +4059,9 @@ mod tests {
         // Use the encryption service to encrypt, then verify decryption
         let encryption = EncryptionService::new("QM2FwRHuJRzTTRZR7AqB3dSxMUYFGnbVHYKVTR76b00=");
         let plain_json = r#"{"aws_access_key_id":"AKIATEST","aws_secret_access_key":"secret"}"#;
-        let encrypted = encryption.encrypt(plain_json).unwrap();
+        let encrypted = encryption
+            .encrypt_row(model_row("m1", "provider_config"), plain_json)
+            .unwrap();
 
         let mut model = make_test_model("m1", "claude-3-haiku", "bedrock");
         model.provider_config = Some(encrypted);

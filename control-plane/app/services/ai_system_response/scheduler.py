@@ -106,9 +106,10 @@ def run_once(*, now: Optional[datetime] = None) -> int:
             # Every drift finding the closed loop considers also
             # lands in the assurance inbox for human review. `contract`
             # class events are raised at their own emitter (envelope) with
-            # a term-level fingerprint, and `agent` class events at the
-            # agent checks (inbox category `agent`); skip both
-            # here to avoid doubles.
+            # a term-level fingerprint, `agent` class events at the
+            # agent checks (inbox category `agent`), and `identity` class
+            # events at the identity detector (one item per finding and
+            # credential); skip them here to avoid doubles.
             if fresh.drift_class not in SELF_RAISED_DRIFT_CLASSES:
                 AssuranceInboxService().raise_item(
                     db,

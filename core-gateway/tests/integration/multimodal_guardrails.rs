@@ -129,9 +129,10 @@ async fn image_gen_output_guardrail_blocks_banned_revised_prompt(pool: PgPool) {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(wm_path("/v1/images/generations"))
-        // `b64_json` required by the handler; `UE5H` = base64("PNG").
+        // `b64_json` required by the handler; `iVBORw0KGgo=` = the PNG signature
+        // (the stored type is read from the bytes).
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": [{"b64_json": "UE5H", "revised_prompt": "a forbidden-img-secret painting"}]
+            "data": [{"b64_json": "iVBORw0KGgo=", "revised_prompt": "a forbidden-img-secret painting"}]
         })))
         .expect(1)
         .mount(&mock)
@@ -222,4 +223,106 @@ async fn tts_input_guardrail_blocks_banned_input(pool: PgPool) {
     );
 
     drop(mock);
+}
+
+/// A redacting PII guardrail on the STT output, an upstream answering with
+/// `answer`: the status and the body of the transcription call.
+async fn redacted_transcription(
+    pool: &PgPool,
+    tenant: &str,
+    answer: serde_json::Value,
+) -> (StatusCode, String) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let key = seed_multimodal(pool, tenant, "m-stt", "audio_transcription", &mock.uri()).await;
+    common::seed_llm_pii_guardrail(pool, "gr-stt-pii", tenant, "redact", false, false).await;
+    sqlx::query("UPDATE guardrail_configs SET audio_stt_output_enabled = true WHERE id = $1")
+        .bind("gr-stt-pii")
+        .execute(pool)
+        .await
+        .expect("enable the STT output surface");
+    common::bind_guardrail_to_rg(pool, "gr-stt-pii", "rg-mm").await;
+    let app = common::build_multimodal_app(common::build_test_state(pool.clone()));
+    let boundary = "----brutortestboundary";
+    let body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n\x00\r\n\
+         --{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm-stt\r\n\
+         --{b}--\r\n",
+        b = boundary
+    );
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/proxy/llm/audio/transcriptions")
+        .header("X-Tenant-ID", tenant)
+        .header("authorization", format!("Bearer {key}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .expect("build multipart request");
+    req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:55555".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response = app.oneshot(req).await.expect("router call");
+    let status = response.status();
+    (status, body_to_string(response.into_body()).await)
+}
+
+/// A redacted transcript keeps its segments and words, redacted by the same
+/// change (the transcript consistency rule), timing kept.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn stt_output_redaction_rewrites_segments_and_words_in_step(pool: PgPool) {
+    let (status, out) = redacted_transcription(
+        &pool,
+        "tenant-stt-red",
+        json!({"text": "mail bob@example.com now", "duration": 1.0,
+               "segments": [{"id": 0, "start": 0.0, "end": 1.0, "text": " mail bob@example.com now"}],
+               "words": [{"word": "mail", "start": 0.0, "end": 0.2},
+                         {"word": "bob@example.com", "start": 0.2, "end": 0.8},
+                         {"word": "now", "start": 0.8, "end": 1.0}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(!out.contains("bob@example.com"), "the email leaked: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(
+        v["segments"][0]["text"],
+        format!(" {}", v["text"].as_str().unwrap())
+    );
+    assert_eq!(v["segments"][0]["end"], 1.0, "{out}");
+    assert_eq!(v["words"].as_array().unwrap().len(), 3, "{out}");
+    assert_eq!(v["words"][0]["word"], "mail");
+    assert_ne!(v["words"][1]["word"], "bob@example.com");
+    assert_eq!(v["words"][1]["end"], 0.8, "{out}");
+    assert_eq!(v["words"][2]["word"], "now");
+}
+
+/// A redaction the words cannot carry (the email is split over two words) is
+/// refused as inexpressible, never returned with the original in the words.
+/// The refusal is the output guardrail's, whatever policy attachments the
+/// edition installs: it names the guardrail's redaction, never a policy
+/// attached to the AI System.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn stt_output_redaction_the_words_cannot_carry_is_refused(pool: PgPool) {
+    let (status, out) = redacted_transcription(
+        &pool,
+        "tenant-stt-red2",
+        json!({"text": "mail bob@example.com now", "duration": 1.0,
+               "words": [{"word": "mail"}, {"word": "bob@"}, {"word": "example.com"},
+                         {"word": "now"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert!(out.contains("POLICY_TRANSFORM_UNSUPPORTED"), "{out}");
+    assert!(out.contains("output guardrail"), "{out}");
+    assert!(!out.contains("attached to this AI System"), "{out}");
+    assert!(!out.contains("ACS"), "{out}");
+    assert!(!out.contains("example.com"), "the email leaked: {out}");
 }

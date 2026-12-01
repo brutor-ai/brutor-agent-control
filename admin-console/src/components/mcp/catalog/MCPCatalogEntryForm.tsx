@@ -79,6 +79,7 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
     const [containerPort, setContainerPort] = useState(8080);
     const [containerPath, setContainerPath] = useState('/mcp');
     const [containerArgs, setContainerArgs] = useState('');
+    const [containerWritablePaths, setContainerWritablePaths] = useState('');
 
     // Env vars
     const [envVars, setEnvVars] = useState<CatalogEnvVar[]>([]);
@@ -117,6 +118,7 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
                 setContainerPort(entry.containerized_config.port);
                 setContainerPath(entry.containerized_config.path);
                 setContainerArgs((entry.containerized_config.args || []).join(' '));
+                setContainerWritablePaths((entry.containerized_config.writable_paths || []).join(' '));
             }
         } else {
             // Reset for create mode
@@ -137,6 +139,7 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
             setContainerPort(8080);
             setContainerPath('/mcp');
             setContainerArgs('');
+            setContainerWritablePaths('');
             setEnvVars([]);
             setToolPreviews([]);
         }
@@ -171,6 +174,9 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
                     port: containerPort,
                     path: containerPath,
                     args: containerArgs ? containerArgs.split(/\s+/).filter(Boolean) : undefined,
+                    writable_paths: containerWritablePaths.trim()
+                        ? containerWritablePaths.split(/\s+/).filter(Boolean)
+                        : undefined,
                 }
                 : undefined;
 
@@ -518,6 +524,20 @@ const MCPCatalogEntryForm: React.FC<MCPCatalogEntryFormProps> = ({ isOpen, onClo
                                             placeholder="--verbose --port 8080"
                                             className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary text-sm font-mono"
                                         />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-medium text-secondary mb-1">Writable directories (space-separated)</label>
+                                        <input
+                                            type="text"
+                                            value={containerWritablePaths}
+                                            onChange={(e) => setContainerWritablePaths(e.target.value)}
+                                            placeholder="/home/app/.cache /data"
+                                            className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary text-sm font-mono"
+                                        />
+                                        <p className="text-xs text-muted mt-1">
+                                            A deployed server&apos;s root is read-only. Up to five absolute directories it
+                                            writes to besides /tmp, each empty at every start.
+                                        </p>
                                     </div>
                                 </div>
                             </div>

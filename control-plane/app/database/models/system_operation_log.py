@@ -86,6 +86,7 @@ ACTION_POOL_RECONNECT = "pool_reconnect"
 ACTION_QDRANT_JWT_ROTATE = "qdrant_jwt_rotate"
 ACTION_UPSTREAM_TEST = "upstream_test"
 ACTION_RESTART_ROLLING = "restart_rolling"
+ACTION_USAGE_DEAD_LETTER_REINSERT = "usage_dead_letter_reinsert"
 
 # Scope kinds — operator-meaningful narrowings of what an action
 # targeted. Same open-enum pattern as actions.
@@ -100,6 +101,7 @@ SCOPE_SCHEDULER = "scheduler"
 SCOPE_SESSION = "session"
 SCOPE_DB_TABLE = "db_table"
 SCOPE_LOG_MODULE = "log_module"
+SCOPE_USAGE_DEAD_LETTER = "usage_dead_letter"
 
 
 # JSONB on Postgres, JSON on SQLite for the in-memory test harness.

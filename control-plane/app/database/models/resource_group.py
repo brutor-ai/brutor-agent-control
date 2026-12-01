@@ -23,7 +23,7 @@ import json
 import math
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Table, Column, String, Boolean, DateTime, Text, Index, UniqueConstraint, ForeignKey, JSON, Integer, Enum as SQLEnum, event, text, func, CheckConstraint
+from sqlalchemy import Table, Column, String, Boolean, DateTime, Text, Index, UniqueConstraint, ForeignKey, JSON, Integer, Enum as SQLEnum, event, text, func, CheckConstraint, SmallInteger
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import validates
 from app.database.models.ai_asset import LIFECYCLE_STAGES, RISK_TIERS
@@ -157,6 +157,32 @@ LEGACY_GROUP_TYPE_TO_SYSTEM_KIND = {
     "ASSISTANT": SYSTEM_KIND_ASSISTANT,
     "SERVICE": SYSTEM_KIND_SERVICE,
 }
+
+
+# Run continuity an AI System asks of its callers, weakest first. `optional`
+# accepts any continuity; `required_for_protected` asks for a run handle on
+# protected actions; `required` asks for one on every call.
+RUN_CONTINUITY_OPTIONAL = "optional"
+RUN_CONTINUITY_REQUIRED_FOR_PROTECTED = "required_for_protected"
+RUN_CONTINUITY_REQUIRED = "required"
+RUN_CONTINUITY_LEVELS: Tuple[str, ...] = (
+    RUN_CONTINUITY_OPTIONAL,
+    RUN_CONTINUITY_REQUIRED_FOR_PROTECTED,
+    RUN_CONTINUITY_REQUIRED,
+)
+
+# Whether an AI System's governed calls must present a skill activation
+# handle (the gateway's `services::skill_activation`). `required` asks for
+# one on every skill verb and on every call a skill scopes; it is valid only
+# with run continuity `required` (a handle is bound to its run).
+SKILL_ACTIVATION_OPTIONAL = "optional"
+SKILL_ACTIVATION_REQUIRED = "required"
+SKILL_ACTIVATION_LEVELS: Tuple[str, ...] = (SKILL_ACTIVATION_OPTIONAL, SKILL_ACTIVATION_REQUIRED)
+#: The sliding lifetime of an activation (s): default, and the range a
+#: system may set (never past the gateway's one-day cap).
+SKILL_ACTIVATION_TTL_DEFAULT_SECS = 1800
+SKILL_ACTIVATION_TTL_MIN_SECS = 60
+SKILL_ACTIVATION_TTL_MAX_SECS = 86400
 
 
 # ============================================
@@ -1580,10 +1606,21 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         comment=(
             "Seconds a run may sit with no new step before "
             "the finalizer closes it as abandoned. NULL = platform default "
-            "(120s). Per-system because an 'integration' may legitimately "
-            "pause for minutes between steps while an 'application' should "
-            "never take two minutes. Only meaningful on AI System groups."
+            "(24 hours, 86400 s). Per-system because an 'integration' may "
+            "legitimately pause for hours between steps while an "
+            "'application' should close its runs sooner. Only meaningful on "
+            "AI System groups."
         )
+    )
+
+    a2a_pending_timeout_seconds = Column(
+        Integer,
+        nullable=True,
+        comment=(
+            "Seconds a dispatched A2A step of this AI System may wait for its task's terminal state "
+            "before its run-history event is final error (reason a2a_pending_timeout). NULL = platform "
+            "default (3600 s); 60 to 86400."
+        ),
     )
 
     approval_window_seconds = Column(
@@ -1594,11 +1631,33 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "Inherited min-wins; NULL = not stated here"
         ),
     )
+    # When a pending hold raised for this group reminds the people who can
+    # decide it, and when it escalates to the system's owner and the
+    # tenant's approvers: a share of the hold's window, in percent. Earliest
+    # wins across the group and every ancestor; 0 turns it off where no
+    # group of the chain states a time; then the tenant default, then the
+    # platform's (`app/constants/approval_window.py`).
+    approval_reminder_percent = Column(
+        SmallInteger,
+        nullable=True,
+        comment=(
+            "Share of a pending hold's window (percent, 1-99) after which its approvers "
+            "are reminded; 0 = no reminder; NULL = not stated here"
+        ),
+    )
+    approval_escalation_percent = Column(
+        SmallInteger,
+        nullable=True,
+        comment=(
+            "Share of a pending hold's window (percent, 1-99) after which it escalates to "
+            "the system's owner and the tenant's approvers; 0 = no escalation; NULL = not stated here"
+        ),
+    )
     # How long a human-approval hold raised for this group stays
     # open when the policy that demanded the human names no window of its
     # own (skill runs, A2A calls, agent-grant and autonomy holds). Min-wins
     # across the group and every ancestor, then the tenant default, then the
-    # platform's 300 s (`app/constants/approval_window.py`; the core's
+    # platform's day (`app/constants/approval_window.py`; the core's
     # `services/approval_window.rs` is the one resolver). 60 s .. 7 days.
 
     # =========================================================================
@@ -1658,6 +1717,67 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         String(32),
         nullable=True,
         comment="Governance lifecycle: proposed|approved|active|deprecated|retired"
+    )
+
+    # What run continuity this AI System asks of its callers. Every group
+    # carries the column; only an AI System's value is read, and the
+    # lifecycle default can only tighten it.
+    run_continuity = Column(
+        String(32),
+        nullable=False,
+        default=RUN_CONTINUITY_OPTIONAL,
+        server_default=RUN_CONTINUITY_OPTIONAL,
+        comment=(
+            "Run continuity this AI System asks for: optional, required_for_protected, "
+            "required. A floor the lifecycle default can only tighten"
+        ),
+    )
+
+    # Whether this AI System's governed calls must present their skill
+    # activation handle, and how long an activation stays usable after its
+    # last use. Every group carries the columns; only an AI System's are
+    # read.
+    skill_activation = Column(
+        String(16),
+        nullable=False,
+        default=SKILL_ACTIVATION_OPTIONAL,
+        server_default=SKILL_ACTIVATION_OPTIONAL,
+        comment="Skill activation handle: optional or required (required needs run_continuity required)",
+    )
+    skill_activation_ttl_secs = Column(
+        Integer,
+        nullable=False,
+        default=SKILL_ACTIVATION_TTL_DEFAULT_SECS,
+        server_default=text(str(SKILL_ACTIVATION_TTL_DEFAULT_SECS)),
+        comment="Sliding lifetime of a skill activation in seconds (60..86400; capped at a day from issue)",
+    )
+
+    # Whether this AI System's basis deviations as a delegate (a reported
+    # basis missing or invalid) count in its health and served-call
+    # baselines. Off by default: a delegate opts in.
+    delegate_basis_health = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "Whether this AI System's basis deviations as a delegate count in its health and "
+            "served-call baselines"
+        ),
+    )
+
+    # Whether the gateway refuses a skill version its active contract does
+    # not declare (`skl2b_evidence`). Off: an undeclared version is flagged
+    # on the record and served. Folded into the closure when on.
+    enforce_declared_skills = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "AI Systems only: refuse a skill version or content hash the active "
+            "contract does not declare"
+        ),
     )
 
     # The group's explicit identity policy: what credentials its traffic
@@ -2201,6 +2321,43 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             '(approval_window_seconds >= 60 AND approval_window_seconds <= 604800)',
             name='ck_resource_groups_approval_window',
         ),
+        CheckConstraint(
+            'a2a_pending_timeout_seconds IS NULL OR a2a_pending_timeout_seconds BETWEEN 60 AND 86400',
+            name='ck_resource_groups_a2a_pending_timeout',
+        ),
+        CheckConstraint(
+            'approval_reminder_percent IS NULL OR (approval_reminder_percent >= 0 AND approval_reminder_percent <= 99)',
+            name='ck_resource_groups_approval_reminder',
+        ),
+        CheckConstraint(
+            'approval_escalation_percent IS NULL OR (approval_escalation_percent >= 0 AND approval_escalation_percent <= 99)',
+            name='ck_resource_groups_approval_escalation',
+        ),
+        CheckConstraint(
+            'approval_reminder_percent IS NULL OR approval_escalation_percent IS NULL '
+            'OR approval_reminder_percent = 0 OR approval_escalation_percent = 0 '
+            'OR approval_escalation_percent > approval_reminder_percent',
+            name='ck_resource_groups_approval_escalation_after_reminder',
+        ),
+
+        CheckConstraint(
+            "run_continuity IN (" + ",".join(f"'{v}'" for v in RUN_CONTINUITY_LEVELS) + ")",
+            name='ck_resource_groups_run_continuity',
+        ),
+        CheckConstraint(
+            "skill_activation IN (" + ",".join(f"'{v}'" for v in SKILL_ACTIVATION_LEVELS) + ")",
+            name='ck_resource_groups_skill_activation',
+        ),
+        CheckConstraint(
+            f"skill_activation_ttl_secs BETWEEN {SKILL_ACTIVATION_TTL_MIN_SECS} "
+            f"AND {SKILL_ACTIVATION_TTL_MAX_SECS}",
+            name='ck_resource_groups_skill_activation_ttl_secs',
+        ),
+        CheckConstraint(
+            f"skill_activation <> '{SKILL_ACTIVATION_REQUIRED}' "
+            f"OR run_continuity = '{RUN_CONTINUITY_REQUIRED}'",
+            name='ck_resource_groups_skill_activation_needs_continuity',
+        ),
 
         # Skill governance queries (via JSONB)
         # Use functional index if needed: Index('ix_end_user_groups_skill_mode', text("(skill_global_governance->>'execution_mode')"))
@@ -2310,139 +2467,53 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # RESOURCE INHERITANCE METHODS
     # =========================================================================
 
-    def get_effective_llm_models(self) -> List:
+    def get_resource_chain(self) -> List['ResourceGroup']:
+        """This group, then each ancestor while the CURRENT group inherits
+        resources (`inherit_from_parent`), at most 10 ancestors: the chain the
+        gateway reaches resources along (`GROUP_CHAIN_CTE` in the core's
+        services/usage.rs). A group that opts out stops the chain there; it
+        does not merely skip itself.
         """
-        Get all LLM models available to this group (including inherited)
+        chain = [self]
+        current = self
+        while current.inherit_resources and current.parent_group is not None and len(chain) <= 10:
+            current = current.parent_group
+            chain.append(current)
+        return chain
 
-        Returns models from:
-        1. This group's directly assigned models
-        2. All ancestor groups' models (if inheritance enabled)
-
-        Returns:
-            List of LLModel objects available to this group
+    def _effective_resources(self, attr: str) -> List:
+        """The `attr` resources bound along the resource chain, each once,
+        nearest binding first. Resources are denied by default: a group
+        reaches only what is bound to it or to an ancestor it inherits from.
         """
-        models = list(self.llm_models)  # Direct assignments
-
-        # Add inherited models from parent groups if inheritance enabled
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                models.extend(list(ancestor.llm_models))
-
-        # Remove duplicates
         seen = set()
-        unique_models = []
-        for model in models:
-            if model.id not in seen:
-                seen.add(model.id)
-                unique_models.append(model)
+        unique = []
+        for group in self.get_resource_chain():
+            for item in list(getattr(group, attr)):
+                if item.id not in seen:
+                    seen.add(item.id)
+                    unique.append(item)
+        return unique
 
-        return unique_models
+    def get_effective_llm_models(self) -> List:
+        """The LLM models this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("llm_models")
 
     def get_effective_server_configs(self) -> List:
-        """
-        Get all MCP server configs available to this group (including inherited)
-
-        Returns configs from:
-        1. This group's directly assigned configs
-        2. All ancestor groups' configs (if inheritance enabled)
-        3. Global configs (group_id=NULL)
-
-        Returns:
-            List of ServerConfig objects available to this group
-        """
-        configs = list(self.server_configs)  # Direct assignments
-
-        # Add inherited server configs from parent groups if inheritance enabled
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                configs.extend(list(ancestor.server_configs))
-
-        # Remove duplicates
-        seen = set()
-        unique_configs = []
-        for config in configs:
-            if config.id not in seen:
-                seen.add(config.id)
-                unique_configs.append(config)
-
-        return unique_configs
+        """The MCP server configs this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("server_configs")
 
     def get_effective_kb_collections(self) -> List:
-        """
-        Get all KB collections available to this group (including inherited).
-
-        Returns collections from:
-        1. This group's directly assigned collections
-        2. All ancestor groups' collections (if inheritance enabled)
-        """
-        collections = list(self.kb_collections)  # Direct assignments
-
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                collections.extend(list(ancestor.kb_collections))
-
-        seen = set()
-        unique = []
-        for col in collections:
-            if col.id not in seen:
-                seen.add(col.id)
-                unique.append(col)
-
-        return unique
+        """The KB collections this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("kb_collections")
 
     def get_effective_kb_connectors(self) -> List:
-        """
-        Get all KB connectors available to this group (direct + inherited).
-
-        Mirrors get_effective_kb_collections — connector→RG binding
-        uses the same additive-inheritance rule. The portal's KB
-        retrieval filter already trusts whatever the search-time ACL
-        derives from each indexed doc's principals, so this method is
-        purely for admin-UI display ("which connectors does this
-        group inherit?").
-        """
-        # kb_connectors is lazy="dynamic" → call .all() to materialise.
-        connectors = list(self.kb_connectors)
-
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                connectors.extend(list(ancestor.kb_connectors))
-
-        seen = set()
-        unique = []
-        for c in connectors:
-            if c.id not in seen:
-                seen.add(c.id)
-                unique.append(c)
-
-        return unique
+        """The KB connectors this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("kb_connectors")
 
     def get_effective_agent_cards(self) -> List:
-        """
-        Get all A2A agent cards available to this group (direct + inherited).
-
-        Returns cards from:
-        1. This group's directly assigned cards
-        2. All ancestor groups' cards (if inheritance enabled)
-
-        Duplicates (same card bound at multiple ancestor levels) are collapsed
-        to the first occurrence — consistent with how every other resource
-        type is merged.
-        """
-        cards = list(self.agent_cards)
-
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                cards.extend(list(ancestor.agent_cards))
-
-        seen = set()
-        unique = []
-        for card in cards:
-            if card.id not in seen:
-                seen.add(card.id)
-                unique.append(card)
-
-        return unique
+        """The A2A agent cards this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("agent_cards")
 
     # =========================================================================
     # LIMIT METHODS (restrictive inheritance — always enabled)
@@ -2717,34 +2788,8 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         return True
 
     def get_effective_agent_skills(self) -> List:
-        """
-        Get all Agent Skills available to this group (including inherited)
-
-        Returns skills from:
-        1. This group's directly assigned skills
-        2. All ancestor groups' skills (if inheritance enabled)
-
-        Returns:
-            List of AgentSkill objects available to this group
-        """
-        skills = list(self.agent_skills)  # Direct assignments
-
-        # Add inherited skills from parent groups if inheritance enabled
-        if self.inherit_resources:
-            for ancestor in self.get_ancestors():
-                if hasattr(ancestor, 'agent_skills'):
-                    skills.extend(list(ancestor.agent_skills))
-
-        # Remove duplicates
-        seen = set()
-        unique_skills = []
-        for skill in skills:
-            if skill.id not in seen:
-                seen.add(skill.id)
-                unique_skills.append(skill)
-
-        return unique_skills
-
+        """The Agent Skills this group reaches (direct and inherited along the resource chain)."""
+        return self._effective_resources("agent_skills")
 
     def get_effective_guardrails(self) -> List:
         """
@@ -3051,6 +3096,22 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # VALIDATION
     # =========================================================================
 
+    @validates("run_continuity")
+    def _validate_run_continuity(self, _key, value):
+        if value not in RUN_CONTINUITY_LEVELS:
+            raise ValueError(
+                f"run_continuity must be one of {list(RUN_CONTINUITY_LEVELS)}, got {value!r}"
+            )
+        return value
+
+    @validates("skill_activation")
+    def _validate_skill_activation(self, _key, value):
+        if value not in SKILL_ACTIVATION_LEVELS:
+            raise ValueError(
+                f"skill_activation must be one of {list(SKILL_ACTIVATION_LEVELS)}, got {value!r}"
+            )
+        return value
+
     @validates("lifecycle_stage")
     def _validate_lifecycle_stage(self, _key, value):
         if value is not None and value not in LIFECYCLE_STAGES:
@@ -3149,12 +3210,17 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             'display_name': self.display_name,
             'description': self.description,
             'group_type': self.group_type.value if self.group_type else None,
+            'delegate_basis_health': bool(self.delegate_basis_health),
+            'enforce_declared_skills': bool(self.enforce_declared_skills),
             # AI System kind — null for non-ai_system groups.
             'system_kind': self.system_kind,
             'run_idle_timeout_seconds': self.run_idle_timeout_seconds,
+            'a2a_pending_timeout_seconds': self.a2a_pending_timeout_seconds,
             # The live (unapproved) outcome catalogue.
             'declared_outcomes': self.declared_outcomes,
             'approval_window_seconds': self.approval_window_seconds,
+            'approval_reminder_percent': self.approval_reminder_percent,
+            'approval_escalation_percent': self.approval_escalation_percent,
             # Governance / ownership (AI-System attributes on the RG).
             'owner': self.owner,
             'intended_use': self.intended_use,
@@ -3235,12 +3301,13 @@ class ResourceGroup(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
         # Include resources
         if include_resources:
+            direct_config_ids = {c.id for c in self.server_configs}
             data['server_configs'] = [
                 {
                     'id': config.id,
                     'name': config.name,
                     'display_name': config.display_name,
-                    'is_inherited': config.group_id != self.id
+                    'is_inherited': config.id not in direct_config_ids
                 }
                 for config in self.get_effective_server_configs()
             ]
@@ -3318,3 +3385,25 @@ def _enforce_system_kind_coupling(_mapper, _connection, target: "ResourceGroup")
 
 event.listen(ResourceGroup, "before_insert", _enforce_system_kind_coupling)
 event.listen(ResourceGroup, "before_update", _enforce_system_kind_coupling)
+
+def _guard_production_entry(session, _flush_context, _instances) -> None:
+    """No write puts an AI System into service at a credential level nobody
+    can present (`app.services.production_presentability`). The lifecycle
+    route refuses such a move with the gate's full answer; this is the
+    backstop for every other writer, so the rule is a property of the
+    table, not of one route."""
+    if not any(isinstance(o, ResourceGroup) for o in session.dirty):
+        return
+    from app.services.production_presentability import refuse_unpresentable_entries
+
+    refuse_unpresentable_entries(session)
+
+
+def _install_production_entry_guard() -> None:
+    from sqlalchemy.orm import Session
+
+    if not event.contains(Session, "before_flush", _guard_production_entry):
+        event.listen(Session, "before_flush", _guard_production_entry)
+
+
+_install_production_entry_guard()

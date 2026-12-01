@@ -37,6 +37,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 from app.database.models.end_user import EndUser
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
+from app.database.models.end_user_idp_link import EndUserIdpLink
 from app.database.models.end_user_group import (
     EndUserGroup,
     end_user_group_members,
@@ -64,9 +66,11 @@ def db():
         tables=[
             Tenant.__table__,
             EndUser.__table__,
+            EndUserIdpLink.__table__,
             ResourceGroup.__table__,
             ResourceGroupMembership.__table__,
             MCPServer.__table__,
+            MCPServerToolFactTrust.__table__,
             ServerConfig.__table__,
             VirtualServer.__table__,
             resource_group_server_configs,

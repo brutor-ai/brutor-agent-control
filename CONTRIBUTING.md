@@ -25,8 +25,11 @@ git commit -s -m "Describe the change"
 ```
 
 This adds a line `Signed-off-by: Your Name <your address>` to the commit message. Use your
-real name. A pull request with a commit that has no sign-off fails the DCO check and cannot
-be merged. There is no separate contributor licence agreement.
+real name. The sign-off must name the commit's author: the same name and the same address as
+the commit's author line (`git config user.name` and `user.email` when you commit). A pull
+request with a commit that has no such sign-off fails the DCO check and cannot be brought in.
+To sign off commits you have already made: `git rebase --signoff main`, then push with
+`--force-with-lease`. There is no separate contributor licence agreement.
 
 Your contribution is licensed under the Apache License, Version 2.0, like the rest of the
 repository (see [`LICENSE`](LICENSE)). Every new source file starts with the two header lines
@@ -36,6 +39,9 @@ that the other files of the same language carry:
 Copyright 2026 Brutor AI Ltd.
 SPDX-License-Identifier: Apache-2.0
 ```
+
+A source file without these lines gets them when it is imported (see "How a pull request gets
+in"). A header that names another copyright holder cannot be imported.
 
 ## Rules for every change
 
@@ -207,6 +213,194 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./start.sh
 ```
 
 The workflow `.github/workflows/compose.yml` does the same on every pull request.
+
+### Every CI job, on your machine (`scripts/ci-local.sh`)
+
+`scripts/ci-local.sh` runs the jobs of `.github/workflows/` on your machine, so that you see
+the result of CI before you push. It reads the jobs from the workflow files (every matrix
+expanded into its cells) and needs Docker, [`act`](https://github.com/nektos/act)
+(`brew install act`), git and Python 3. It installs its one dependency, PyYAML, by hash
+(`scripts/ci-local-constraints.hashes.txt`) into an environment of its own.
+
+```bash
+scripts/ci-local.sh --list                        # every job and cell, and how it runs here
+scripts/ci-local.sh                               # every job a pull request to main runs
+scripts/ci-local.sh sdk-python                    # one workflow
+scripts/ci-local.sh sdk-python/lint repository    # a job and a workflow
+scripts/ci-local.sh 'sdk-dotnet/test[macos-15]'   # one matrix cell
+scripts/ci-local.sh --event push --ref refs/tags/v1.2.3 release   # another event
+```
+
+Each job, or each cell of a matrix, runs one of five ways (the `CLASS` column of `--list`):
+
+| Class | How it runs |
+|---|---|
+| `act` | A Linux job, in `act` with the runner image `scripts/ci_local.py` pins by digest (`RUNNER_IMAGE`), on the machine's own architecture. On an arm64 machine an `ubuntu-24.04` job runs on arm64: what it builds is the same, and the job sets up its own toolchain, as on GitHub. |
+| `emulated-amd64` | A Linux x86-64 job whose steps fetch or test x86-64 binaries (a `linux_x64` download, a `runner.arch == 'X64'` condition): `act` runs it with `--container-architecture linux/amd64`, emulated and several times slower. `--amd64` runs every x86-64 job this way. A run that has such a job probes what emulates (Docker Desktop's Rosetta, or QEMU) and names it in the summary; `--list` reports Docker Desktop's Rosetta setting. Some x86-64 binaries crash under emulation (Go's `fatal error: lfstack.push`, seen under Rosetta too; the .NET runtime's `PAL_SEHException` under Rosetta); the summary says so, and such a cell is checked on GitHub's x86-64 runner only. |
+| `native-macos` | A job on a macOS arm64 runner: its steps run directly on your Mac, in a copy of the tree of their own, with the job's environment; `HOME`, the tool cache and the temporary directory are under the state directory. `actions/checkout`, `setup-dotnet`, `setup-node`, `setup-python` (a Python of that version must be installed), `rust-toolchain`, `upload-artifact` and `download-artifact` have native stand-ins; a step that uses any other action is skipped and named. |
+| `gh-token` | A job that reads private repositories of the organisation with a secret `--gh-token` stands in for (`BRUTOR_LICENSE_TOKEN`): it runs, as `act`, `emulated-amd64` or `native-macos`, only with `--gh-token`. |
+| `not-local` | Not run, with the reason: a Windows or Intel macOS runner, a job that needs a secret only GitHub holds, a job whose every working step needs GitHub, or a job that needs the runner's own kernel (it sets AppArmor's restriction of user namespaces, and Docker's Linux kernel here has no AppArmor: probed once). |
+
+A step that needs what only GitHub has is skipped, by name, and every other step of its job
+runs: the GitHub OIDC token (attestations, keyless signing, federated cloud logins, trusted
+publishing), a push to a registry or a release, the GitHub API (it runs with `--gh-token`), and
+the workflow runs of this commit (`gh api .../actions/runs`, `gh run list`), which exist only on
+GitHub whatever the token, and what administers the runner's own machine (its swap, the SDKs a
+job deletes from its disk: here `/opt/hostedtoolcache` is `act`'s tool cache, which every job
+shares). In a job that installs Playwright's Chromium, a step that only lifts AppArmor's
+restriction of user namespaces, so that Chrome can use its sandbox on a GitHub-hosted Ubuntu
+24.04 runner (`user-portal`'s Lighthouse budgets), is skipped too and the job runs: the job
+container runs as root, where the job starts Chrome with `--no-sandbox`. A buildx cache in GitHub's cache service (`type=gha`) is left out of a build: it needs
+that service's token, and only makes the build faster. A step that reads the output of a skipped step is skipped with it, and
+a `dorny/paths-filter` step whose outputs only skipped steps read is not work of its own (so
+`ci-gate`, which waits for this commit's runs, is `not-local`). The pull request of a run is made
+up and GitHub does not know it: `dorny/paths-filter` runs with `token: ''`, and reads the
+changed files from git (the pull request's base to `HEAD`), not from the API.
+
+- **The event.** `--event pull_request` (the default) gives the jobs a pull request from your
+  branch to `main`, so `if:` conditions and branch filters behave as on a pull request. Every
+  workflow the event triggers runs; `--paths` also applies the workflows' `paths:` filters to
+  the files changed since the base (`--base`, default `origin/main`).
+- **The tree.** The jobs run on a clone of your repository at `HEAD` with your uncommitted
+  changes on top (git-ignored files left out), so a job sees the tree as it is now. Its
+  branches are the ones a `fetch-depth: 0` checkout has on GitHub: the repository's, as your
+  clone last fetched them (`origin/*`), and this one; a local branch you never pushed is not in
+  a job's history (`gitleaks git`, `git log --all` read only what GitHub would). Each cell
+  works in a copy of its own (a copy-on-write clone on APFS), which `act` copies into the job
+  container. A job that hands the Docker daemon paths of its tree (a step, or a script a step
+  runs, that bind-mounts with `docker run -v` or starts Compose; `--list` names it) gets its
+  copy bound at the same path instead, and a temporary directory (`TMPDIR`, `RUNNER_TEMP` and
+  `${{ runner.temp }}`) that is a Docker volume mounted at its own path on the Docker host, so
+  that such a path means the same files to the daemon (a volume, not a folder of the Mac, whose
+  shared file system cannot hold a file that is open but deleted, as a temporary file is). A
+  script counts by what it runs too: a script that runs a Python program whose `docker run`
+  mounts a directory (`scripts/tls-test-fixture.sh`) binds its job, and so does a pytest run
+  whose named files or directories hold a test that does (`pytest -q deploy/tests`, whose
+  Compose test mounts a file of its `tmp_path`). `--bind` and `--no-bind` choose for every job. The copies are removed when the cell ends (`--keep-tree` keeps them).
+- **Order.** Jobs run in the order their `needs:` give; the results and outputs of the jobs a
+  job needs are passed to it, and the artifacts they upload can be downloaded (one artifact
+  service serves the run). Selecting a job also runs the jobs it needs (`--no-needs` does not).
+  A job a called workflow (`uses: ./.github/workflows/...`) holds runs under its caller.
+  A matrix written as an expression is expanded when its needs have run. Every cell of a
+  matrix runs even when another fails (`fail-fast` does not stop the others here).
+- **At once.** `--parallel` jobs (default: Docker's memory / 4 GB), of which at most
+  `--heavy-parallel` Rust builds, image builds and Compose runs (default: Docker's memory /
+  16 GB). Each job container has a GitHub-hosted runner's 4 CPUs, 16 GB and /dev/shm of half of that
+  (`--cpus 4 --memory 16g --shm-size 8g`), so that a build sizes its parallelism as on the
+  runner, and a browser does not crash in Docker's 64 MB /dev/shm. A job of an x86-64 runner
+  that runs on arm64 here links its Rust with rustc's own LLD
+  (`scripts/ci_local_link_lld.sh` as `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`), as
+  rustc does by default on x86-64 Linux; arm64 Linux's default, GNU ld, takes about three
+  times the memory per link, and the Enterprise suite's links went past the 16 GB. Two jobs that publish the same host port (a service's, or a step's: `docker run -p`,
+  a fixture's `--port`) never run together, nor two jobs that start a Compose stack (the
+  packages' stacks share one project name, network and ports). A job that starts a Compose
+  stack also holds every host port the packages' Compose files (`deploy/compose/`, each
+  override) publish, so it never starts while a job's service holds one (the stack's
+  database and Core Gateway's test Postgres both publish 5432). No heavy job
+  starts with less than `--min-free-gb` (80) free on the disk.
+- **Secrets.** None are passed. `GITHUB_TOKEN` is empty, as for a pull request from a fork
+  (an invalid placeholder would make `act` and the setup actions fail where an anonymous
+  request works). `--gh-token` gives the jobs that read the GitHub API the token of
+  `gh auth token`, from the environment, never printed; a step that writes to GitHub never runs.
+  The same flag stands in for `BRUTOR_LICENSE_TOKEN`, as the workflows use it, in two ways
+  only: an `actions/checkout` of another repository that reads it as its `token` (run with
+  `persist-credentials: false`, so the token is not written into the clone), and a Linux step
+  that reads it from its `env:` (a git credential in the job container's own `~/.gitconfig`, a
+  Docker build secret), which lives in the throwaway job container only. A step that writes
+  it into its script or an action input, or a macOS job's step (its `~/.gitconfig` is on the
+  Mac), leaves its job `not-local`; a step that pushes to a registry or GitHub is skipped as
+  always. The token reaches `act` through its environment, never a command line, a file or
+  the event; every log line and the summary are masked. After each job, and at the end of the
+  run, any file on the Mac that holds the token (the job's tree, its temporary directory, the
+  run's artifacts) is deleted and fails the job.
+- **Logs.** Each cell's log is `.scratch/ci-local/<run>/<workflow>/<job>.log`; the run ends with
+  one table of every cell (`PASS`, `FAIL`, `SKIPPED`, `NOT-LOCAL`) in `summary.txt` and
+  `summary.json` beside them, and exits 1 when any cell failed.
+- **Clean-up and caches.** A job reaches the Docker daemon only through a socket of its own
+  (`scripts/ci_local_docker_proxy.py`, at `/var/run/docker.sock` in its container, or
+  `DOCKER_HOST` for a macOS job), which labels every container, network and volume the job
+  creates, by a step's `docker run`, Compose, a buildx builder or a test; a host port a create
+  leaves to Docker (`-p 127.0.0.1::5050`) it chooses itself, in the Docker host's network, where
+  the job runs (Docker Desktop's own choice is reachable from the Mac, not from there). When the job ends,
+  pass or fail, they are removed, with the named volumes its containers made; act's own
+  objects too, and the Compose projects a job started, when the run ends, Ctrl-C included.
+  A cell that needs a host port a container holds that no running job of the run owns
+  (another program's, or one left over) does not wait: it fails at once and names the
+  container. What
+  is kept between runs: the runner image, `act`'s tool cache volume (`act-toolcache`), and,
+  under `.scratch/ci-local/`, the fetched actions, the action cache, the macOS tool cache and
+  the virtual environment. Delete `.scratch/ci-local/` to start from nothing.
+- **Names under `.localhost`.** A GitHub-hosted runner's resolver (systemd-resolved) answers
+  every name under `.localhost` with the loopback address (a special-use name reserved for loopback); a container's does not.
+  The run starts a resolver of its own (`scripts/ci_local_dns.py`, on a loopback address of
+  the Docker host's network) that answers them so and asks the Docker host's resolver for every
+  other name, and each Linux job container uses it (`--dns`). A job container also has an init
+  (`--init`), as a runner has one, which reaps the processes a test kills.
+- **Service containers.** `act` leaves `job.services.<id>.id` empty: a job that reads it gets a
+  first step that finds each service's container (by its service name on the job's network),
+  and the expressions read that.
+- **Where it differs from GitHub.** A Linux x86-64 job classed `act` runs on arm64 on an arm64
+  machine. A job's `concurrency`, `environment` protection and `fail-fast` are GitHub's and do
+  not apply; `vars.*` are empty; a sparse checkout gets the whole tree. A macOS job's
+  `setup-python` uses an installed Python of that version, in an environment of its own.
+- **The runner image** is catthehacker's `act-24.04` image, a dated tag pinned by its digest
+  (both architectures under one index): Ubuntu 24.04 with what the actions of a GitHub-hosted
+  runner expect (Node, git, the Docker CLI, Python), not the multi-gigabyte full runner image. A GitHub-hosted runner also has rustup, which the image lacks: a job that runs `rustup`,
+  `cargo` or `rustc` gets a first step that installs it in its job container (a pinned
+  `rustup-init`, `RUSTUP_VERSION` in `scripts/ci_local.py`, checked against its sha256).
+  `act` keeps the tool cache (`/opt/hostedtoolcache`) in one volume for every job, so what a job
+  installs into the Python `setup-python` put there would stay for the others; after each
+  `setup-python` step a job gets a Python environment of its own, made from that interpreter
+  with nothing installed but pip, as a new runner's Python has.
+  To move to a newer one, change `RUNNER_IMAGE` in `scripts/ci_local.py` to a dated tag at
+  least two weeks old and its index digest (`docker buildx imagetools inspect <tag>`).
+
+## How a pull request gets in
+
+This repository is published from the maintainers' repository, which holds the Enterprise
+Edition beside the Community code. Every file here comes from there, so a pull request is not
+merged here: the next publication would overwrite it. Instead:
+
+1. **You open the pull request here.** The label `contribution` and a comment that explains
+   these steps are added to it. The workflow `Contribution` checks the DCO sign-off of every
+   commit and the paths the import takes (below); `Repository` and the workflow of each
+   component you touched run their checks. Fix what fails by pushing to your branch.
+2. **A maintainer reviews it here and imports it.** The import brings your commits into the
+   maintainers' repository as they are: each keeps you as its author, with its date and its
+   message, and gets one line more, `Public-PR: brutor-ai/brutor-agent-control#N`, the link
+   back to your pull request. The full test suite of both editions runs there, and the review
+   there is the review of record. If the import is refused, the maintainer says why in your pull
+   request.
+3. **The next sync carries it out.** The maintainers publish their repository to `main` here
+   through a sync pull request, whose description names every pull request it carries
+   (`Closes #N`). When it merges, your pull request is closed with the label `merged-upstream`
+   and a comment that names the sync. A pull request stays open until a sync carries it: a sync
+   that changes a file your pull request changes lists it, so that nothing is passed over.
+
+The import refuses:
+
+- a commit without a `Signed-off-by:` line that names its author, and a merge commit: keep the
+  pull request a series of commits on top of `main` (`git rebase main`);
+- a commit message with a line `Public-PR:`: the import adds that line itself;
+- a new top-level path, a path into an `enterprise` directory or into a path that is not
+  published, a symbolic link or a submodule, an env file;
+- a change that conflicts with a change the maintainers made to the same lines since `main` was
+  last published. A change to other lines of the same file is merged.
+
+Some files are written by a tool, never by hand: the recorded API documents, the generated API
+types, the recorded test fixtures, the third-party licence lists, the `.env.example` files and
+the root `package.json` and `package-lock.json`.
+[`.github/contribution.json`](.github/contribution.json) lists them, each with the command that
+writes it. If your change needs one written again, run its command and keep the result in the
+pull request, so that the checks pass here; the workflow notes it. The maintainers import the
+change without that file and write it again on their side with the same command (the import
+names each such file in the commit's message), so a hand edit of a generated file never gets in.
+
+You can run the same check as the workflow on your branch:
+
+```bash
+python3 .github/scripts/contribution.py check --base origin/main --head HEAD
+```
 
 ## Pull requests
 

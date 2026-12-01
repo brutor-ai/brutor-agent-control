@@ -1,0 +1,7 @@
+{
+  // Lint-only project. Type-aware ESLint rules need every TypeScript file
+  // they lint to belong to a TypeScript program: this is tsconfig.json
+  // widened to the configuration files beside it.
+  "extends": "./tsconfig.json",
+  "include": ["src", "tests", "scripts", "*.config.ts", "*.config.js"]
+}

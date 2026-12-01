@@ -46,9 +46,15 @@ async fn write_fires_task_update_notify(pool: PgPool) {
     common::seed_tenant(&pool, "tenant-a2a").await;
 
     let task = working_task("task-notify-1");
-    task_store::create(&pool, "tenant-a2a", None, &task)
-        .await
-        .expect("create task");
+    task_store::create(
+        &pool,
+        "tenant-a2a",
+        None,
+        &task_store::TaskCaller::default(),
+        &task,
+    )
+    .await
+    .expect("create task");
 
     // Start listening on the same database BEFORE the write that should notify.
     let mut listener = PgListener::connect_with(&pool)

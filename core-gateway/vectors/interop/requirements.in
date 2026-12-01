@@ -1,0 +1,12 @@
+# The upstream implementation interop/verify_with_scitt_cose.py checks the
+# corpus against: scitt-cose at the release it was written against, and what
+# it pulls in. The CI's interop job (core-gateway.yml) installs requirements.txt,
+# this list with the sha256 of every file of each version on PyPI, with
+# --require-hashes and wheels only. After a change here, write it again from
+# this directory (pip-tools 7.5.2 on pip 25.2, Python 3.13, wheels only):
+#
+#   python3.13 -m venv /tmp/pin && /tmp/pin/bin/pip install pip==25.2 pip-tools==7.5.2
+#   CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url --pip-args='--only-binary :all:' requirements.in" \
+#     /tmp/pin/bin/pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url \
+#     --pip-args='--only-binary :all:' --output-file requirements.txt requirements.in
+scitt-cose==0.3.0

@@ -1,18 +1,18 @@
 {
   "name": "brutor-agent-control-admin-console",
-  "version": "0.11.32",
+  "version": "0.11.33",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "lint": "eslint . --max-warnings 2664",
+    "lint": "eslint . --max-warnings 2469",
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
     "gen:api-types:control": "node scripts/gen-control-plane-types.mjs community",
-    "gen:api-types:core": "openapi-typescript ../brutor-gateway-core/openapi/proxy-openapi.json -o src/lib/generated/core-proxy-api.d.ts",
+    "gen:api-types:core": "openapi-typescript ../core-gateway/openapi/proxy-openapi.json -o src/lib/generated/core-proxy-api.d.ts",
     "gen:api-types": "npm run gen:api-types:control && npm run gen:api-types:core",
     "gen:env-docs": "node scripts/gen-env-docs.mjs",
     "lint:fix": "eslint . --fix --rule '{\"@typescript-eslint/no-unnecessary-type-assertion\":\"off\"}'",
@@ -22,6 +22,8 @@
     "format": "prettier --write \"src/**/*.{ts,tsx}\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx}\"",
     "scan:bundle": "node scripts/scan-community-bundle.mjs dist",
+    "check:csp": "node scripts/check-csp-build.mjs dist",
+    "enterprise:check:csp": "node scripts/check-csp-build.mjs enterprise/dist",
     "licenses:check": "node scripts/third-party-licenses.mjs check dist/THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES",
     "licenses:update": "node scripts/third-party-licenses.mjs update dist/THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES",
     "enterprise:licenses:check": "npm run licenses:check -w enterprise",
@@ -36,6 +38,7 @@
     "enterprise:test": "npm run test -w enterprise",
     "enterprise:test:run": "npm run test:run -w enterprise",
     "enterprise:test:coverage": "npm run test:coverage -w enterprise",
+    "enterprise:test:browser": "npm run test:browser -w enterprise",
     "all:type-check": "npm run type-check && npm run enterprise:type-check",
     "all:lint": "npm run lint && npm run enterprise:lint",
     "all:build": "npm run build && npm run enterprise:build",
@@ -44,6 +47,7 @@
     "all:test:coverage": "npm run test:coverage && npm run enterprise:test:coverage"
   },
   "dependencies": {
+    "@brutor/ui-style": "0.1.0",
     "lucide-react": "^0.577.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
@@ -62,7 +66,7 @@
     "@types/react-dom": "^18.2.7",
     "@vitejs/plugin-react": "^4.0.3",
     "@vitest/coverage-v8": "^4.1.12",
-    "@vitest/eslint-plugin": "^1.6.27",
+    "@vitest/eslint-plugin": "1.6.27",
     "autoprefixer": "^10.4.14",
     "eslint": "^10.10.0",
     "eslint-config-prettier": "^10.1.8",
@@ -83,15 +87,12 @@
     "vitest": "^4.1.12"
   },
   "engines": {
-    "node": "^20.19.0 || ^22.13.0 || >=24"
+    "node": "^26.13.1"
   },
   "prettier": {
     "semi": true,
     "singleQuote": true,
     "tabWidth": 2,
     "trailingComma": "es5"
-  },
-  "overrides": {
-    "dompurify": "3.4.17"
   }
 }

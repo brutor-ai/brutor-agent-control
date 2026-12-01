@@ -293,7 +293,7 @@ class TestMediaGovernanceParity:
         rules: dict[str, str] = {}
         # Arms look like:  "a" | "b" => Some(MediaMergeRule::Whitelist),
         arm_re = re.compile(
-            r"((?:\s*\|?\s*\"[a-z_]+\")+)\s*=>\s*Some\(MediaMergeRule::(\w+)\)"
+            r"(\"[a-z_]+\"(?:\s*\|\s*\"[a-z_]+\")*)\s*=>\s*Some\(MediaMergeRule::(\w+)\)"
         )
         for arm in arm_re.finditer(body):
             kind = arm.group(2).lower()
@@ -701,12 +701,22 @@ class TestUnknownValuesRankAsTheGatewayReadsThem:
         assert re.search(r"Some\(other\) => \{.*?CapabilityAccess::Denied\s*\}", default, re.S), (
             "the gateway no longer reads an unknown default access as Denied"
         )
+        # A capability-filter row's access, read into the same
+        # CapabilityAccess and ranked by the same `strictness`: each known
+        # level to its variant, and any other level to Denied.
         rows = re.search(
-            r'"enabled" => 0u8,\s*"approval_required" => 1u8,(?:\s*//[^\n]*)*\s*_ => (\d+)u8',
+            r'let row_access = match access\.as_str\(\) \{(.*?)\n\s*\};',
             usage_rs,
+            re.S,
         )
-        assert rows, "the capability-filter row ranking was not found"
-        assert int(rows.group(1)) == ranks["Denied"]
+        assert rows, "the capability-filter row reading was not found"
+        arms = rows.group(1)
+        for level, variant in (("disabled", "Denied"), ("approval_required", "ApprovalRequired"),
+                               ("enabled", "Allowed")):
+            assert re.search(rf'"{level}" => CapabilityAccess::{variant}\b', arms), (level, variant)
+        assert re.search(r"other => \{.*?CapabilityAccess::Denied\s*\}", arms, re.S), (
+            "the gateway no longer reads an unknown capability-filter row access as Denied"
+        )
 
         assert table.unknown == ranks["Denied"]
         for value in UNKNOWN_VALUES:
@@ -743,7 +753,7 @@ class TestUnknownValuesRankAsTheGatewayReadsThem:
         )
 
         text = _read(AGENT_AUTHZ_RS)
-        arms = re.search(r"let effect = match eff\.as_str\(\) \{(.*?)\n\s*\};", text, re.S)
+        arms = re.search(r"let effect = match row\.effect\.as_str\(\) \{(.*?)\n\s*\};", text, re.S)
         assert arms, "the gateway's reading of a grant's effect was not found"
         known = dict(re.findall(r'"(\w+)" => Decision::(\w+),', arms.group(1)))
         assert {k: _snake(v) for k, v in known.items()} == {e: e for e in GRANT_EFFECTS}

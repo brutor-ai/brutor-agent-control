@@ -8,7 +8,7 @@
 //! surfaces share, each of which knew a key's group and an end user's
 //! memberships and nothing of an agent's own:
 //!
-//! * `usage::resolve_all_mcp_server_groups` / `resolve_mcp_server_access`
+//! * `usage::resolve_all_mcp_server_groups`
 //!   (the MCP proxy): no group, so every MCP call of a workload agent was
 //!   403;
 //! * `usage::resolve_target_group` (A2A, skills, the system MCP servers):
@@ -108,7 +108,7 @@ async fn join(pool: &PgPool, group: &str) {
 }
 
 fn token() -> String {
-    let exp = (common::db_now().timestamp() + 3600) as usize;
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
     wl::mint_token(ISSUER, SUB, KID, exp)
 }
 
@@ -135,12 +135,12 @@ async fn try_agent_context(
     auth::authenticate_request(
         &headers,
         T,
-        common::TEST_JWT_SECRET,
         pool,
         &brutor_gateway_core::services::credential_verifier::CredentialVerifiers::community(
             brutor_gateway_core::services::credential_verifier::RefuseUnregistered,
-        ),
-        None,
+        )
+        .with_session_keys(common::session_keys::session_keys()),
+        &crate::common::caller(None),
         true,
     )
     .await
@@ -164,14 +164,6 @@ async fn mcp_server_access_is_the_agents_acting_group(pool: PgPool) {
 
     let ctx = agent_context(&pool, Some(RG)).await;
     assert_eq!(mcp_groups(&pool, &ctx, SERVER).await, vec![RG.to_string()]);
-    assert_eq!(
-        usage::resolve_mcp_server_access(&pool, &ctx, T, SERVER)
-            .await
-            .expect("access")
-            .map(|g| g.id)
-            .as_deref(),
-        Some(RG)
-    );
     // Another of its groups holds this one: not the acting group's.
     assert!(mcp_groups(&pool, &ctx, SERVER_B).await.is_empty());
     // A group it is not in.
@@ -240,7 +232,7 @@ async fn the_skill_scope_is_the_agents_acting_group_never_everything(pool: PgPoo
         system_server::resolve_scoping_group_ids(&pool, &ctx)
             .await
             .expect("scope"),
-        Some(vec![RG.to_string()])
+        vec![RG.to_string()]
     );
 }
 
@@ -252,7 +244,7 @@ async fn the_mcp_proxy_serves_the_agent_its_groups_server(pool: PgPool) {
     join(&pool, RG).await;
     sqlx::query(
         "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
-         VALUES ('g-wos', $1, $2, 'mcp_tool', '*', 'allow', true)",
+         VALUES ('g-wos', $1, $2, 'mcp_tool', '*/*', 'allow', true)",
     )
     .bind(T)
     .bind(AGENT)
@@ -330,7 +322,7 @@ async fn the_mcp_proxy_refuses_an_agent_identity_past_its_expiry(pool: PgPool) {
     join(&pool, RG).await;
     sqlx::query(
         "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
-         VALUES ('g-wos-exp', $1, $2, 'mcp_tool', '*', 'allow', true)",
+         VALUES ('g-wos-exp', $1, $2, 'mcp_tool', '*/*', 'allow', true)",
     )
     .bind(T)
     .bind(AGENT)
@@ -370,19 +362,22 @@ async fn the_mcp_proxy_refuses_an_agent_identity_past_its_expiry(pool: PgPool) {
             .len()
     };
 
+    // The identity expires in two seconds: nothing is changed, and nothing
+    // says so, when it does.
+    sqlx::query(
+        "UPDATE agent_identities SET expires_at = now() + interval '2 seconds' WHERE id = $1",
+    )
+    .bind(AGENT)
+    .execute(&pool)
+    .await
+    .expect("expire soon");
     // The control: the agent is served while its identity stands.
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let calls = server_calls().await;
     assert!(calls >= 1, "the server was not asked");
 
-    sqlx::query(
-        "UPDATE agent_identities SET expires_at = now() - interval '1 second' WHERE id = $1",
-    )
-    .bind(AGENT)
-    .execute(&pool)
-    .await
-    .expect("expire");
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "identity expired: {body}");
     assert_eq!(

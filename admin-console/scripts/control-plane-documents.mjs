@@ -30,25 +30,24 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { siblingRepository, siblingPlaces, skipped } from './sibling-repositories.mjs';
+import { siblingRepository, siblingPlace, skipped } from './sibling-repositories.mjs';
 import { toolEnv } from './tool-env.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // The sibling Control Plane (scripts/sibling-repositories.mjs); where it is
-// not there, the place it is looked for first, where no document is.
-const CONTROL_PLANE = siblingRepository('control-plane');
-const CONTROL_PLANE_ROOT = CONTROL_PLANE.root ?? CONTROL_PLANE.places[0];
+// not there, the place it is looked for, where no document is.
+const CONTROL_PLANE_ROOT = siblingRepository('control-plane').place;
 
 /**
  * Where the two documents are read from. By default their fixtures in the
- * sibling Control Plane working tree (`../brutor-gateway-control`, or
- * `../control-plane` in the public repository). `BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR`
+ * sibling Control Plane working tree (`../control-plane`).
+ * `BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR`
  * names another directory holding the two files under the same names, for
  * generating from the documents of one commit while that working tree is
  * being changed:
  *
- *   git -C ../brutor-gateway-control show <commit>:enterprise/tests/fixtures/openapi_snapshot.json > <dir>/openapi_snapshot.json
- *   git -C ../brutor-gateway-control show <commit>:tests/fixtures/openapi_snapshot_community.json > <dir>/openapi_snapshot_community.json
+ *   git show <commit>:control-plane/enterprise/tests/fixtures/openapi_snapshot.json > <dir>/openapi_snapshot.json
+ *   git show <commit>:control-plane/tests/fixtures/openapi_snapshot_community.json > <dir>/openapi_snapshot_community.json
  *   BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR=<dir> node scripts/gen-control-plane-types.mjs
  *   BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR=<dir> node scripts/sync-control-plane-routes.mjs
  */
@@ -63,7 +62,7 @@ function documentAt(pathInControlPlane) {
 export function documentsLookedFor() {
   return DOCUMENTS_DIR
     ? `in BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR (${DOCUMENTS_DIR})`
-    : `in the Control Plane's fixtures beside this repository, at ${siblingPlaces('control-plane')}`;
+    : `in the Control Plane's fixtures beside the console, at ${siblingPlace('control-plane')}`;
 }
 
 /**

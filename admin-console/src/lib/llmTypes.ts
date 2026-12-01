@@ -6,7 +6,7 @@
 /**
  * LLM Model Types with Group-Based Access Control
  *
- * - Models scoped to user groups (Default group = all users)
+ * - Models scoped to resource groups (denied by default; a model saved without a group goes to Default)
  * - The gateway's router handles routing strategy (load balancing, fallbacks)
  * - Full completion parameter support
  */
@@ -130,6 +130,20 @@ export interface LLModelConfig {
      * never returned.
      */
     provider_config_keys?: ControlPlaneSchemas['LLModelResponse']['provider_config_keys'];
+    /** How an Azure model with `auth_type` `azure_ad` signs in to Microsoft Entra ID. No secret. */
+    azure_auth_method?: ControlPlaneSchemas['LLModelResponse']['azure_auth_method'];
+    azure_tenant_id?: ControlPlaneSchemas['LLModelResponse']['azure_tenant_id'];
+    azure_client_id?: ControlPlaneSchemas['LLModelResponse']['azure_client_id'];
+    azure_authority_host?: ControlPlaneSchemas['LLModelResponse']['azure_authority_host'];
+    azure_scope?: ControlPlaneSchemas['LLModelResponse']['azure_scope'];
+    /** Where a batch job of an Amazon Bedrock model is staged. No secret. */
+    aws_batch_role_arn?: ControlPlaneSchemas['LLModelResponse']['aws_batch_role_arn'];
+    aws_batch_input_s3_uri?: ControlPlaneSchemas['LLModelResponse']['aws_batch_input_s3_uri'];
+    aws_batch_output_s3_uri?: ControlPlaneSchemas['LLModelResponse']['aws_batch_output_s3_uri'];
+    aws_batch_output_kms_key_id?: ControlPlaneSchemas['LLModelResponse']['aws_batch_output_kms_key_id'];
+    /** Where a batch job of a Vertex AI model is staged. No secret. */
+    gcp_batch_input_gcs_uri?: ControlPlaneSchemas['LLModelResponse']['gcp_batch_input_gcs_uri'];
+    gcp_batch_output_gcs_uri?: ControlPlaneSchemas['LLModelResponse']['gcp_batch_output_gcs_uri'];
 
     // Model Configuration - Defaults
     default_temperature: number;
@@ -213,6 +227,9 @@ export interface LLModelConfig {
     // Cost Management
     cost_per_input_token?: number;  // USD per 1M tokens
     cost_per_output_token?: number;  // USD per 1M tokens
+    /** The provider's batch price, USD per 1M tokens; null: batch jobs are costed at the standard price. */
+    batch_cost_per_input_token?: number | null;
+    batch_cost_per_output_token?: number | null;
     // Image generation — only meaningful when mode='image_generation'.
     cost_per_image?: number;
     supported_image_sizes?: string[];      // e.g. ["1024x1024","1024x1792"]
@@ -376,6 +393,8 @@ export interface LLModelCreateRequest {
     // Cost Management
     cost_per_input_token?: number;
     cost_per_output_token?: number;
+    batch_cost_per_input_token?: number | null;
+    batch_cost_per_output_token?: number | null;
 
     // Connection Settings
     timeout?: number;
@@ -387,7 +406,7 @@ export interface LLModelCreateRequest {
     enabled?: boolean;
 
     // Group Access
-    group_ids?: string[];  // Group IDs (empty/null = Default group only = all users)
+    group_ids?: string[];  // Group IDs (empty/null = the Default group, available to its members)
 
     // Additional
     capabilities?: Record<string, any>;
@@ -433,6 +452,8 @@ export interface LLMCatalogEntry {
     max_output_tokens?: number | null;
     default_cost_per_input_token?: number | null;
     default_cost_per_output_token?: number | null;
+    batch_cost_per_input_token?: number | null;
+    batch_cost_per_output_token?: number | null;
     icon_url?: string | null;
     recommended: boolean;
     deprecated: boolean;
@@ -697,9 +718,12 @@ export interface RouterTestResponse {
     error?: string | null;
 }
 
+/** One page of the test history, with the `total` it holds for the filter. */
 export interface RouterTestHistoryResponse {
     items: RouterTestResponse[];
     total: number;
+    limit: number;
+    offset: number;
 }
 
 // Model Deployment
@@ -1536,7 +1560,7 @@ export function getRoutingGroupId(model: LLModelConfig): string | null {
 export const DEFAULT_GROUP_ID = 'default';
 
 /**
- * Check if a model is in the Default resource group (i.e. accessible to all users).
+ * Check if a model is in the Default resource group (available to Default's members).
  */
 export function isInDefaultGroup(model: LLModelConfig): boolean {
     return model.groups?.some(g => g.id === DEFAULT_GROUP_ID) ?? false;
@@ -1561,11 +1585,11 @@ export function isGroupRestricted(model: LLModelConfig): boolean {
 // sides and lose type clarity.
 
 /** Shared KV cache pool for an llm-d LLMInferenceService. */
-export interface LLMDKVCacheConfig {
+export type LLMDKVCacheConfig = {
     backend: 'local' | 'redis' | 'p2p';
     size_gb?: number;
     connection_uri?: string;
-}
+};
 
 /** Per-role (prefill or decode) deployment settings. */
 export interface LLMDRoleConfig {

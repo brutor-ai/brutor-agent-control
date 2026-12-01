@@ -35,6 +35,7 @@ import {
 import { boundaryText } from '../../lib/dependencyHealth';
 import { agentFindingLabel } from '../../lib/agentRelease';
 import { AgentReleaseChip, NoRelease } from '../agent/AgentReleaseBadges';
+import { edgeBasisText, readEdgeBasis } from '../../lib/runOutcomes';
 import { HelpTip } from '../ui/HelpTip';
 import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
 
@@ -89,6 +90,11 @@ export function CompositionReportSection({ section }: { section: Section }) {
                                     <td className="px-4 py-2 align-top">
                                         <span className="block font-medium text-default">{reportEdgeTarget(e)}</span>
                                         <span className="block text-muted">{reportEdgeTerms(e)}</span>
+                                        {readEdgeBasis(e.outcome_basis) && (
+                                            <span className="block text-secondary" data-testid={`report-edge-basis-${e.edge_id}`}>
+                                                {edgeBasisText(readEdgeBasis(e.outcome_basis))}
+                                            </span>
+                                        )}
                                         {e.separability?.rationale && (
                                             <span className="block text-secondary">Separability: {e.separability.rationale}</span>
                                         )}

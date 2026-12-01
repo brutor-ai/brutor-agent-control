@@ -36,7 +36,7 @@ import VideoGenJobsTab from '../VideoGenJobsTab';
 
 const RUNNING = {
     id: 'job-running',
-    model_name: 'sora-2',
+    model_name: 'fal-ai/kling-video/v2.1/master/text-to-video',
     status: 'in_progress',
     duration_seconds: 8,
     cost_usd: 1.5,
@@ -130,7 +130,7 @@ describe('VideoGenJobsTab', () => {
     it('renders a row, falling back to the model id and dashes', async () => {
         await load();
         const running = within(rowOf('job-running'));
-        expect(running.getByText('sora-2')).toBeTruthy();
+        expect(running.getByText('fal-ai/kling-video/v2.1/master/text-to-video')).toBeTruthy();
         expect(running.getByText('8s')).toBeTruthy();
         expect(running.getByText('$1.5000')).toBeTruthy();
 
@@ -239,7 +239,7 @@ describe('VideoGenJobsTab', () => {
 
             await waitFor(() => expect(gatewayClient.cancelVideoGenJob).toHaveBeenCalledWith('job-running'));
             expect(confirm.mock.calls[0][0].title).toBe('Cancel video generation job?');
-            await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Job cancelled'));
+            await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Cancel requested'));
             await waitFor(() => expect(gatewayClient.getVideoGenStatistics).toHaveBeenCalledTimes(2));
             expect(gatewayClient.queryVideoGenJobs).toHaveBeenCalledTimes(2);
         });

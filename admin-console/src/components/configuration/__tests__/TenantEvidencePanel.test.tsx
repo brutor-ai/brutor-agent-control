@@ -151,8 +151,8 @@ describe('TenantEvidencePanel', () => {
         rotateEvidenceKey.mockRejectedValue(
             await thrownByClient(503, {
                 detail: {
-                    error: 'tenant_key_unavailable',
-                    detail:
+                    code: 'tenant_key_unavailable',
+                    message:
                         "this tenant's own evidence signing key cannot be used; nothing is sealed until it is rotated (POST /v1/evidence/keys/{tenant}/rotate) or ENCRYPTION_KEY is restored",
                 },
             }),

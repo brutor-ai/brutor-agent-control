@@ -28,7 +28,6 @@ import os
 import pathlib
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -209,16 +208,14 @@ def _seed(s):
             s.add(AISystemRun(
                 id=f"run-{n}", tenant_id=TENANT, root_task_id=f"root-{n}", ai_system_id=sid,
                 started_at=now - timedelta(hours=age), ended_at=now - timedelta(hours=age),
-                terminal_state="completed", finalized_by="explicit", is_replay=False,
-                action_count=1, llm_call_count=1,
+                terminal_state="completed", finalized_by="explicit", action_count=1, llm_call_count=1,
             ))
         for age, outcome in segments:
             n += 1
             s.add(AISystemRun(
                 id=f"run-{n}", tenant_id=TENANT, root_task_id=f"root-{n}", ai_system_id=CALLER,
                 started_at=now - timedelta(hours=age), ended_at=now - timedelta(hours=age),
-                terminal_state="completed", finalized_by="explicit", is_replay=False,
-                action_count=2, llm_call_count=2,
+                terminal_state="completed", finalized_by="explicit", action_count=2, llm_call_count=2,
             ))
             s.flush()
             s.add(AISystemRunSegment(

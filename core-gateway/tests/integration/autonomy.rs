@@ -22,7 +22,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
-use brutor_gateway_core::services::agent_authz::{Decision, decide_for_agent};
+use brutor_gateway_core::services::agent_authz::{Counters, Decision, ToolRisk, decide_for_agent};
 use brutor_gateway_core::services::autonomy::{
     self, Autonomy, CallKind, Provenance, RESTRICTED_MESSAGE, SUSPENDED_MESSAGE,
     UNVERIFIED_MESSAGE, Verdict,
@@ -107,12 +107,14 @@ async fn join_group(pool: &PgPool, tenant: &str, agent: &str, group: &str) {
 async fn allow_grant(pool: &PgPool, tenant: &str, agent: &str, action: &str) {
     sqlx::query(
         "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
-         VALUES ($1, $2, $3, $4, '*', 'allow', true) ON CONFLICT DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, 'allow', true) ON CONFLICT DO NOTHING",
     )
     .bind(format!("g-{agent}-{action}"))
     .bind(tenant)
     .bind(agent)
     .bind(action)
+    // An `mcp_tool` grant names its server.
+    .bind(if action == "mcp_tool" { "*/*" } else { "*" })
     .execute(pool)
     .await
     .expect("allow_grant");
@@ -125,16 +127,26 @@ async fn authorize(
     action: &str,
     tool_risk: &[String],
 ) -> (Decision, String) {
+    // The classes the caller states; no classes for a target that is no tool.
+    let tool_risk = if action == "mcp_tool" {
+        ToolRisk::Classes(tool_risk.to_vec())
+    } else {
+        ToolRisk::NotATool
+    };
     let outcome = decide_for_agent(
         pool,
         tenant,
         agent,
         action,
-        "some-tool",
+        if action == "mcp_tool" {
+            "srv/some-tool"
+        } else {
+            "some-tool"
+        },
         None,
-        None,
-        None,
-        tool_risk,
+        0,
+        Counters::Preview,
+        &tool_risk,
     )
     .await
     .expect("query");
@@ -277,11 +289,11 @@ async fn suspension_wins_over_dry_run(pool: PgPool) {
         t,
         "ag",
         "mcp_tool",
-        "some-tool",
+        "srv/some-tool",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(Vec::new()),
     )
     .await
     .unwrap();
@@ -357,7 +369,7 @@ async fn autonomy_never_widens_an_existing_denial(pool: PgPool) {
     join_group(&pool, t, "ag", "sys").await;
     sqlx::query(
         "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
-         VALUES ('deny-1', $1, 'ag', 'mcp_tool', '*', 'deny', true)",
+         VALUES ('deny-1', $1, 'ag', 'mcp_tool', '*/*', 'deny', true)",
     )
     .bind(t)
     .execute(&pool)

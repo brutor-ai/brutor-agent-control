@@ -14,7 +14,7 @@ the notation honest:
   * the evidence floor — below MIN_RUNS_FOR_CLASS there is NO class,
     because a class computed over a handful of runs is noise wearing
     notation;
-  * scope — replays and out-of-window runs never influence the class;
+  * scope — out-of-window runs never influence the class;
   * rollups — worst-of, never averages (T_CLASS_RANK ordering).
 
 The final section proves the materialization added by
@@ -28,7 +28,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -94,7 +93,6 @@ def add_run(
     a2a_calls: int = 0,
     delegation_depth: int = 0,
     cost: float = 0.01,
-    is_replay: bool = False,
     hours_ago: float = 1,
     system_id: Optional[str] = SYSTEM,
     tenant_id: str = TENANT,
@@ -117,7 +115,6 @@ def add_run(
         a2a_call_count=a2a_calls,
         max_delegation_depth=delegation_depth,
         total_cost_usd=cost,
-        is_replay=is_replay,
     )
     session.add(run)
     session.flush()
@@ -214,13 +211,6 @@ class TestPrecedence:
 
 
 class TestScope:
-    def test_replays_never_influence_the_class(self, session):
-        seed_many(session, 25, llm_calls=1)
-        seed_many(session, 30, llm_calls=50, is_replay=True)
-        result = classify_workload(session, TENANT, SYSTEM)
-        assert result["runs"] == 25
-        assert result["t_class"] == T_LINEAR
-
     def test_runs_outside_the_window_never_influence_the_class(self, session):
         seed_many(session, 25, llm_calls=1)
         seed_many(

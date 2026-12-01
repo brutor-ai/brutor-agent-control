@@ -10,8 +10,10 @@
 //! SQL, in order), and the wording of the refusal. The two planes cannot
 //! drift apart without one of the two tests failing.
 //!
-//! The contract is kept outside this repository. Where it is not there
-//! (a build of this repository alone) the comparison is skipped, and says so;
+//! The contract is kept in the Enterprise repository, in
+//! `release/edition-records/` (or where `BRUTOR_EDITION_RECORDS_DIR` says).
+//! Where it is not there (the public repository) the comparison is skipped,
+//! and says so;
 //! the lists in the code are then pinned by the unit tests of
 //! `services::edition_guard` only.
 
@@ -21,11 +23,11 @@ mod roots;
 use brutor_gateway_core::services::edition_guard::{
     self, Finding, Kind, Refusal, Undecided, direct_checks,
 };
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 
 /// The edition-install contract, from where `tests/support/roots.rs` says
-/// it is kept. **Outside this repository:** where it is absent
-/// the comparison is skipped, and the skip is recorded.
+/// it is kept. Where it is absent (the public repository) the comparison is
+/// skipped, and the skip is recorded.
 fn contract() -> Option<String> {
     let path = roots::tree("edition-records")?.join("d15-contract.md");
     Some(
@@ -50,7 +52,25 @@ fn fenced(contract: &str, heading: &str, language: &str, nth: usize) -> String {
 }
 
 fn ticked(cell: &str) -> String {
-    cell.trim().trim_matches('`').to_string()
+    cell.trim().trim_matches('`').replace("\\|", "|")
+}
+
+/// The cells of a Markdown table row: split on `|`, but not on `\|` (a
+/// pipe inside a cell, as in the `?|` operator; [`ticked`] unescapes it).
+fn cells(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                out.last_mut().expect("a cell").push_str("\\|");
+                chars.next();
+            }
+            '|' => out.push(String::new()),
+            c => out.last_mut().expect("a cell").push(c),
+        }
+    }
+    out
 }
 
 #[test]
@@ -69,21 +89,21 @@ fn the_direct_checks_are_the_contracts_in_order() {
     let section = &section[..section.find("\n## 5.").expect("section 5")];
     let mut rows = Vec::new();
     for line in section.lines() {
-        let cells: Vec<&str> = line.split('|').collect();
+        let cells = cells(line);
         // | # | kind | subject | feature | more than | SQL |
         if cells.len() != 8 || cells[1].trim().parse::<usize>().is_err() {
             continue;
         }
         rows.push((
             cells[1].trim().parse::<usize>().expect("number"),
-            ticked(cells[2]),
-            ticked(cells[3]),
-            ticked(cells[4]),
+            ticked(&cells[2]),
+            ticked(&cells[3]),
+            ticked(&cells[4]),
             cells[5].trim().parse::<i64>().expect("threshold"),
-            ticked(cells[6]),
+            ticked(&cells[6]),
         ));
     }
-    assert_eq!(rows.len(), 43, "the contract lists 43 checks");
+    assert_eq!(rows.len(), 62, "the contract lists 62 checks");
     let code: Vec<_> = direct_checks()
         .into_iter()
         .enumerate()
@@ -106,10 +126,8 @@ fn the_direct_checks_are_the_contracts_in_order() {
     assert!(section.contains(&format!("`LIMIT {}` inside", edition_guard::ROW_CAP)));
 }
 
-fn at(text: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(text)
-        .expect("time")
-        .with_timezone(&Utc)
+fn at(text: &str) -> UtcDateTime {
+    UtcDateTime::parse_rfc3339(text).expect("time")
 }
 
 fn found(kind: Kind, subject: &str, count: i64) -> Finding {
@@ -152,6 +170,9 @@ fn the_refusal_is_the_contracts_text() {
             found(Kind::Tenants, "tenants", 2),
             found(Kind::FeatureFlag, "knowledge_base", 1),
             found(Kind::FeatureFlag, "mcp_registry", 2),
+            found(Kind::Value, "agent_grants.action_type", 1),
+            found(Kind::Value, "argument_policies.surface", 2),
+            found(Kind::Value, "guardrail_configs.surfaces", 1000),
         ],
         undecided: vec![],
     };
@@ -172,6 +193,11 @@ fn the_refusal_is_the_contracts_text() {
                 subject: "batch_jobs".to_string(),
                 error: "ProgrammingError",
             },
+            Undecided {
+                kind: Kind::Value,
+                subject: "guardrail_configs.surfaces".to_string(),
+                error: "UndefinedColumn",
+            },
         ],
     };
     assert_eq!(
@@ -180,13 +206,13 @@ fn the_refusal_is_the_contracts_text() {
     );
 }
 
-/// The lists are `editions.yaml`'s, in its order, when that file is there.
+/// The lists are `editions.yaml`'s (at the repository root), in its order.
 #[test]
 fn the_tables_and_flags_are_editions_yamls() {
-    let Some(records) = roots::tree("edition-records") else {
+    let Some(repository) = roots::tree("repository") else {
         return; // skipped, and recorded: the file is not here
     };
-    let path = records.join("editions.yaml");
+    let path = repository.join("editions.yaml");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("editions.yaml at {}: {e}", path.display()));
     let block = &text[text.find("  enterprise_only_tables:\n").expect("tables")..];
@@ -223,4 +249,82 @@ fn the_tables_and_flags_are_editions_yamls() {
         .map(|(f, _)| f.to_string())
         .collect();
     assert_eq!(ours, listed);
+}
+
+/// The value checks are `editions.yaml`'s `shared_vocabulary` rows marked
+/// `edition_guard: value`, in its order, with their feature and values.
+#[test]
+fn the_values_are_editions_yamls() {
+    let Some(repository) = roots::tree("repository") else {
+        return; // skipped, and recorded: the file is not here
+    };
+    let path = repository.join("editions.yaml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("editions.yaml at {}: {e}", path.display()));
+    let block = &text[text
+        .find("\nshared_vocabulary:\n")
+        .expect("shared_vocabulary")
+        + 1..];
+    let block = &block[..block.find("\n\n").expect("end of the block")];
+    let mut rows = Vec::new();
+    for line in block.lines().skip(1) {
+        let line = line.split("    #").next().expect("a row").trim();
+        let (subject, row) = line.split_once(':').expect("subject: {row}");
+        if !row.contains("edition_guard: value") {
+            continue;
+        }
+        let values = &row[row.find("values: [").expect("values") + "values: [".len()..];
+        let values: Vec<String> = values[..values.find(']').expect("end of the values")]
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .collect();
+        let feature = &row[row.find("feature: ").expect("feature") + "feature: ".len()..];
+        let feature = feature[..feature.find(',').expect("end of the feature")].trim();
+        rows.push((subject.trim().to_string(), feature.to_string(), values));
+    }
+    let ours: Vec<(String, String, Vec<String>)> = edition_guard::ENTERPRISE_VALUES
+        .iter()
+        .map(|(s, f, v)| {
+            (
+                s.to_string(),
+                f.to_string(),
+                v.iter().map(|v| v.to_string()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(ours, rows);
+}
+
+/// The guardrail surface columns are every `*_surfaces` and
+/// `*_per_surface` column of `guardrail_configs` in the schema the core is
+/// tested against, each of type `jsonb` (what `?|` reads).
+#[test]
+fn the_guardrail_surface_columns_are_the_schemas() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/schema/schema.sql");
+    let path = if path.is_file() {
+        path
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/schema/schema.sql")
+    };
+    let schema = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the schema at {}: {e}", path.display()));
+    let table = &schema[schema
+        .find("CREATE TABLE public.guardrail_configs (")
+        .expect("guardrail_configs")..];
+    let table = &table[..table.find("\n);").expect("end of the table")];
+    let mut columns: Vec<(&str, &str)> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            Some((words.next()?, words.next()?.trim_end_matches(',')))
+        })
+        .filter(|(name, _)| name.ends_with("_surfaces") || name.ends_with("_per_surface"))
+        .collect();
+    columns.sort_unstable();
+    let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, edition_guard::GUARDRAIL_SURFACE_COLUMNS);
+    for (name, kind) in columns {
+        assert_eq!(kind, "jsonb", "{name}");
+    }
 }

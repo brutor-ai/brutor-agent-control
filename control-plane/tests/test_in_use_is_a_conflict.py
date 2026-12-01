@@ -41,9 +41,13 @@ def test_an_in_use_refusal_is_a_409(module, sentence):
     assert source.count(sentence) == 1, sentence
     at = source.index(sentence)
     before, after = source[max(0, at - 500):at], source[at:at + 600]
-    raised = max(before.rfind("raise in_use("), before.rfind("raise HTTPException("))
+    raised = max(before.rfind("raise in_use("), before.rfind("raise HTTPException("), before.rfind("raise Refusal("))
     if raised != -1 and before[raised:].startswith("raise in_use("):
         status = "409"  # `in_use` answers nothing else
+    elif raised != -1 and before[raised:].startswith("raise Refusal("):
+        # `Refusal(status, code, message, ...)`: the status comes first.
+        status = re.findall(r"raise Refusal\(\s*([\w.]+)", before[raised:])[0]
+        assert "IN_USE" in before[raised:] or '"in_use"' in before[raised:], (module, sentence)
     elif raised != -1:
         status = re.findall(r"status_code=([\w.]+)", before[raised:])[0]
     else:
@@ -68,6 +72,7 @@ def test_the_refusal_says_what_uses_the_row():
     assert refused.status_code == 409
     body = InUseRefusal.model_validate({"detail": refused.detail})
     assert refused.detail == {
+        "code": "in_use",
         "message": "Cannot delete server.",
         "used_by": {
             "virtual_servers": [{"id": "vs-1", "name": "Apps"}],

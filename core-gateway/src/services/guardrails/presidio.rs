@@ -68,6 +68,9 @@ pub struct PresidioDetector {
     entities: Vec<String>,
     timeout: Duration,
     http: HttpClient,
+    /// The tenant's placeholder key (`pii::placeholder`). `None`: entities
+    /// are found but carry no replacement, so a redaction blocks.
+    key: Option<super::pii::PlaceholderKey>,
 }
 
 impl PresidioDetector {
@@ -139,7 +142,14 @@ impl PresidioDetector {
             entities,
             timeout: Duration::from_millis(timeout_ms),
             http,
+            key: None,
         })
+    }
+
+    /// The same detector, making placeholders with `key`.
+    pub fn with_key(mut self, key: Option<super::pii::PlaceholderKey>) -> Self {
+        self.key = key;
+        self
     }
 
     /// Operator override for the analyzer's score_threshold.
@@ -235,6 +245,7 @@ impl Detector for PresidioDetector {
             content,
             self.score_threshold,
             &self.entities,
+            self.key.as_deref(),
         ))
     }
 }
@@ -255,6 +266,7 @@ fn map_entities(
     content: &str,
     threshold: f64,
     allowed: &[String],
+    key: Option<&brutor_keyring::DerivedKey>,
 ) -> Detection {
     let byte_at = char_byte_map(content);
     let char_count = byte_at.len() - 1;
@@ -321,7 +333,9 @@ fn map_entities(
         spans.push(Span {
             start,
             end,
-            redaction: Some(format!("[REDACTED-{entity_type}]")),
+            redaction: key.map(|k| {
+                super::pii::placeholder(k, &entity_type.to_ascii_lowercase(), &content[start..end])
+            }),
         });
         if !types.contains(&entity_type) {
             types.push(entity_type);
@@ -356,7 +370,9 @@ mod tests {
                 entry[k] = v.clone();
             }
         }
-        PresidioDetector::build(&entry, reqwest::Client::new()).unwrap()
+        PresidioDetector::build(&entry, reqwest::Client::new())
+            .unwrap()
+            .with_key(Some(super::super::pii::test_placeholder_key()))
     }
 
     // ----- Constructor -----------------------------------------------------
@@ -508,7 +524,13 @@ mod tests {
         let entities = vec![json!({
             "entity_type": "EMAIL_ADDRESS", "start": 5, "end": 15, "score": 0.9
         })];
-        match map_entities(&entities, content, 0.5, &[]) {
+        match map_entities(
+            &entities,
+            content,
+            0.5,
+            &[],
+            Some(&*super::super::pii::test_placeholder_key()),
+        ) {
             Detection::Hit {
                 matches, category, ..
             } => {
@@ -517,10 +539,26 @@ mod tests {
                 assert_eq!(matches[0].start, 6);
                 assert_eq!(matches[0].end, 16);
                 assert_eq!(&content[matches[0].start..matches[0].end], "jane@x.com");
+                let key = super::super::pii::test_placeholder_key();
                 assert_eq!(
                     matches[0].redaction.as_deref(),
-                    Some("[REDACTED-EMAIL_ADDRESS]")
+                    Some(
+                        super::super::pii::placeholder(&key, "email_address", "jane@x.com")
+                            .as_str()
+                    )
                 );
+                assert!(
+                    matches[0]
+                        .redaction
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("[REDACTED-EMAIL_ADDRESS:kr-0123456789ab:")
+                );
+                // Without the tenant's key the entity is found and not replaced.
+                match map_entities(&entities, content, 0.5, &[], None) {
+                    Detection::Hit { matches, .. } => assert!(matches[0].redaction.is_none()),
+                    _ => panic!("expected Hit"),
+                }
             }
             _ => panic!("expected Hit"),
         }
@@ -532,14 +570,29 @@ mod tests {
             "entity_type": "PERSON", "start": 0, "end": 4, "score": 0.3
         })];
         assert_eq!(
-            map_entities(&entities, "John doe", 0.5, &[]),
+            map_entities(
+                &entities,
+                "John doe",
+                0.5,
+                &[],
+                Some(&*super::super::pii::test_placeholder_key())
+            ),
             Detection::Pass
         );
     }
 
     #[test]
     fn map_entities_empty_passes() {
-        assert_eq!(map_entities(&[], "clean text", 0.5, &[]), Detection::Pass);
+        assert_eq!(
+            map_entities(
+                &[],
+                "clean text",
+                0.5,
+                &[],
+                Some(&*super::super::pii::test_placeholder_key())
+            ),
+            Detection::Pass
+        );
     }
 
     #[test]
@@ -550,7 +603,13 @@ mod tests {
             json!({ "entity_type": "PERSON", "start": 0, "end": 8, "score": 0.9 }),
             json!({ "entity_type": "NAME", "start": 5, "end": 12, "score": 0.9 }),
         ];
-        match map_entities(&entities, "John Smith ok", 0.5, &[]) {
+        match map_entities(
+            &entities,
+            "John Smith ok",
+            0.5,
+            &[],
+            Some(&*super::super::pii::test_placeholder_key()),
+        ) {
             Detection::Hit { matches, .. } => assert_eq!(matches.len(), 1),
             _ => panic!("expected Hit"),
         }
@@ -562,7 +621,13 @@ mod tests {
             json!({ "entity_type": "EMAIL_ADDRESS", "start": 0, "end": 3, "score": 0.9 }),
             json!({ "entity_type": "PHONE_NUMBER", "start": 4, "end": 7, "score": 0.9 }),
         ];
-        match map_entities(&entities, "abc def hij", 0.5, &[]) {
+        match map_entities(
+            &entities,
+            "abc def hij",
+            0.5,
+            &[],
+            Some(&*super::super::pii::test_placeholder_key()),
+        ) {
             Detection::Hit {
                 category, matches, ..
             } => {
@@ -580,7 +645,16 @@ mod tests {
         let entities = vec![json!({
             "entity_type": "PERSON", "start": 0, "end": 999, "score": 0.9
         })];
-        assert_eq!(map_entities(&entities, "short", 0.5, &[]), Detection::Pass);
+        assert_eq!(
+            map_entities(
+                &entities,
+                "short",
+                0.5,
+                &[],
+                Some(&*super::super::pii::test_placeholder_key())
+            ),
+            Detection::Pass
+        );
     }
 
     // ----- Entity allowlist (`config.entities`) -----------------------------
@@ -615,13 +689,23 @@ mod tests {
             json!({ "entity_type": "PERSON", "start": 8, "end": 12, "score": 0.85 }),
         ];
         let allowed = vec!["PERSON".to_string(), "EMAIL_ADDRESS".to_string()];
-        match map_entities(&entities, "quarter Jane", 0.5, &allowed) {
+        match map_entities(
+            &entities,
+            "quarter Jane",
+            0.5,
+            &allowed,
+            Some(&*super::super::pii::test_placeholder_key()),
+        ) {
             Detection::Hit {
                 category, matches, ..
             } => {
                 assert_eq!(category, "PERSON");
                 assert_eq!(matches.len(), 1);
-                assert_eq!(matches[0].redaction.as_deref(), Some("[REDACTED-PERSON]"));
+                let key = super::super::pii::test_placeholder_key();
+                assert_eq!(
+                    matches[0].redaction.as_deref(),
+                    Some(super::super::pii::placeholder(&key, "person", "Jane").as_str())
+                );
             }
             _ => panic!("expected Hit with only PERSON"),
         }
@@ -633,7 +717,13 @@ mod tests {
             vec![json!({ "entity_type": "DATE_TIME", "start": 0, "end": 7, "score": 0.9 })];
         let allowed = vec!["PERSON".to_string()];
         assert_eq!(
-            map_entities(&entities, "quarter", 0.5, &allowed),
+            map_entities(
+                &entities,
+                "quarter",
+                0.5,
+                &allowed,
+                Some(&*super::super::pii::test_placeholder_key())
+            ),
             Detection::Pass
         );
     }

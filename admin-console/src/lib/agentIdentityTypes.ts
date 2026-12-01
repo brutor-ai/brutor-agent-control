@@ -10,11 +10,13 @@
  * enforce/evidence plane; issuance stays with the IdP.
  */
 
+import { getArray } from './narrow';
 import type { components } from './generated/control-plane-api';
 
 export type AgentSource = 'manual' | 'idp' | 'discovered';
 export type AgentStatus = 'active' | 'suspended';
-export type GrantActionType = 'llm_call' | 'mcp_tool' | 'a2a_call' | 'skill_exec';
+/** What a grant governs: one of the action types the Control Plane answers with an agent's grants. */
+export type GrantActionType = string;
 export type GrantEffect = 'allow' | 'deny' | 'approval_required';
 
 /**
@@ -141,7 +143,14 @@ export interface AgentMembership {
     joined_at?: string | null;
 }
 
-export const GRANT_ACTION_TYPES: GrantActionType[] = [
-    'llm_call', 'mcp_tool', 'a2a_call', 'skill_exec',
-];
+/**
+ * The action types a new grant may have, as the Control Plane answers them
+ * with an agent's grants (`grant_action_types`), in its order; null when
+ * the answer does not say.
+ */
+export function grantActionTypesOf(answer: unknown): GrantActionType[] | null {
+    const values = getArray(answer, 'grant_action_types');
+    if (values === undefined) return null;
+    return values.filter((value): value is string => typeof value === 'string');
+}
 export const GRANT_EFFECTS: GrantEffect[] = ['allow', 'deny', 'approval_required'];

@@ -35,9 +35,15 @@ from sqlalchemy import (
     String,
     Text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 
 from app.database import Base
+
+#: A job the core has not submitted yet: its prompt is what it submits next.
+VIDEO_JOB_PENDING = "pending"
+#: A job that ended without a video.
+VIDEO_JOB_FAILED = "failed"
 
 
 class VideoGenerationJob(Base):
@@ -95,8 +101,8 @@ class VideoGenerationJob(Base):
     status = Column(
         String(20),
         nullable=False,
-        default="pending",
-        server_default="pending",
+        default=VIDEO_JOB_PENDING,
+        server_default=VIDEO_JOB_PENDING,
         comment=(
             "Lifecycle: pending | submitted | succeeded | "
             "failed | cancelled."
@@ -150,6 +156,33 @@ class VideoGenerationJob(Base):
     completed_at = Column(
         DateTime(timezone=True),
         nullable=True,
+    )
+
+    # The gateway replica working on the row now (submit, poll, cancel) and
+    # until when: one replica at a time, so a job is never sent twice. A
+    # replica that stops leaves its claim to expire.
+    claimed_by = Column(
+        String(64),
+        nullable=True,
+        comment="The gateway replica that holds the row (submit, poll, cancel).",
+    )
+    claim_expires_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Until when claimed_by holds the row; after it, any replica may claim it.",
+    )
+    # Recorded before the gateway sends the job, so that after a crash between
+    # the provider's acceptance and the record of its id the job is found in
+    # the provider's list instead of being sent again.
+    submit_started_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the gateway began sending the job to the provider (set before the call).",
+    )
+    submit_input = Column(
+        JSONB,
+        nullable=True,
+        comment="The body sent to the provider, to find the job in its list after a crash.",
     )
 
     __table_args__ = (

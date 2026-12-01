@@ -22,11 +22,13 @@ from typing import Any, Dict, Optional
 from sqlalchemy import (
     text,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -46,6 +48,11 @@ SYNC_STATUS_SYNCING = "syncing"
 SYNC_STATUS_FAILED = "failed"
 
 ALLOWED_SYNC_STATUSES = {SYNC_STATUS_IDLE, SYNC_STATUS_SYNCING, SYNC_STATUS_FAILED}
+
+# The states of a source's credential, as the API and the console show them.
+CREDENTIAL_NOT_SET = "not_set"
+CREDENTIAL_VALID = "valid"
+CREDENTIAL_INVALID = "invalid"
 
 # Hard floors on the sync cadence — protect GitHub from us (their
 # unauthenticated REST limit is 60/h) and protect us from a buggy
@@ -96,7 +103,25 @@ class SkillSource(Base):
     sync_error = Column(Text, nullable=True)
     discovered_skill_count = Column(Integer, nullable=False, default=0, server_default="0")
 
-    github_token_secret_ref = Column(String(512), nullable=True)
+    # The tenant's own credential for the repository: ciphertext of the
+    # installation's encryption service (`app/services/oauth/
+    # encryption_service.py`), the way every stored secret is kept. Never
+    # returned, never logged. `credential_ref` names it: a new one at every
+    # save, so the audit trail tells a rotated credential from its
+    # predecessor without holding either value.
+    credential_ciphertext = Column(Text, nullable=True)
+    credential_ref = Column(String(64), nullable=True)
+    # `valid` | `invalid`; NULL with no credential.
+    credential_status = Column(String(16), nullable=True)
+    # What GitHub said of the credential when it was last tested: the
+    # repository, whether it is private, the permissions the credential holds
+    # on it, a classic token's scopes, its expiry.
+    credential_scope = Column(JSON, nullable=True)
+    credential_checked_at = Column(DateTime(timezone=True), nullable=True)
+    credential_error = Column(Text, nullable=True)
+    # The reference of the credential the last sync read with: a
+    # `credential_ref`, `platform:BRUTOR_GITHUB_TOKEN` or `anonymous`.
+    last_sync_credential_ref = Column(String(64), nullable=True)
 
     created_at = Column(
         DateTime(timezone=True),
@@ -135,6 +160,14 @@ class SkillSource(Base):
             "status",
         ),
         Index("ix_skill_sources_last_synced_at", "last_synced_at"),
+        CheckConstraint(
+            "credential_status IS NULL OR credential_status IN ('valid', 'invalid')",
+            name="ck_skill_sources_credential_status",
+        ),
+        CheckConstraint(
+            "(credential_ciphertext IS NULL) = (credential_ref IS NULL)",
+            name="ck_skill_sources_credential_ref",
+        ),
     )
 
     # ------------------------------------------------------------------
@@ -183,9 +216,41 @@ class SkillSource(Base):
         elapsed = (anchor - self.last_attempted_at).total_seconds()
         return elapsed >= self.sync_interval_seconds
 
+    def credential_view(self) -> Dict[str, Any]:
+        """The credential as it is shown: its state, reference, kind and
+        scope. Never its value."""
+        if not self.credential_ciphertext:
+            state = CREDENTIAL_NOT_SET
+        elif self.credential_status == CREDENTIAL_VALID:
+            state = CREDENTIAL_VALID
+        else:
+            state = CREDENTIAL_INVALID
+        if state == CREDENTIAL_NOT_SET:
+            return {"state": state, "ref": None, "token_kind": None, "scope": None, "checked_at": None, "error": None}
+        scope = dict(self.credential_scope or {})
+        kind = scope.pop("token_kind", None)
+        return {
+            "state": state,
+            "ref": self.credential_ref,
+            "token_kind": kind,
+            "scope": scope or None,
+            "checked_at": self.credential_checked_at.isoformat() if self.credential_checked_at else None,
+            "error": self.credential_error,
+        }
+
+    def clear_credential(self) -> None:
+        self.credential_ciphertext = None
+        self.credential_ref = None
+        self.credential_status = None
+        self.credential_scope = None
+        self.credential_checked_at = None
+        self.credential_error = None
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialisation matches the Pydantic response model. Keep in
         sync — both must list the same keys."""
+        from app.services.skill_source_sync.credentials import platform_token_allowed
+
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
@@ -208,7 +273,9 @@ class SkillSource(Base):
             "last_commit_sha": self.last_commit_sha,
             "sync_error": self.sync_error,
             "discovered_skill_count": self.discovered_skill_count,
-            "github_token_secret_ref": self.github_token_secret_ref,
+            "credential": self.credential_view(),
+            "last_sync_credential_ref": self.last_sync_credential_ref,
+            "platform_token_allowed": platform_token_allowed(self.repo_url),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "created_by": self.created_by,

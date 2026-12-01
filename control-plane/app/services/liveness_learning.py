@@ -188,7 +188,6 @@ class LivenessLearningService:
                     AISystemRun.tenant_id == tenant_id,
                     AISystemRun.ai_system_id == ai_system_id,
                     AISystemRun.started_at >= since,
-                    AISystemRun.is_replay.is_(False),
                 )
                 .order_by(AISystemRun.started_at.asc())
                 .all()

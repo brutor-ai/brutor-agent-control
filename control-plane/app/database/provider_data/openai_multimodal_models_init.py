@@ -75,7 +75,6 @@ def get_models():
                 "token_priced": True,
                 "cost_per_image_input_token": 8.0,
             },
-            "additional_drop_params": ["response_format", "style"],
             "tags": ["image-gen", "openai", "default-baseline"],
         },
         {
@@ -104,7 +103,6 @@ def get_models():
                 "token_priced": True,
                 "cost_per_image_input_token": 8.0,
             },
-            "additional_drop_params": ["response_format", "style"],
             "tags": ["image-gen", "openai"],
         },
 
@@ -192,26 +190,4 @@ def get_models():
             },
             "tags": ["audio-stt", "openai", "default-baseline"],
         },
-
-        # =================================================================
-        # VIDEO GENERATION (Sora 2 family)
-        # =================================================================
-        # OpenAI's Sora 2 hosts a queue-based async API on the same
-        # base URL as the rest of OpenAI's catalogue (the route is
-        # /v1/videos for submit; /v1/videos/{id} for poll;
-        # /v1/videos/{id}/content for the rendered bytes). The
-        # tenant's existing OPENAI_API_KEY is reused — no per-model
-        # key plumbing — but Sora is access-gated on the OpenAI
-        # account, so both entries ship `enabled=False`. Operators
-        # whose key has been granted Sora access flip them on via
-        # Admin UI.
-        #
-        # Pricing reference (Q2 2026, USD):
-        #   sora-2:        ~$0.10 / second @ 720p
-        #   sora-2-pro:    ~$0.30 / second @ 720p
-        #                  ~$0.50 / second @ 1080p
-        # The catalogue stores a single `cost_per_video_second` per
-        # row (no resolution-tiering yet), so we use the lower
-        # (720p) figure for `sora-2-pro` and rely on operators to
-        # override via Admin UI if they're shipping at 1080p.
     ]

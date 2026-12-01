@@ -2,61 +2,347 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-FinOps cost-attribution service for Mission Control's Cost tab.
+FinOps cost attribution for Mission Control's Cost tab.
 
-Reads the unified `usage_logs` ledger (governed inline + observed imported
-rows share it) and produces:
-  * cost/token breakdowns by provider / model / team (resource group) / user
-  * the Governed vs Observed plane split
-  * per-resource-group budget burn-down vs `llm_global_limits.budget`, with a
-    naive month-end run-rate projection
+Two planes, two sources:
 
-usage_logs is the right source here (proxy_metrics lacks provider / resource
-group / user / source-as-column dimensions). The plane filter maps onto
-`usage_logs.source`: 'gateway' (governed) vs 'import:%' (observed).
+* **Governed** (traffic through the gateway) is read from the audit log, so
+  every figure here counts the same calls at the same prices as the run
+  ledger: model calls at their model cost, and every dispatched priced call
+  (a tool call, resource read, prompt get, skill invocation or A2A task) at
+  its declared price whatever the upstream answered, failed calls included.
+  A closed UTC day is read from its daily roll-up (`cost_rollup_daily`); the
+  days not closed yet, and the parts of a window that cut a day, are read
+  live from `proxy_logs` with the very same aggregate (`app/services/
+  cost_rollup.py`), so the two cannot count differently.
+* **Observed** (imported provider telemetry) has no audit rows and is read
+  from `usage_logs` (`source LIKE 'import:%'`).
+
+Every view (the breakdown and its model / tool split, the monthly model
+economics, the composition series, the FOCUS export) is built from the same
+cost rows, so the views agree with one another as well.
 """
 
 from __future__ import annotations
 
 import calendar
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
+from app.constants.pricing import (
+    COST_KIND_MODEL,
+    PRICE_KIND_A2A_TASK,
+    PRICE_KIND_PROMPT,
+    PRICE_KIND_RESOURCE,
+    PRICE_KIND_SKILL,
+    PRICE_KIND_TOOL,
+    PRICE_KINDS,
+)
 from app.core.logging_system import BrutorLogger
+from app.database.models.cost_rollup import CostRollupDay
 from app.database.models.end_user import EndUser
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.usage_log import UsageLog
+from app.services import cost_rollup
 from app.services.metrics_window import group_id_filter, previous_window, resolve_window
 
 PLANE_GOVERNED = "governed"
 PLANE_OBSERVED = "observed"
 
+#: The two sides of the cost split: what models cost and what everything an
+#: agent uses that is not a model costs (declared prices of every kind).
+RESOURCE_TYPE_MODEL = "model"
+RESOURCE_TYPE_TOOL = "tool"
 
-def _apply_plane(query, plane: Optional[str]):
-    """Filter a usage_logs query by provenance plane. governed => source
-    'gateway'; observed => source like 'import:%'; all/None => no filter."""
+#: Series dimensions.
+SERIES_DIMENSIONS = ("provider", "model", "team", "resource_type", "price_kind")
+
+#: FOCUS wording per price kind: the charge, and the unit of its quantity.
+CHARGE_DESCRIPTIONS = {
+    PRICE_KIND_TOOL: "Declared tool price",
+    PRICE_KIND_RESOURCE: "Declared resource price",
+    PRICE_KIND_PROMPT: "Declared prompt price",
+    PRICE_KIND_SKILL: "Declared skill price",
+    PRICE_KIND_A2A_TASK: "Declared A2A task price",
+}
+CONSUMED_UNITS = {
+    PRICE_KIND_TOOL: "calls",
+    PRICE_KIND_RESOURCE: "reads",
+    PRICE_KIND_PROMPT: "gets",
+    PRICE_KIND_SKILL: "invocations",
+    PRICE_KIND_A2A_TASK: "tasks",
+}
+
+
+def _plane_wants(plane: Optional[str], which: str) -> bool:
+    """Whether the selected plane (governed | observed | all/None) includes `which`."""
     if not plane or plane.lower() == "all":
-        return query
-    p = plane.lower()
-    if p == PLANE_GOVERNED:
-        return query.filter(UsageLog.source == "gateway")
-    if p == PLANE_OBSERVED:
-        return query.filter(UsageLog.source.like("import:%"))
-    return query
+        return True
+    return plane.lower() == which
+
+
+def _group_ids(group_id: Optional[str]) -> Optional[List[str]]:
+    if not group_id:
+        return None
+    ids = [g.strip() for g in str(group_id).split(",") if g.strip()]
+    return ids or None
+
+
+@dataclass
+class _Row:
+    """One cost row of either plane: a UTC day and grain with its measures."""
+
+    day: date
+    plane: str
+    cost_kind: str                       # model, a price kind, or (observed) a resource type
+    provider: Optional[str]
+    model_name: Optional[str]
+    target_id: Optional[str]
+    target_name: Optional[str]
+    capability_name: Optional[str]
+    group_id: Optional[str]
+    group_name: Optional[str]
+    user_id: Optional[str]
+    calls: int
+    failed: int
+    unpriced: int
+    cost: float
+    tokens: int
+    # The list price behind a declared price (priced kinds of the governed
+    # plane): the currency it was declared in, the amount, the rate.
+    list_currency: Optional[str] = None
+    list_unit_price: Optional[Decimal] = None
+    fx_rate: Optional[Decimal] = None
+
+    @property
+    def resource_type(self) -> Optional[str]:
+        if self.cost_kind == COST_KIND_MODEL:
+            return RESOURCE_TYPE_MODEL
+        if self.cost_kind in PRICE_KINDS:
+            return RESOURCE_TYPE_TOOL
+        return None
+
+
+def _exact(value: Optional[Decimal]) -> Optional[str]:
+    """An exact decimal as its shortest text (a FOCUS cell), None for none."""
+    if value is None:
+        return None
+    return format(Decimal(value).normalize(), "f")
+
+
+def _user_key(user_id: Optional[str]) -> Any:
+    """End users are numbered; the key reads as the number it is."""
+    if user_id is None:
+        return None
+    return int(user_id) if str(user_id).isdigit() else user_id
+
+
+def governed_cost_rows(
+    db: Session,
+    tenant_id: str,
+    start: Optional[datetime],
+    end: Optional[datetime],
+    group_ids: Optional[Sequence[str]] = None,
+) -> List[cost_rollup.CostRow]:
+    """The governed cost rows of [`start`, `end`): the closed days the window
+    covers whole from the daily roll-up, everything else (the days not closed
+    yet, and the part of a day the window cuts) live from the audit log with
+    the roll-up's own aggregate."""
+    limit = end or datetime.now(timezone.utc)
+    q = db.query(CostRollupDay.day).filter(CostRollupDay.tenant_id == tenant_id)
+    if start is not None:
+        q = q.filter(CostRollupDay.day >= cost_rollup.day_of(start))
+    q = q.filter(CostRollupDay.day <= cost_rollup.day_of(limit))
+    whole: List[date] = []
+    for (value,) in q.all():
+        d = cost_rollup._as_date(value)
+        begins = cost_rollup.day_start(d)
+        if (start is None or begins >= start) and begins + timedelta(days=1) <= limit:
+            whole.append(d)
+    whole.sort()
+
+    rows = cost_rollup.stored_rows(db, tenant_id, whole, group_ids=group_ids)
+    cursor = start
+    for d in whole:
+        begins = cost_rollup.day_start(d)
+        if cursor is None or cursor < begins:
+            rows.extend(cost_rollup.live_rows(db, tenant_id, cursor, begins, group_ids=group_ids))
+        cursor = begins + timedelta(days=1)
+    if end is None or cursor is None or cursor < end:
+        rows.extend(cost_rollup.live_rows(db, tenant_id, cursor, end, group_ids=group_ids))
+    return rows
 
 
 class CostMetricsService:
-    """Read-only FinOps aggregations over usage_logs."""
+    """Read-only FinOps aggregations: governed from the audit log, observed from usage_logs."""
 
     def __init__(self, logger: Optional[BrutorLogger] = None):
         self.logger = logger or BrutorLogger("cost-metrics-service")
 
     # ------------------------------------------------------------------ #
+    # The one row source
+    # ------------------------------------------------------------------ #
+    def _rows(
+        self,
+        db: Session,
+        tenant_id: str,
+        start: Optional[datetime],
+        end: Optional[datetime],
+        plane: Optional[str],
+        group_id: Optional[str],
+    ) -> List[_Row]:
+        group_ids = _group_ids(group_id)
+        out: List[_Row] = []
+        if _plane_wants(plane, PLANE_GOVERNED):
+            for r in governed_cost_rows(db, tenant_id, start, end, group_ids):
+                out.append(_Row(
+                    day=r.day, plane=PLANE_GOVERNED, cost_kind=r.cost_kind, provider=r.provider,
+                    model_name=r.model_name, target_id=r.target_id, target_name=r.target_name,
+                    capability_name=r.capability_name, group_id=r.group_id, group_name=None,
+                    user_id=r.user_id, calls=r.calls, failed=r.failed_calls, unpriced=r.unpriced_calls,
+                    cost=float(r.cost_usd), tokens=r.total_tokens, list_currency=r.list_currency,
+                    list_unit_price=r.list_unit_price, fx_rate=r.fx_rate,
+                ))
+        if _plane_wants(plane, PLANE_OBSERVED):
+            out.extend(self._observed_rows(db, tenant_id, start, end, group_id))
+        return out
+
+    @staticmethod
+    def _observed_rows(
+        db: Session, tenant_id: str, start: Optional[datetime], end: Optional[datetime],
+        group_id: Optional[str],
+    ) -> List[_Row]:
+        dialect = db.get_bind().dialect.name
+        if dialect == "postgresql":
+            day_expr = func.to_char(func.timezone("UTC", UsageLog.created_at), "YYYY-MM-DD")
+        else:
+            day_expr = func.strftime("%Y-%m-%d", UsageLog.created_at)
+        q = db.query(
+            day_expr.label("day"), UsageLog.resource_type, UsageLog.provider, UsageLog.model_name,
+            UsageLog.group_id, UsageLog.group_name, UsageLog.user_id,
+            func.count(UsageLog.id), func.coalesce(func.sum(UsageLog.estimated_cost), 0.0),
+            func.coalesce(func.sum(UsageLog.total_tokens), 0),
+        ).filter(UsageLog.tenant_id == tenant_id, UsageLog.source.like("import:%"))
+        if start is not None:
+            q = q.filter(UsageLog.created_at >= start)
+        if end is not None:
+            q = q.filter(UsageLog.created_at < end)
+        gf = group_id_filter(UsageLog.group_id, group_id)
+        if gf is not None:
+            q = q.filter(gf)
+        q = q.group_by(
+            "day", UsageLog.resource_type, UsageLog.provider, UsageLog.model_name,
+            UsageLog.group_id, UsageLog.group_name, UsageLog.user_id,
+        )
+        out = []
+        for day, rtype, provider, model, gid, gname, uid, n, cost, toks in q.all():
+            out.append(_Row(
+                day=date.fromisoformat(str(day)[:10]), plane=PLANE_OBSERVED,
+                cost_kind=COST_KIND_MODEL if (rtype or "llm") == "llm" else rtype,
+                provider=provider, model_name=model, target_id=None, target_name=None,
+                capability_name=None, group_id=gid, group_name=gname,
+                user_id=None if uid is None else str(uid), calls=int(n), failed=0, unpriced=0,
+                cost=float(cost or 0.0), tokens=int(toks or 0),
+            ))
+        return out
+
+    # ------------------------------------------------------------------ #
+    # Names
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _group_names(db: Session, rows: Iterable[_Row]) -> Dict[str, str]:
+        ids = {r.group_id for r in rows if r.group_id}
+        names: Dict[str, str] = {}
+        for r in rows:
+            if r.group_id and r.group_name and r.group_id not in names:
+                names[r.group_id] = r.group_name
+        if ids:
+            for gid, disp, name in (
+                db.query(ResourceGroup.id, ResourceGroup.display_name, ResourceGroup.name)
+                .filter(ResourceGroup.id.in_(sorted(ids)))
+                .all()
+            ):
+                # The group's current name wins over the name a row carried.
+                names[gid] = disp or name or names.get(gid) or gid
+        return names
+
+    @staticmethod
+    def _user_names(db: Session, keys: Iterable[Any]) -> Dict[Any, str]:
+        ids = [k for k in keys if isinstance(k, int)]
+        out: Dict[Any, str] = {}
+        if ids:
+            for uid, username, email in (
+                db.query(EndUser.id, EndUser.username, EndUser.email).filter(EndUser.id.in_(ids)).all()
+            ):
+                out[uid] = username or email
+        return out
+
+    # ------------------------------------------------------------------ #
     # Cost breakdown
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _totals(rows: Iterable[_Row]) -> Dict[str, Any]:
+        cost, toks, reqs = 0.0, 0, 0
+        for r in rows:
+            cost += r.cost
+            toks += r.tokens
+            reqs += r.calls
+        return {"cost": cost, "tokens": toks, "requests": reqs}
+
+    @staticmethod
+    def _by_resource_type(rows: Iterable[_Row]) -> Dict[str, Any]:
+        """Model rows and declared-price rows, the latter per price kind."""
+        model = {"cost": 0.0, "requests": 0, "failed": 0}
+        tool = {
+            "cost": 0.0, "requests": 0, "failed": 0, "unpriced": 0,
+            "by_kind": {k: {"cost": 0.0, "requests": 0, "unpriced": 0} for k in PRICE_KINDS},
+        }
+        for r in rows:
+            if r.resource_type == RESOURCE_TYPE_MODEL:
+                model["cost"] += r.cost
+                model["requests"] += r.calls
+                model["failed"] += r.failed
+            elif r.resource_type == RESOURCE_TYPE_TOOL:
+                tool["cost"] += r.cost
+                tool["requests"] += r.calls
+                tool["failed"] += r.failed
+                tool["unpriced"] += r.unpriced
+                kind = tool["by_kind"][r.cost_kind]
+                kind["cost"] += r.cost
+                kind["requests"] += r.calls
+                kind["unpriced"] += r.unpriced
+        return {RESOURCE_TYPE_MODEL: model, RESOURCE_TYPE_TOOL: tool}
+
+    @staticmethod
+    def _dimension(rows: Iterable[_Row], key: Callable[[_Row], Any]) -> Dict[Any, Dict[str, Any]]:
+        out: Dict[Any, Dict[str, Any]] = {}
+        for r in rows:
+            k = key(r)
+            if k is None:
+                continue
+            agg = out.setdefault(k, {"cost": 0.0, "tokens": 0, "requests": 0})
+            agg["cost"] += r.cost
+            agg["tokens"] += r.tokens
+            agg["requests"] += r.calls
+        return out
+
+    @staticmethod
+    def _top(agg: Dict[Any, Dict[str, Any]], top_n: int) -> List[Tuple[Any, Dict[str, Any]]]:
+        return sorted(agg.items(), key=lambda kv: (-kv[1]["cost"], str(kv[0])))[:top_n]
+
+    _DIMENSIONS: Dict[str, Callable[[_Row], Any]] = {
+        "by_provider": lambda r: r.provider,
+        "by_model": lambda r: r.model_name,
+        "by_team": lambda r: r.group_id,
+        "by_user": lambda r: _user_key(r.user_id),
+    }
+
     def breakdown(
         self,
         db: Session,
@@ -69,147 +355,61 @@ class CostMetricsService:
         end: Optional[datetime] = None,
         compare: bool = False,
     ) -> Dict[str, Any]:
-        """Cost + tokens grouped by provider / model / team / user, plus totals
-        and the governed-vs-observed split.
+        """Cost + tokens grouped by provider / model / team / user, the totals,
+        the governed-vs-observed split, and the model / tool split
+        (`by_resource_type`, the tool side per price kind, with failed and
+        unpriced calls).
 
-        When ``group_id`` is set, every figure is scoped to the requests
-        attributed to that Resource Group (Design Note 002: an AI System is just a
-        Resource Group with group_type='ai_system', so per-system scoping is
-        per-RG scoping).
-
-        ``start``/``end`` select an explicit calendar window (overrides
-        ``period_hours``). With ``compare=True`` the response additionally
-        carries the equal-length preceding window — totals plus per-row
-        previous cost/requests — so the UI can answer "what changed?"
-        without a second round-trip. All-time windows get no comparison:
-        there is no "previous everything"."""
+        ``group_id`` scopes every figure to one or more Resource Groups (an
+        AI System is a Resource Group). ``start``/``end`` select an explicit
+        calendar window (overrides ``period_hours``). With ``compare=True``
+        the response carries the equal-length preceding window: its totals,
+        its model / tool split and per-row previous cost/requests. All-time
+        windows get no comparison."""
         window_start, window_end = resolve_window(period_hours, start, end)
+        every = self._rows(db, tenant_id, window_start, window_end, None, group_id)
+        rows = [r for r in every if _plane_wants(plane, r.plane)]
 
-        def _base(ws, we) -> List[Any]:
-            conds = [UsageLog.tenant_id == tenant_id]
-            if ws is not None:
-                conds.append(UsageLog.created_at >= ws)
-            if we is not None:
-                conds.append(UsageLog.created_at < we)
-            gf = group_id_filter(UsageLog.group_id, group_id)
-            if gf is not None:
-                conds.append(gf)
-            return conds
+        dims = {name: self._dimension(rows, key) for name, key in self._DIMENSIONS.items()}
+        group_names = self._group_names(db, rows)
+        top_users = self._top(dims["by_user"], top_n)
+        user_names = self._user_names(db, [k for k, _ in top_users])
 
-        base = _base(window_start, window_end)
+        def _entry(k: Any, v: Dict[str, Any], name: Optional[str] = None) -> Dict[str, Any]:
+            e = {"key": k, "cost": float(v["cost"]), "tokens": int(v["tokens"]), "requests": int(v["requests"])}
+            if name is not None:
+                e["name"] = name
+            return e
 
-        cost = func.coalesce(func.sum(UsageLog.estimated_cost), 0.0)
-        toks = func.coalesce(func.sum(UsageLog.total_tokens), 0)
-        reqs = func.count(UsageLog.id)
-
-        def _rows(group_cols, extra_filters=None, join_user=False, join_group=False) -> List[Any]:
-            q = db.query(*group_cols, cost, toks, reqs)
-            if join_user:
-                q = q.outerjoin(EndUser, EndUser.id == UsageLog.user_id)
-            if join_group:
-                q = q.outerjoin(ResourceGroup, ResourceGroup.id == UsageLog.group_id)
-            q = q.filter(*base)
-            for f in (extra_filters or []):
-                q = q.filter(f)
-            q = _apply_plane(q, plane)
-            q = q.group_by(*group_cols).order_by(cost.desc()).limit(top_n)
-            return q.all()
-
-        by_provider = [
-            {"key": r[0], "cost": float(r[-3]), "tokens": int(r[-2]), "requests": int(r[-1])}
-            for r in _rows([UsageLog.provider], [UsageLog.provider.isnot(None)])
-        ]
-        by_model = [
-            {"key": r[0], "cost": float(r[-3]), "tokens": int(r[-2]), "requests": int(r[-1])}
-            for r in _rows([UsageLog.model_name], [UsageLog.model_name.isnot(None)])
-        ]
-        # Team = resource group. Prefer the RG's authoritative current name
-        # (display_name → name) joined live, then the denormalised
-        # usage_logs.group_name, then the id. Imported usage rows don't carry
-        # group_name, so the join is what makes "By Team" show real names.
-        by_team = [
-            {"key": r[0], "name": (r[1] or r[2] or r[3] or r[0]),
-             "cost": float(r[-3]), "tokens": int(r[-2]), "requests": int(r[-1])}
-            for r in _rows(
-                [UsageLog.group_id, ResourceGroup.display_name,
-                 ResourceGroup.name, UsageLog.group_name],
-                [UsageLog.group_id.isnot(None)],
-                join_group=True,
-            )
-        ]
-        by_user = [
-            {"key": r[0], "name": (r[1] or r[2] or f"user:{r[0]}"),
-             "cost": float(r[-3]), "tokens": int(r[-2]), "requests": int(r[-1])}
-            for r in _rows([UsageLog.user_id, EndUser.username, EndUser.email],
-                           [UsageLog.user_id.isnot(None)], join_user=True)
-        ]
-        # Totals for the selected plane.
-        tq = _apply_plane(db.query(cost, toks, reqs).filter(*base), plane).one()
-        totals = {"cost": float(tq[0]), "tokens": int(tq[1]), "requests": int(tq[2])}
-
-        # Governed vs Observed split (always both, regardless of the selected
-        # plane — this is the two-plane hero).
-        def _plane_totals(p: str) -> Dict[str, Any]:
-            r = _apply_plane(db.query(cost, toks, reqs).filter(*base), p).one()
-            return {"cost": float(r[0]), "tokens": int(r[1]), "requests": int(r[2])}
-
-        by_source = {
-            "governed": _plane_totals(PLANE_GOVERNED),
-            "observed": _plane_totals(PLANE_OBSERVED),
+        out_dims = {
+            "by_provider": [_entry(k, v) for k, v in self._top(dims["by_provider"], top_n)],
+            "by_model": [_entry(k, v) for k, v in self._top(dims["by_model"], top_n)],
+            "by_team": [_entry(k, v, group_names.get(k, k)) for k, v in self._top(dims["by_team"], top_n)],
+            "by_user": [_entry(k, v, user_names.get(k) or f"user:{k}") for k, v in top_users],
         }
 
-        # ── The preceding equal-length window (compare=True) ─────────────
-        # Per-dimension previous values are fetched only for the keys the
-        # current window surfaced (IN-list, one grouped query per
-        # dimension): the question is "how did MY top rows move", not a
-        # second full top-N that may rank differently.
         previous: Optional[Dict[str, Any]] = None
         if compare:
             prev_start, prev_end = previous_window(window_start, window_end)
             if prev_start is not None:
-                prev_base = _base(prev_start, prev_end)
-
-                pt = _apply_plane(db.query(cost, toks, reqs).filter(*prev_base), plane).one()
-
-                def _prev_map(col, keys, join_user=False, join_group=False) -> Dict[Any, Dict[str, Any]]:
-                    if not keys:
-                        return {}
-                    q = db.query(col, cost, reqs)
-                    if join_user:
-                        q = q.outerjoin(EndUser, EndUser.id == UsageLog.user_id)
-                    if join_group:
-                        q = q.outerjoin(ResourceGroup, ResourceGroup.id == UsageLog.group_id)
-                    q = q.filter(*prev_base).filter(col.in_(keys))
-                    q = _apply_plane(q, plane).group_by(col)
-                    return {
-                        r[0]: {"cost": float(r[1]), "requests": int(r[2])}
-                        for r in q.all()
-                    }
-
-                dims = (
-                    ("by_provider", UsageLog.provider, by_provider, {}),
-                    ("by_model", UsageLog.model_name, by_model, {}),
-                    ("by_team", UsageLog.group_id, by_team, {"join_group": True}),
-                    ("by_user", UsageLog.user_id, by_user, {"join_user": True}),
-                )
-                for _name, col, rows, kw in dims:
-                    pm = _prev_map(col, [r["key"] for r in rows], **kw)
-                    for r in rows:
-                        p = pm.get(r["key"])
+                prev_rows = [
+                    r for r in self._rows(db, tenant_id, prev_start, prev_end, None, group_id)
+                    if _plane_wants(plane, r.plane)
+                ]
+                for name, key in self._DIMENSIONS.items():
+                    prev = self._dimension(prev_rows, key)
+                    for row in out_dims[name]:
+                        p = prev.get(row["key"])
                         # 0.0, not None: a key absent from the previous
                         # window genuinely spent nothing then — that IS
                         # the delta ("new spend"), not missing data.
-                        r["prev_cost"] = p["cost"] if p else 0.0
-                        r["prev_requests"] = p["requests"] if p else 0
-
+                        row["prev_cost"] = float(p["cost"]) if p else 0.0
+                        row["prev_requests"] = int(p["requests"]) if p else 0
                 previous = {
                     "start": prev_start.isoformat(),
                     "end": prev_end.isoformat() if prev_end else None,
-                    "totals": {
-                        "cost": float(pt[0]),
-                        "tokens": int(pt[1]),
-                        "requests": int(pt[2]),
-                    },
+                    "totals": self._totals(prev_rows),
+                    "by_resource_type": self._by_resource_type(prev_rows),
                 }
 
         return {
@@ -219,18 +419,20 @@ class CostMetricsService:
                 "end": window_end.isoformat() if window_end else None,
             },
             "plane": plane or "all",
-            "totals": totals,
-            "by_source": by_source,
-            "by_provider": by_provider,
-            "by_model": by_model,
-            "by_team": by_team,
-            "by_user": by_user,
+            "totals": self._totals(rows),
+            # The two-plane hero: always both, whatever plane is selected.
+            "by_source": {
+                PLANE_GOVERNED: self._totals(r for r in every if r.plane == PLANE_GOVERNED),
+                PLANE_OBSERVED: self._totals(r for r in every if r.plane == PLANE_OBSERVED),
+            },
+            "by_resource_type": self._by_resource_type(rows),
+            **out_dims,
             "previous": previous,
             "currency": "USD",
         }
 
     # ------------------------------------------------------------------ #
-    # Monthly LLM economics series
+    # Monthly model economics series
     # ------------------------------------------------------------------ #
     def monthly(
         self,
@@ -240,25 +442,16 @@ class CostMetricsService:
         plane: Optional[str] = None,
         group_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Per-calendar-month LLM cost/requests/tokens for the last
+        """Per-calendar-month model cost/requests/tokens for the last
         ``months`` months, plus the derived unit cost per 1,000 requests.
 
         Feeds Mission Control's "LLM Economics" tab charts: reduction work
         (smart routing, semantic cache) shows up as a falling unit-cost
-        line even while the volume bars keep growing — the one FinOps
-        story a period-total can't tell. LLM rows only: media/MCP rows
-        either bill in different units or carry no cost, and mixing them
-        in would flatten the very signal this series exists to show.
-
-        The month bucket is computed SQL-side. `to_char` exists only on
-        PostgreSQL; unit tests run on SQLite, whose spelling is
-        `strftime` — hence the explicit dialect switch rather than a
-        portable-looking expression that would quietly break one of the
-        two.
-        """
+        line even while the volume bars keep growing. Model rows only:
+        declared prices bill per call, and mixing them in would flatten the
+        very signal this series exists to show."""
         months = max(1, min(int(months or 12), 36))
         now = datetime.now(timezone.utc)
-        # First day of the window: month_start minus (months-1) whole months.
         year = now.year
         month = now.month - (months - 1)
         while month <= 0:
@@ -266,37 +459,23 @@ class CostMetricsService:
             year -= 1
         window_start = datetime(year, month, 1, tzinfo=timezone.utc)
 
-        dialect = db.get_bind().dialect.name
-        if dialect == "postgresql":
-            month_expr = func.to_char(UsageLog.created_at, "YYYY-MM")
-        else:
-            month_expr = func.strftime("%Y-%m", UsageLog.created_at)
-
-        cost = func.coalesce(func.sum(UsageLog.estimated_cost), 0.0)
-        toks = func.coalesce(func.sum(UsageLog.total_tokens), 0)
-        reqs = func.count(UsageLog.id)
-
-        q = db.query(month_expr.label("month"), cost, toks, reqs).filter(
-            UsageLog.tenant_id == tenant_id,
-            UsageLog.resource_type == "llm",
-            UsageLog.created_at >= window_start,
-        )
-        gf = group_id_filter(UsageLog.group_id, group_id)
-        if gf is not None:
-            q = q.filter(gf)
-        q = _apply_plane(q, plane)
-        rows = q.group_by("month").order_by("month").all()
-
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for r in self._rows(db, tenant_id, window_start, None, plane, group_id):
+            if r.cost_kind != COST_KIND_MODEL:
+                continue
+            b = buckets.setdefault(r.day.strftime("%Y-%m"), {"cost": 0.0, "tokens": 0, "requests": 0})
+            b["cost"] += r.cost
+            b["tokens"] += r.tokens
+            b["requests"] += r.calls
         data = [
             {
-                "month": r[0],
-                "cost_usd": round(float(r[1]), 6),
-                "tokens": int(r[2]),
-                "requests": int(r[3]),
-                "unit_cost_per_1k_usd": round(float(r[1]) / int(r[3]) * 1000.0, 4)
-                if int(r[3]) else 0.0,
+                "month": key,
+                "cost_usd": round(b["cost"], 6),
+                "tokens": int(b["tokens"]),
+                "requests": int(b["requests"]),
+                "unit_cost_per_1k_usd": round(b["cost"] / b["requests"] * 1000.0, 4) if b["requests"] else 0.0,
             }
-            for r in rows
+            for key, b in sorted(buckets.items())
         ]
         return {
             "months": months,
@@ -309,6 +488,14 @@ class CostMetricsService:
     # ------------------------------------------------------------------ #
     # Cost composition series (stacked-area feed)
     # ------------------------------------------------------------------ #
+    _SERIES_KEYS: Dict[str, Callable[[_Row], Any]] = {
+        "provider": lambda r: r.provider,
+        "model": lambda r: r.model_name,
+        "team": lambda r: r.group_id,
+        "resource_type": lambda r: r.resource_type,
+        "price_kind": lambda r: r.cost_kind if r.resource_type else None,
+    }
+
     def series(
         self,
         db: Session,
@@ -321,83 +508,48 @@ class CostMetricsService:
         end: Optional[datetime] = None,
         top_n: int = 5,
     ) -> Dict[str, Any]:
-        """Daily cost per dimension value (provider / model / team) — the
-        feed for the Cost tab's composition-over-time area chart.
+        """Daily cost per dimension value — the feed for the Cost tab's
+        composition-over-time area chart. Dimensions: provider, model,
+        team, `resource_type` (model, tool) and `price_kind` (model, tool,
+        resource, prompt, skill, a2a_task).
 
-        Always DAILY buckets: a year is ≤366 points per key, a trivial
-        payload, and the client rolls days up to weeks/months with the
-        same grain rule every other dashboard uses — putting the rollup
-        in SQL would just duplicate that rule in a second language.
-        Keys beyond the window's top ``top_n`` collapse into ``"other"``
-        so the chart's band count stays readable and the bands still sum
-        to the real total (a top-N chart that silently drops the tail
-        reads as "covered everything" when it didn't).
-        """
-        col = {
-            "provider": UsageLog.provider,
-            "model": UsageLog.model_name,
-            "team": UsageLog.group_id,
-        }.get(dimension)
-        if col is None:
+        Always DAILY buckets; the client rolls days up to weeks/months with
+        the grain rule every other dashboard uses. Keys beyond the window's
+        top ``top_n`` collapse into ``"other"`` so the bands still sum to
+        the real total."""
+        key_of = self._SERIES_KEYS.get(dimension)
+        if key_of is None:
             raise ValueError(f"unknown dimension: {dimension!r}")
-
         window_start, window_end = resolve_window(period_hours, start, end)
+        rows = [r for r in self._rows(db, tenant_id, window_start, window_end, plane, group_id)
+                if key_of(r) is not None]
 
-        conds = [UsageLog.tenant_id == tenant_id, col.isnot(None)]
-        if window_start is not None:
-            conds.append(UsageLog.created_at >= window_start)
-        if window_end is not None:
-            conds.append(UsageLog.created_at < window_end)
-        gf = group_id_filter(UsageLog.group_id, group_id)
-        if gf is not None:
-            conds.append(gf)
-
-        cost = func.coalesce(func.sum(UsageLog.estimated_cost), 0.0)
-        reqs = func.count(UsageLog.id)
-
-        # Top keys by window cost — everything else becomes "other".
-        top_q = _apply_plane(db.query(col, cost).filter(*conds), plane)
-        top_keys = [
-            r[0] for r in top_q.group_by(col).order_by(cost.desc()).limit(top_n).all()
-        ]
-
-        dialect = db.get_bind().dialect.name
-        if dialect == "postgresql":
-            day_expr = func.to_char(UsageLog.created_at, "YYYY-MM-DD")
-        else:
-            day_expr = func.strftime("%Y-%m-%d", UsageLog.created_at)
-
-        q = _apply_plane(
-            db.query(day_expr.label("day"), col, cost, reqs).filter(*conds), plane
-        ).group_by("day", col).order_by("day")
+        totals: Dict[Any, float] = defaultdict(float)
+        for r in rows:
+            totals[key_of(r)] += r.cost
+        top_keys = [k for k, _ in sorted(totals.items(), key=lambda kv: (-kv[1], str(kv[0])))[:top_n]]
 
         points: Dict[str, Dict[str, Dict[str, float]]] = {}
-        for day, key, c, n in q.all():
-            slot = points.setdefault(day, {})
-            k = key if key in top_keys else "other"
+        for r in rows:
+            slot = points.setdefault(r.day.isoformat(), {})
+            k = key_of(r)
+            k = k if k in top_keys else "other"
             agg = slot.setdefault(k, {"cost": 0.0, "requests": 0})
-            agg["cost"] += float(c)
-            agg["requests"] += int(n)
+            agg["cost"] += r.cost
+            agg["requests"] += r.calls
 
-        # Team keys are RG ids — resolve display names once.
         names: Dict[str, str] = {}
         if dimension == "team" and top_keys:
-            for gid, disp, name in (
-                db.query(ResourceGroup.id, ResourceGroup.display_name, ResourceGroup.name)
-                .filter(ResourceGroup.id.in_(top_keys))
-                .all()
-            ):
-                names[gid] = disp or name or gid
+            names = self._group_names(db, [r for r in rows if r.group_id in top_keys])
 
         return {
             "dimension": dimension,
             "grain": "day",
             "plane": plane or "all",
-            "keys": [
-                {"key": k, "name": names.get(k, k)} for k in top_keys
-            ] + ([{"key": "other", "name": "Other"}] if any(
-                "other" in day_vals for day_vals in points.values()
-            ) else []),
+            "keys": [{"key": k, "name": names.get(k, k)} for k in top_keys] + (
+                [{"key": "other", "name": "Other"}]
+                if any("other" in day_vals for day_vals in points.values()) else []
+            ),
             "window": {
                 "start": window_start.isoformat() if window_start else None,
                 "end": window_end.isoformat() if window_end else None,
@@ -512,12 +664,12 @@ class CostMetricsService:
     # ------------------------------------------------------------------ #
     # FOCUS export — the FinOps Open Cost & Usage Specification
     # ------------------------------------------------------------------ #
-    #: FOCUS 1.x column subset this export conforms to, in spec casing.
-    #: Deliberately a documented SUBSET: every column we emit follows the
-    #: spec's semantics; columns we cannot answer truthfully (SKU pricing,
-    #: region, commitment discounts) are omitted rather than filled with
-    #: guesses — FOCUS consumers treat missing columns as "not provided",
-    #: which is honest, where fabricated values would not be.
+    #: FOCUS 1.x column subset this export conforms to, in spec casing, and
+    #: the custom columns (FOCUS permits `x_`-prefixed ones) that carry the
+    #: declared-price detail. Deliberately a documented SUBSET: every column
+    #: we emit follows the spec's semantics; columns we cannot answer
+    #: truthfully (SKU pricing, region, commitment discounts) are omitted
+    #: rather than filled with guesses.
     FOCUS_COLUMNS = [
         "BilledCost", "EffectiveCost", "BillingAccountId", "BillingAccountName",
         "BillingCurrency", "BillingPeriodStart", "BillingPeriodEnd",
@@ -527,6 +679,8 @@ class CostMetricsService:
         "ResourceId", "ResourceName", "ResourceType",
         "ServiceCategory", "ServiceName", "SubAccountId", "SubAccountName",
         "Tags",
+        "x_ToolName", "x_PriceKind", "x_FailedCalls", "x_UnpricedCalls",
+        "x_ListCurrency", "x_ListUnitPrice", "x_FxRate",
     ]
 
     def focus_rows(
@@ -541,103 +695,117 @@ class CostMetricsService:
     ):
         """Daily-grain cost rows mapped onto FOCUS columns.
 
-        One row per (day × provider × model × resource group × resource
-        type): the granularity every FinOps platform ingests comfortably,
-        while a year of raw per-request rows (~350k+) would be an
-        anti-social default. Mapping:
+        * A model row per UTC day × provider × model × resource group:
+          ConsumedQuantity in tokens.
+        * A declared-price row per UTC day × price kind × target (MCP
+          server, skill or agent card) × item (tool, resource, prompt or
+          card skill) × resource group: ServiceName the target,
+          ChargeDescription "Declared tool price" (resource, prompt, skill,
+          A2A task), ConsumedQuantity the dispatched calls in their unit
+          (calls, reads, gets, invocations, tasks), BilledCost their declared
+          prices; `x_ToolName` the item, `x_PriceKind` the kind,
+          `x_FailedCalls` and `x_UnpricedCalls` the failed and unpriced
+          calls among them. One row per list price: `x_ListCurrency` the
+          currency the price was declared in, `x_ListUnitPrice` the declared
+          price per call in it and `x_FxRate` the US dollars per unit it was
+          charged at (USD and 1 for a price declared in US dollars; empty for
+          the unpriced calls, which have no list price). BillingCurrency is
+          always USD: BilledCost is what was charged.
 
-          BilledCost/EffectiveCost  = summed estimated_cost (we meter one
-                                      effective price; no separate billed
-                                      vs amortised view exists here)
-          BillingAccount            = the Brutor tenant
-          SubAccount                = the resource group (AI System / team)
-          Provider/Publisher/Issuer = the upstream model provider
-          Resource                  = the model
-          ConsumedQuantity/Unit     = tokens (LLM) or calls (other types)
-          ChargePeriod              = the UTC day; BillingPeriod = its month
-          Tags                      = provenance plane (governed/observed)
-
-        Yields dicts keyed by FOCUS_COLUMNS.
-        """
-        import calendar as _cal
+        The governed rows are the audit log's, as every other cost view and
+        the run ledger count them; observed rows are imported telemetry.
+        BillingAccount = the tenant, SubAccount = the resource group,
+        ChargePeriod = the UTC day, BillingPeriod = its month, Tags = the
+        provenance plane. Yields dicts keyed by FOCUS_COLUMNS."""
         import json as _json
 
         window_start, window_end = resolve_window(period_hours, start, end)
+        rows = self._rows(db, tenant_id, window_start, window_end, plane, group_id)
 
-        conds = [UsageLog.tenant_id == tenant_id]
-        if window_start is not None:
-            conds.append(UsageLog.created_at >= window_start)
-        if window_end is not None:
-            conds.append(UsageLog.created_at < window_end)
-        gf = group_id_filter(UsageLog.group_id, group_id)
-        if gf is not None:
-            conds.append(gf)
-
-        dialect = db.get_bind().dialect.name
-        if dialect == "postgresql":
-            day_expr = func.to_char(UsageLog.created_at, "YYYY-MM-DD")
-        else:
-            day_expr = func.strftime("%Y-%m-%d", UsageLog.created_at)
-
-        cost = func.coalesce(func.sum(UsageLog.estimated_cost), 0.0)
-        toks = func.coalesce(func.sum(UsageLog.total_tokens), 0)
-        reqs = func.count(UsageLog.id)
-        governed = func.sum(case((UsageLog.source == "gateway", 1), else_=0))
-
-        q = (
-            db.query(
-                day_expr.label("day"),
-                UsageLog.provider,
-                UsageLog.model_name,
-                UsageLog.resource_type,
-                UsageLog.group_id,
-                func.coalesce(ResourceGroup.display_name, ResourceGroup.name,
-                              UsageLog.group_name).label("group_label"),
-                cost, toks, reqs, governed,
+        grouped: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        for r in rows:
+            priced = r.resource_type == RESOURCE_TYPE_TOOL
+            key = (
+                r.day, r.plane, r.cost_kind, r.provider, r.model_name,
+                r.target_id if priced else None, r.target_name if priced else None,
+                r.capability_name if priced else None, r.group_id,
+                r.list_currency if priced else None,
+                _exact(r.list_unit_price) if priced else None,
+                _exact(r.fx_rate) if priced else None,
             )
-            .outerjoin(ResourceGroup, ResourceGroup.id == UsageLog.group_id)
-            .filter(*conds)
-        )
-        q = _apply_plane(q, plane)
-        q = q.group_by(
-            "day", UsageLog.provider, UsageLog.model_name,
-            UsageLog.resource_type, UsageLog.group_id, "group_label",
-        ).order_by("day")
+            agg = grouped.setdefault(key, {"cost": 0.0, "tokens": 0, "calls": 0, "failed": 0, "unpriced": 0})
+            agg["cost"] += r.cost
+            agg["tokens"] += r.tokens
+            agg["calls"] += r.calls
+            agg["failed"] += r.failed
+            agg["unpriced"] += r.unpriced
+        group_names = self._group_names(db, rows)
 
-        for day, provider, model, rtype, gid, glabel, c, t, n, gov in q.yield_per(1000):
-            y, m, d = (int(x) for x in day.split("-"))
-            month_end_day = _cal.monthrange(y, m)[1]
-            is_llm = (rtype or "llm") == "llm"
-            plane_tag = ("governed" if int(gov or 0) == int(n) else
-                         "observed" if int(gov or 0) == 0 else "mixed")
-            yield {
-                "BilledCost": round(float(c), 6),
-                "EffectiveCost": round(float(c), 6),
+        for key in sorted(grouped, key=lambda k: tuple("" if v is None else str(v) for v in k)):
+            day, plane_of, kind, provider, model, target_id, target_name, item, gid, cur, unit, rate = key
+            agg = grouped[key]
+            y, m = day.year, day.month
+            month_end_day = calendar.monthrange(y, m)[1]
+            stamp = day.isoformat()
+            row = {
+                "BilledCost": round(agg["cost"], 8),
+                "EffectiveCost": round(agg["cost"], 8),
                 "BillingAccountId": tenant_id,
                 "BillingAccountName": tenant_id,
                 "BillingCurrency": "USD",
                 "BillingPeriodStart": f"{y:04d}-{m:02d}-01T00:00:00Z",
                 "BillingPeriodEnd": f"{y:04d}-{m:02d}-{month_end_day:02d}T23:59:59Z",
-                "ChargePeriodStart": f"{day}T00:00:00Z",
-                "ChargePeriodEnd": f"{day}T23:59:59Z",
+                "ChargePeriodStart": f"{stamp}T00:00:00Z",
+                "ChargePeriodEnd": f"{stamp}T23:59:59Z",
                 "ChargeCategory": "Usage",
-                "ChargeDescription": (
-                    f"{model or rtype or 'usage'} via Brutor Agent Control"
-                ),
-                "ConsumedQuantity": int(t) if is_llm else int(n),
-                "ConsumedUnit": "tokens" if is_llm else "calls",
-                "InvoiceIssuerName": provider or "unknown",
-                "ProviderName": provider or "unknown",
-                "PublisherName": provider or "unknown",
-                "ResourceId": model or (rtype or "unknown"),
-                "ResourceName": model or (rtype or "unknown"),
-                "ResourceType": rtype or "llm",
                 "ServiceCategory": "AI and Machine Learning",
-                "ServiceName": f"{provider or 'unknown'} ({rtype or 'llm'})",
                 "SubAccountId": gid or "",
-                "SubAccountName": glabel or "",
-                "Tags": _json.dumps({"brutor/plane": plane_tag}),
+                "SubAccountName": group_names.get(gid, "") if gid else "",
+                "Tags": _json.dumps({"brutor/plane": plane_of}),
+                "x_FailedCalls": agg["failed"],
             }
+            if kind in PRICE_KINDS:
+                name = target_name or target_id or "unknown"
+                row.update({
+                    "ChargeDescription": CHARGE_DESCRIPTIONS[kind],
+                    "ConsumedQuantity": agg["calls"],
+                    "ConsumedUnit": CONSUMED_UNITS[kind],
+                    "InvoiceIssuerName": name,
+                    "ProviderName": name,
+                    "PublisherName": name,
+                    "ResourceId": target_id or "unknown",
+                    "ResourceName": name,
+                    "ResourceType": kind,
+                    "ServiceName": name,
+                    "x_ToolName": item or "",
+                    "x_PriceKind": kind,
+                    "x_UnpricedCalls": agg["unpriced"],
+                    "x_ListCurrency": cur or "",
+                    "x_ListUnitPrice": unit or "",
+                    "x_FxRate": rate or "",
+                })
+            else:
+                rtype = "llm" if kind == COST_KIND_MODEL else kind
+                is_model = kind == COST_KIND_MODEL
+                row.update({
+                    "ChargeDescription": f"{model or rtype or 'usage'} via Brutor Agent Control",
+                    "ConsumedQuantity": agg["tokens"] if is_model else agg["calls"],
+                    "ConsumedUnit": "tokens" if is_model else "calls",
+                    "InvoiceIssuerName": provider or "unknown",
+                    "ProviderName": provider or "unknown",
+                    "PublisherName": provider or "unknown",
+                    "ResourceId": model or (rtype or "unknown"),
+                    "ResourceName": model or (rtype or "unknown"),
+                    "ResourceType": rtype or "llm",
+                    "ServiceName": f"{provider or 'unknown'} ({rtype or 'llm'})",
+                    "x_ToolName": "",
+                    "x_PriceKind": "",
+                    "x_UnpricedCalls": 0,
+                    "x_ListCurrency": "",
+                    "x_ListUnitPrice": "",
+                    "x_FxRate": "",
+                })
+            yield row
 
 
     # ------------------------------------------------------------------ #

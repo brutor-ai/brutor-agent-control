@@ -49,9 +49,10 @@ the SQL shape.
 """
 
 import json
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, Literal, Optional, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
+from app.core.model_base import BrutorModel
 from sqlalchemy import text
 
 from app.core.logging_system import BrutorLogger
@@ -91,6 +92,16 @@ CHANNEL_MAINTENANCE = "brutor:maintenance"
 CHANNEL_CACHE_STATS_REQUEST = "brutor:cache:stats:request"
 CHANNEL_CACHE_STATS_REPLY = "brutor:cache:stats:reply"
 
+# Acknowledged actions. An action that changes state the gateway replicas
+# hold (a counter reset or cooldown release on CHANNEL_COUNTERS_RESET, a
+# Redis recycle on CHANNEL_REDIS_RECYCLE) carries a correlation_id, and every
+# gateway-core replica answers it on CHANNEL_SYSTEM_ACK with what it did
+# (`SystemAckPayload`). The control plane counts the live replicas first and
+# writes the action's audit row only once they answered or the deadline
+# passed (`replica_ack.py`).
+CHANNEL_REDIS_RECYCLE = "brutor:redis:recycle"
+CHANNEL_SYSTEM_ACK = "brutor:system:ack"
+
 
 # Postgres NOTIFY message body has an 8000-byte wire cap; reserving
 # half of that as headroom keeps a future scope-id or per-tenant
@@ -107,7 +118,7 @@ PAYLOAD_BYTE_LIMIT = 4000
 # ---------------------------------------------------------------------------
 
 
-class _StrictPayload(BaseModel):
+class _StrictPayload(BrutorModel):
     """Common config: extras forbidden so a typo in a key name fails
     fast rather than reaching the subscriber as a silently-ignored
     field."""
@@ -116,10 +127,16 @@ class _StrictPayload(BaseModel):
 
 
 class CountersResetPayload(_StrictPayload):
-    """`brutor:counters:reset` — wipe rate-limit / quota counters for
-    a scoped subject in every gateway-core replica's in-memory map +
-    the matching Redis-backed quota key."""
+    """`brutor:counters:reset` — reset a subject's rate-limit state (or,
+    with `release_cooldown`, end its cooldowns): one atomic script on the
+    shared counters in Redis, then each gateway-core replica's own state.
+    Every replica acknowledges on `brutor:system:ack`."""
 
+    correlation_id: str = Field(
+        min_length=8,
+        max_length=64,
+        description="Names the action: every replica's acknowledgement carries it.",
+    )
     scope: str = Field(
         description="What the counter is keyed on. See "
         "`api/v1/models/admin/system_ops.py::CounterScope`.",
@@ -127,16 +144,68 @@ class CountersResetPayload(_StrictPayload):
     id: str = Field(min_length=1, max_length=255)
     limit_types: Optional[list[str]] = Field(
         default=None,
-        description="Subset of buckets to drop. NULL = all buckets for the scope.",
+        description="Kinds of limit to reset. NULL = every kind.",
     )
-    tenant_id: Optional[str] = Field(
-        default=None,
+    tenant_id: str = Field(
+        min_length=1,
         max_length=255,
         description=(
-            "Tenant the action targets. Subscribers filter by this so a "
-            "cross-tenant sysadmin reset stays scoped on the receiving side."
+            "Tenant the action targets: every key the action drops is the "
+            "tenant's, so a reset never crosses tenants."
         ),
     )
+    release_cooldown: Optional[bool] = Field(
+        default=None,
+        description="True: end the subject's cooldowns instead of resetting its counters.",
+    )
+
+
+class RedisRecyclePayload(_StrictPayload):
+    """`brutor:redis:recycle` — every gateway-core replica closes its Redis
+    connection on the server and opens a new one, then acknowledges."""
+
+    correlation_id: str = Field(min_length=8, max_length=64)
+
+
+class SharedOutcome(BrutorModel):
+    """What a reset or release did on the shared counters, as one replica
+    reports it: `applied` (its run of the script), `already_applied`
+    (another replica's run had), or `unreachable`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["applied", "already_applied", "unreachable"]
+    removed: Optional[int] = Field(default=None, ge=0)
+    error: Optional[str] = None
+
+
+class RecycleOutcome(BrutorModel):
+    """The replica's connection id on the Redis server before and after."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    previous_client_id: int
+    client_id: int
+
+
+class SystemAckPayload(BrutorModel):
+    """`brutor:system:ack` — one gateway-core replica's answer to an
+    acknowledged action (`system_notify.rs`, `SystemAckPayload`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correlation_id: str = Field(min_length=1, max_length=64)
+    action: Literal["counters_reset", "cooldown_release", "redis_recycle"]
+    instance_id: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The replica's id, as its listener connection's application name carries it.",
+    )
+    applied: bool
+    shared: Optional[SharedOutcome] = None
+    local_removed: Optional[int] = Field(default=None, ge=0)
+    recycle: Optional[RecycleOutcome] = None
+    error: Optional[str] = None
 
 
 class CacheInvalidatePayload(_StrictPayload):
@@ -302,6 +371,8 @@ _CHANNEL_REGISTRY: Dict[str, type[BaseModel]] = {
     CHANNEL_MAINTENANCE: MaintenancePayload,
     CHANNEL_CACHE_STATS_REQUEST: CacheStatsRequestPayload,
     CHANNEL_CACHE_STATS_REPLY: CacheStatsReplyPayload,
+    CHANNEL_REDIS_RECYCLE: RedisRecyclePayload,
+    CHANNEL_SYSTEM_ACK: SystemAckPayload,
 }
 
 
@@ -358,33 +429,9 @@ class _SupportsExecute(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def publish_system_notify(
-    db: _SupportsExecute,
-    channel: str,
-    payload: Dict[str, Any],
-) -> str:
-    """Validate and publish one NOTIFY message.
-
-    Args:
-        db: A SQLAlchemy Session (or any object with the same
-            `.execute(stmt, params)` shape — used by tests).
-        channel: Must be one of the `CHANNEL_*` constants. Free-text
-            channel strings are rejected — see UnknownChannelError.
-        payload: Dict that validates against the channel's declared
-            Pydantic model. Pass values straight from the endpoint's
-            request body; the model rejects unknown keys.
-
-    Returns:
-        The exact JSON-serialised payload string that landed on the
-        wire. Useful for endpoint tests that want to assert "this is
-        what every replica received".
-
-    Raises:
-        UnknownChannelError: `channel` not in _CHANNEL_REGISTRY.
-        PayloadValidationError: `payload` doesn't fit the channel's
-            declared shape.
-        PayloadTooLargeError: serialised payload > PAYLOAD_BYTE_LIMIT.
-    """
+def serialise_system_notify(channel: str, payload: Dict[str, Any]) -> str:
+    """Validate `payload` against `channel`'s model and serialise it as the
+    wire carries it. Raises like `publish_system_notify`."""
     if channel not in _CHANNEL_REGISTRY:
         raise UnknownChannelError(
             f"NOTIFY channel {channel!r} is not in the registry. "
@@ -419,6 +466,38 @@ def publish_system_notify(
             f"{PAYLOAD_BYTE_LIMIT}-byte cap. Trim the payload and have "
             "the subscriber re-read details from the DB by id."
         )
+
+    return payload_json
+
+
+def publish_system_notify(
+    db: _SupportsExecute,
+    channel: str,
+    payload: Dict[str, Any],
+) -> str:
+    """Validate and publish one NOTIFY message.
+
+    Args:
+        db: A SQLAlchemy Session (or any object with the same
+            `.execute(stmt, params)` shape — used by tests).
+        channel: Must be one of the `CHANNEL_*` constants. Free-text
+            channel strings are rejected — see UnknownChannelError.
+        payload: Dict that validates against the channel's declared
+            Pydantic model. Pass values straight from the endpoint's
+            request body; the model rejects unknown keys.
+
+    Returns:
+        The exact JSON-serialised payload string that landed on the
+        wire. Useful for endpoint tests that want to assert "this is
+        what every replica received".
+
+    Raises:
+        UnknownChannelError: `channel` not in _CHANNEL_REGISTRY.
+        PayloadValidationError: `payload` doesn't fit the channel's
+            declared shape.
+        PayloadTooLargeError: serialised payload > PAYLOAD_BYTE_LIMIT.
+    """
+    payload_json = serialise_system_notify(channel, payload)
 
     # `pg_notify(text, text)` is the SQL function form — both args are
     # parameterised so a channel name that ever contains a colon-rich

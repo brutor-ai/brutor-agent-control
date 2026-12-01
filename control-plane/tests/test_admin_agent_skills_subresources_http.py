@@ -188,8 +188,13 @@ def _zip(files: dict) -> bytes:
 
 
 def _md(name: str, **front) -> str:
+    front.setdefault("description", "A skill.")
     lines = [f"name: {name}"] + [f"{k}: {v}" for k, v in front.items()]
     return "---\n" + "\n".join(lines) + "\n---\n# Body\n\nFirst paragraph of the body.\n"
+
+
+def _settings(version: str) -> str:
+    return f'format: brutor.skill/1\nversion: "{version}"\n'
 
 
 class TestImport:
@@ -209,8 +214,9 @@ class TestImport:
 
     def test_imports_the_skill_its_scripts_and_resources(self, h):
         data = _zip({
-            "zip-one/SKILL.md": _md("zip-one", description="Imported", version="2.3.4", license="MIT",
-                                    **{"allowed-tools": "a, b"}, author="me"),
+            "zip-one/SKILL.md": _md("zip-one", description="Imported", license="MIT",
+                                    **{"allowed-tools": "a b", "metadata": "\n  author: me"}),
+            "zip-one/brutor.skill.yaml": _settings("2.3.4"),
             "zip-one/scripts/run.py": "print(1)",
             "zip-one/references/REF.md": "ref",
             "zip-one/templates/t.md": "tmpl",
@@ -225,33 +231,35 @@ class TestImport:
         assert result["resources_count"] >= 3
         row = self._skill_row(h, "t1", "zip-one")
         assert (row.version, row.description, row.tenant_id) == ("2.3.4", "Imported", "t1")
-        assert row.allowed_tools == ["a", "b"]
+        assert row.allowed_tools == "a b" and row.skill_metadata == {"author": "me"}
         got = h.client.get(f"{BASE}/{row.id}/scripts", headers=h.headers("t1"))
         assert got.status_code == 200 and "run.py" in got.text
 
-    def test_a_traversal_entry_in_the_zip_is_not_stored(self, h):
-        data = _zip({"slip/SKILL.md": _md("slip-skill"), "slip/scripts/../../../evil.py": "print(1)",
+    def test_a_traversal_entry_in_the_zip_refuses_the_skill(self, h):
+        data = _zip({"slip/SKILL.md": _md("slip"), "slip/scripts/../../../evil.py": "print(1)",
                      "slip/scripts/ok.py": "print(2)"})
-        r = self._post(h, ("slip.zip", data))
-        assert r.json()["results"][0]["success"] is True, r.text
-        row = self._skill_row(h, "t1", "slip-skill")
-        listed = h.client.get(f"{BASE}/{row.id}/scripts", headers=h.headers("t1"))
-        assert "ok.py" in listed.text and "evil" not in listed.text
+        result = self._post(h, ("slip.zip", data)).json()["results"][0]
+        assert result["success"] is False and result["reason"] == "archive_path", result
+        assert self._skill_row(h, "t1", "slip") is None
 
     def test_flat_layout_and_defaults(self, h):
-        r = self._post(h, ("Flat Skill.zip", _zip({"SKILL.md": "# Heading\n\nJust a body."})))
+        r = self._post(h, ("flat-skill.zip", _zip({"SKILL.md": _md("flat-skill")})))
         assert r.json()["results"][0]["success"] is True, r.text
         row = self._skill_row(h, "t1", "flat-skill")
-        assert row.version == "1.0.0" and row.description
+        assert row.version == "1.0.0" and row.description == "A skill."
+
+    def test_a_flat_layout_is_named_by_the_zip(self, h):
+        result = self._post(h, ("Flat Skill.zip", _zip({"SKILL.md": _md("flat-skill")}))).json()["results"][0]
+        assert result["success"] is False and result["reason"] == "name_directory_mismatch", result
 
     def test_the_same_version_twice_is_refused(self, h):
-        data = _zip({"dup/SKILL.md": _md("dup-skill", version="1.0.0")})
+        data = _zip({"dup-skill/SKILL.md": _md("dup-skill"), "dup-skill/brutor.skill.yaml": _settings("1.0.0")})
         assert self._post(h, ("dup.zip", data)).json()["results"][0]["success"] is True
         again = self._post(h, ("dup.zip", data)).json()["results"][0]
         assert again["success"] is False and "already exists" in again["error"]
 
     def test_the_same_name_in_another_tenant_is_its_own_skill(self, h):
-        data = _zip({"shared/SKILL.md": _md("shared-skill", version="1.0.0")})
+        data = _zip({"shared-skill/SKILL.md": _md("shared-skill")})
         assert self._post(h, ("s.zip", data), tenant="t1").json()["results"][0]["success"] is True
         assert self._post(h, ("s.zip", data), tenant="t2").json()["results"][0]["success"] is True
         assert self._skill_row(h, "t2", "shared-skill").tenant_id == "t2"
@@ -260,7 +268,7 @@ class TestImport:
         "name,data,error",
         [
             ("notes.txt", b"plain", ".zip"),
-            ("bad.zip", b"not a zip", "Invalid zip"),
+            ("bad.zip", b"not a zip", "not a zip archive"),
             ("empty.zip", _zip({"readme.md": "no skill"}), "No SKILL.md"),
         ],
     )
@@ -271,13 +279,13 @@ class TestImport:
         assert result["success"] is False and error in result["error"]
 
     def test_one_bad_zip_does_not_stop_the_others(self, h):
-        good = _zip({"mixed/SKILL.md": _md("mixed-good", version="1.0.0")})
+        good = _zip({"mixed-good/SKILL.md": _md("mixed-good")})
         body = self._post(h, ("bad.zip", b"nope"), ("good.zip", good)).json()
         assert [x["success"] for x in body["results"]] == [False, True]
         assert self._skill_row(h, "t1", "mixed-good") is not None
 
     def test_needs_the_create_permission(self, h):
-        data = _zip({"perm/SKILL.md": _md("perm-skill")})
+        data = _zip({"perm-skill/SKILL.md": _md("perm-skill")})
         limited = h.limited_headers("t1", [Permission.AGENT_SKILL_READ])
         assert self._post(h, ("p.zip", data), headers=limited).status_code == 403
         assert self._skill_row(h, "t1", "perm-skill") is None
@@ -297,7 +305,7 @@ class TestLifecycleRefusals:
 
     def test_search_and_catalog_show_only_this_tenant(self, h):
         mine, theirs = _skill(h, "t1", name="findable-mine"), _skill(h, "t2", name="findable-theirs")
-        r = h.client.post(f"{BASE}/search", json={"query": "findable"}, headers=h.headers("t1"))
+        r = h.client.post(f"{BASE}/search", json={"name": "findable"}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
         assert "findable-mine" in r.text and "findable-theirs" not in r.text
         del mine, theirs

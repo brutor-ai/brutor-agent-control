@@ -1,71 +1,340 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://docs.brutor.ai/standards/ai-system-contract/1.0/schema.json",
+  "$id": "https://docs.brutor.ai/standards/ai-system-contract/1.1/schema.json",
   "title": "AI System Contract",
   "description": "A hash-pinned, versioned declaration of everything an AI System may do (the resolved authorization closure) and what it should achieve (the operating envelope), generated from live configuration and approved as a unit. spec ai.brutor/ai-system-contract, version 1.x: additive changes only; consumers must tolerate unknown fields.",
   "type": "object",
   "additionalProperties": true,
-  "required": ["spec", "spec_version", "generated_at", "system", "contract", "closure"],
+  "required": [
+    "spec",
+    "spec_version",
+    "generated_at",
+    "system",
+    "contract",
+    "closure"
+  ],
   "properties": {
-    "spec": { "const": "ai.brutor/ai-system-contract" },
-    "spec_version": { "type": "string", "pattern": "^1\\.\\d+$" },
-    "generated_at": { "type": "string", "format": "date-time" },
-    "tenant_id": { "type": "string" },
+    "spec": {
+      "const": "ai.brutor/ai-system-contract"
+    },
+    "spec_version": {
+      "type": "string",
+      "pattern": "^1\\.\\d+$"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
     "system": {
       "type": "object",
-      "required": ["id", "name"],
+      "required": [
+        "id",
+        "name"
+      ],
       "additionalProperties": true,
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "system_kind": { "type": ["string", "null"] }
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "system_kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "contract": {
       "type": "object",
-      "required": ["version", "hash", "status"],
+      "required": [
+        "version",
+        "hash",
+        "status"
+      ],
       "additionalProperties": true,
       "properties": {
-        "version": { "type": "integer", "minimum": 1 },
-        "hash": { "type": "string", "minLength": 16 },
-        "hash_algorithm": { "type": "string" },
-        "status": { "enum": ["draft", "active", "superseded", "rejected"] },
-        "created_at": { "type": ["string", "null"] },
-        "created_by": { "type": ["string", "null"] },
-        "approved_by": { "type": ["string", "null"] },
-        "approved_at": { "type": ["string", "null"] },
-        "promoted_at": { "type": ["string", "null"] },
-        "diff_from_version": { "type": ["integer", "null"] },
-        "diff_summary": { "type": ["object", "null"] }
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "hash": {
+          "type": "string",
+          "minLength": 16
+        },
+        "hash_algorithm": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "active",
+            "superseded",
+            "rejected"
+          ]
+        },
+        "created_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "promoted_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diff_from_version": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "diff_summary": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
       }
     },
     "closure": {
       "type": "object",
       "description": "The resolved authorization closure the hash covers. Composition is additive up the inheritance chain; limits and governance compose restrictively, min-wins.",
-      "required": ["schema_version", "ai_system", "composition", "limits", "governance"],
+      "required": [
+        "schema_version",
+        "ai_system",
+        "composition",
+        "limits",
+        "governance"
+      ],
       "additionalProperties": true,
       "properties": {
-        "schema_version": { "type": "integer" },
+        "schema_version": {
+          "type": "integer"
+        },
         "ai_system": {
           "type": "object",
-          "required": ["id"],
-          "additionalProperties": true
+          "required": [
+            "id"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "enforce_declared_skills": {
+              "type": "boolean",
+              "description": "Since 1.1: the gateway refuses a skill version or content hash this contract does not declare (proxy subtype skill_contract_undeclared). Absent: flagged on the record only."
+            }
+          }
         },
-        "autonomy_level": { "type": ["string", "null"] },
-        "composition": { "type": "object" },
-        "limits": { "type": "object" },
-        "governance": { "type": "object" },
+        "autonomy_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "composition": {
+          "type": "object",
+          "properties": {
+            "skills": {
+              "type": "array",
+              "description": "The skills the system may load, read, render and run, each pinned to the exact content approved. Since 1.1 an entry declares its version and content_hash; the gateway checks the skill it resolved against them and flags (or, with ai_system.enforce_declared_skills, refuses) a version or digest the contract does not declare. A missing or null content_hash declares no content.",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "additionalProperties": true,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64
+                  },
+                  "content_hash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "limits": {
+          "type": "object"
+        },
+        "governance": {
+          "type": "object"
+        },
         "operating_envelope": {
           "type": "object",
-          "description": "Declared bounds on cost and outcome mix. Every term is computable from gateway-observed ledger facts; there is deliberately no correctness term, because a proxy has no ground truth.",
+          "description": "Declared bounds on cost and outcome mix, and the price requirements. Every graded term is computable from gateway-observed ledger facts; there is deliberately no correctness term, because a proxy has no ground truth.",
           "additionalProperties": false,
           "properties": {
-            "max_cost_per_run_usd": { "type": "number", "exclusiveMinimum": 0 },
-            "max_monthly_cost_usd": { "type": "number", "exclusiveMinimum": 0 },
-            "min_completion_rate": { "type": "number", "minimum": 0, "maximum": 1 },
-            "max_error_rate": { "type": "number", "minimum": 0, "maximum": 1 },
-            "max_abandoned_rate": { "type": "number", "minimum": 0, "maximum": 1 },
-            "max_approval_escalation_rate": { "type": "number", "minimum": 0, "maximum": 1 }
+            "max_abandoned_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "max_actions_per_run": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "max_approval_escalation_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "max_avg_cost_per_completed_task_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_calls_per_action_per_run": {
+              "type": "object",
+              "maxProperties": 50,
+              "propertyNames": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000
+              }
+            },
+            "max_calls_per_surface_per_run": {
+              "type": "object",
+              "maxProperties": 50,
+              "propertyNames": {
+                "enum": [
+                  "mcp",
+                  "system",
+                  "skill",
+                  "a2a"
+                ]
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000
+              }
+            },
+            "max_cost_per_run_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_cost_per_session_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_delegation_depth_per_run": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "max_duration_seconds_per_run": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "max_error_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "max_llm_calls_per_run": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "max_monthly_cost_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "max_new_runs_per_window": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "max_open_runs_per_principal": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1,
+              "maximum": 100000
+            },
+            "max_tokens_per_run": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1
+            },
+            "min_completion_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "new_runs_window_seconds": {
+              "type": "number",
+              "minimum": 1,
+              "multipleOf": 1,
+              "maximum": 2678400
+            },
+            "require_resource_prices": {
+              "type": "boolean",
+              "const": true
+            },
+            "require_tool_prices": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "patternProperties": {
+            "^avg_cost_per_outcome:[a-z0-9_-]{1,48}(\\.[a-z0-9_-]{1,48})?$": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "^max_outcome_share:[a-z0-9_-]{1,48}(\\.[a-z0-9_-]{1,48})?$": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
           }
         }
       }

@@ -28,8 +28,6 @@ import pytest
 from pydantic import ValidationError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.models.admin import guardrail as schema
@@ -37,6 +35,7 @@ from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES
 from app.database.models import guardrail_config as model
 from app.services.guardrails import per_surface
 from tests.core_repo import core_revision, core_source
+from tests.shared_vocabulary import HOST_GUARDRAIL_SURFACES
 
 REPO = Path(__file__).resolve().parents[1]
 SURFACE_COLUMNS = (
@@ -93,14 +92,15 @@ def test_the_gateway_reads_a_list_as_this_file_says():
         assert piece in source, f"check_runs_on_surface changed in the gateway ({piece!r})" + _read()
 
 
-def test_a_name_the_gateway_lists_and_never_asks_for_is_not_a_surface_here():
-    """`mcp_registration` is in the gateway's list of names and no check's
-    surface list is asked for it (the registration scan has a switch of its
-    own): accepted here, it would be an entry that does nothing."""
+def test_the_gateways_list_of_names_is_the_check_surfaces():
+    """Every name a check's surface list may hold, in the gateway and here,
+    and nothing else (the registration scan has no switch). The gateway also
+    lists the surfaces only an Enterprise feature writes
+    (`tests/test_shared_vocabulary.py` holds those)."""
     listed = _array(_gateway("per_surface.rs"), "pub const VALID_SURFACE_TOKENS: &[&str] = &[")
-    assert sorted(set(listed) - set(gateway_surfaces())) == ["mcp_registration"], _read()
+    assert sorted(set(listed) - set(gateway_surfaces())) == sorted(HOST_GUARDRAIL_SURFACES), _read()
     assert set(gateway_surfaces()) <= set(listed), _read()
-    assert "mcp_registration" not in GUARDRAIL_CHECK_SURFACES
+    assert sorted(gateway_surfaces()) == sorted(GUARDRAIL_CHECK_SURFACES), _read()
 
 
 def test_the_default_sets_are_the_gateways():
@@ -181,15 +181,15 @@ def test_no_source_names_a_surface_the_gateway_dropped():
     assert found == []
 
 
-def test_the_surfaces_of_the_test_route_are_the_gateways():
-    """`POST .../guardrails/test` names a surface the way the gateway's gate
-    does: an LLM route by its own name, MCP and skills by kind with a
-    direction beside it."""
-    body = _function(_gateway("mod.rs"), "fn surface_enabled(")
-    kinds = list(dict.fromkeys(re.findall(r'\("([a-z0-9_]+)", (?:_|SurfaceKind::\w+)\) =>', body)))
-    assert sorted(schema.ALLOWED_SURFACES) == sorted(kinds), "surface_enabled changed in the gateway" + _read()
-    with pytest.raises(ValidationError):
-        schema.GuardrailTestRequest(content="x", surface="llm")
+def test_the_surfaces_of_the_test_route_are_the_check_surfaces():
+    """`POST .../guardrails/test` names the check surface the content
+    arrives on, each with its direction in its name (`mcp_output`), as the
+    gateway's test route takes it; a bare kind (`mcp`) is not one."""
+    for surface in GUARDRAIL_CHECK_SURFACES:
+        assert schema.GuardrailTestRequest(content="x", surface=surface, config_id="c").surface == surface
+    for bad in ("llm", "mcp", "skill"):
+        with pytest.raises(ValidationError):
+            schema.GuardrailTestRequest(content="x", surface=bad, config_id="c")
 
 
 def test_a_check_without_a_list_is_stored_as_sql_null():

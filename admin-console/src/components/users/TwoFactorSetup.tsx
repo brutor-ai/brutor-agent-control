@@ -4,11 +4,12 @@
  */
 
 import { useState } from 'react';
-import { Shield, ShieldCheck, ShieldOff, Loader, AlertTriangle } from 'lucide-react';
+import { Shield, ShieldCheck, ShieldOff, Loader, AlertTriangle, KeyRound } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import { errorMessage, errorStatus } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
-import { BackupCodesPanel, TwoFactorQrStep } from './TwoFactorPieces';
+import { RecoveryCodesPanel, TwoFactorQrStep } from './TwoFactorPieces';
+import type { TwoFactorStatus } from '../../lib/gatewayApi/auth';
 
 interface TwoFactorSetupProps {
     onStatusChange?: (enabled: boolean) => void;
@@ -16,11 +17,11 @@ interface TwoFactorSetupProps {
 
 export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
     const { gatewayClient } = useGateway();
-    const [status, setStatus] = useState<{ enabled: boolean; verified_at?: string } | null>(null);
+    const [status, setStatus] = useState<TwoFactorStatus | null>(null);
     const [loading, setLoading] = useState(false);
-    const [step, setStep] = useState<'idle' | 'qr' | 'backup' | 'disable'>('idle');
+    const [step, setStep] = useState<'idle' | 'qr' | 'codes' | 'disable' | 'regenerate'>('idle');
     const [qrData, setQrData] = useState<{ qr_code: string; secret: string } | null>(null);
-    const [backupCodes, setBackupCodes] = useState<string[]>([]);
+    const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
     const [code, setCode] = useState('');
     const [error, setError] = useState('');
     const [statusFailed, setStatusFailed] = useState(false);
@@ -61,12 +62,31 @@ export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
         setLoading(true);
         try {
             const resp = await gatewayClient?.verifyTwoFactorSetup(code);
-            setBackupCodes(resp?.backup_codes || []);
-            setStep('backup');
-            setStatus({ enabled: true });
+            const codes = resp?.recovery_codes ?? [];
+            setRecoveryCodes(codes);
+            setStep('codes');
+            setStatus({ enabled: true, recovery_codes_remaining: codes.length });
             onStatusChange?.(true);
         } catch (e) {
             setError(errorMessage(e, 'Invalid code. Try again.'));
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    // New recovery codes replace every old one; a current code from the
+    // authenticator app is what makes them.
+    const regenerate = async () => {
+        setError('');
+        if (code.length < 6) { setError('Enter your current 6-digit code'); return; }
+        setLoading(true);
+        try {
+            const codes = (await gatewayClient?.regenerateRecoveryCodes(code))?.recovery_codes ?? [];
+            setRecoveryCodes(codes);
+            setStatus((prev) => ({ enabled: prev?.enabled ?? true, verified_at: prev?.verified_at, recovery_codes_remaining: codes.length }));
+            setStep('codes');
+        } catch (e) {
+            setError(errorMessage(e, 'Invalid code'));
         } finally {
             setLoading(false);
         }
@@ -161,12 +181,29 @@ export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
             )}
 
             {step === 'idle' && status?.enabled && (
-                <button
-                    onClick={() => { setStep('disable'); setCode(''); setError(''); }}
-                    className="px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm flex items-center gap-2"
-                >
-                    <ShieldOff className="w-4 h-4" /> Disable 2FA
-                </button>
+                <div className="space-y-3">
+                    {typeof status.recovery_codes_remaining === 'number' && (
+                        <p className={`text-sm ${status.recovery_codes_remaining <= 2 ? 'text-amber-700 dark:text-amber-400' : 'text-muted'}`}>
+                            {status.recovery_codes_remaining === 1
+                                ? '1 recovery code left'
+                                : `${status.recovery_codes_remaining} recovery codes left`}
+                        </p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                        <button
+                            onClick={() => { setStep('regenerate'); setCode(''); setError(''); }}
+                            className="px-4 py-2 border border-strong rounded-md hover:bg-surface-alt text-sm text-secondary flex items-center gap-2"
+                        >
+                            <KeyRound className="w-4 h-4" /> Make new recovery codes
+                        </button>
+                        <button
+                            onClick={() => { setStep('disable'); setCode(''); setError(''); }}
+                            className="px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm flex items-center gap-2"
+                        >
+                            <ShieldOff className="w-4 h-4" /> Disable 2FA
+                        </button>
+                    </div>
+                </div>
             )}
 
             {/* QR Code step */}
@@ -181,12 +218,36 @@ export function TwoFactorSetup({ onStatusChange }: TwoFactorSetupProps) {
                 />
             )}
 
-            {/* Backup codes step */}
-            {step === 'backup' && backupCodes.length > 0 && (
-                <BackupCodesPanel
-                    codes={backupCodes}
-                    onDone={() => { setStep('idle'); setBackupCodes([]); setCode(''); }}
+            {/* Recovery codes, shown once */}
+            {step === 'codes' && recoveryCodes.length > 0 && (
+                <RecoveryCodesPanel
+                    codes={recoveryCodes}
+                    onDone={() => { setStep('idle'); setRecoveryCodes([]); setCode(''); }}
                 />
+            )}
+
+            {/* New recovery codes: a current code makes them */}
+            {step === 'regenerate' && (
+                <div className="space-y-3">
+                    <p className="text-sm text-secondary">
+                        Enter your current 6-digit code. Your old recovery codes, used or not, will stop working.
+                    </p>
+                    <div className="flex gap-2">
+                        <input
+                            type="text"
+                            value={code}
+                            onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                            className="flex-1 px-3 py-2 bg-surface border border-strong rounded-md text-default text-center text-lg tracking-widest font-mono focus:ring-2 focus:ring-primary min-h-0 min-w-0"
+                            placeholder="000000"
+                            maxLength={6}
+                            autoFocus
+                        />
+                        <button onClick={asyncHandler(regenerate, 'click')} disabled={loading || code.length < 6} className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 disabled:opacity-50">
+                            {loading ? <Loader className="w-4 h-4 animate-spin" /> : 'Make new codes'}
+                        </button>
+                    </div>
+                    <button onClick={() => { setStep('idle'); setCode(''); setError(''); }} className="text-sm text-muted hover:text-default">Cancel</button>
+                </div>
             )}
 
             {/* Disable confirmation */}

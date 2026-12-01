@@ -24,8 +24,6 @@ import os
 import uuid
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -36,6 +34,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from unittest.mock import MagicMock
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.resource_groups import create_resource_groups_router
 from app.api.v1.models.admin.resource_group import (
@@ -50,7 +49,6 @@ from app.database.models.agent_identity import AgentIdentity
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 @pytest.fixture()
@@ -62,6 +60,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -85,7 +84,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         setup.add(Tenant(
@@ -244,3 +243,22 @@ def test_patch_revoked_key_400(harness):
     r = harness.client.patch(f"/v1/admin/resource-groups/api-keys/{key_id}",
                              headers=headers, json={"agent_id": "agent-worker"})
     assert r.status_code == 400, r.text
+
+
+@pytest.mark.parametrize("binding", ["mtls", "pop"])
+def test_a_key_cannot_be_bound_to_an_agent_that_refuses_bearer_secrets(harness, binding):
+    """An API key is a bearer secret: an agent bound to `mtls` or `pop`
+    takes none (the gateway refuses such a key too)."""
+    with harness.SessionFactory() as s:
+        s.query(AgentIdentity).filter_by(id="agent-other").update({"credential_binding": binding})
+        s.commit()
+    headers = harness.login()
+    r = harness.client.post("/v1/admin/resource-groups/rg-agents/api-keys", headers=headers,
+                            json={"name": f"k-{binding}", "access_mode": "shared", "agent_id": "agent-other"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "credential_binding_refuses_api_key", r.text
+    created = harness.create_key(headers, name=f"plain-{binding}")
+    r = harness.client.patch(f"/v1/admin/resource-groups/api-keys/{created['id']}",
+                             headers=headers, json={"agent_id": "agent-other"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "credential_binding_refuses_api_key", r.text

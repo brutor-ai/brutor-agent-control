@@ -34,9 +34,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
-use sqlx::types::chrono as sqlx_chrono;
 use sqlx::{FromRow, PgPool};
 
 use super::{Artifact, Message, Task, TaskState, TaskStatus};
@@ -106,7 +105,6 @@ impl From<sqlx::Error> for TaskStoreError {
 
 #[derive(Debug, Clone, FromRow)]
 struct TaskRow {
-    #[allow(dead_code)]
     id: String,
     #[allow(dead_code)]
     tenant_id: String,
@@ -116,7 +114,7 @@ struct TaskRow {
     context_id: Option<String>,
     #[allow(dead_code)]
     state: String,
-    status_timestamp: sqlx_chrono::DateTime<sqlx_chrono::Utc>,
+    status_timestamp: UtcDateTime,
     task_json: serde_json::Value,
 }
 
@@ -141,7 +139,7 @@ pub struct ListQuery {
     /// Spec `status_timestamp_after`: only tasks whose status changed
     /// at or after this moment. Used by Mission Control incremental
     /// refreshes.
-    pub status_timestamp_after: Option<DateTime<Utc>>,
+    pub status_timestamp_after: Option<UtcDateTime>,
     /// The resource group the caller was authorised under.
     /// `None` only for internal callers with no group scope; a caller-facing
     /// route must always set it, or the list is tenant-wide.
@@ -158,6 +156,60 @@ pub struct ListResult {
 }
 
 // =============================================================================
+// The caller
+// =============================================================================
+
+/// Who created a task, as the gateway resolved the call: the identifiers a
+/// data-subject erasure finds a person's tasks by, the same ones every
+/// `proxy_logs` row carries (`services::proxy_logger`). Each is `None` when
+/// the call path did not resolve it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskCaller {
+    pub api_key_id: Option<String>,
+    pub gateway_user_id: Option<String>,
+    pub idp_user_id: Option<String>,
+    /// The person an agent acted for: the API key's user, when the caller
+    /// is an agent identity.
+    pub subject_id: Option<String>,
+    pub actor_agent_id: Option<String>,
+}
+
+impl TaskCaller {
+    /// The caller of a call authenticated as `auth`.
+    pub fn of(auth: &crate::models::auth::AuthContext) -> Self {
+        Self::from_parts(
+            auth.api_key_id.clone(),
+            auth.gateway_user_id.clone(),
+            auth.idp_user_id.clone(),
+            auth.api_key_user_id,
+            auth.actor_agent_id.clone(),
+        )
+    }
+
+    /// The caller from what the call resolved: the person an agent acted
+    /// for is the API key's user, recorded only when an agent made the
+    /// call (as `proxy_logs.subject_id` is).
+    pub fn from_parts(
+        api_key_id: Option<String>,
+        gateway_user_id: Option<String>,
+        idp_user_id: Option<String>,
+        api_key_user_id: Option<i32>,
+        actor_agent_id: Option<String>,
+    ) -> Self {
+        Self {
+            api_key_id,
+            gateway_user_id,
+            idp_user_id,
+            subject_id: actor_agent_id
+                .as_ref()
+                .and(api_key_user_id)
+                .map(|u| u.to_string()),
+            actor_agent_id,
+        }
+    }
+}
+
+// =============================================================================
 // Core operations
 // =============================================================================
 
@@ -166,24 +218,27 @@ pub struct ListResult {
 ///
 /// Caller supplies the resource_group_id separately because tasks
 /// are scoped per-group for billing / access control; the group is
-/// not part of the [`Task`] object itself.
+/// not part of the [`Task`] object itself. `caller` is recorded on the
+/// row, so an erasure of the person finds the task.
 pub async fn create(
     db: &PgPool,
     tenant_id: &str,
     resource_group_id: Option<&str>,
+    caller: &TaskCaller,
     task: &Task,
 ) -> Result<Task, TaskStoreError> {
     let task_json =
         serde_json::to_value(task).map_err(|e| TaskStoreError::Decode(e.to_string()))?;
     let state = state_string(&task.status.state);
-    let timestamp = task.status.timestamp.unwrap_or_else(Utc::now);
+    let timestamp = task.status.timestamp.unwrap_or_else(UtcDateTime::now);
     let context_id = task.context_id.as_deref();
 
     sqlx::query(
         r#"INSERT INTO a2a_tasks
            (id, tenant_id, resource_group_id, context_id,
-            state, status_timestamp, task_json)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+            state, status_timestamp, task_json,
+            api_key_id, gateway_user_id, idp_user_id, subject_id, actor_agent_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
     )
     .bind(&task.id)
     .bind(tenant_id)
@@ -192,6 +247,11 @@ pub async fn create(
     .bind(&state)
     .bind(timestamp)
     .bind(&task_json)
+    .bind(caller.api_key_id.as_deref())
+    .bind(caller.gateway_user_id.as_deref())
+    .bind(caller.idp_user_id.as_deref())
+    .bind(caller.subject_id.as_deref())
+    .bind(caller.actor_agent_id.as_deref())
     .execute(db)
     .await?;
     Ok(task.clone())
@@ -426,7 +486,7 @@ pub async fn cancel(
     updated.status = TaskStatus {
         state: TaskState::TaskStateCanceled,
         message: updated.status.message.take(),
-        timestamp: Some(Utc::now()),
+        timestamp: Some(UtcDateTime::now()),
     };
     write(db, tenant_id, &updated).await?;
     Ok(updated)
@@ -440,7 +500,7 @@ pub async fn write(db: &PgPool, tenant_id: &str, task: &Task) -> Result<(), Task
     let task_json =
         serde_json::to_value(task).map_err(|e| TaskStoreError::Decode(e.to_string()))?;
     let state = state_string(&task.status.state);
-    let timestamp = task.status.timestamp.unwrap_or_else(Utc::now);
+    let timestamp = task.status.timestamp.unwrap_or_else(UtcDateTime::now);
 
     let affected = sqlx::query(
         r#"UPDATE a2a_tasks
@@ -474,15 +534,14 @@ pub async fn write(db: &PgPool, tenant_id: &str, task: &Task) -> Result<(), Task
         tenant_id: tenant_id.to_string(),
         task_id: task.id.clone(),
     };
-    if let Ok(payload) = serde_json::to_string(&notice) {
-        if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+    if let Ok(payload) = serde_json::to_string(&notice)
+        && let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
             .bind(crate::services::a2a_v1::stream_hub::A2A_TASK_UPDATE_CHANNEL)
             .bind(&payload)
             .execute(db)
             .await
-        {
-            tracing::warn!(error = %e, task_id = %task.id, "a2a: pg_notify for task update failed (stream will fall back to poll)");
-        }
+    {
+        tracing::warn!(error = %e, task_id = %task.id, "a2a: pg_notify for task update failed (stream will fall back to poll)");
     }
 
     Ok(())
@@ -502,7 +561,7 @@ pub async fn update_status(
     task.status = TaskStatus {
         state: new_state,
         message: status_message,
-        timestamp: Some(Utc::now()),
+        timestamp: Some(UtcDateTime::now()),
     };
     write(db, tenant_id, &task).await?;
     Ok(task)
@@ -551,7 +610,7 @@ fn state_string(s: &TaskState) -> String {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Cursor {
-    status_timestamp: DateTime<Utc>,
+    status_timestamp: UtcDateTime,
     id: String,
 }
 
@@ -574,8 +633,35 @@ fn decode_page_token(s: &str) -> Result<Cursor, TaskStoreError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_caller_is_what_the_call_resolved_and_the_subject_only_for_an_agent() {
+        let person = TaskCaller::from_parts(
+            Some("key-1".into()),
+            Some("12".into()),
+            Some("idp-12".into()),
+            Some(12),
+            None,
+        );
+        assert_eq!(
+            person,
+            TaskCaller {
+                api_key_id: Some("key-1".into()),
+                gateway_user_id: Some("12".into()),
+                idp_user_id: Some("idp-12".into()),
+                subject_id: None,
+                actor_agent_id: None,
+            }
+        );
+        let agent = TaskCaller::from_parts(None, None, None, Some(12), Some("agent-7".into()));
+        assert_eq!(agent.subject_id.as_deref(), Some("12"));
+        assert_eq!(agent.actor_agent_id.as_deref(), Some("agent-7"));
+        let service =
+            TaskCaller::from_parts(Some("k".into()), None, None, None, Some("agent-7".into()));
+        assert_eq!(service.subject_id, None);
+    }
     use super::*;
-    use chrono::TimeZone;
+    use brutor_time::UtcDateTime;
 
     #[test]
     fn state_string_matches_wire_form() {
@@ -596,7 +682,7 @@ mod tests {
     #[test]
     fn page_token_round_trip() {
         let c = Cursor {
-            status_timestamp: Utc.with_ymd_and_hms(2026, 4, 24, 10, 0, 0).unwrap(),
+            status_timestamp: UtcDateTime::from_ymd_hms(2026, 4, 24, 10, 0, 0).unwrap(),
             id: "01HZZZZZZZZZZZZZZZZZZZZZZZ".into(),
         };
         let token = encode_page_token(&c);

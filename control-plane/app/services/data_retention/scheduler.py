@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Retention scheduler: every hour, sweep every tenant that has a policy.
+Retention scheduler: every hour, sweep every tenant that has a policy, and
+delete the change previews that have expired (in every tenant).
 
 Same shape as the other control-plane loops (digest, checks): one asyncio
 task, the tick runs in a thread, one tenant's failure is logged and does
@@ -20,6 +21,7 @@ from typing import Optional
 
 from ulid import ULID
 
+from app.api.v1.models.admin.retention import DataRetentionPolicy
 from app.database import SessionLocal
 from app.database.models.system_alert import SystemAlert
 from app.database.models.tenant import Tenant
@@ -38,11 +40,23 @@ def run_once(*, now: Optional[datetime] = None) -> list[SweepResult]:
     db = SessionLocal()
     results: list[SweepResult] = []
     try:
-        tenants = db.query(Tenant).filter(Tenant.data_retention.isnot(None)).all()
+        # Change previews expire whatever a tenant's retention policy says:
+        # a preview past its window is refused, and goes with its runs.
+        try:
+            from app.services.ai_system_change_preview import purge_expired
+
+            purged = purge_expired(db, now=now)
+            db.commit()
+            if purged:
+                log.info("retention: %d expired change preview(s) deleted", purged)
+        except Exception:  # noqa: BLE001 — one step must not stop the tenant sweeps
+            db.rollback()
+            log.exception("retention: expired change previews could not be deleted")
+        # Every tenant: a tenant without a retention policy keeps its audit
+        # rows, but its credentials' sightings still expire (90 days).
+        tenants = db.query(Tenant).all()
         for tenant in tenants:
-            policy = effective_policy(tenant)
-            if policy is None:
-                continue
+            policy = effective_policy(tenant) or DataRetentionPolicy()
             # Framework retention floors: never prune ledger
             # rows or runs younger than the largest floor of any of the
             # tenant's AI Systems (EU AI Act high-risk 183 d, HIPAA 6 y …).
@@ -72,15 +86,22 @@ def run_once(*, now: Optional[datetime] = None) -> list[SweepResult]:
                 _raise_backlog_alert(db, tenant, result.unconverged)
             if result.touched or result.errors:
                 log.info(
-                    "retention sweep tenant=%s bodies=%d batch_bodies=%d logs=%d "
-                    "runs=%d feedback=%d prunes=%d errors=%s",
+                    "retention sweep tenant=%s bodies=%d batch_bodies=%d "
+                    "replay_case_bodies=%d replay_cases=%d logs=%d "
+                    "runs=%d feedback=%d prunes=%d sightings=%d sighting_gaps=%d "
+                    "external_findings=%d errors=%s",
                     tenant.id,
                     result.bodies_scrubbed,
                     result.batch_bodies_scrubbed,
+                    result.replay_case_bodies_scrubbed,
+                    result.replay_cases_removed,
                     result.logs_deleted,
                     result.runs_deleted,
                     result.feedback_deleted,
                     result.prune_records,
+                    result.sightings_deleted,
+                    result.sighting_gaps_deleted,
+                    result.external_findings_deleted,
                     result.errors or "none",
                 )
     finally:

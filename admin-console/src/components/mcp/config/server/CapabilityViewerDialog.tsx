@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
     X,
     Wrench,
@@ -21,7 +21,18 @@ import type { LucideIcon } from 'lucide-react';
 
 import { env } from '../../../../env.ts';
 import { asyncHandler } from '../../../../lib/asyncSafe';
-import { errorKind, isRecord } from '../../../../lib/narrow';
+import { errorKind, errorMessage, getString, isRecord } from '../../../../lib/narrow';
+import {
+    PRICE_UNIT,
+    declaredAt,
+    priceBadgeText,
+    resolvePromptPrice,
+    resolveTemplatePrice,
+    resolveToolPrice,
+    type ResolvedPrice,
+    type ToolPricingTable,
+} from '../../../../lib/declaredPrices';
+import type { ToolPricePreview, ToolPriceQuery } from '../../../../lib/gatewayApi/mcpServers';
 import {
     annotationBadges,
     declaredHints,
@@ -124,6 +135,103 @@ interface Props {
     /** Server id — used to build the runtime `tools/call` example URL. */
     serverId: string;
     capabilities: Capabilities | null;
+    /** The server's declared prices (stored), or none. */
+    toolPricing?: ToolPricingTable | null;
+    /** Prices one item under the stored table by the Control Plane's resolver (used for resource reads). */
+    resolvePrice?: (query: ToolPriceQuery) => Promise<ToolPricePreview>;
+}
+
+// ── Declared prices ──────────────────────────────────────────────────
+
+/** A resource read's price from the resolver's answer, with the declared amount of what priced it. */
+function resourcePriceOf(table: ToolPricingTable, answer: ToolPricePreview): ResolvedPrice {
+    if (!answer.priced) return { priced: false };
+    const list = answer.matchedPattern
+        ? declaredAt(table, ['resources', 'uris', answer.matchedPattern])
+        : declaredAt(table, ['resources', 'default_per_read']);
+    const amount = answer.micros / 1_000_000;
+    return list ? { priced: true, amount, chargeOn: answer.chargeOn, list } : { priced: true, amount, chargeOn: answer.chargeOn };
+}
+
+/** One item's price: what a call is charged, or why there is no one figure. */
+type BadgePrice = ResolvedPrice | 'per_uri' | 'asking' | 'failed';
+
+/** A resource read's price, and the URI pattern that priced it. */
+interface PricedRead {
+    price: BadgePrice;
+    pattern: string | null;
+    /** Why the price could not be read: what the Control Plane said. */
+    why?: string;
+}
+
+const PriceBadge: React.FC<{ name: string; price: BadgePrice; unit: (typeof PRICE_UNIT)[keyof typeof PRICE_UNIT]; title?: string }> = ({ name, price, unit, title }) => {
+    const text =
+        price === 'per_uri' ? 'priced per URI'
+            : price === 'asking' ? '…'
+            : price === 'failed' ? 'price not read'
+            : priceBadgeText(price, unit);
+    const tone =
+        typeof price === 'object' && price.priced
+            ? 'bg-emerald-100 text-emerald-800'
+            : price === 'per_uri' ? 'bg-sky-100 text-sky-800' : 'bg-surface-inset text-secondary';
+    const help =
+        title ??
+        (price === 'per_uri'
+            ? 'Each read is priced by the URI it names: test one on the server\u2019s Pricing tab.'
+            : typeof price === 'object' && !price.priced
+              ? 'No declared price: a call is counted as unpriced and charged nothing.'
+              : undefined);
+    return (
+        <span
+            data-testid={`price-badge-${name}`}
+            title={help}
+            className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap ${tone}`}
+        >
+            {text}
+            {typeof price === 'object' && price.priced && price.chargeOn === 'success' && <span className="opacity-75">· on success</span>}
+        </span>
+    );
+};
+
+/**
+ * The price of each discovered resource, by the Control Plane's resolver:
+ * asked once per URI when the resources are shown and the server prices
+ * resource reads; unpriced without asking when it does not.
+ */
+function useResourcePrices(
+    active: boolean,
+    table: ToolPricingTable | null | undefined,
+    uris: readonly string[],
+    resolvePrice: Props['resolvePrice'],
+): Record<string, PricedRead> {
+    const [prices, setPrices] = useState<Record<string, PricedRead>>({});
+    const key = uris.join('\n');
+    useEffect(() => {
+        if (!active || !table?.resources || !resolvePrice) return;
+        let current = true;
+        const unique = [...new Set(uris)];
+        for (const uri of unique) {
+            resolvePrice({ kind: 'resource', item: uri }).then(
+                (answer) =>
+                    current &&
+                    setPrices((p) => ({
+                        ...p,
+                        [uri]: { price: resourcePriceOf(table, answer), pattern: answer.priced ? answer.matchedPattern : null },
+                    })),
+                (error: unknown) => {
+                    if (current) {
+                        setPrices((p) => ({ ...p, [uri]: { price: 'failed', pattern: null, why: errorMessage(error, 'the Control Plane did not answer') } }));
+                    }
+                },
+            );
+        }
+        return () => {
+            current = false;
+        };
+        // `key` stands for `uris`: the effect runs again only when the URIs differ.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [active, table, key, resolvePrice]);
+    return prices;
 }
 
 type TabType = 'tools' | 'resources' | 'prompts' | 'resource_templates';
@@ -134,6 +242,13 @@ const TABS: { type: TabType; label: string; icon: LucideIcon; capKey: keyof Capa
     { type: 'prompts', label: 'Prompts', icon: MessageSquare, capKey: 'prompts' },
     { type: 'resource_templates', label: 'Templates', icon: FileText, capKey: 'resource_templates' },
 ];
+
+/** What a resource badge says on hover: the pattern that priced the read, or why it has no figure. */
+function resourceTitle(uri: string, read: PricedRead): string | undefined {
+    if (read.price === 'failed') return `The price of a read of ${uri} could not be read: ${read.why ?? 'no answer'}.`;
+    if (typeof read.price !== 'object' || !read.price.priced) return undefined;
+    return read.pattern ? `Priced by the URI pattern ${read.pattern}` : 'Priced by the default per read';
+}
 
 // ── Schema helpers ───────────────────────────────────────────────────
 
@@ -202,14 +317,37 @@ const CapabilityViewerDialog: React.FC<Props> = ({
     serverName,
     serverId,
     capabilities,
+    toolPricing,
+    resolvePrice,
 }) => {
     const [activeTab, setActiveTab] = useState<TabType>('tools');
     const [expanded, setExpanded] = useState<string | null>(null);
     const [copied, setCopied] = useState<string | null>(null);
 
+    const resourceUris = (capabilities?.resources ?? []).flatMap((item) => {
+        const uri = getString(item, 'uri');
+        return uri ? [uri] : [];
+    });
+    const resourcePrices = useResourcePrices(isOpen && activeTab === 'resources', toolPricing, resourceUris, resolvePrice);
+
     if (!isOpen) return null;
 
     const currentItems = capabilities?.[TABS.find(t => t.type === activeTab)!.capKey] || [];
+
+    /** The badge of one item of the current tab, or nothing for a server without prices. */
+    const priceBadge = (item: CapabilityItem): React.ReactNode => {
+        if (!toolPricing) return null;
+        if (activeTab === 'tools') return <PriceBadge name={item.name} price={resolveToolPrice(toolPricing, item.name)} unit={PRICE_UNIT.tool} />;
+        if (activeTab === 'prompts') return <PriceBadge name={item.name} price={resolvePromptPrice(toolPricing, item.name)} unit={PRICE_UNIT.prompt} />;
+        if (activeTab === 'resource_templates') {
+            const template = getString(item, 'uriTemplate') ?? item.name;
+            return <PriceBadge name={template} price={resolveTemplatePrice(toolPricing, template) ?? 'per_uri'} unit={PRICE_UNIT.resource} />;
+        }
+        const uri = getString(item, 'uri') ?? item.name;
+        if (!toolPricing.resources) return <PriceBadge name={uri} price={{ priced: false }} unit={PRICE_UNIT.resource} />;
+        const read = resourcePrices[uri] ?? { price: resolvePrice ? 'asking' : 'per_uri', pattern: null };
+        return <PriceBadge name={uri} price={read.price} unit={PRICE_UNIT.resource} title={resourceTitle(uri, read)} />;
+    };
 
     const copyCurl = async (toolName: string, curl: string) => {
         try {
@@ -274,6 +412,12 @@ const CapabilityViewerDialog: React.FC<Props> = ({
 
                 {/* Content */}
                 <div className="scroll-region p-5">
+                    {!toolPricing && (
+                        <p className="text-xs text-muted mb-3" data-testid="capability-prices-none">
+                            No declared prices on this server: every call is unpriced (counted, never charged). Prices are set on the
+                            server{'\u2019'}s Pricing tab.
+                        </p>
+                    )}
                     {currentItems.length === 0 ? (
                         <div className="text-center py-12 text-muted text-sm">
                             No {TABS.find(t => t.type === activeTab)?.label.toLowerCase()} discovered.
@@ -310,6 +454,7 @@ const CapabilityViewerDialog: React.FC<Props> = ({
                                                     </p>
                                                 )}
                                                 <div className="flex flex-wrap gap-1 mt-1">
+                                                    {priceBadge(tool)}
                                                     <HintBadges tool={tool} />
                                                 </div>
                                             </div>
@@ -438,10 +583,13 @@ const CapabilityViewerDialog: React.FC<Props> = ({
                         <div className="space-y-1">
                             {currentItems.map((item) => (
                                 <div
-                                    key={item.name}
+                                    key={getString(item, 'uri') ?? getString(item, 'uriTemplate') ?? item.name}
                                     className="px-3 py-2 rounded-lg bg-surface-alt"
                                 >
-                                    <span className="text-sm font-mono text-default">{item.name}</span>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-sm font-mono text-default">{item.name}</span>
+                                        {priceBadge(item)}
+                                    </div>
                                     {item.description && (
                                         <p className="text-xs text-muted mt-0.5 whitespace-pre-wrap">
                                             {item.description}

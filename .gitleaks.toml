@@ -18,6 +18,13 @@ paths = ['''^core-gateway/tests/integration/workload_identity\.rs$''']
 regexes = ['''F9LLn0pyq9GYm6eljkgVhoSqZtdAVlhR''']
 
 [[allowlists]]
+description = "The self-signed certificate and 2048-bit RSA key the Entra ID client-certificate tests of the core sign their client assertions with; generated for the tests (CN brutor-entra-test-only), trusted by no Entra tenant. Allowed in this file only, and only this key (a fragment of its body)."
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^core-gateway/tests/fixtures/azure_entra_test_certificate\.pem$''']
+regexes = ['''E1B8jekhNgW5YIRvts4uKDSZcLVzOjfW''']
+
+[[allowlists]]
 description = "The CI jobs' own throwaway settings: the JWT secret and encryption key of the test services and the skill runner's start smoke, each a self-describing test value used only inside the job."
 targetRules = ["generic-api-key"]
 condition = "AND"
@@ -80,6 +87,7 @@ paths = [
   '''^core-gateway/scripts/image-smoke\.sh$''',
   '''^control-plane/tests/test_placeholder_secrets_refused\.py$''',
   '''^control-plane/tests/test_claude_desktop_export\.py$''',
+  '''^control-plane/tests/test_evidence_core_client\.py$''',
   '''^admin-console/src/components/configuration/__tests__/TenantEvidencePanel\.test\.tsx$''',
 ]
 regexes = [
@@ -114,10 +122,13 @@ paths = [
 regexes = ['''\$\{|YOUR_|<''']
 
 [[allowlists]]
-description = "A synthetic bearer token in a PII detector test: the header and claims are {\"alg\":\"HS256\"} and {\"sub\":\"user\"}, and its signature is too short to be an HS256 signature."
+description = "A synthetic bearer token in a PII detector test and in the detectors' differential test: the header and claims are {\"alg\":\"HS256\"} and {\"sub\":\"user\"}, and its signature is too short to be an HS256 signature."
 targetRules = ["jwt"]
 condition = "AND"
-paths = ['''^core-gateway/src/services/guardrails/pii\.rs$''']
+paths = [
+  '''^core-gateway/src/services/guardrails/pii\.rs$''',
+  '''^core-gateway/src/services/guardrails/differential_tests\.rs$''',
+]
 regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ1c2VyIn0''']
 
 [[allowlists]]
@@ -127,3 +138,149 @@ condition = "AND"
 regexTarget = "line"
 paths = ['''^core-gateway/tests/integration/cloud_identity\.rs$''']
 regexes = ['''SECRET, "ya29\.f811-row"\]''']
+
+[[allowlists]]
+description = "The fake subject tokens of the shared token exchange cases, read by the core's tests and the Python SDK's, and byte-identical copies read by the .NET and TypeScript SDKs' suites: a JWT whose header and claims are {\"alg\":\"ES256\",\"kid\":\"k1\"} and {\"sub\":\"x\"} with the signature \"sig\"; the signed STS requests, serialised as base64url JSON ({\"method\":...,\"url\":...}), all signed with the fake credentials AKIDFAKEFORTESTS / fake-secret-for-tests-only; and the one request signature the file also writes out in clear. Allowed in these three files only, for this rule only, and only these values."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^core-gateway/tests/fixtures/token_exchange_cases\.json$''',
+  '''^sdk/dotnet/tests/fixtures/token_exchange_cases\.json$''',
+  '''^sdk/typescript/brutor-agent-auth/tests/fixtures/token_exchange_cases\.json$''',
+]
+regexes = [
+  '''^eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0\.eyJzdWIiOiJ4In0\.c2ln$''',
+  '''^eyJtZXRob2QiOiJ(?:QT1NUIiwidXJsIjoi|HRVQiLCJ1cmwiOiJ)[A-Za-z0-9_-]+$''',
+  '''^Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786$''',
+]
+
+[[allowlists]]
+description = "The three P-256 private keys the core's Brutor token tests sign with (TEST_EC_KEYS), generated for those tests only and signing nothing outside them; the MCP access token module's unit tests (KEYS) carry the first two, byte for byte. Allowed in these two files only, for this rule only, and only these three keys, each known by the first line of its PKCS#8 body (which carries the start of its private scalar)."
+targetRules = ["private-key"]
+condition = "AND"
+paths = [
+  '''^core-gateway/tests/integration/brutor_token_use\.rs$''',
+  '''^core-gateway/src/services/mcp_access_token\.rs$''',
+]
+regexes = ['''^-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg(?:J7yIbiUjxwbF0sXs|GiVMS9QZTxEpsdqQ|cQQdBS3RAEFTUBpC)\n''']
+
+# Fixtures and tests, each class read and classified by a person;
+# every entry names the exact files, the rule, and the value (or its exact shape).
+
+[[allowlists]]
+description = "The DPoP proofs of the shared DPoP cases (the 129 proof_headers values), read by the core's tests and, as byte-identical copies, by the .NET and TypeScript SDKs' suites: each is signed by one of the file's three test keys, whose public JWK it carries in its header, and the file holds no private key. A DPoP proof (RFC 9449) is bound to one method, URL, time and jti and is no credential by itself. Allowed in these three files only, for this rule only, and only for a header that starts {\"typ\":\"dpop+jwt\", or one of the four negative cases' headers: {\"typ\":\"jwt\",\"alg\":\"ES256\",\"jwk\":, {\"typ\":\"jwt\",\"alg\":\"HS256\",\"jwk\":, {\"typ\":\"DPOP+JWT\",\"alg\":\"ES256\",\"jwk\":, {\"alg\":\"ES256\",\"jwk\":."
+targetRules = ["jwt"]
+condition = "AND"
+paths = [
+  '''^core-gateway/tests/fixtures/dpop_proof_cases\.json$''',
+  '''^sdk/dotnet/tests/fixtures/dpop_proof_cases\.json$''',
+  '''^sdk/typescript/brutor-agent-auth/tests/fixtures/dpop_proof_cases\.json$''',
+]
+regexes = [
+  '''^eyJ0eXAiOiJkcG9wK2p3dCIs''',
+  '''^eyJ0eXAiOiJqd3QiLCJhbGciOiJFUzI1NiIsImp3ayI6''',
+  '''^eyJ0eXAiOiJqd3QiLCJhbGciOiJIUzI1NiIsImp3ayI6''',
+  '''^eyJ0eXAiOiJEUE9QK0pXVCIsImFsZyI6IkVTMjU2Iiwiandr''',
+  '''^eyJhbGciOiJFUzI1NiIsImp3ayI6''',
+]
+
+[[allowlists]]
+description = "The token_cnf_jkt values of the shared DPoP cases: the RFC 7638 thumbprints of the file's three public test keys (keys.*.jkt), a hash of a public key, not a secret. Allowed in these three files only, for this rule only, and only these three values."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^core-gateway/tests/fixtures/dpop_proof_cases\.json$''',
+  '''^sdk/dotnet/tests/fixtures/dpop_proof_cases\.json$''',
+  '''^sdk/typescript/brutor-agent-auth/tests/fixtures/dpop_proof_cases\.json$''',
+]
+regexes = ['''^(?:I09huNUPXPM7mxY14XE70ckb0YeRRK1ODib6cm9AQ1U|QUi0TRlP1WwUTGULSDAg8LXqfZCDB2frMCvKWuzTFoA|rdH13-_udyjhyoIq9oH8LK5aXP_QWMMV-I4fstmmJ9U)$''']
+
+[[allowlists]]
+description = "Integration credential references, not credentials: credential_ref values api_key:key-01JTEST... name the made-up API key id key-01JTESTKEY (or key-01JTESTNEVERSEEN) of the partner findings cases and of the tests that drive them. Allowed in these files only, for this rule only, and only key ids that start key-01JTEST and go on in capitals."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^control-plane/tests/fixtures/external_finding_cases\.json$''',
+  '''^control-plane/tests/integration_partner_world\.py$''',
+  '''^control-plane/tests/test_integration_findings_ingest\.py$''',
+  '''^control-plane/tests/test_integration_refusal_notice\.py$''',
+]
+regexes = ['''^key-01JTEST[A-Z]+$''']
+
+[[allowlists]]
+description = "The key_hash and previous_key_hash values of the partner findings cases: the sha256 of the cases' integration secrets, which the same file writes out in clear, each marked brutor_int_TEST-ONLY...; a hash of a marked test value. Allowed in this file only, for this rule only, and only these three hashes."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/fixtures/external_finding_cases\.json$''']
+regexes = ['''^(?:8a9394227eb33c6012973c697fbb84e070a60747db24c8030dab9eeaa6426916|9088456c113ee73783c064e87985bcdae2096a35d3281486721127b283e36a69|a47fef7398503d03f69590fa3d5e1189a232e35f939b0e5b3af2300990b94168)$''']
+
+[[allowlists]]
+description = "The derived keys of the keyring's published v2 vectors (key_hex): each is derived from the vector document's own master, keyring-vector-master-secret-do-not-use-0001, so that every implementation reproduces them byte for byte. Allowed in this file only, for this rule only, and only a key_hex member of 64 hexadecimal characters."
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^core-gateway/crates/brutor-keyring/vectors/keyring-v2\.json$''']
+regexes = ['''^key_hex": "[0-9a-f]{64}"$''']
+
+[[allowlists]]
+description = "The run policy cases' test facts key (constants.facts_key_hex) and the correlation keys the cases expect (ckey, its 128-bit keyed hashes): fixed test values every implementation reproduces. Allowed in these three files only, for this rule only, and only these two members with hexadecimal values of 32 or 64 characters."
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = [
+  '''^core-gateway/tests/fixtures/run_policy_cases\.json$''',
+  '''^core-gateway/tests/fixtures/run_policy_complete_cases\.json$''',
+  '''^core-gateway/tests/fixtures/run_policy_condition_cases\.json$''',
+]
+regexes = ['''^(?:facts_key_hex|ckey)": "(?:[0-9a-f]{32}|[0-9a-f]{64})"$''']
+
+[[allowlists]]
+description = "The handle key of the keyring's published vector document (keyring-v2.json, version kr-0123456789ab, tenant t-fixture) that the run handle test pins: a derived test vector. Allowed in this file only, for this rule only, and only this constant."
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^control-plane/tests/test_run_handle\.py$''']
+regexes = ['''^VECTOR_HANDLE_KEY_HEX = "[0-9a-f]{64}"$''']
+
+[[allowlists]]
+description = "The admin session token of the session interoperability fixture, written by the control plane's test and read by the core's: signed by a test key under the file's own test master key (master_key), for a fixed past now. Allowed in this file only, for this rule only, and only a token with this header ({\"alg\":\"ES256\",\"kid\":...,\"typ\":\"brutor-admin+jwt\"}, the kid of the file's test key)."
+targetRules = ["jwt"]
+condition = "AND"
+paths = ['''^control-plane/tests/fixtures/session_interop_v1\.json$''']
+regexes = ['''^eyJhbGciOiJFUzI1NiIsImtpZCI6IlZrUVlpZHNaR2t3UzVCRHByMTNpMXBBQzRjTEo1N3dZRmdhWnBoX005c3ciLCJ0eXAiOiJicnV0b3ItYWRtaW4rand0In0\.''']
+
+[[allowlists]]
+description = "The sample nonce of RFC 6455 section 1.3 (base64 of \"the sample nonce\") as the Sec-WebSocket-Key of an upgrade request in the mTLS listener test. Allowed in this file only, for this rule only, and only this value."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^core-gateway/tests/integration/mtls_listener\.rs$''']
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+[[allowlists]]
+description = "Not a key: the code of a test helper that writes the PEM armour (\"-----BEGIN PRIVATE KEY-----\\n\") around a key it encodes at run time; the rule reads from that header to the footer the code writes after the loop. Allowed in this file only, for this rule only, and only when the header is followed by the end of the string literal and its call."
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^core-gateway/tests/support/session_keys\.rs$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----\\n"\);''']
+
+[[allowlists]]
+description = "A truncated PEM stub the identity PoP migration test feeds in to show a private key is refused where a certificate is expected: the body is the four characters MIIE, no key (the rule reads on to the next element's header). Allowed in this file only, for this rule only, and only this stub as a whole string literal."
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^control-plane/tests/test_a013_identity_pop_migration\.py$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n",\n''']
+
+[[allowlists]]
+description = "Not a key: the detectors' differential test lists bare PEM headers as inputs, one string literal each (\"-----BEGIN ENCRYPTED PRIVATE KEY-----\", \"-----BEGIN PGP PRIVATE KEY-----\", ...); the rule reads from one header across the list to the next. Allowed in this file only, for this rule only, and only when the header is the whole string literal."
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^core-gateway/src/services/guardrails/differential_tests\.rs$''']
+regexes = ['''^-----BEGIN [A-Z ]*PRIVATE KEY-----",\n''']
+
+[[allowlists]]
+description = "Not a key: the abuse preset test fills every field of an audit row with a marker f-string (f\"{MARK}-key\", f\"{MARK}-corr\", ...); the rule reads the field after the one named ..._key as its value. Allowed in this file only, for this rule only, and only on a line of such f\"{MARK}-...\" arguments."
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^control-plane/tests/test_audit_export_abuse_preset\.py$''']
+regexes = ['''^\s*(?:[a-z_]+=f"\{MARK\}-[a-z]+",\s*)+[a-z_]+=f"\{MARK\}-[a-z]+",?\s*$''']

@@ -10,7 +10,8 @@ Manages configuration for built-in system MCP servers:
 
 from typing import Optional, Union, List
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import Field, ConfigDict, field_validator
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -19,6 +20,7 @@ from app.database.models import TenantAdmin
 from app.database.models.search_provider_config import SearchProviderConfig as SearchProviderConfigRow
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
+from app.services.keyring.context import Row
 from app.services.oauth.encryption_service import EncryptionService
 from app.services.config_manager import ConfigManager
 from app.services import release_scope
@@ -36,7 +38,7 @@ from app.middleware.trusted_proxies import client_ip
 # Pydantic Models
 # =============================================================================
 
-class SearchProviderConfig(BaseModel):
+class SearchProviderConfig(BrutorModel):
     """Search provider configuration response."""
     # DB column is an autoincrement Integer (see
     # `app/database/models/search_provider_config.py`). Pydantic v2
@@ -59,7 +61,7 @@ class SearchProviderConfig(BaseModel):
     enabled: bool = True
 
 
-class UpdateSearchProviderRequest(BaseModel):
+class UpdateSearchProviderRequest(BrutorModel):
     """Update search provider configuration."""
 
     model_config = ConfigDict(extra="forbid")
@@ -187,28 +189,30 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
         )
 
         updates = body.model_dump(exclude_unset=True)
-        # `api_key` in the request → `api_key_encrypted` on the row.
-        # The column name has always promised Fernet-at-rest, but
-        # the previous version of this handler stored plaintext —
-        # the matching Rust read path in
-        # `services/search_server.rs::load_provider_config` ALSO
-        # didn't decrypt, so the bug was symmetrical and invisible
-        # to operators (Brave / Google search worked because both
-        # ends agreed on plaintext). The proxy now decrypts on
-        # read; if we don't encrypt here too, every saved key
-        # 401s upstream. Wrap the value through EncryptionService
-        # so write and read are finally honest about the column
-        # name.
-        api_key_value = updates.pop("api_key", None)
-        if api_key_value:
+        # `api_key` in the request → `api_key_encrypted` on the row,
+        # sealed for the row (its id, a serial, known once the row is
+        # flushed); the gateway opens it for the same row. Never stored in
+        # clear: a key that cannot be sealed saves nothing.
+        api_key_plain = updates.pop("api_key", None)
+
+        def _seal(target: SearchProviderConfigRow) -> None:
+            if api_key_plain == "":
+                # An empty key removes the stored one.
+                target.api_key_encrypted = None
+                return
+            if not api_key_plain:
+                return
             try:
                 _encryption = EncryptionService(
                     config_manager=ConfigManager(logger=logger, validate=False),
                     logger=logger,
                 )
-                api_key_value = _encryption.encrypt(api_key_value)
+                target.api_key_encrypted = _encryption.seal_row(
+                    Row("search_provider_configs", "api_key_encrypted", str(target.id), target.tenant_id),
+                    api_key_plain,
+                )
             except Exception:
-                # Not stored in clear: the gateway decrypts it.
+                db.rollback()
                 logger.exception("Failed to encrypt search-provider api_key; nothing saved")
                 raise HTTPException(
                     status_code=503,
@@ -224,7 +228,7 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
                 tenant_id=tenant_id,
                 provider=updates.get("provider", "brave"),
                 enabled=updates.get("enabled", True),
-                api_key_encrypted=api_key_value,
+                api_key_encrypted=None,
                 google_cx_id=updates.get("google_cx_id"),
                 searxng_base_url=updates.get("searxng_base_url"),
                 max_results_per_query=updates.get("max_results_per_query", 10),
@@ -234,14 +238,15 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
                 blocked_domains=updates.get("blocked_domains"),
             )
             db.add(row)
+            db.flush()
+            _seal(row)
             db.commit()
             db.refresh(row)
             audit_action = "search_provider_config_create"
             audit_resource_id = str(row.id)
             audit_details = {"provider": row.provider}
         else:
-            if api_key_value is not None:
-                row.api_key_encrypted = api_key_value
+            _seal(row)
             for key, value in updates.items():
                 # Only touch attributes the ORM knows about to avoid
                 # silently creating typos as runtime attributes.
@@ -252,7 +257,7 @@ def create_system_servers_admin_router(logger: Optional[BrutorLogger] = None) ->
             audit_action = "search_provider_config_update"
             audit_resource_id = str(row.id)
             audit_details = {"updated_fields": list(updates.keys()) + (
-                ["api_key"] if api_key_value is not None else []
+                ["api_key"] if api_key_plain is not None else []
             )}
 
         admin_obj, admin_type = (admin, None) if not isinstance(admin, tuple) else admin

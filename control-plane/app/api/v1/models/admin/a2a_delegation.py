@@ -21,7 +21,8 @@ branch on a discriminator, which is more fragile than two flat shapes.
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +30,7 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 
-class A2ADelegationGraphSystem(BaseModel):
+class A2ADelegationGraphSystem(BrutorModel):
     """An AI System the graph's run involved."""
 
     id: str
@@ -39,7 +40,7 @@ class A2ADelegationGraphSystem(BaseModel):
     )
 
 
-class A2ADelegationGraphSummary(BaseModel):
+class A2ADelegationGraphSummary(BrutorModel):
     """One row per delegation graph (= one root_task_id)."""
 
     root_task_id: str
@@ -76,7 +77,7 @@ class A2ADelegationGraphSummary(BaseModel):
     systems: List[A2ADelegationGraphSystem] = Field(default_factory=list)
 
 
-class A2ADelegationGraphList(BaseModel):
+class A2ADelegationGraphList(BrutorModel):
     graphs: List[A2ADelegationGraphSummary]
     total: int
     limit: int
@@ -88,7 +89,7 @@ class A2ADelegationGraphList(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class A2ADelegationStep(BaseModel):
+class A2ADelegationStep(BrutorModel):
     """One step (one proxy_logs row) inside a delegation graph."""
 
     # Step identity — the node id in the tree.
@@ -123,7 +124,7 @@ class A2ADelegationStep(BaseModel):
     card_name: Optional[str] = None
 
 
-class A2ADelegationGraphDetail(BaseModel):
+class A2ADelegationGraphDetail(BrutorModel):
     root_task_id: str
     tenant_id: str
     steps: List[A2ADelegationStep]
@@ -136,12 +137,12 @@ class A2ADelegationGraphDetail(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class A2ADelegationTopCard(BaseModel):
+class A2ADelegationTopCard(BrutorModel):
     card_id: str
     count: int
 
 
-class A2ADelegationStats(BaseModel):
+class A2ADelegationStats(BrutorModel):
     tenant_id: str
     window_start: Optional[datetime] = None
     window_end: Optional[datetime] = None

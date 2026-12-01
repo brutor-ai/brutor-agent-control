@@ -37,15 +37,24 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use brutor_gateway_core::middleware;
 use brutor_gateway_core::routes;
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::call_chain::{asserted_root, derive_tenant_key};
 
 use crate::common;
 
 pub(crate) const T: &str = "t-rcpar";
+
+/// The agent of the world's agent caller: an id of this test process's own.
+/// Its open runs are kept in the Redis every test process and every run of
+/// the suite shares, under the tenant and the agent; a fixed id gathered the
+/// runs of every earlier test until the principal's open-run ceiling (50)
+/// refused the next test's first call.
+pub(crate) fn agent() -> &'static str {
+    static AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| format!("agent-rcpar-{}", ulid::Ulid::new()).to_lowercase())
+}
 pub(crate) const RUN: &str = "run-parity-1";
 pub(crate) const CARD: &str = "card-rcpar";
-const CARD_NAME: &str = "rcpar-agent";
-const SKILL: &str = "sk-rcpar";
+pub(crate) const CARD_NAME: &str = "rcpar-agent";
+pub(crate) const SKILL: &str = "sk-rcpar";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Surface {
@@ -139,6 +148,15 @@ pub(crate) async fn topology(pool: &PgPool, upstream: &str, caller: Caller, rg: 
     common::bind_server_config_to_rg(pool, "sc-rcpar", rg).await;
 
     common::seed_agent_card(pool, CARD, T, CARD_NAME).await;
+    // A card the outbound route can address: the target is resolved before
+    // the action gate judges the hop, so a card with no usable URL is
+    // answered `400` whatever the run's state.
+    sqlx::query("UPDATE agent_cards SET card_json = $2 WHERE id = $1")
+        .bind(CARD)
+        .bind(json!({"name": CARD_NAME, "url": upstream, "capabilities": [{"name": "echo"}]}))
+        .execute(pool)
+        .await
+        .expect("card url");
     common::bind_agent_card_to_rg(pool, CARD, rg).await;
     sqlx::query(
         "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
@@ -148,8 +166,19 @@ pub(crate) async fn topology(pool: &PgPool, upstream: &str, caller: Caller, rg: 
     .execute(pool)
     .await
     .expect("seed capability");
+    // The handler a v1 message runs (the legacy route's capability above
+    // binds none): the built-in demonstration, enabled for the suite.
+    sqlx::query(
+        "INSERT INTO agent_card_capabilities \
+         (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-rcpar-v1', $1, 'v1-demo', 'multi_turn_demo', 'demo', true)",
+    )
+    .bind(CARD)
+    .execute(pool)
+    .await
+    .expect("v1 capability");
 
-    common::seed_agent_skill(
+    common::seed_agent_skill_draft(
         pool,
         SKILL,
         T,
@@ -158,6 +187,20 @@ pub(crate) async fn topology(pool: &PgPool, upstream: &str, caller: Caller, rg: 
         "A skill",
     )
     .await;
+    // The script `skills__run_script` runs: a published version's files are
+    // fixed, so it is added while the skill is a draft.
+    sqlx::query(
+        "INSERT INTO agent_skill_scripts \
+         (id, tenant_id, skill_id, filename, script_content, script_hash, language, execution_mode) \
+         VALUES ('scr-act-run', $1, $2, 'run.py', 'print(1)', 'h', 'PYTHON', \
+                 'SANDBOX'::scriptexecutionmode)",
+    )
+    .bind(T)
+    .bind(SKILL)
+    .execute(pool)
+    .await
+    .expect("the script the run_script calls run");
+    common::publish_seeded_skill(pool, SKILL).await;
     common::bind_skill_to_rg(pool, SKILL, rg).await;
 
     common::seed_mcp_server_with_base_url(
@@ -191,14 +234,16 @@ pub(crate) async fn topology(pool: &PgPool, upstream: &str, caller: Caller, rg: 
         // for an agent would refuse it anyway — as `agent_not_authorized`.
         sqlx::query(
             "INSERT INTO agent_identities (id, tenant_id, name, source, enabled, status, default_deny) \
-             VALUES ('agent-rcpar', $1, 'agent-rcpar', 'manual', true, 'active', true)",
+             VALUES ($2, $1, $2, 'manual', true, 'active', true)",
         )
         .bind(T)
+        .bind(agent())
         .execute(pool)
         .await
         .expect("agent identity");
-        sqlx::query("UPDATE api_keys SET agent_id = 'agent-rcpar' WHERE tenant_id = $1")
+        sqlx::query("UPDATE api_keys SET agent_id = $2 WHERE tenant_id = $1")
             .bind(T)
+            .bind(agent())
             .execute(pool)
             .await
             .expect("bind key to agent");
@@ -206,24 +251,37 @@ pub(crate) async fn topology(pool: &PgPool, upstream: &str, caller: Caller, rg: 
     key
 }
 
+/// Where a call of `surface` must be served for the case to get past its
+/// gates: the legacy inbound route runs a skill and refuses a capability no
+/// handler runs with `UNSUPPORTED_OPERATION` (252759dbf), so for
+/// [`Surface::A2aInbound`] the topology's `echo` capability is bound to the
+/// topology's skill, run on the process's skill runner
+/// (`common::ok_skill_runner`). Call it after [`topology`] and before the
+/// state is built (the state reads the runner's address). Other surfaces
+/// are left as the topology seeds them.
+pub(crate) async fn serve(pool: &PgPool, surface: Surface) {
+    if !matches!(surface, Surface::A2aInbound) {
+        return;
+    }
+    common::ok_skill_runner().await;
+    sqlx::query(
+        "UPDATE agent_card_capabilities SET handler_type = 'skill', handler_ref = 'rcpar-skill' \
+         WHERE id = 'cap-rcpar'",
+    )
+    .execute(pool)
+    .await
+    .expect("the inbound capability runs the topology's skill");
+}
+
 /// The `root_task_id` the gateway derives for this key's asserted run — the
 /// id an operator aborts and the run counters are keyed on.
-pub(crate) fn run_root(state: &SharedState, key: &str) -> String {
-    run_root_of(state, key, RUN)
+pub(crate) async fn run_root(state: &SharedState, key: &str) -> String {
+    run_root_of(state, key, RUN).await
 }
 
 /// [`run_root`] for the run the caller asserts as `run`.
-pub(crate) fn run_root_of(state: &SharedState, key: &str, run: &str) -> String {
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), T);
-    let auth = format!("Bearer {key}");
-    let get = |n: &str| match n {
-        "authorization" => Some(auth.clone()),
-        "x-brutor-run-id" => Some(run.to_string()),
-        _ => None,
-    };
-    asserted_root(&get, &tenant_key)
-        .expect("an authenticated caller is entitled to assert its run")
-        .to_string()
+pub(crate) async fn run_root_of(state: &SharedState, key: &str, run: &str) -> String {
+    common::bearer_run_root(state, T, key, run).await
 }
 
 async fn stop_the_run(pool: &PgPool, state: &SharedState, root: &str, stop: Stop, rg: &str) {
@@ -367,7 +425,7 @@ pub(crate) fn request(surface: Surface, key: &str) -> Request<Body> {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .header("x-brutor-run-id", RUN)
+                .header("x-brutor-run-id", common::process_run(RUN))
                 .body(Body::from(body))
                 .expect("multipart request");
             req.extensions_mut().insert(axum::extract::ConnectInfo(
@@ -379,8 +437,10 @@ pub(crate) fn request(surface: Surface, key: &str) -> Request<Body> {
         }
     };
     let mut req = common::build_post_request(&path, body, Some(key), Some(T));
-    req.headers_mut()
-        .insert("x-brutor-run-id", RUN.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(RUN).parse().expect("run header"),
+    );
     req
 }
 
@@ -420,7 +480,15 @@ async fn is_refused(pool: PgPool, surface: Surface, caller: Caller, stop: Stop) 
     let rg = format!("rg-rcpar-{surface:?}-{caller:?}-{stop:?}").to_lowercase();
     let key = topology(&pool, &upstream.uri(), caller, &rg).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, &key);
+    // A portal session is no credential of a Community gateway (below): its
+    // run is never resolved, and any root stands for it.
+    let portal_without_portal =
+        matches!(caller, Caller::PortalUser) && !common::edition_composes("portal");
+    let root = if portal_without_portal {
+        ulid::Ulid::new().to_string()
+    } else {
+        run_root(&state, &key).await
+    };
     stop_the_run(&pool, &state, &root, stop, &rg).await;
 
     let resp = app(&state, surface)
@@ -614,7 +682,7 @@ async fn a_stopped_run_queues_no_approval_on_a_system_server_tool(pool: PgPool) 
                  $3::jsonb, true, 'warn', now(), now())",
     )
     .bind(T)
-    .bind(ask::TOOL_RUN_SCRIPT)
+    .bind(format!("{SKILL_SERVER}/{}", ask::TOOL_RUN_SCRIPT))
     .bind(rules.to_string())
     .execute(&pool)
     .await
@@ -629,7 +697,7 @@ async fn a_stopped_run_queues_no_approval_on_a_system_server_tool(pool: PgPool) 
     .expect("bind policy");
 
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, &key);
+    let root = run_root(&state, &key).await;
     let call = || {
         let mut req = common::build_post_request(
             &format!("/v1/proxy/mcp/{SKILL_SERVER}"),
@@ -640,8 +708,10 @@ async fn a_stopped_run_queues_no_approval_on_a_system_server_tool(pool: PgPool) 
             Some(&key),
             Some(T),
         );
-        req.headers_mut()
-            .insert("x-brutor-run-id", RUN.parse().expect("run header"));
+        req.headers_mut().insert(
+            "x-brutor-run-id",
+            common::process_run(RUN).parse().expect("run header"),
+        );
         req
     };
     let holds = || async {

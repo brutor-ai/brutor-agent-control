@@ -59,6 +59,8 @@ constants. No environment variable changes their TTL or capacity.
 | `AgentSkillCache` | `skills` | `{tenant_id}:{skill_id}` and `{tenant_id}:{skill_name}` | `Arc<AgentSkill>` | 300 s | 5 000 |
 | `AgentCardCache` | `by_id` | `{tenant_id}:id:{card_id}` | `Arc<CachedAgentCard>` | 300 s | 5 000 |
 | | `by_name` | `{tenant_id}:name:{card_name}` | same `Arc` | 300 s | 5 000 |
+| `SemanticPolicyCache` | `policies` | `{tenant_id}:g:{group_id}` or `{tenant_id}:__default__` | `Arc<Vec<SemanticPolicy>>` | `GUARDRAIL_CACHE_TTL_SECS` (60 s) | 10 000 |
+| | `verdicts` | `VerdictKey`: tenant + SHA-256 of policy id, judge model and the exact judge prompt | `JudgeVerdict` | 60 s | 64 MiB, weighed in bytes |
 
 Notes per cache:
 
@@ -94,7 +96,6 @@ Other caches (not moka; `HashMap` or `DashMap` with a timestamp per entry):
 |-------|-----|-----|
 | `GuardrailsCache` | `{tenant_id}:u:{user_id}`, `{tenant_id}:g:{group_id}`, `{tenant_id}:__all__` | 60 s (`config::fixed::GUARDRAIL_CACHE_TTL_SECS`) |
 | `ArgumentPolicyCache` | prefixed `{tenant_id}:` | same setting |
-| `SemanticPolicyCache` | prefixed `{tenant_id}:` | same setting |
 | `MaintenanceCache` | per tenant | 1 s |
 | run-ceiling cache (`run_budget`) | process-global `DashMap` | 60 s |
 
@@ -177,10 +178,11 @@ Built-in handlers (`BUILTIN_INVALIDATION_HANDLERS`):
 | `skill`, `agent_skill` | `AgentSkillCache` entry; `ResourceGroupCache` tenant |
 | `resource_group` | `ResourceGroupCache` tenant; run-ceiling cache (all) |
 | `ai_system_dependency` | `ResourceGroupCache` tenant |
+| `run_policy` | the run-policy set of the message's AI System (`id`; `*` or none: every set of the tenant) |
 | `argument_policy` | `ArgumentPolicyCache` tenant; `ResourceGroupCache` tenant |
 | `guardrail`, `guardrail_config` | `GuardrailsCache` tenant; `ResourceGroupCache` tenant |
 | `agent_card` | `AgentCardCache` entry; `ResourceGroupCache` tenant |
-| `semantic_policy` | `SemanticPolicyCache` tenant |
+| `semantic_policy` | `SemanticPolicyCache` tenant (policy lists and verdicts) |
 | `membership`, `assign` | `ResourceGroupCache`, `ModelCache`, `McpServerCache`, `AgentSkillCache` tenant |
 | any other type | `unregistered_type`: `ModelCache`, `ResourceGroupCache`, `McpServerCache`, `AgentSkillCache`, `GuardrailsCache`, `AgentCardCache` tenant |
 

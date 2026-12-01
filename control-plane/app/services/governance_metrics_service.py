@@ -69,7 +69,8 @@ class GovernanceMetricsService:
         'N AI assets seen, M governed' metric, plus the top ungoverned assets.
         Independent of the time window (inventory is cumulative)."""
         from app.database.models.discovery import (
-            DiscoveredAsset, GOV_GOVERNED, GOV_UNGOVERNED, GOV_UNKNOWN, STATUS_DISMISSED,
+            DiscoveredAsset, GOV_GOVERNED, GOV_REGISTERED_NOT_OBSERVED, GOV_UNGOVERNED,
+            GOV_UNKNOWN, STATUS_DISMISSED,
         )
         rows = (
             db.query(DiscoveredAsset.governance_status, func.count(DiscoveredAsset.id))
@@ -115,6 +116,9 @@ class GovernanceMetricsService:
         return {
             "total": total,
             "governed": governed,
+            # A configured route with no gateway traffic in the observation
+            # window: not governed, and not counted as such.
+            "registered_not_observed": by.get(GOV_REGISTERED_NOT_OBSERVED, 0),
             "ungoverned": by.get(GOV_UNGOVERNED, 0),
             "unknown": by.get(GOV_UNKNOWN, 0),
             "coverage_pct": round(governed / total * 100.0, 1) if total else 0.0,

@@ -44,20 +44,43 @@ One test: `cargo nextest run --locked --features db-tests --test integration -E 
 ## Trees a test reads
 
 A test that opens a file outside its own crate's `src/` asks one function where the tree is,
-`tests/support/roots.rs` (`roots::tree("enterprise")`, `"control-plane"`, `"edition-records"`,
+`tests/support/roots.rs` (`roots::tree("enterprise")`, `"control-plane"`, `"repository"`, `"edition-records"`,
 `"community"`), and never spells the layout itself (`tests/roots_guard.rs` holds that).
 
 | Variable | Tree | Default | When it is not there |
 |---|---|---|---|
 | `BRUTOR_ENTERPRISE_ROOT` | the Enterprise workspace | `enterprise/` under the Community root, when it is there | not given: the guards read Community code only. **Given and without source: the run fails** |
-| `BRUTOR_CONTROL_REPO` | the control plane (`crypto_interop_v1.rs`, `skill_limits_contract.rs`, the evidence parity fixture) | `../brutor-gateway-control`, else `../control-plane` (its directory in the public monorepo) | the test fails; with `BRUTOR_TEST_SIBLINGS=optional` it is skipped and the skip is recorded |
-| `BRUTOR_SKILL_RUNNER_REPO` | the skill runner (`skill_limits_contract.rs`, the shared scanner and registry checks) | `../brutor-skill-runner`, else `../skill-runner` (its directory in the public monorepo) | the test is skipped and the skip is recorded |
-| `BRUTOR_EDITION_RECORDS_DIR` | the directory that holds `editions.yaml` and the edition-install contract (`edition_guard_contract.rs`, `tenant_paths_guard.rs`) | none: it is kept outside this repository, and only the variable says where | not set: the tests that read it are skipped, each with a `SKIPPED:` line that names the variable, and recorded. **Set and not a directory: the run fails** |
+| (none) | the repository root, which holds `editions.yaml` (`edition_guard_contract.rs`, `tenant_paths_guard.rs`) | the directory above this one, when `editions.yaml` is there | the test is skipped and the skip is recorded |
+| `BRUTOR_CONTROL_REPO` | the control plane (`crypto_interop_v1.rs`, `skill_limits_contract.rs`, the evidence parity fixture) | `../control-plane` | the test fails; with `BRUTOR_TEST_SIBLINGS=optional` it is skipped and the skip is recorded |
+| `BRUTOR_SKILL_RUNNER_REPO` | the skill runner (`skill_limits_contract.rs`, the shared scanner and registry checks) | `../skill-runner` | the test is skipped and the skip is recorded |
+| `BRUTOR_KB_UPLOADER_REPO`, `BRUTOR_KB_CONNECTOR_SYNC_REPO` | the Enterprise workers (the shared scanner and registry checks) | `../kb-uploader`, `../kb-connectors` (not in the public repository) | the test is skipped and the skip is recorded |
+| `BRUTOR_EDITION_RECORDS_DIR` | the directory that holds the edition-install contract (`edition_guard_contract.rs`) | `../release/edition-records` (the Enterprise repository keeps it there; the public one has no `release/`) | the tests that read it are skipped, each with a `SKIPPED:` line that names the place and the variable, and recorded. **Set and not a directory: the run fails** |
 | `BRUTOR_COMMUNITY_ROOT` | this crate | found from the crate being compiled | (always there) |
 
 A recorded skip is a `SKIPPED:` line on stderr and, when `BRUTOR_TEST_SKIP_LOG` names a file, a
-line in it. `scripts/ci-community-alone.sh` sets both variables and prints the skips in its
+line in it. `BRUTOR_TEST_SIBLINGS=required` (the private repository's CI) makes every tree that is
+not there a failure instead. `scripts/ci-community-alone.sh` sets both variables and prints the skips in its
 summary.
+
+## The TLS fixture
+
+The live tests of the extra trust root (`BRUTOR_EXTRA_CA_FILE`) check every case against the
+product's own clients: the installation's CA is trusted, the system's roots alone do not trust it,
+an unknown CA is refused, and the extra CA is added to the system's roots rather than replacing
+them (`SSL_CERT_FILE` stands for the system's roots; each case runs in a child process). The gateway's Redis client
+connects to a Valkey that speaks TLS only, its outbound client to an HTTPS server the test serves, both with a
+certificate signed by a CA made for the run with the Control Plane's `install_ca`.
+`scripts/tls-test-fixture.sh` at the repository root makes it, starts the Valkey (docker) and
+writes the `BRUTOR_TEST_TLS_*` variables the tests read (`tests/common/tls_fixture.rs` is the one reader;
+`tests/tls_fixture_guard.rs` holds every test to it). Without the fixture the tests are skipped, each saying
+so; `BRUTOR_TEST_TLS=required` (CI) makes that a failure:
+
+```bash
+scripts/tls-test-fixture.sh up --dir /tmp/brutor-tls --port 26380 --env-file /tmp/brutor-tls.env   # from the repository root
+set -a; . /tmp/brutor-tls.env; set +a
+BRUTOR_TEST_TLS=required cargo nextest run --locked --workspace --lib --tests
+scripts/tls-test-fixture.sh down
+```
 
 ## How a test gets its database
 

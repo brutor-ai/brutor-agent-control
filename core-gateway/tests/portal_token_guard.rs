@@ -4,8 +4,8 @@
 //! Portal-token guard: a portal route that accepts a gateway JWT
 //! also requires it to be a portal session token.
 //!
-//! Admin and service tokens are signed with the same `JWT_SECRET`, so
-//! `authenticate_request` accepts them as `AuthType::GatewayJwt`. A portal
+//! Admin and Portal sessions are both session tokens, so
+//! `authenticate_request` accepts either as `AuthType::GatewayJwt`. A portal
 //! route that stops at `auth_type != AuthType::GatewayJwt` would let an admin
 //! token act as the end user whose id equals the admin's. Every such check
 //! in `src/routes/*.rs` must be followed by
@@ -99,24 +99,34 @@ fn every_portal_jwt_gate_requires_a_portal_token() {
         }
     }
     // The one gate is `request::portal_user_id` in `request.rs`; the
-    // Enterprise portal routes that authenticate a session themselves call it
-    // (`portal_auth.rs` once, `portal_models.rs` twice) instead of a gate of
-    // their own.
+    // Community helpers that authenticate a portal session
+    // (`extract_portal_user`, `authenticate_portal_caller`) call it, and so
+    // does the Enterprise `portal_auth.rs`, which authenticates a session
+    // itself, instead of a gate of its own.
     assert!(gates >= 1, "expected the portal JWT gate; found {gates}");
-    if let Some(enterprise) = &enterprise {
-        let shared = ["portal_auth.rs", "portal_models.rs"]
-            .iter()
-            .map(|f| {
-                fs::read_to_string(enterprise.join("src/routes").join(f))
-                    .unwrap_or_else(|e| panic!("{f}: {e}"))
-                    .matches(SHARED_GATE)
-                    .count()
-            })
-            .sum::<usize>();
+    let request = fs::read_to_string("src/routes/request.rs").unwrap();
+    for helper in [
+        "async fn portal_user_of(",
+        "pub async fn authenticate_portal_caller(",
+    ] {
+        let at = request
+            .find(helper)
+            .unwrap_or_else(|| panic!("request.rs has no {helper}"));
+        let body = &request[at..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
         assert!(
-            shared >= 3,
-            "the Enterprise portal routes call {SHARED_GATE} for each session they \
-             authenticate; found {shared}"
+            body[..end].contains("portal_user_id(&auth_ctx)"),
+            "{helper} authenticates a portal session without {SHARED_GATE}"
+        );
+    }
+    if let Some(enterprise) = &enterprise {
+        let shared = fs::read_to_string(enterprise.join("src/routes/portal_auth.rs"))
+            .unwrap()
+            .matches(SHARED_GATE)
+            .count();
+        assert!(
+            shared >= 1,
+            "portal_auth.rs calls {SHARED_GATE} for the session it authenticates; found {shared}"
         );
     }
     assert!(

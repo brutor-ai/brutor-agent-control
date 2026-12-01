@@ -25,7 +25,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import get_current_admin, require_permission
@@ -42,7 +43,7 @@ from app.services.compliance.retention_floors import retention_view
 # ---------------------------------------------------------------------------
 
 
-class ComplianceFrameworkSummary(BaseModel):
+class ComplianceFrameworkSummary(BrutorModel):
     id: str
     title: str
     kind: str
@@ -65,14 +66,14 @@ class ComplianceFrameworkSummary(BaseModel):
     not_legal_advice: str
 
 
-class EvaluationWindow(BaseModel):
+class EvaluationWindow(BrutorModel):
     from_: str = Field(..., alias="from")
     to: str
 
     model_config = {"populate_by_name": True}
 
 
-class EvidenceStatementOut(BaseModel):
+class EvidenceStatementOut(BrutorModel):
     key: str
     statement: str
     basis: str
@@ -93,7 +94,7 @@ class EvidenceStatementOut(BaseModel):
     other_frameworks: List[Dict[str, Any]] = Field(default_factory=list)
 
 
-class EvidenceStatementSummary(BaseModel):
+class EvidenceStatementSummary(BrutorModel):
     worst_status: Optional[str] = None
     status_counts: Dict[str, int] = Field(default_factory=dict)
     by_basis: Dict[str, Dict[str, int]] = Field(default_factory=dict)
@@ -114,13 +115,13 @@ class ObligationEvidenceDetail(EvidenceStatementSummary):
     statements: List[EvidenceStatementOut] = Field(default_factory=list)
 
 
-class ObligationDetailSystem(BaseModel):
+class ObligationDetailSystem(BrutorModel):
     ai_system_id: str
     name: str
     obligations: List[ObligationEvidenceDetail]
 
 
-class ObligationDetailResponse(BaseModel):
+class ObligationDetailResponse(BrutorModel):
     framework: ComplianceFrameworkSummary
     key: str
     resolved_keys: List[str]
@@ -133,26 +134,26 @@ class ObligationDetailResponse(BaseModel):
     systems: List[ObligationDetailSystem]
 
 
-class ComplianceDatedObligation(BaseModel):
+class ComplianceDatedObligation(BrutorModel):
     key: str
     title: str
     applies_from: str
     reason: Optional[str] = None
 
 
-class ComplianceTimelineEntry(BaseModel):
+class ComplianceTimelineEntry(BrutorModel):
     key: str
     title: str
     applies_from: str
     in_force: bool
 
 
-class EvidenceCaptureBlock(BaseModel):
+class EvidenceCaptureBlock(BrutorModel):
     unsealed_governed_actions: Optional[int] = None
     open_capture_gap_items: int = 0
 
 
-class ComplianceOverviewSystem(BaseModel):
+class ComplianceOverviewSystem(BrutorModel):
     ai_system_id: str
     name: str
     risk_tier: Optional[str] = Field(
@@ -173,14 +174,14 @@ class ComplianceOverviewSystem(BaseModel):
     latest_report: Optional[Dict[str, Any]] = None
 
 
-class ComplianceOverviewEvidence(BaseModel):
+class ComplianceOverviewEvidence(BrutorModel):
     latest_head: Optional[Dict[str, Any]] = None
     grade: Optional[str] = None
     record_lag: Dict[str, Any] = Field(default_factory=dict)
     open_capture_gap_items: int = 0
 
 
-class ComplianceOverviewResponse(BaseModel):
+class ComplianceOverviewResponse(BrutorModel):
     framework: ComplianceFrameworkSummary
     window: EvaluationWindow
     evidence: ComplianceOverviewEvidence
@@ -188,7 +189,7 @@ class ComplianceOverviewResponse(BaseModel):
     systems: List[ComplianceOverviewSystem]
 
 
-class ComplianceSystemRow(BaseModel):
+class ComplianceSystemRow(BrutorModel):
     ai_system_id: str
     tenant_id: str
     name: str
@@ -206,12 +207,12 @@ class ComplianceSystemRow(BaseModel):
     updated_at: Optional[str] = None
 
 
-class ComplianceSystemsResponse(BaseModel):
+class ComplianceSystemsResponse(BrutorModel):
     items: List[ComplianceSystemRow]
     frameworks_enabled: List[str]
 
 
-class RetentionFloorSystem(BaseModel):
+class RetentionFloorSystem(BrutorModel):
     ai_system_id: str
     name: str
     floor_days: Optional[int] = None
@@ -220,7 +221,7 @@ class RetentionFloorSystem(BaseModel):
     effective_run_days: Optional[int] = None
 
 
-class RetentionCompositionResponse(BaseModel):
+class RetentionCompositionResponse(BrutorModel):
     policy: Optional[Dict[str, Any]] = None
     floor_days: Optional[int] = None
     effective: Optional[Dict[str, Any]] = None

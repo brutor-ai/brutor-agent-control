@@ -119,6 +119,10 @@ tokio::task_local! {
     /// under it. Only the HMAC-derived key is recorded.
     pub static RESOLVED_SESSION: std::cell::RefCell<Option<String>>;
 
+    /// Where the request's step depth came from (`chain`, `handle`, `root`,
+    /// `floor`), once its run is resolved: a depth refusal names the floor.
+    pub static STEP_DEPTH_SOURCE: std::cell::Cell<Option<&'static str>>;
+
     /// Client-asserted logical phase for this request, as
     /// `(step_id, step_name)`. `None` when the client asserted nothing —
     /// and unlike turns, nothing is inferred in that case. A step the
@@ -161,6 +165,14 @@ tokio::task_local! {
     /// group's `max_concurrent` admits half as many calls as configured.
     pub static REQUEST_SLOTS: HeldSlots;
 
+    /// This request's model call in its run's history: its event, completed
+    /// with the call's answer when the response is returned (a stream: before
+    /// its last chunk), and the warning policies of the call and of its
+    /// response's tool calls (`Brutor-Run-Policy-Warning`). It also keeps,
+    /// on every surface, the policy attachments that transformed a call the
+    /// request forwarded (`Brutor-Arguments-Transformed`).
+    pub static MODEL_STEP: ModelStepSlot;
+
     /// Guardrail evidence for this request, as
     /// `(config_id, check, action)`.
     ///
@@ -198,13 +210,14 @@ tokio::task_local! {
     /// lower-fidelity pass from no pass at all.
     pub static GUARDRAILS_DEGRADED: std::cell::RefCell<Vec<(String, String, String)>>;
 
-    /// State a quota/budget decision was taken against.
+    /// State this call's decisions were taken against: the quota/budget
+    /// aggregates, and every agent grant decision's facts.
     ///
     /// Recorded where the decision is made, because that is the only place
     /// the aggregates exist — the enforcement functions return a verdict,
     /// not the numbers behind it, and threading those back through every
     /// caller would change a lot of signatures to carry evidence.
-    pub static PRE_ACTION_STATE: std::cell::RefCell<Option<serde_json::Value>>;
+    pub static PRE_ACTION_STATE: std::cell::RefCell<PreActionState>;
 }
 
 /// Record the approval whose one-time token authorised this request.
@@ -217,6 +230,105 @@ pub fn record_consumed_approval(request_id: &str) {
     });
 }
 
+/// The state a call's decisions were taken against, before it is written.
+#[derive(Debug, Default, Clone)]
+pub struct PreActionState {
+    /// The quota/budget aggregates (`{kind, ...}`); first writer wins.
+    quota: Option<serde_json::Value>,
+    /// Every agent grant decision of the call, in order
+    /// (`agent_authz::DecisionRecord`).
+    agent_grants: Vec<serde_json::Value>,
+    /// Set when a limit of the call was admitted on this replica's own
+    /// store while Redis could not be reached (`usage_state::degraded`):
+    /// `{mode, replicas}`.
+    limits_store: Option<serde_json::Value>,
+    /// Whether the step's action was a protected one (an `enforce` data
+    /// scope names it), as the run step judged it: `None` when no run step
+    /// judged an action of the call.
+    protected_action: Option<bool>,
+}
+
+/// The `pre_action_state` member that records whether the call's action was
+/// a protected one: a replay judges run continuity from it.
+pub const PROTECTED_ACTION: &str = "protected_action";
+
+impl PreActionState {
+    /// The `proxy_logs.pre_action_state` document: the quota state as it
+    /// was, with the agent grant decisions under `agent_grants` (a document
+    /// of kind `agent_grant` when no quota decision was taken).
+    ///
+    /// A call admitted on a replica's own store while Redis could not be
+    /// reached carries `limits_store: {mode, replicas}` (a document of kind
+    /// `limits_store` when nothing else was recorded): the marker of a row
+    /// whose limits were admitted degraded.
+    ///
+    /// Whether the call's action was a protected one is under
+    /// `protected_action` (a document of kind `run_step` when nothing else
+    /// was recorded).
+    pub fn document(&self) -> Option<serde_json::Value> {
+        if self.agent_grants.is_empty()
+            && self.limits_store.is_none()
+            && self.protected_action.is_none()
+        {
+            return self.quota.clone();
+        }
+        let mut doc = match &self.quota {
+            Some(serde_json::Value::Object(q)) => q.clone(),
+            _ => {
+                let mut m = serde_json::Map::new();
+                let kind = if !self.agent_grants.is_empty() {
+                    "agent_grant"
+                } else if self.limits_store.is_some() {
+                    "limits_store"
+                } else {
+                    "run_step"
+                };
+                m.insert("kind".into(), kind.into());
+                m
+            }
+        };
+        if !self.agent_grants.is_empty() {
+            let grants = serde_json::Value::Array(self.agent_grants.clone());
+            doc.insert("agent_grants".into(), grants);
+        }
+        if let Some(store) = &self.limits_store {
+            doc.insert("limits_store".into(), store.clone());
+        }
+        if let Some(protected) = self.protected_action {
+            doc.insert(PROTECTED_ACTION.into(), protected.into());
+        }
+        Some(serde_json::Value::Object(doc))
+    }
+}
+
+/// Record what an agent grant decision was taken against, for the call's
+/// audit rows: a replay re-decides the step from it. No-op outside a
+/// request scope.
+pub fn record_agent_decision(record: &crate::services::agent_authz::DecisionRecord) {
+    let Ok(value) = serde_json::to_value(record) else {
+        return;
+    };
+    let _ = PRE_ACTION_STATE.try_with(|c| c.borrow_mut().agent_grants.push(value));
+}
+
+/// Record whether the action the run step judged was a protected one, for
+/// the call's audit rows: a replay judges run continuity from it. A call
+/// whose run step judged several actions records `true` when any was. No-op
+/// outside a request scope.
+pub fn record_protected_action(protected: bool) {
+    let _ = PRE_ACTION_STATE.try_with(|c| {
+        let mut slot = c.borrow_mut();
+        slot.protected_action = Some(slot.protected_action.unwrap_or(false) || protected);
+    });
+}
+
+/// Record that a limit of this call was admitted on this replica's own
+/// store, against its share (`usage_state::degraded`). No-op outside a
+/// request scope.
+pub fn record_limits_store(marker: serde_json::Value) {
+    let _ = PRE_ACTION_STATE.try_with(|c| c.borrow_mut().limits_store = Some(marker));
+}
+
 /// Record the state a quota/budget decision was taken against.
 ///
 /// First writer wins. Several quota planes can run on one call (tenant-wide,
@@ -226,8 +338,8 @@ pub fn record_consumed_approval(request_id: &str) {
 pub fn record_pre_action_state(state: serde_json::Value) {
     let _ = PRE_ACTION_STATE.try_with(|c| {
         let mut slot = c.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(state);
+        if slot.quota.is_none() {
+            slot.quota = Some(state);
         }
     });
 }
@@ -270,7 +382,7 @@ pub fn guardrails_skipped() -> Vec<(String, String, String)> {
 /// The pre-action state recorded on this call, for the audit row.
 pub fn pre_action_state() -> Option<serde_json::Value> {
     PRE_ACTION_STATE
-        .try_with(|c| c.borrow().clone())
+        .try_with(|c| c.borrow().document())
         .ok()
         .flatten()
 }
@@ -376,6 +488,199 @@ impl futures::Stream for KeptBody {
     }
 }
 
+/// What a request keeps of its model call (see `MODEL_STEP`).
+#[derive(Default)]
+pub struct ModelStepState {
+    step: Option<crate::services::run_controls::ModelStep>,
+    warnings: Vec<String>,
+    /// The `policy_ref` of each attachment that transformed a call this
+    /// request forwarded (`policy_attachments::name_transform`).
+    transformed_by: Vec<String>,
+}
+
+/// The model-call slot of one request (see `MODEL_STEP`).
+pub type ModelStepSlot = std::sync::Arc<std::sync::Mutex<ModelStepState>>;
+
+/// Keep this request's model call: its dispatched event (completed at the
+/// response) and the warning policies of the call. Outside a request scope
+/// the event is handed back, for the caller to complete itself.
+pub fn keep_model_step(
+    step: Option<crate::services::run_controls::ModelStep>,
+    warnings: Vec<String>,
+) -> Result<(), Option<crate::services::run_controls::ModelStep>> {
+    let mut step = Some(step);
+    let kept = MODEL_STEP.try_with(|slot| match slot.lock() {
+        Ok(mut kept) => {
+            kept.step = step.take().flatten();
+            kept.warnings.extend(warnings);
+            true
+        }
+        Err(_) => false,
+    });
+    match (kept, step) {
+        (Ok(true), _) => Ok(()),
+        (_, step) => Err(step.flatten()),
+    }
+}
+
+/// Take this request's model call from its end: its work outlives the
+/// request (a batch job), so its holder completes it, not the response.
+pub fn take_model_step() -> Option<crate::services::run_controls::ModelStep> {
+    MODEL_STEP
+        .try_with(|slot| slot.lock().ok().and_then(|mut kept| kept.step.take()))
+        .ok()
+        .flatten()
+}
+
+/// Run policies that warned on this request's model call or on its
+/// response's tool calls: named on the response.
+pub fn add_run_policy_warnings(ids: &[String]) {
+    let _ = MODEL_STEP.try_with(|slot| {
+        if let Ok(mut kept) = slot.lock() {
+            kept.warnings.extend(ids.iter().cloned());
+        }
+    });
+}
+
+/// Policy attachments that transformed a call this request forwards: named
+/// on the response (`policy_attachments::TRANSFORMED_HEADER`). Outside a
+/// request scope there is no response to name them on.
+pub fn add_transformed_by(refs: impl IntoIterator<Item = String>) {
+    let _ = MODEL_STEP.try_with(|slot| {
+        if let Ok(mut kept) = slot.lock() {
+            kept.transformed_by.extend(refs);
+        }
+    });
+}
+
+/// The request's end, for its model call: the warning header, and the
+/// call's event completed with its answer before the reply is returned
+/// (a buffered answer now, a stream before its last chunk).
+async fn finish_model_step(
+    mut response: axum::response::Response,
+    slot: &ModelStepSlot,
+) -> axum::response::Response {
+    let (step, warnings, transformed_by) = match slot.lock() {
+        Ok(mut kept) => (
+            kept.step.take(),
+            std::mem::take(&mut kept.warnings),
+            std::mem::take(&mut kept.transformed_by),
+        ),
+        Err(_) => (None, Vec::new(), Vec::new()),
+    };
+    // Every surface: the policies that transformed a call it forwarded.
+    if let Some(value) = crate::services::policy_attachments::transformed_header(&transformed_by) {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(
+                crate::services::policy_attachments::TRANSFORMED_HEADER,
+            ),
+            value,
+        );
+    }
+    if !warnings.is_empty()
+        && let Ok(value) = axum::http::HeaderValue::from_str(
+            &crate::services::run_policy::warning_header(&warnings),
+        )
+    {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(crate::services::run_policy::HEADER_WARNING),
+            value,
+        );
+    }
+    let Some(step) = step else {
+        return response;
+    };
+    let answered = response.status().is_success();
+    let streamed = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+    if !(answered && streamed) {
+        step.complete(answered).await;
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = CompletingBody {
+        inner: body.into_data_stream(),
+        held: None,
+        step: Some(step),
+        state: Completing::Streaming,
+    };
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(body.stream()))
+}
+
+/// Where a [`CompletingBody`] is.
+enum Completing {
+    Streaming,
+    /// The inner stream failed: the event is completed `error`, then the
+    /// held chunk and the error are sent.
+    Failed(Option<axum::Error>),
+    Done,
+}
+
+/// A streamed model answer whose event is completed before its last chunk
+/// is sent: one chunk is held back, so the completion happens before the
+/// client can see the end. A stream the client drops first completes the
+/// event `error`.
+struct CompletingBody {
+    inner: axum::body::BodyDataStream,
+    held: Option<bytes::Bytes>,
+    step: Option<crate::services::run_controls::ModelStep>,
+    state: Completing,
+}
+
+impl CompletingBody {
+    fn stream(self) -> impl futures::Stream<Item = Result<bytes::Bytes, axum::Error>> + Send {
+        futures::stream::unfold(self, |mut body| async move {
+            use futures::StreamExt;
+            loop {
+                match std::mem::replace(&mut body.state, Completing::Done) {
+                    Completing::Done => return None,
+                    Completing::Failed(err) => {
+                        if let Some(chunk) = body.held.take() {
+                            body.state = Completing::Failed(err);
+                            return Some((Ok(chunk), body));
+                        }
+                        return err.map(|e| (Err(e), body));
+                    }
+                    Completing::Streaming => match body.inner.next().await {
+                        Some(Ok(chunk)) => {
+                            body.state = Completing::Streaming;
+                            if let Some(prev) = body.held.replace(chunk) {
+                                return Some((Ok(prev), body));
+                            }
+                        }
+                        Some(Err(e)) => {
+                            if let Some(step) = body.step.take() {
+                                step.complete(false).await;
+                            }
+                            body.state = Completing::Failed(Some(e));
+                        }
+                        None => {
+                            if let Some(step) = body.step.take() {
+                                step.complete(true).await;
+                            }
+                            return body.held.take().map(|chunk| (Ok(chunk), body));
+                        }
+                    },
+                }
+            }
+        })
+    }
+}
+
+impl Drop for CompletingBody {
+    fn drop(&mut self) {
+        // The client went away before the end: the answer was not returned.
+        if let Some(step) = self.step.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(step.complete(false));
+        }
+    }
+}
+
 /// The keep-alive values of one request (see `RESPONSE_KEEPALIVE`).
 pub type KeepAlive = std::sync::Arc<std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>>;
 
@@ -458,6 +763,18 @@ fn parse_session(headers: &axum::http::HeaderMap) -> Option<(String, bool)> {
 /// `None` outside a request scope and when nothing was asserted.
 pub fn asserted_session() -> Option<(String, bool)> {
     SESSION_CONTEXT.try_with(Clone::clone).ok().flatten()
+}
+
+/// Record where the request's step depth came from (`run_identity`'s
+/// resolution). Silently no-ops outside a request scope.
+pub fn set_depth_source(source: &'static str) {
+    let _ = STEP_DEPTH_SOURCE.try_with(|c| c.set(Some(source)));
+}
+
+/// Where the request's step depth came from, once its run is resolved;
+/// `None` before, and outside a request scope.
+pub fn depth_source() -> Option<&'static str> {
+    STEP_DEPTH_SOURCE.try_with(|c| c.get()).ok().flatten()
 }
 
 /// Record the derived session key for this request. Called by the route
@@ -708,7 +1025,7 @@ where
             let (req, carriers, pending_session) =
                 match crate::services::agent_impl::capture(req, &sessions).await {
                     Ok(captured) => captured,
-                    Err(refused) => return Ok(refused),
+                    Err(refused) => return Ok(refused.into()),
                 };
 
             let requested = req
@@ -728,6 +1045,7 @@ where
                 crate::services::evidence::request::handle_from_headers(req.headers());
 
             let keep_alive: KeepAlive = Default::default();
+            let model_step: ModelStepSlot = Default::default();
             // Boxed to a `dyn Future + Send`: the nested scopes are deep
             // enough that the compiler cannot otherwise prove the outer
             // future `Send` for every lifetime of the session-store borrow.
@@ -743,6 +1061,8 @@ where
                                 session,
                                 RESOLVED_SESSION.scope(
                                     std::cell::RefCell::new(None),
+                                    STEP_DEPTH_SOURCE.scope(
+                                    std::cell::Cell::new(None),
                                     STEP_CONTEXT.scope(
                                         step,
                                         CONSUMED_APPROVAL.scope(
@@ -758,7 +1078,7 @@ where
                                                         GUARDRAILS_DEGRADED.scope(
                                                             std::cell::RefCell::new(Vec::new()),
                                                             PRE_ACTION_STATE.scope(
-                                                                std::cell::RefCell::new(None),
+                                                                std::cell::RefCell::new(PreActionState::default()),
                                                                 TRACE_CONTEXT.scope(
                                                                     trace,
                                                                     TOOL_PROVENANCE.scope(
@@ -767,9 +1087,12 @@ where
                                                                             keep_alive.clone(),
                                                                             REQUEST_SLOTS.scope(
                                                                             HeldSlots::default(),
+                                                                            MODEL_STEP.scope(
+                                                                            model_step.clone(),
                                                                             crate::services::evidence::request::scope(
                                                                                 conversation,
                                                                                 inner.call(req),
+                                                                            ),
                                                                             ),
                                                                             ),
                                                                         ),
@@ -783,6 +1106,7 @@ where
                                             ),
                                         ),
                                     ),
+                                    ),
                                 ),
                             ),
                         ),
@@ -790,6 +1114,8 @@ where
                 ),
             ));
             let response = scoped.await?;
+            // The request's model call: completed before its reply.
+            let response = finish_model_step(response, &model_step).await;
             // An `initialize`'s clientInfo is bound to the
             // session id the server issued, for the session's later calls.
             if let Some(pending) = pending_session {
@@ -1019,7 +1345,7 @@ mod tests {
         // the narrower checks only tighten. Overwriting would leave the row
         // describing the last check rather than the one that governed.
         PRE_ACTION_STATE
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
                 record_pre_action_state(serde_json::json!({"scope": "tenant"}));
                 record_pre_action_state(serde_json::json!({"scope": "resource_group"}));
                 assert_eq!(
@@ -1027,6 +1353,78 @@ mod tests {
                     Some("tenant"),
                     "first writer must win for quota state",
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_degraded_admission_marks_the_row() {
+        let marker = serde_json::json!({"mode": "divide_by_replicas", "replicas": 3});
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                record_limits_store(marker.clone());
+                let doc = pre_action_state().unwrap();
+                assert_eq!(doc["kind"], "limits_store");
+                assert_eq!(doc["limits_store"], marker);
+            })
+            .await;
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                record_pre_action_state(serde_json::json!({"kind": "llm_quota", "used": 2}));
+                record_limits_store(marker.clone());
+                let doc = pre_action_state().unwrap();
+                assert_eq!(doc["kind"], "llm_quota", "the quota state is kept");
+                assert_eq!(doc["used"], 2);
+                assert_eq!(doc["limits_store"]["replicas"], 3);
+                assert!(doc.get("agent_grants").is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn grant_decisions_join_the_state_the_call_was_decided_on() {
+        let record = crate::services::agent_authz::DecisionRecord {
+            action_type: "mcp_tool".into(),
+            target: "srv/transfer".into(),
+            decided_at: brutor_time::UtcDateTime::from_unix(1_790_000_000, 0).unwrap(),
+            depth: 1,
+            tool_risk: crate::services::agent_authz::ToolRisk::Classes(vec!["destructive".into()]),
+            grant_required: true,
+            rg_decision: None,
+            rate: None,
+            identity_refused: None,
+        };
+        // No decision, nothing recorded.
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                assert_eq!(pre_action_state(), None);
+            })
+            .await;
+        // A grant decision alone is a document of its own kind.
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                record_agent_decision(&record);
+                let doc = pre_action_state().unwrap();
+                assert_eq!(doc["kind"], "agent_grant");
+                assert_eq!(
+                    doc["agent_grants"][0]["tool_risk"]["classes"][0],
+                    "destructive"
+                );
+                assert_eq!(doc["agent_grants"][0]["decided_at"], "2026-09-21T14:13:20Z");
+            })
+            .await;
+        // Beside a quota decision, the quota state is kept as it was.
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                record_pre_action_state(
+                    serde_json::json!({"kind": "llm_quota", "daily_cost": 1.5}),
+                );
+                record_agent_decision(&record);
+                record_agent_decision(&record);
+                let doc = pre_action_state().unwrap();
+                assert_eq!(doc["kind"], "llm_quota");
+                assert_eq!(doc["daily_cost"], 1.5);
+                assert_eq!(doc["agent_grants"].as_array().unwrap().len(), 2);
             })
             .await;
     }
@@ -1078,6 +1476,28 @@ mod tests {
                 h2.insert("x-request-id", "x".repeat(200).parse().unwrap());
                 record_upstream_request_id(&h2);
                 assert_eq!(upstream_request_id(), None, "over-long is rejected");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_protected_action_fact_rides_on_the_rows_document() {
+        PRE_ACTION_STATE
+            .scope(std::cell::RefCell::new(PreActionState::default()), async {
+                assert_eq!(pre_action_state(), None);
+                record_protected_action(false);
+                assert_eq!(
+                    pre_action_state(),
+                    Some(serde_json::json!({"kind": "run_step", "protected_action": false}))
+                );
+                // Any protected action of the call makes the call's fact true.
+                record_protected_action(true);
+                record_protected_action(false);
+                assert_eq!(pre_action_state().unwrap()[PROTECTED_ACTION], true);
+                record_pre_action_state(serde_json::json!({"kind": "llm_quota", "used": 2}));
+                let doc = pre_action_state().unwrap();
+                assert_eq!(doc["kind"], "llm_quota");
+                assert_eq!(doc[PROTECTED_ACTION], true);
             })
             .await;
     }
@@ -1276,5 +1696,44 @@ mod trace_context_tests {
         ] {
             assert_eq!(parse_traceparent(bad), None, "{bad:?} should be rejected");
         }
+    }
+}
+
+#[cfg(test)]
+mod transformed_header_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_response_names_every_policy_that_transformed_a_forwarded_call() {
+        let slot: ModelStepSlot = Default::default();
+        MODEL_STEP
+            .scope(slot.clone(), async {
+                add_transformed_by(["vendor:a".to_owned()]);
+                // A second forwarded call of the same request, one policy again.
+                add_transformed_by(["vendor:b x".to_owned(), "vendor:a".to_owned()]);
+            })
+            .await;
+        let response = finish_model_step(axum::response::Response::default(), &slot).await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::services::policy_attachments::TRANSFORMED_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("vendor:a, vendor:b%20x")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_without_a_transform_names_none() {
+        let slot: ModelStepSlot = Default::default();
+        let response = finish_model_step(axum::response::Response::default(), &slot).await;
+        assert!(
+            response
+                .headers()
+                .get(crate::services::policy_attachments::TRANSFORMED_HEADER)
+                .is_none()
+        );
+        // Outside a request scope nothing is kept, and nothing fails.
+        add_transformed_by(["vendor:a".to_owned()]);
     }
 }

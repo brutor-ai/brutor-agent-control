@@ -135,6 +135,11 @@ class TestWireContractWithRust:
             # agent checks), so a response policy can target them. Mirror in
             # the Rust drift_class module like `contract`.
             "agent",
+            # CP-emitted identity findings (a credential from a new network
+            # or client, used from two networks at once, below its policy, a
+            # key in production): a fact class the control plane's identity
+            # detector raises. Mirrored in the Rust drift_class module.
+            "identity",
         }
 
     def test_drift_statuses(self):

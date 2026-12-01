@@ -82,11 +82,11 @@ impl ArgumentPolicyCache {
         let key = format!("{tenant_id}:{group_id}:{}", surface_str(surface));
         {
             let guard = self.inner.read().await;
-            if let Some(entry) = guard.get(&key) {
-                if entry.loaded_at.elapsed().as_secs() < self.ttl_secs {
-                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(entry.policies.clone());
-                }
+            if let Some(entry) = guard.get(&key)
+                && entry.loaded_at.elapsed().as_secs() < self.ttl_secs
+            {
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(entry.policies.clone());
             }
         }
         // Cache miss (or TTL-expired entry) — we fall through to DB.
@@ -150,7 +150,7 @@ impl ArgumentPolicyCache {
             )
             SELECT ap.id, ap.tenant_id, ap.name, ap.surface, ap.target,
                    ap.argument_key, ap.analyzer, ap.analyzer_config,
-                   ap.rules, ap.enabled, ap.severity
+                   ap.rules, ap.enabled, ap.severity, ap.revision, ap.during_skill
             FROM argument_policies ap
             JOIN resource_group_argument_policies rgap
               ON rgap.argument_policy_id = ap.id
@@ -179,7 +179,7 @@ impl ArgumentPolicyCache {
             r#"
             SELECT id, tenant_id, name, surface, target,
                    argument_key, analyzer, analyzer_config,
-                   rules, enabled, severity
+                   rules, enabled, severity, revision, during_skill
             FROM argument_policies
             WHERE tenant_id = $1
             ORDER BY name ASC
@@ -238,11 +238,7 @@ pub(crate) fn test_only_make_entry(policies: Vec<ArgumentPolicy>) -> Entry {
 }
 
 fn surface_str(surface: Surface) -> &'static str {
-    match surface {
-        Surface::LlmOutputToolCalls => "llm_output_tool_calls",
-        Surface::McpInput => "mcp_input",
-        Surface::SkillInput => "skill_input",
-    }
+    surface.as_str()
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +258,8 @@ struct PolicyRow {
     rules: serde_json::Value,
     enabled: bool,
     severity: String,
+    revision: i32,
+    during_skill: Option<String>,
 }
 
 /// A stored policy this build cannot apply.
@@ -293,10 +291,19 @@ impl PolicyRow {
     /// The error makes the load fail, and a failed load refuses the call
     /// (`enforce`, rule `policy_unavailable`).
     fn into_policy(self) -> Result<ArgumentPolicy, sqlx::Error> {
-        let surface = match self.surface.as_str() {
-            "mcp_input" => Surface::McpInput,
-            "skill_input" => Surface::SkillInput,
-            _ => Surface::LlmOutputToolCalls,
+        // A surface this build does not know is not read as another one: the
+        // policy is unloadable, and a failed load refuses the call.
+        let Some(surface) = Surface::from_stored(&self.surface) else {
+            tracing::error!(
+                policy_id = %self.id,
+                tenant_id = %self.tenant_id,
+                "argument policy names a surface this gateway does not know — the \
+                 policy load fails (fail closed)"
+            );
+            return Err(sqlx::Error::Decode(Box::new(UnloadablePolicy {
+                policy_id: self.id,
+                why: "names a surface this gateway does not know".to_string(),
+            })));
         };
         // The policy's own severity is what a rule that states none takes
         // (`evaluate`), so it is read as it is stored: `approval_required`
@@ -355,22 +362,22 @@ impl PolicyRow {
         // load fails and the calls it governs are refused. Clamping it
         // would analyse under a bound the operator did not write. A
         // disabled policy analyses nothing, so its limits cannot matter.
-        if self.enabled && self.analyzer == "json" {
-            if let Err(invalid) = super::AnalysisLimits::from_config(self.analyzer_config.as_ref())
-            {
-                tracing::error!(
-                    policy_id = %self.id,
-                    tenant_id = %self.tenant_id,
-                    key = invalid.key,
-                    ceiling = invalid.ceiling,
-                    "argument policy states an analysis limit this gateway does not accept — \
-                     the policy load fails and calls it governs are refused (fail closed)"
-                );
-                return Err(sqlx::Error::Decode(Box::new(UnloadablePolicy {
-                    policy_id: self.id,
-                    why: format!("is not loadable: {invalid}"),
-                })));
-            }
+        if self.enabled
+            && self.analyzer == "json"
+            && let Err(invalid) = super::AnalysisLimits::from_config(self.analyzer_config.as_ref())
+        {
+            tracing::error!(
+                policy_id = %self.id,
+                tenant_id = %self.tenant_id,
+                key = invalid.key,
+                ceiling = invalid.ceiling,
+                "argument policy states an analysis limit this gateway does not accept — \
+                 the policy load fails and calls it governs are refused (fail closed)"
+            );
+            return Err(sqlx::Error::Decode(Box::new(UnloadablePolicy {
+                policy_id: self.id,
+                why: format!("is not loadable: {invalid}"),
+            })));
         }
         Ok(ArgumentPolicy {
             id: self.id,
@@ -384,6 +391,8 @@ impl PolicyRow {
             rules,
             enabled: self.enabled,
             severity,
+            revision: self.revision,
+            during_skill: self.during_skill,
         })
     }
 }
@@ -406,6 +415,8 @@ mod tests {
             rules,
             enabled: true,
             severity: "deny".into(),
+            revision: 1,
+            during_skill: None,
         }
     }
 
@@ -447,6 +458,28 @@ mod tests {
                 .rules
                 .is_empty()
         );
+    }
+
+    /// A row is read under the surface it was stored for, the host's tool
+    /// input included (an Enterprise database holds it); a surface this
+    /// build does not know makes the policy unloadable, named without its
+    /// content, and is never read as another surface.
+    #[test]
+    fn a_row_is_read_under_its_own_surface_and_an_unknown_one_is_an_error() {
+        let read = |stored: &str| {
+            let mut r = row(serde_json::json!([]));
+            r.surface = stored.into();
+            r.into_policy()
+        };
+        for surface in Surface::ALL {
+            assert_eq!(read(surface.as_str()).unwrap().surface, surface);
+        }
+        for unknown in ["", "llm", "secret_surface", "mcp_input "] {
+            let err = read(unknown).expect_err("an unknown surface must fail the load");
+            let text = format!("{err} / {err:?}");
+            assert!(text.contains("ap-1"), "the error names the policy: {text}");
+            assert!(!text.contains("secret"), "no stored text: {text}");
+        }
     }
 
     /// The policy's own severity is what a rule without one inherits
@@ -621,6 +654,8 @@ mod tests {
                         }],
                         enabled: true,
                         severity: Severity::Deny,
+                        revision: 1,
+                        during_skill: None,
                     }],
                     loaded_at: Instant::now(),
                 },

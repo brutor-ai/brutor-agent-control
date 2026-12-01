@@ -55,6 +55,7 @@ def h():
         for surface, (scope, capability_type, capability_name) in HOLDS.items():
             s.add(
                 ToolApprovalRequest(
+                    originating_delegation_depth=0,
                     id=f"hold-{surface}",
                     tenant_id=TENANT,
                     server_config_id=None,

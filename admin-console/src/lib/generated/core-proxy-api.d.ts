@@ -13,7 +13,7 @@ export interface paths {
         };
         /**
          * Public JWK Set for a tenant's Agent Card signatures
-         * @description Unauthenticated. Returns an RFC 7517 JWK Set containing the tenant's Ed25519 public signing key, keyed by tenant id (used as `kid`). External verifiers resolve Agent Card signatures by matching the `kid` in the JWS protected header to the `kid` field on a key in this set.
+         * @description Unauthenticated. Returns an RFC 7517 JWK Set of the tenant's Agent Card signing keys (ES256, `kid` = the JWK thumbprint): the key that signs first, then a staged successor, then each replaced key until the end of its overlap. A verifier matches the `kid` in a card signature's JWS protected header.
          */
         get: operations["discover_jwks"];
         put?: never;
@@ -44,6 +44,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/.well-known/brutor-session-keys.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The public keys that verify administrator and Portal sessions
+         * @description Unauthenticated. An RFC 7517 JWK Set of the session issuers' keys the gateway holds: staged ones (not yet signing), the active one and retiring ones before their end, each with `brutor_status` and `brutor_issuer` (`admin-session` or `portal-session`). Select the key by the session token's `kid`. The gateway itself reads the keys from the database.
+         */
+        get: operations["session_keys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/brutor-token-keys/{tenant_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The public keys that verify a tenant's Brutor tokens
+         * @description Unauthenticated. An RFC 7517 JWK Set of the tenant's token signing keys that verify now: the active key and each retiring key before its end. Select the key by the token's `kid`.
+         */
+        get: operations["jwks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/oauth-protected-resource/v1/proxy/mcp/{server_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Protected-resource metadata of an MCP server's governed route
+         * @description RFC 9728 metadata of `/v1/proxy/mcp/{server_id}`, at the well-known location RFC 9728 defines for it. For a server with per-user OAuth, the governed route is the `resource` and the gateway's OAuth facade for the server and its identity provider the authorization server. The same document as `/v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`. Public: without `X-Tenant-ID`, the server's tenant is found from its id; an unknown, disabled or malformed id is `404` alike.
+         */
+        get: operations["root_protected_resource"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/oauth-protected-resource/v1/proxy/vmcp/{virtual_server_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Protected-resource metadata of a virtual MCP server
+         * @description RFC 9728 metadata of `/v1/proxy/vmcp/{virtual_server_id}`, at the well-known location RFC 9728 defines for it. The same document as `/v1/proxy/vmcp/{virtual_server_id}/.well-known/oauth-protected-resource`. Public: without `X-Tenant-ID`, the virtual server's tenant is found from its id.
+         */
+        get: operations["root_vmcp_protected_resource"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -51,10 +131,73 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Health check with component status */
+        /**
+         * Health check: the status; the detail for the platform
+         * @description Public: `{"status": "healthy"}` or `degraded`, for probes. Sent with the platform service key or a system administrator's session it also answers the detail: `criticals`, `components` (database, Redis, limits store, extensions, audit and evidence signing, keyring), `trust_bundles`, `stats` and, when forwarded certificates are on, the self-test. Any other credential is refused (403), one that does not verify is 401.
+         */
         get: operations["health"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ready": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Readiness: whether the gateway can hold its limits and its extensions can serve
+         * @description 200 when the gateway is ready to serve: the Redis its usage limits live on answers and runs with maxmemory-policy noeviction (read from the server, or stated by BRUTOR_REDIS_MAXMEMORY_POLICY where the server refuses CONFIG). 503, with the reason, otherwise: an evicting Redis silently resets limits, and while Redis cannot be reached the calls whose limits must be admitted are refused. Under BRUTOR_LIMITS_WITHOUT_REDIS=divide_by_replicas a gateway that cannot reach Redis serves on, each limit divided by the live replicas: 200 with status degraded. An extension that cannot serve (its check fails: workers that cannot start or have died) makes the gateway not ready, its name and reason in `reason`, until it recovers. `limits` reports the store either way. A forwarded-certificate self-test proven to fail (the reverse proxy passes a client's forged header) is 503 too, degraded or not. /health reports the same with the policy and where it came from, and each extension's check under `components.extensions`.
+         */
+        get: operations["ready"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The edition, before a credential
+         * @description Public: what a client or a deployment probe needs before it holds a credential, the edition and nothing else. The version is on `GET /v1/version`, for a credential.
+         */
+        get: operations["auth_info"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange a workload token for a Brutor token
+         * @description RFC 8693 token exchange. The subject token (a workload's own JWT, or a signed AWS STS GetCallerIdentity request) is verified and must name an agent identity of the tenant that stands; the answer is a Brutor token for the agent's acting resource group, valid for at most 900 seconds and never longer than the subject or the group's identity policy allow. No Authorization header. With a DPoP proof (RFC 9449, with the server nonce of the DPoP-Nonce header) the token is bound to the proof's key (cnf.jkt) and token_type is DPoP; every answer to a request with a DPoP header carries DPoP-Nonce.
+         */
+        post: operations["token"];
         delete?: never;
         options?: never;
         head?: never;
@@ -75,6 +218,30 @@ export interface paths {
          * @description OTLP/HTTP **JSON** `ExportTraceServiceRequest`. Spans carrying GenAI semantic-convention attributes (`gen_ai.operation.name` = chat | text_completion | generate_content | embeddings | execute_tool | invoke_agent) become step rows of a run keyed on the trace id; every other span is skipped. Ingested evidence is recorded as *reported* (`source = otel`, `chain_integrity = observed_external`): the gateway did not witness it and applied no control. Attribute the run with `X-Brutor-AI-System` or the `brutor.ai_system` resource attribute. Protobuf bodies are refused with 415.
          */
         post: operations["export_traces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/media/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download a file through a signed link
+         * @description Serves one stored file through a link the gateway signed. Clients do not build these links: `GET /v1/proxy/files/{file_id}/url` returns one (when the gateway's media store is the filesystem one; with the S3 store it returns a presigned bucket URL instead), and the client fetches it as it is, path and query unchanged. The link is opaque.
+         *
+         *     No credential is sent: the link is the credential. It names one file, is bound to that file's tenant, and stops working at `expires`; changing any part of it invalidates it.
+         *
+         *     Every link that does not open a file (unsigned, tampered, expired, malformed, a key outside the store, a file that is gone, or a gateway whose media store is not the filesystem one) answers the same `404` with no body that tells the cases apart.
+         */
+        get: operations["download_media"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -650,27 +817,16 @@ export interface paths {
          *     This endpoint exists for **two specific use cases**, picked apart by the first
          *     character of `{path}`:
          *
-         *     ### 1. OAuth discovery (primary use case)
+         *     ### 1. OAuth discovery (answered by the gateway)
          *
-         *     Paths beginning with `.` (e.g. `.well-known/oauth-protected-resource`,
-         *     `.well-known/oauth-authorization-server`) are rewritten to hit the MCP
-         *     server's **origin**, *dropping* the configured `mcp_endpoint_path`.
-         *
-         *     This is mandated by:
-         *     - [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) — OAuth 2.0 Authorization
-         *       Server Metadata
-         *     - [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) — OAuth 2.0 Protected
-         *       Resource Metadata
-         *
-         *     Discovery metadata is a **resource-level** concept and must live at the server
-         *     origin. For an MCP server with `base_url=https://example.com/api/mcp` and
-         *     `mcp_endpoint_path=/mcp`, the discovery document is fetched from
-         *     `https://example.com/.well-known/oauth-protected-resource` — never from
-         *     `…/api/mcp/.well-known/...`.
-         *
-         *     **Examples:**
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-authorization-server`
+         *     A path with a segment that starts with `.` is answered by the gateway and
+         *     never forwarded to the MCP server. `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
+         *     of a server with per-user OAuth returns its
+         *     [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected-resource metadata:
+         *     `resource` is this governed route and `authorization_servers` names the
+         *     gateway's OAuth facade for the server and its identity provider. Every other
+         *     name (`.env`, `..`, any other discovery document), and any server without
+         *     per-user OAuth, is `404`.
          *
          *     ### 2. REST-style MCP servers (escape hatch)
          *
@@ -702,27 +858,16 @@ export interface paths {
          *     This endpoint exists for **two specific use cases**, picked apart by the first
          *     character of `{path}`:
          *
-         *     ### 1. OAuth discovery (primary use case)
+         *     ### 1. OAuth discovery (answered by the gateway)
          *
-         *     Paths beginning with `.` (e.g. `.well-known/oauth-protected-resource`,
-         *     `.well-known/oauth-authorization-server`) are rewritten to hit the MCP
-         *     server's **origin**, *dropping* the configured `mcp_endpoint_path`.
-         *
-         *     This is mandated by:
-         *     - [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) — OAuth 2.0 Authorization
-         *       Server Metadata
-         *     - [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) — OAuth 2.0 Protected
-         *       Resource Metadata
-         *
-         *     Discovery metadata is a **resource-level** concept and must live at the server
-         *     origin. For an MCP server with `base_url=https://example.com/api/mcp` and
-         *     `mcp_endpoint_path=/mcp`, the discovery document is fetched from
-         *     `https://example.com/.well-known/oauth-protected-resource` — never from
-         *     `…/api/mcp/.well-known/...`.
-         *
-         *     **Examples:**
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-authorization-server`
+         *     A path with a segment that starts with `.` is answered by the gateway and
+         *     never forwarded to the MCP server. `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
+         *     of a server with per-user OAuth returns its
+         *     [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected-resource metadata:
+         *     `resource` is this governed route and `authorization_servers` names the
+         *     gateway's OAuth facade for the server and its identity provider. Every other
+         *     name (`.env`, `..`, any other discovery document), and any server without
+         *     per-user OAuth, is `404`.
          *
          *     ### 2. REST-style MCP servers (escape hatch)
          *
@@ -754,27 +899,16 @@ export interface paths {
          *     This endpoint exists for **two specific use cases**, picked apart by the first
          *     character of `{path}`:
          *
-         *     ### 1. OAuth discovery (primary use case)
+         *     ### 1. OAuth discovery (answered by the gateway)
          *
-         *     Paths beginning with `.` (e.g. `.well-known/oauth-protected-resource`,
-         *     `.well-known/oauth-authorization-server`) are rewritten to hit the MCP
-         *     server's **origin**, *dropping* the configured `mcp_endpoint_path`.
-         *
-         *     This is mandated by:
-         *     - [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) — OAuth 2.0 Authorization
-         *       Server Metadata
-         *     - [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) — OAuth 2.0 Protected
-         *       Resource Metadata
-         *
-         *     Discovery metadata is a **resource-level** concept and must live at the server
-         *     origin. For an MCP server with `base_url=https://example.com/api/mcp` and
-         *     `mcp_endpoint_path=/mcp`, the discovery document is fetched from
-         *     `https://example.com/.well-known/oauth-protected-resource` — never from
-         *     `…/api/mcp/.well-known/...`.
-         *
-         *     **Examples:**
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-authorization-server`
+         *     A path with a segment that starts with `.` is answered by the gateway and
+         *     never forwarded to the MCP server. `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
+         *     of a server with per-user OAuth returns its
+         *     [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected-resource metadata:
+         *     `resource` is this governed route and `authorization_servers` names the
+         *     gateway's OAuth facade for the server and its identity provider. Every other
+         *     name (`.env`, `..`, any other discovery document), and any server without
+         *     per-user OAuth, is `404`.
          *
          *     ### 2. REST-style MCP servers (escape hatch)
          *
@@ -806,27 +940,16 @@ export interface paths {
          *     This endpoint exists for **two specific use cases**, picked apart by the first
          *     character of `{path}`:
          *
-         *     ### 1. OAuth discovery (primary use case)
+         *     ### 1. OAuth discovery (answered by the gateway)
          *
-         *     Paths beginning with `.` (e.g. `.well-known/oauth-protected-resource`,
-         *     `.well-known/oauth-authorization-server`) are rewritten to hit the MCP
-         *     server's **origin**, *dropping* the configured `mcp_endpoint_path`.
-         *
-         *     This is mandated by:
-         *     - [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) — OAuth 2.0 Authorization
-         *       Server Metadata
-         *     - [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) — OAuth 2.0 Protected
-         *       Resource Metadata
-         *
-         *     Discovery metadata is a **resource-level** concept and must live at the server
-         *     origin. For an MCP server with `base_url=https://example.com/api/mcp` and
-         *     `mcp_endpoint_path=/mcp`, the discovery document is fetched from
-         *     `https://example.com/.well-known/oauth-protected-resource` — never from
-         *     `…/api/mcp/.well-known/...`.
-         *
-         *     **Examples:**
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
-         *     - `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-authorization-server`
+         *     A path with a segment that starts with `.` is answered by the gateway and
+         *     never forwarded to the MCP server. `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
+         *     of a server with per-user OAuth returns its
+         *     [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected-resource metadata:
+         *     `resource` is this governed route and `authorization_servers` names the
+         *     gateway's OAuth facade for the server and its identity provider. Every other
+         *     name (`.env`, `..`, any other discovery document), and any server without
+         *     per-user OAuth, is `404`.
          *
          *     ### 2. REST-style MCP servers (escape hatch)
          *
@@ -1052,6 +1175,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/proxy/vmcp/{virtual_server_id}/.well-known/oauth-protected-resource": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Protected-resource metadata of a virtual MCP server
+         * @description RFC 9728 metadata of the virtual server: it is the `resource`, and the gateway's OAuth facade of each of its per-user OAuth members is an authorization server. Public: without `X-Tenant-ID`, the virtual server's tenant is found from its id; an unknown, disabled or malformed id is `404` alike.
+         */
+        get: operations["protected_resource"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Open a run
+         * @description Open a run before its first step and get its run handle. Send the handle as `X-Brutor-Run-Id` on every call of the run: every governed response returns a fresh one. A run that takes no step expires after ten minutes; once it takes a step, 24 hours after its last step. The caller needs a stable identity (an agent, an API key or a person's session). The body is absent or `{}`.
+         */
+        post: operations["open_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/runs/{root_task_id}": {
         parameters: {
             query?: never;
@@ -1061,7 +1224,7 @@ export interface paths {
         };
         /**
          * Inspect a run
-         * @description The finalized rollup for a run the caller can see. Returns 404 while the run is still open — a run that has not been finalized has no rollup yet.
+         * @description The finalized rollup for a run the caller can see, named by its handle or its root task id. Returns 404 while the run is still open — a run that has not been finalized has no rollup yet. `credential_assurance_min` is the weakest credential level of the run's steps, `credential_attribution` what it attributes the run by (`possession`, `network`, `workload`).
          */
         get: operations["get_run"];
         put?: never;
@@ -1092,6 +1255,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/runs/{root_task_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a run's history
+         * @description The recorded steps of a run the caller can see, in the order the gateway decided them (by `seq`), paged with `after_seq` and `limit` (at most 500). Each event names its action, decision, phase (`pending` until its outcome is known), the arguments and facts recorded for it — a sensitive value shows as `"(sensitive)"`, never in plain — and whether it was written before its step acted (`durability: sync`). `history` carries the run's level against the published limits and whether a lost row made it incomplete. A step's durable record follows its reply within the background writer's flush.
+         */
+        get: operations["get_run_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -1099,7 +1282,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Service version, edition and feature flags */
+        /**
+         * Service version, edition and feature flags
+         * @description Answers any valid credential: a tenant's API key or session, a workload's token, the platform service key or a system administrator's session. Without one: 401. Before a credential, `GET /v1/auth/info` names the edition.
+         */
         get: operations["version"];
         put?: never;
         post?: never;
@@ -1146,7 +1332,11 @@ export interface components {
          *     [`a2a_v1::AgentCard`]). Cards stored in the v0.3 form are
          *     translated on-the-fly via [`a2a_v1::translator::translate_v03_to_v1`],
          *     so a partner never sees the dialect the gateway happens to have
-         *     at rest.
+         *     at rest. A signed card is never translated: the tenant's is the
+         *     document it signed, and an imported partner card that carries its own
+         *     signatures is the bytes it was received as, byte for byte (whitespace,
+         *     member order, escapes and number spellings included), so the signatures
+         *     cover what a verifier is served.
          */
         A2ACardDiscoveryResponse: {
             /**
@@ -1163,23 +1353,6 @@ export interface components {
              */
             id: string;
             name: string;
-            /**
-             * @deprecated
-             * @description Legacy v0.3 flat signature fields — still populated from the
-             *     stored row during the v1.0 rollout so pre-v1.0 consumers don't
-             *     break. Under v1.0 rules the authoritative signatures live in
-             *     `card.signatures[]` and partners should key on those.
-             */
-            signature?: string | null;
-            /** @deprecated */
-            signature_algorithm?: string | null;
-            /**
-             * Format: date-time
-             * @deprecated
-             */
-            signed_at?: string | null;
-            /** @deprecated */
-            signed_by?: string | null;
             tenant_id: string;
             trust_tier: string;
             version: string;
@@ -1213,6 +1386,11 @@ export interface components {
              *     (Not the card's `id` field — the DB primary key.)
              */
             target_card_id: string;
+        };
+        /** @description How to reach the gateway before a credential: its edition. */
+        AuthInfoResponse: {
+            /** @description `community` or `enterprise`: what the process is composed of. */
+            edition: string;
         };
         ChatChoice: {
             finish_reason?: string | null;
@@ -1325,12 +1503,68 @@ export interface components {
             service: string;
             version: string;
         };
-        /** @description Health check response. */
+        /**
+         * @description Health check response: the status. The platform service key or a system
+         *     administrator's session is answered the detail as well (`criticals`,
+         *     `components`, `trust_bundles`, `stats`).
+         */
         HealthResponse: {
-            components: unknown;
-            service: string;
-            stats: unknown;
+            /** @description `healthy` or `degraded`. */
             status: string;
+        };
+        /** @description An RFC 7517 JWK Set. */
+        JwkSet: {
+            /**
+             * @description The public keys, each with `kty` `EC`, `crv` `P-256`, `x`, `y`,
+             *     `kid`, `alg` `ES256` and `use` `sig`.
+             */
+            keys: Record<string, never>[];
+        };
+        /** @description What `/ready` and `/health` report of the limits store. */
+        LimitsStatus: {
+            /** @description True while calls are admitted on this replica's own store. */
+            degraded: boolean;
+            /** @description `BRUTOR_LIMITS_WITHOUT_REDIS`: `refuse` or `divide_by_replicas`. */
+            mode: string;
+            /** @description Why, while it cannot be reached. */
+            reason?: string | null;
+            /**
+             * Format: int32
+             * @description The live replicas, as last counted.
+             */
+            replicas?: number | null;
+            /** @description `reachable` or `unreachable`. */
+            store: string;
+            /**
+             * Format: date-time
+             * @description Since when the store cannot be reached.
+             */
+            unreachable_since?: string | null;
+        };
+        /** @description The body of `POST /v1/runs`: no member. */
+        OpenRunRequest: Record<string, never>;
+        /** @description A run opened with `POST /v1/runs`. */
+        OpenRunResponse: {
+            /**
+             * @description The AI System the run was opened in, when one governs the acting
+             *     group.
+             */
+            ai_system_id?: string | null;
+            /**
+             * @description When the handle expires if the run takes no step (ten minutes after
+             *     the opening); extended to 24 hours after the last step once the run
+             *     takes its first step.
+             */
+            expires_at: string;
+            /** @description How the run was opened: `api`. */
+            opened_by: string;
+            /** @description The run's root task id. */
+            root_task_id: string;
+            /**
+             * @description The run handle: send it as `X-Brutor-Run-Id` on every call of the
+             *     run. Opaque; every governed response returns a fresh one.
+             */
+            run: string;
         };
         /**
          * @description OTLP's own partial-success envelope, so a collector treats the inlet
@@ -1340,6 +1574,21 @@ export interface components {
             errorMessage: string;
             /** Format: int64 */
             rejectedSpans: number;
+        };
+        /** @description Readiness response. */
+        ReadyResponse: {
+            /**
+             * @description The limits store: whether Redis answers, and what the gateway does
+             *     while it does not.
+             */
+            limits: components["schemas"]["LimitsStatus"];
+            /** @description Why the gateway is not ready, or degraded. */
+            reason?: string | null;
+            /**
+             * @description `ready`, `degraded` (serving, its limits admitted per replica while
+             *     Redis cannot be reached) or `not_ready`.
+             */
+            status: string;
         };
         RecordProbeResultBody: {
             /** Format: double */
@@ -1391,6 +1640,12 @@ export interface components {
         };
         SkillExecuteRequest: {
             /**
+             * @description The skill activation handle the call presents (`activation`, as on
+             *     the skill verbs; `services::skill_activation`). With one, the
+             *     execution is bound to its activation's skill row.
+             */
+            activation?: string | null;
+            /**
              * @description One-time approval token(s) for retrying a skill execution that was
              *     held for a person, for a caller that cannot set the
              *     `X-Approval-Token` header. Several tokens are separated by commas.
@@ -1441,6 +1696,54 @@ export interface components {
             skill_prompt?: string | null;
             skill_version: string;
         };
+        /** @description A refused exchange (RFC 6749 §5.2, plus `brutor_code`). */
+        TokenExchangeError: {
+            /** @description Which rule refused the exchange. */
+            brutor_code: string;
+            /** @description The OAuth error. */
+            error: string;
+            /** @description `<brutor_code>: <sentence>`. */
+            error_description: string;
+        };
+        /** @description The form of a token exchange request (`application/x-www-form-urlencoded`). */
+        TokenExchangeForm: {
+            /** @description `urn:ietf:params:oauth:grant-type:token-exchange`. */
+            grant_type: string;
+            /** @description Absent, or `urn:ietf:params:oauth:token-type:access_token`. */
+            requested_token_type?: string | null;
+            /**
+             * @description The workload's own token (at most 16 KiB), or for an AWS IAM identity
+             *     provider the base64url (no padding) JSON of a signed STS
+             *     `GetCallerIdentity` request.
+             */
+            subject_token: string;
+            /**
+             * @description `urn:ietf:params:oauth:token-type:jwt`, `…:id_token`, `…:access_token`
+             *     or `urn:brutor:aws-sts-signed-request`.
+             */
+            subject_token_type: string;
+        };
+        /** @description An issued Brutor token. */
+        TokenExchangeResponse: {
+            /**
+             * @description The Brutor token: present it as `Authorization: Bearer` on governed
+             *     routes until it expires.
+             */
+            access_token: string;
+            /**
+             * Format: int64
+             * @description Seconds until the token expires (at most 900).
+             */
+            expires_in: number;
+            /** @description `urn:ietf:params:oauth:token-type:access_token`. */
+            issued_token_type: string;
+            /**
+             * @description `DPoP` when the exchange carried a DPoP proof (the token is bound to
+             *     its key: present it with the `DPoP` scheme and a proof on every use),
+             *     else `Bearer`.
+             */
+            token_type: string;
+        };
         UsageInfo: {
             /** Format: int32 */
             completion_tokens: number;
@@ -1489,7 +1792,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Tenant unknown, A2A disabled, or no signing key yet */
+            /** @description Tenant unknown, A2A disabled, or no key published */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1530,6 +1833,119 @@ export interface operations {
             };
         };
     };
+    session_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The JWK Set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JwkSet"];
+                };
+            };
+        };
+    };
+    jwks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Tenant ID */
+                tenant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The JWK Set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/jwk-set+json": components["schemas"]["JwkSet"];
+                };
+            };
+            /** @description The tenant has no key that verifies */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The keys could not be read */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    root_protected_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description MCP server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The route's protected-resource metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or disabled server, or a server without per-user OAuth */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    root_vmcp_protected_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Virtual MCP server ID */
+                virtual_server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The virtual server's protected-resource metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or disabled virtual server, or one without a per-user OAuth member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     health: {
         parameters: {
             query?: never;
@@ -1546,6 +1962,127 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+            /** @description A credential that does not verify */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A credential that is not the platform's or a system administrator's */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ready: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ready, or degraded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadyResponse"];
+                };
+            };
+            /** @description Not ready, with the reason */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadyResponse"];
+                };
+            };
+        };
+    };
+    auth_info: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The edition */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthInfoResponse"];
+                };
+            };
+        };
+    };
+    token: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The tenant */
+                "X-Tenant-ID": string;
+                /** @description The acting resource group, when the agent is a member of several */
+                "X-Resource-Group"?: string | null;
+                /** @description A DPoP proof (RFC 9449) for POST of this URL, with the server's nonce: the token is bound to its key */
+                DPoP?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": components["schemas"]["TokenExchangeForm"];
+            };
+        };
+        responses: {
+            /** @description The issued token */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeResponse"];
+                };
+            };
+            /** @description The request or the subject was refused */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeError"];
+                };
+            };
+            /** @description The agent has no acting group here */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeError"];
+                };
+            };
+            /** @description The token service is temporarily unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeError"];
                 };
             };
         };
@@ -1595,6 +2132,60 @@ export interface operations {
             };
             /** @description Protobuf is not accepted; use http/json */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    download_media: {
+        parameters: {
+            query: {
+                /** @description When the link stops working, in Unix seconds, as the link carries it. */
+                expires: string;
+                /** @description The gateway's signature over the link, as the link carries it. */
+                signature: string;
+            };
+            header?: never;
+            path: {
+                /** @description The stored file's key, as the link carries it (several path segments). */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file. `Content-Type` is the type recorded when the file was stored. Images (except SVG), audio and video are served `inline` so that `<img>`, `<audio>` and `<video>` render them; every other type is an `attachment`. */
+            200: {
+                headers: {
+                    /** @description `private, max-age=` the seconds left until the link expires */
+                    "Cache-Control"?: string;
+                    /** @description `inline; filename="…"` for images (not SVG), audio and video; `attachment; filename="…"` otherwise */
+                    "Content-Disposition"?: string;
+                    /** @description The file's size in bytes */
+                    "Content-Length"?: number;
+                    /** @description `sandbox` */
+                    "Content-Security-Policy"?: string;
+                    /** @description `no-referrer` */
+                    "Referrer-Policy"?: string;
+                    /** @description `nosniff` */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description The link does not open a file. One answer for every reason (see the description). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The file exists and the link is valid, but the store could not read it. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2434,7 +3025,7 @@ export interface operations {
             path: {
                 /** @description MCP server ID (e.g. `mcp-01KR…`) */
                 server_id: string;
-                /** @description Sub-path. Starts with `.` → OAuth discovery (rewritten to server origin). Otherwise → appended to `base_url` verbatim. */
+                /** @description Sub-path. A dot-segment (a segment starting with `.`, also percent-encoded, once or more) → answered by the gateway (OAuth discovery; never forwarded). Otherwise → appended to `base_url` verbatim. */
                 path: string;
             };
             cookie?: never;
@@ -2506,7 +3097,7 @@ export interface operations {
             path: {
                 /** @description MCP server ID (e.g. `mcp-01KR…`) */
                 server_id: string;
-                /** @description Sub-path. Starts with `.` → OAuth discovery (rewritten to server origin). Otherwise → appended to `base_url` verbatim. */
+                /** @description Sub-path. A dot-segment (a segment starting with `.`, also percent-encoded, once or more) → answered by the gateway (OAuth discovery; never forwarded). Otherwise → appended to `base_url` verbatim. */
                 path: string;
             };
             cookie?: never;
@@ -2578,7 +3169,7 @@ export interface operations {
             path: {
                 /** @description MCP server ID (e.g. `mcp-01KR…`) */
                 server_id: string;
-                /** @description Sub-path. Starts with `.` → OAuth discovery (rewritten to server origin). Otherwise → appended to `base_url` verbatim. */
+                /** @description Sub-path. A dot-segment (a segment starting with `.`, also percent-encoded, once or more) → answered by the gateway (OAuth discovery; never forwarded). Otherwise → appended to `base_url` verbatim. */
                 path: string;
             };
             cookie?: never;
@@ -2650,7 +3241,7 @@ export interface operations {
             path: {
                 /** @description MCP server ID (e.g. `mcp-01KR…`) */
                 server_id: string;
-                /** @description Sub-path. Starts with `.` → OAuth discovery (rewritten to server origin). Otherwise → appended to `base_url` verbatim. */
+                /** @description Sub-path. A dot-segment (a segment starting with `.`, also percent-encoded, once or more) → answered by the gateway (OAuth discovery; never forwarded). Otherwise → appended to `base_url` verbatim. */
                 path: string;
             };
             cookie?: never;
@@ -3053,11 +3644,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": unknown;
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Aggregated MCP response */
             200: {
@@ -3082,12 +3669,96 @@ export interface operations {
             };
         };
     };
+    protected_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Virtual MCP server ID */
+                virtual_server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The virtual server's protected-resource metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or disabled virtual server, or one without a per-user OAuth member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    open_run: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The acting resource group, for a person who is a member of several */
+                "X-Resource-Group"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Optional: absent, or an empty object */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Run opened; the handle is also in `X-Brutor-Run-Id` */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenRunResponse"];
+                };
+            };
+            /** @description The body has a member */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No stable identity (`RUN_PRINCIPAL_REQUIRED`), the run admission refused, or `X-Resource-Group` names a group the caller does not belong to */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The principal opened or holds as many runs as its AI System allows */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The run admission could not decide, or the run could not be opened */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_run: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                /** @description The run's root task id */
+                /** @description The run handle, or the run's root task id */
                 root_task_id: string;
             };
             cookie?: never;
@@ -3115,7 +3786,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description The run's root task id */
+                /** @description The run handle, or the run's root task id */
                 root_task_id: string;
             };
             cookie?: never;
@@ -3150,6 +3821,53 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Steps of the run accepted before the end are not yet written (`run_steps_not_written`); nothing finalized, retry after `Retry-After` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_run_events: {
+        parameters: {
+            query?: {
+                /** @description Events with a seq above this one (0: from the first). */
+                after_seq?: number;
+                /** @description At most this many (1 to 500, default 100). */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description The run handle, or the run's root task id */
+                root_task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the run's events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `limit` outside 1 to 500 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such run the caller can see */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     version: {
@@ -3169,6 +3887,20 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VersionResponse"];
                 };
+            };
+            /** @description No credential, or one that does not verify */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The credential is not admitted here */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

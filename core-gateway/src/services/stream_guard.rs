@@ -27,7 +27,24 @@
 use serde_json::{Value, json};
 
 use crate::models::db::GuardrailConfig;
-use crate::services::guardrails::{self, CheckOutcome};
+
+mod answer;
+mod anthropic;
+mod checker;
+mod gemini;
+pub mod hold;
+pub mod hold_store;
+mod responses;
+mod tool_calls;
+
+pub use anthropic::NativeEventAction;
+pub use checker::OutputChecker;
+pub use gemini::{ChunkAction, gemini_chunk_text};
+pub use responses::ResponsesToolAction;
+pub use tool_calls::{
+    ArgumentShape, MAX_HELD_TOOL_ARGUMENT_BYTES, TOOL_ARGUMENTS_CHECK, TOOL_ARGUMENTS_TOO_LARGE,
+    TOOL_ARGUMENTS_UNREDACTABLE,
+};
 
 /// Append the human-readable, on-the-wire text of one parsed OpenAI
 /// streaming chunk — assistant `content` plus any tool-call name /
@@ -213,15 +230,15 @@ impl ChunkTemplate {
 
 /// Build the SSE `data:` payload (JSON only — caller wraps in the SSE
 /// event) for a reconstructed OpenAI `chat.completion.chunk` carrying
-/// `text` as the content delta.
-pub fn content_chunk(template: &ChunkTemplate, text: &str) -> String {
+/// `text` as the content delta of choice `index`.
+pub fn content_chunk(template: &ChunkTemplate, index: u64, text: &str) -> String {
     json!({
         "id": template.id,
         "object": "chat.completion.chunk",
         "created": template.created,
         "model": template.model,
         "choices": [{
-            "index": 0,
+            "index": index,
             "delta": { "content": text },
             "finish_reason": Value::Null,
         }],
@@ -232,77 +249,109 @@ pub fn content_chunk(template: &ChunkTemplate, text: &str) -> String {
 /// What a single upstream chunk carries, for routing decisions.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ChunkParts {
-    /// `choices[0].delta.content` text (empty if none).
-    pub content: String,
-    /// The chunk streams tool-call argument deltas — out of scope for
-    /// text redaction, so the guard falls back to verbatim passthrough.
+    /// The `delta.content` text of each choice that carries some, by the
+    /// choice's `index`, in the order the chunk lists them. A request with
+    /// `n > 1` streams several choices; each is its own text.
+    pub contents: Vec<(u64, String)>,
+    /// The choices that end in this chunk (`finish_reason` set).
+    pub finishing: Vec<u64>,
+    /// The chunk streams tool-call deltas (`tool_calls`, or a legacy
+    /// `function_call`). In sync mode they are assembled per call and held
+    /// until the call is complete and checked.
     pub has_tool_calls: bool,
     /// The chunk carries structural fields that must be forwarded even
-    /// in sync mode (finish_reason set, role-only first delta, usage).
+    /// in sync mode (finish_reason set, role delta, usage, an error).
     pub structural: bool,
 }
 
-/// Inspect an OpenAI-shaped chunk's `choices[0]`.
+/// Inspect an OpenAI-shaped chunk: every choice of it.
 pub fn analyze_chunk(json: &str) -> ChunkParts {
     let v: Value = match serde_json::from_str(json) {
         Ok(v) => v,
         Err(_) => return ChunkParts::default(),
     };
-    let choice = v
+    let choices: Vec<&Value> = v
         .get("choices")
         .and_then(|c| c.as_array())
-        .and_then(|a| a.first());
-    let Some(choice) = choice else {
-        // No choices — e.g. a usage-only chunk. Treat as structural.
-        let has_usage = v.get("usage").map(|u| !u.is_null()).unwrap_or(false);
-        return ChunkParts {
-            content: String::new(),
-            has_tool_calls: false,
-            structural: has_usage,
-        };
-    };
-    let delta = choice.get("delta");
-    let content = delta
-        .and_then(|d| d.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
-    let has_tool_calls = delta
-        .and_then(|d| d.get("tool_calls"))
-        .map(|t| !t.is_null())
-        .unwrap_or(false);
-    let has_role = delta
-        .and_then(|d| d.get("role"))
-        .map(|r| !r.is_null())
-        .unwrap_or(false);
-    let has_finish = choice
-        .get("finish_reason")
-        .map(|f| !f.is_null())
-        .unwrap_or(false);
+        .into_iter()
+        .flatten()
+        .collect();
+    let index_of =
+        |pos: usize, c: &Value| c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+    let contents: Vec<(u64, String)> = choices
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, c)| {
+            let text = c.pointer("/delta/content").and_then(Value::as_str)?;
+            (!text.is_empty()).then(|| (index_of(pos, c), text.to_string()))
+        })
+        .collect();
+    let finishing: Vec<u64> = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.get("finish_reason").is_some_and(|f| !f.is_null()))
+        .map(|(pos, c)| index_of(pos, c))
+        .collect();
+    let has_tool_calls = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("delta"))
+        .any(|d| {
+            d.get("tool_calls").is_some_and(|t| !t.is_null())
+                || d.get("function_call").is_some_and(|f| !f.is_null())
+        });
+    let has_role = choices
+        .iter()
+        .any(|c| c.pointer("/delta/role").is_some_and(|r| !r.is_null()));
     let has_usage = v.get("usage").map(|u| !u.is_null()).unwrap_or(false);
+    let has_error = v.get("error").map(|e| !e.is_null()).unwrap_or(false);
+    let structural = has_role || !finishing.is_empty() || has_usage || has_error;
     ChunkParts {
-        content,
+        contents,
+        finishing,
         has_tool_calls,
-        structural: has_role || has_finish || has_usage || has_tool_calls,
+        structural,
     }
 }
 
-/// Return the chunk with `choices[].delta.content` removed, so the
-/// structural fields (role / finish_reason / tool_calls / usage) can be
-/// forwarded without re-emitting content the segmenter already handled.
-pub fn strip_content(json: &str) -> String {
-    let mut v: Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return json.to_string(),
-    };
-    if let Some(choices) = v.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices {
-            if let Some(delta) = choice.get_mut("delta").and_then(|d| d.as_object_mut()) {
-                delta.remove("content");
+/// The text one async-mode scan lane has accumulated: a choice of an OpenAI
+/// stream, a candidate of a Gemini one, or the one text of the other
+/// formats. Lanes are scanned apart, so the deltas of two choices are never
+/// interleaved into a text no check would recognise.
+#[derive(Debug, Default)]
+struct ScanLane {
+    accumulated: String,
+    /// Byte length of `accumulated` at the lane's last scan.
+    last_check_len: usize,
+}
+
+/// Split an OpenAI chunk that carries a `finish_reason` into what goes
+/// through the guard now and the finish a route holds for tool governance:
+/// `(the chunk without its finish and usage — `None` when nothing is left —,
+/// the finish with usage and without any guarded field)`. Text and tool-call
+/// deltas that share a chunk with the finish must reach the guard; only the
+/// finish waits.
+pub fn split_finish(chunk: &Value) -> (Option<String>, String) {
+    let mut body = chunk.clone();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("usage");
+    }
+    let mut body_carries = false;
+    if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices.iter_mut() {
+            if let Some(obj) = choice.as_object_mut() {
+                obj.insert("finish_reason".into(), Value::Null);
             }
+            body_carries |= choice
+                .get("delta")
+                .and_then(Value::as_object)
+                .is_some_and(|d| d.iter().any(|(_, v)| !v.is_null()));
         }
     }
-    v.to_string()
+    let finish = tool_calls::strip_guarded(chunk).unwrap_or_else(|| chunk.to_string());
+    (body_carries.then(|| body.to_string()), finish)
 }
 
 /// Remove reasoning (`reasoning_content`, `thinking_blocks`) from a chunk's
@@ -312,8 +361,16 @@ pub fn strip_content(json: &str) -> String {
 /// Thinking blocks with no readable text (`display: "omitted"`, redacted
 /// thinking) are kept: the client cannot read them and needs them unchanged to
 /// replay the turn in a tool loop.
+///
+/// The blocks of the provider's own tools (`server_tool_blocks`: web search
+/// results, code output) and the citations over them (`annotations`) are
+/// removed too: no output check reads them either.
 pub fn strip_reasoning(json: &str) -> Option<String> {
-    if !json.contains("reasoning_content") && !json.contains("thinking_blocks") {
+    if !json.contains("reasoning_content")
+        && !json.contains("thinking_blocks")
+        && !json.contains(UNSCANNED_SERVER_TOOL_FIELDS[0])
+        && !json.contains(UNSCANNED_SERVER_TOOL_FIELDS[1])
+    {
         return None;
     }
     let mut v: Value = serde_json::from_str(json).ok()?;
@@ -321,6 +378,9 @@ pub fn strip_reasoning(json: &str) -> Option<String> {
     for choice in v.get_mut("choices")?.as_array_mut()? {
         if let Some(delta) = choice.get_mut("delta").and_then(|d| d.as_object_mut()) {
             found |= delta.remove("reasoning_content").is_some();
+            for field in UNSCANNED_SERVER_TOOL_FIELDS {
+                found |= delta.remove(field).is_some();
+            }
             if delta
                 .get("thinking_blocks")
                 .is_some_and(thinking_blocks_are_readable)
@@ -332,6 +392,11 @@ pub fn strip_reasoning(json: &str) -> Option<String> {
     }
     found.then(|| v.to_string())
 }
+
+/// The fields of an OpenAI-shaped message (or delta) that carry what a
+/// provider's own tools produced, which no output check reads: the server
+/// tool blocks and the citations over them.
+pub const UNSCANNED_SERVER_TOOL_FIELDS: [&str; 2] = ["server_tool_blocks", "annotations"];
 
 /// Whether any of these Anthropic thinking blocks has readable text. A block
 /// with empty text (`display: "omitted"`) or a `redacted_thinking` block
@@ -568,6 +633,9 @@ pub enum StreamOutcome {
     RunAborted,
     /// An output guardrail stopped the content.
     GuardrailBlocked(crate::services::guardrails::GuardrailViolation),
+    /// The policy attachments refused the held response, or a hold bound
+    /// was exceeded: nothing of the response was released.
+    HoldRefused(crate::services::policy_attachments::AttachmentRefusal),
 }
 
 impl StreamOutcome {
@@ -589,35 +657,75 @@ impl StreamOutcome {
             StreamOutcome::GuardrailBlocked(v) => {
                 crate::services::llm_refusal::stamp_guardrail_block(log, v)
             }
+            StreamOutcome::HoldRefused(r) => {
+                r.apply_to_row(log);
+                log.success = false;
+                log.http_status_code = Some(r.status().as_u16() as i32);
+                log.error_message = Some(r.message());
+            }
         }
     }
 }
 
+/// What a route's loop reads after the hold posture.
+pub struct HeldUpstream {
+    /// The upstream bytes: as they came, or rebuilt from a transformed
+    /// response (or nothing, when the client left).
+    pub stream:
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
+    /// The bytes are frames rebuilt in the held shape, already normalized:
+    /// a route that normalizes provider frames reads these as they are.
+    pub rebuilt: bool,
+    /// The client left while the stream was held: nothing to send.
+    pub gone: bool,
+}
+
+/// A route's upstream after [`StreamGuard::hold_or_pass`].
+pub struct Passed<S> {
+    pub stream: futures::future::Either<
+        S,
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
+    >,
+    /// The bytes are frames rebuilt from a transformed response, already in
+    /// the held (normalized) shape.
+    pub rebuilt: bool,
+    /// The hold refused the stream: its error event was sent; the route ends
+    /// the stream without its terminal event and records the refusal
+    /// ([`StreamGuard::stamp_outcome`]).
+    pub refused: bool,
+}
+
 /// Per-stream output-guardrail state machine. One instance per streamed
-/// response; both SSE branches (native OpenAI + Anthropic-normalized,
-/// which is already OpenAI-shaped) route every content chunk through
-/// [`process`](Self::process).
+/// response. OpenAI-shaped streams (native, and every provider normalized to
+/// that shape) route each chunk through [`process`](Self::process); the
+/// native Anthropic, Gemini and Responses formats use the text API
+/// ([`process_text`](Self::process_text)) for answer text and their own entry
+/// points for everything else (`process_anthropic_tool_event`,
+/// `process_gemini_chunk`, `process_responses_tool_event`).
 pub struct StreamGuard {
-    configs: Vec<GuardrailConfig>,
-    http_client: reqwest::Client,
+    /// The output checks, and what they did: the violation that stopped the
+    /// stream (the stream's own outcome row is its block row, so the surface
+    /// stamps it there, [`StreamOutcome::stamp`]), the surface every check
+    /// runs on, and whether a PII check redacted something released.
+    checker: OutputChecker,
     sync: bool,
+    /// The text API's segmenter (native Anthropic, Responses).
     seg: StreamSegmenter,
+    /// Sync mode: the segmenter of each choice of an OpenAI stream.
+    choice_segs: std::collections::BTreeMap<u64, StreamSegmenter>,
     template: Option<ChunkTemplate>,
-    /// Once a tool-call stream is seen we fall back to verbatim
-    /// passthrough for the rest of the response (redacting interleaved
-    /// tool-call argument deltas is out of scope for this phase).
-    fell_back: bool,
-    /// Byte length of accumulated text at the last async-mode check
-    /// (debounce so external detectors aren't called per token).
-    last_check_len: usize,
-    /// Running accumulated text (async-mode checks scan this).
-    accumulated: String,
-    /// The violation that stopped the stream, once one has. The stream's
-    /// own outcome row is its block row (the gateway stopped the content
-    /// after the provider started billing it), so the surface stamps this
-    /// on that row ([`StreamOutcome::stamp`]) — which config, which check,
-    /// on the run the row already names.
-    blocked: std::sync::OnceLock<crate::services::guardrails::GuardrailViolation>,
+    /// OpenAI tool calls started and not yet released (sync mode).
+    tool_calls: tool_calls::OpenAiToolCalls,
+    /// Native Anthropic tool-use blocks being held (sync mode).
+    anthropic: anthropic::HeldBlocks,
+    /// Native Gemini per-candidate text segmenters (sync mode).
+    gemini: gemini::GeminiState,
+    /// Responses API tool-call arguments being assembled (sync mode).
+    responses: responses::ResponsesState,
+    /// Async mode: the text accumulated per lane (choice, candidate) and
+    /// where each was last scanned (debounce so external detectors aren't
+    /// called per token).
+    lanes: std::collections::BTreeMap<u64, ScanLane>,
     /// `(tenant_id, root_task_id)` of the run this stream is a step of —
     /// armed by [`for_run`](Self::for_run). An operator can stop a run
     /// mid-stream; [`run_aborted`](Self::run_aborted) is the
@@ -633,6 +741,12 @@ pub struct StreamGuard {
     reasoning: String,
     /// Reasoning was removed because an output policy can block or redact.
     reasoning_withheld: bool,
+    /// The hold posture: the stream is held whole until the policy
+    /// attachments judged it ([`hold`]). `None`: today's stream, byte for
+    /// byte.
+    held: Option<hold::HeldResponse>,
+    /// How the hold refused the stream, once it has.
+    hold_refused: Option<crate::services::policy_attachments::AttachmentRefusal>,
 }
 
 /// How often the streaming loop asks whether the run has been aborted.
@@ -693,21 +807,153 @@ impl StreamGuard {
     pub fn new(configs: Vec<GuardrailConfig>, http_client: reqwest::Client) -> Self {
         let sync = needs_sync(&configs);
         Self {
-            configs,
-            http_client,
+            checker: OutputChecker::new(configs, http_client),
             sync,
             seg: StreamSegmenter::new(),
+            choice_segs: std::collections::BTreeMap::new(),
             template: None,
-            fell_back: false,
-            last_check_len: 0,
-            accumulated: String::new(),
-            blocked: std::sync::OnceLock::new(),
+            tool_calls: tool_calls::OpenAiToolCalls::default(),
+            anthropic: anthropic::HeldBlocks::default(),
+            gemini: gemini::GeminiState::default(),
+            responses: responses::ResponsesState::default(),
+            lanes: std::collections::BTreeMap::new(),
             run: None,
             abort_polls: 0,
             aborted: false,
             reasoning: String::new(),
             reasoning_withheld: false,
+            held: None,
+            hold_refused: None,
         }
+    }
+
+    /// Enter the hold posture when the policy attachments hold this step's
+    /// streamed responses (`policy_attachments::response_hold` answered).
+    pub fn held(mut self, held: Option<hold::HeldResponse>) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// Whether the stream is held whole until it is judged.
+    pub fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Hold `upstream` whole, judge it, and answer what the route's loop
+    /// reads in its place ([`hold::hold_stream`]): the bytes to release, or
+    /// the refusal the route sends as its SSE error event (recorded on the
+    /// stream's outcome row). While held, `tx` carries the hold's keep-alive
+    /// comment; a closed `tx` is a client that left. Without a hold the
+    /// upstream is the route's stream as it is.
+    pub async fn hold_upstream<S>(
+        &mut self,
+        upstream: S,
+        shape: hold::HoldShape,
+        decode: hold::Decode,
+        tx: &tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, axum::Error>>,
+    ) -> Result<HeldUpstream, crate::services::policy_attachments::AttachmentRefusal>
+    where
+        S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+    {
+        let Some(held) = self.held.clone() else {
+            return Ok(HeldUpstream {
+                stream: Box::pin(upstream),
+                rebuilt: false,
+                gone: false,
+            });
+        };
+        let keepalive = move || async move {
+            tx.send(Ok(axum::response::sse::Event::default()
+                .comment(crate::services::policy_attachments::HOLD_KEEPALIVE)))
+                .await
+                .is_ok()
+        };
+        match hold::hold_stream(&held, upstream, shape, decode, keepalive, tx.closed()).await {
+            hold::HoldEnd::Release { bytes, rebuilt } => Ok(HeldUpstream {
+                stream: hold::released(bytes),
+                rebuilt,
+                gone: false,
+            }),
+            hold::HoldEnd::Gone => Ok(HeldUpstream {
+                stream: Box::pin(futures::stream::empty()),
+                rebuilt: false,
+                gone: true,
+            }),
+            hold::HoldEnd::Refused(r) => {
+                self.hold_refused = Some(r.clone());
+                Err(r)
+            }
+        }
+    }
+
+    /// The route's upstream through the hold posture: today's stream as it
+    /// is when the stream is not held; otherwise held, judged and released
+    /// (or refused: the error event in the client's `family` is sent on `tx`
+    /// and nothing is released). `decode` is asked only when held.
+    pub async fn hold_or_pass<S>(
+        &mut self,
+        upstream: S,
+        shape: hold::HoldShape,
+        decode: impl FnOnce() -> hold::Decode,
+        family: crate::services::refusal_envelope::StreamFamily,
+        tx: &tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, axum::Error>>,
+    ) -> Passed<S>
+    where
+        S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+    {
+        use futures::StreamExt;
+        if !self.holds() {
+            return Passed {
+                stream: upstream.left_stream(),
+                rebuilt: false,
+                refused: false,
+            };
+        }
+        match self.hold_upstream(upstream, shape, decode(), tx).await {
+            Ok(h) => Passed {
+                stream: h.stream.right_stream(),
+                rebuilt: h.rebuilt,
+                refused: false,
+            },
+            Err(r) => {
+                tracing::warn!(code = r.code, "held stream refused; nothing released");
+                let _ = tx.send(Ok(Self::hold_error_event(&r, family))).await;
+                Passed {
+                    stream: hold::released::<reqwest::Error>(bytes::Bytes::new())
+                        .filter(|_| std::future::ready(false))
+                        .boxed()
+                        .right_stream(),
+                    rebuilt: false,
+                    refused: true,
+                }
+            }
+        }
+    }
+
+    /// The SSE error event a refused hold sends, in the client's family.
+    pub fn hold_error_event(
+        refusal: &crate::services::policy_attachments::AttachmentRefusal,
+        family: crate::services::refusal_envelope::StreamFamily,
+    ) -> axum::response::sse::Event {
+        let (name, data) =
+            crate::services::refusal_envelope::stream_error(&refusal.to_refusal(), family);
+        let event = axum::response::sse::Event::default().data(data.to_string());
+        match name {
+            Some(n) => event.event(n),
+            None => event,
+        }
+    }
+
+    /// Run every check on `surface` instead of `chat_output` (batch results
+    /// are judged on `batch_output`).
+    pub fn on_surface(mut self, surface: &'static str) -> Self {
+        self.checker = self.checker.on_surface(surface);
+        self
+    }
+
+    /// Did a PII check redact something this guard released?
+    pub fn redacted_pii(&self) -> bool {
+        self.checker.redacted_pii()
     }
 
     /// What the audit row says about reasoning: the text that reached the
@@ -764,9 +1010,11 @@ impl StreamGuard {
 
     /// How the guard ended the stream (see [`StreamOutcome`]).
     pub fn outcome(&self) -> StreamOutcome {
-        if self.aborted {
+        if let Some(r) = &self.hold_refused {
+            StreamOutcome::HoldRefused(r.clone())
+        } else if self.aborted {
             StreamOutcome::RunAborted
-        } else if let Some(v) = self.blocked.get() {
+        } else if let Some(v) = self.checker.violation() {
             StreamOutcome::GuardrailBlocked(v.clone())
         } else {
             StreamOutcome::Completed
@@ -777,6 +1025,9 @@ impl StreamGuard {
     /// ([`StreamOutcome::stamp`]).
     pub fn stamp_outcome(&self, log: &mut crate::models::db::ProxyLogInsert) {
         self.outcome().stamp(log);
+        if self.redacted_pii() {
+            crate::services::proxy_logger::apply_pii_detected(log);
+        }
     }
 
     /// Test-only constructor to force a posture regardless of config.
@@ -798,7 +1049,7 @@ impl StreamGuard {
     /// True when there are no output guardrails at all — the caller can
     /// skip the per-chunk machinery entirely and forward verbatim.
     pub fn is_noop(&self) -> bool {
-        self.configs.is_empty()
+        self.checker.configs.is_empty()
     }
 
     /// Process one OpenAI-shaped SSE chunk (`data:` JSON, never
@@ -829,7 +1080,10 @@ impl StreamGuard {
         };
         let chunk_json = match without_reasoning.as_deref() {
             Some(stripped) => {
-                self.reasoning_withheld = true;
+                // What was removed may be the server tools' output alone.
+                if chunk_reasoning(chunk_json).is_some() || chunk_json.contains("thinking_blocks") {
+                    self.reasoning_withheld = true;
+                }
                 stripped
             }
             None => {
@@ -843,61 +1097,158 @@ impl StreamGuard {
             self.template = ChunkTemplate::from_chunk(chunk_json);
         }
         let parts = analyze_chunk(chunk_json);
-        self.accumulated.push_str(&parts.content);
 
-        // No redaction configured (or we've fallen back to passthrough
-        // after a tool-call stream): async-interrupt — forward verbatim,
-        // scan on a debounce, Block to terminate.
-        if !self.sync || self.fell_back || parts.has_tool_calls {
-            if parts.has_tool_calls {
-                self.fell_back = true;
+        // Nothing to withhold or modify: async-interrupt — forward verbatim,
+        // scan on a debounce (tool-call arguments too), Block to terminate.
+        if !self.sync {
+            let mut touched: Vec<u64> = Vec::new();
+            for (index, text) in &parts.contents {
+                self.lane(*index).accumulated.push_str(text);
+                touched.push(*index);
             }
-            let mut payloads = Vec::new();
-            // Flush any buffered (sync-mode) content before we switch to
-            // verbatim, so nothing is silently dropped.
-            if let Some(rem) = self.seg.flush() {
-                match self.check(&rem).await {
-                    CheckResult::Block(r) => return StreamAction::Block(r),
-                    CheckResult::Text(t) => payloads.push(content_chunk(self.template_ref(), &t)),
+            if parts.has_tool_calls
+                && let Ok(v) = serde_json::from_str::<Value>(chunk_json)
+            {
+                for (index, arguments) in tool_calls::delta_arguments_by_choice(&v) {
+                    self.lane(index).accumulated.push_str(&arguments);
+                    touched.push(index);
                 }
             }
-            payloads.push(chunk_json.to_string());
-            if !self.configs.is_empty()
-                && self.accumulated.len().saturating_sub(self.last_check_len)
-                    >= ASYNC_CHECK_INTERVAL
-            {
-                let start = scan_window_start(&self.accumulated, self.last_check_len);
-                self.last_check_len = self.accumulated.len();
-                // Borrowed, not cloned: the old full copy of the response
-                // was allocated afresh on every debounce tick.
-                if let CheckResult::Block(r) = self.check(&self.accumulated[start..]).await {
+            for index in touched {
+                if let Some(reason) = self.async_scan(index).await {
+                    return StreamAction::Block(reason);
+                }
+            }
+            return StreamAction::Emit(vec![chunk_json.to_string()]);
+        }
+
+        // Sync buffer-and-release: text by segments (each choice its own),
+        // tool calls whole.
+        let mut payloads = Vec::new();
+        for (index, text) in &parts.contents {
+            let segments = self.choice_segs.entry(*index).or_default().push(text);
+            for seg in segments {
+                match self.check(&seg).await {
+                    CheckResult::Block(r) => return StreamAction::Block(r),
+                    CheckResult::Text(t) => {
+                        payloads.push(content_chunk(self.template_ref(), *index, &t))
+                    }
+                }
+            }
+        }
+        if !parts.has_tool_calls && !parts.structural {
+            return StreamAction::Emit(payloads);
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(chunk_json) else {
+            return StreamAction::Emit(payloads);
+        };
+        if parts.has_tool_calls {
+            let complete = match self.tool_calls.ingest(&chunk) {
+                tool_calls::Ingested::TooLarge => {
+                    return StreamAction::Block(self.refuse(TOOL_ARGUMENTS_TOO_LARGE));
+                }
+                tool_calls::Ingested::Complete(keys) => self.tool_calls.take(&keys),
+            };
+            if let Err(r) = self.release_tool_calls(complete, &mut payloads).await {
+                return StreamAction::Block(r);
+            }
+        }
+        // Structural frame (finish/role/usage/error): flush buffered content
+        // and the finishing choices' tool calls first (so all of it precedes
+        // the finish), then forward what is left of the frame.
+        if parts.structural {
+            // The choices that end here, or every choice on a frame that
+            // ends the stream (usage, an error).
+            let ends_all = chunk.get("usage").is_some_and(|u| !u.is_null())
+                || chunk.get("error").is_some_and(|e| !e.is_null());
+            let flushing: Vec<u64> = if ends_all {
+                self.choice_segs.keys().copied().collect()
+            } else {
+                parts.finishing.clone()
+            };
+            if let Err(r) = self.flush_choices(&flushing, &mut payloads).await {
+                return StreamAction::Block(r);
+            }
+            for choice in tool_calls::finishing_choices(&chunk) {
+                let calls = self.tool_calls.take_choice(Some(choice));
+                if let Err(r) = self.release_tool_calls(calls, &mut payloads).await {
                     return StreamAction::Block(r);
                 }
             }
-            return StreamAction::Emit(payloads);
-        }
-
-        // Sync buffer-and-release.
-        let mut payloads = Vec::new();
-        for seg in self.seg.push(&parts.content) {
-            match self.check(&seg).await {
-                CheckResult::Block(r) => return StreamAction::Block(r),
-                CheckResult::Text(t) => payloads.push(content_chunk(self.template_ref(), &t)),
+            if let Some(rest) = tool_calls::strip_guarded(&chunk) {
+                payloads.push(rest);
             }
-        }
-        // Structural frame (finish/role/usage): flush buffered content
-        // first (so all content precedes the finish), then forward the
-        // structural fields with content stripped.
-        if parts.structural {
-            if let Some(rem) = self.seg.flush() {
-                match self.check(&rem).await {
-                    CheckResult::Block(r) => return StreamAction::Block(r),
-                    CheckResult::Text(t) => payloads.push(content_chunk(self.template_ref(), &t)),
-                }
-            }
-            payloads.push(strip_content(chunk_json));
         }
         StreamAction::Emit(payloads)
+    }
+
+    /// Release the held-back text of `choices`, checked; `Err` carries the
+    /// reason to stop.
+    async fn flush_choices(
+        &mut self,
+        choices: &[u64],
+        payloads: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for index in choices {
+            let Some(rem) = self
+                .choice_segs
+                .get_mut(index)
+                .and_then(StreamSegmenter::flush)
+            else {
+                continue;
+            };
+            match self.check(&rem).await {
+                CheckResult::Block(r) => return Err(r),
+                CheckResult::Text(t) => {
+                    payloads.push(content_chunk(self.template_ref(), *index, &t))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The async scan lane `index`.
+    fn lane(&mut self, index: u64) -> &mut ScanLane {
+        self.lanes.entry(index).or_default()
+    }
+
+    /// Check each complete tool call's arguments and add the chunk that
+    /// releases it to `payloads`; `Err` carries the reason to stop.
+    async fn release_tool_calls(
+        &self,
+        calls: Vec<(tool_calls::CallKey, tool_calls::HeldCall)>,
+        payloads: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for (key, call) in calls {
+            let arguments = self
+                .guard_arguments(call.arguments(), ArgumentShape::Json)
+                .await?;
+            payloads.push(call.release_chunk(self.template_ref(), key, &arguments));
+        }
+        Ok(())
+    }
+
+    /// Async mode's debounced scan of what lane `index` has accumulated
+    /// since its last one; `Some` carries the reason to stop.
+    async fn async_scan(&mut self, index: u64) -> Option<String> {
+        if self.checker.configs.is_empty() {
+            return None;
+        }
+        let window = {
+            let lane = self.lane(index);
+            if lane.accumulated.len().saturating_sub(lane.last_check_len) < ASYNC_CHECK_INTERVAL {
+                return None;
+            }
+            let start = scan_window_start(&lane.accumulated, lane.last_check_len);
+            lane.last_check_len = lane.accumulated.len();
+            // At most the scan window (plus one delta): never the whole
+            // response afresh on every debounce tick.
+            lane.accumulated[start..].to_string()
+        };
+        match self.check(&window).await {
+            CheckResult::Block(r) => Some(r),
+            CheckResult::Text(_) => None,
+        }
     }
 
     /// Flush the segmenter at end-of-stream (covers the held-back tail
@@ -905,21 +1256,25 @@ impl StreamGuard {
     /// Block. Caller invokes this once after the upstream loop ends, in
     /// sync mode, before emitting the final `[DONE]`.
     pub async fn finish(&mut self) -> StreamAction {
-        if !self.sync || self.fell_back {
+        if !self.sync {
             if let CheckResult::Block(r) = self.check_unscanned_tail().await {
                 return StreamAction::Block(r);
             }
             return StreamAction::Emit(vec![]);
         }
-        if let Some(rem) = self.seg.flush() {
-            match self.check(&rem).await {
-                CheckResult::Block(r) => return StreamAction::Block(r),
-                CheckResult::Text(t) => {
-                    return StreamAction::Emit(vec![content_chunk(self.template_ref(), &t)]);
-                }
-            }
+        let mut payloads = Vec::new();
+        let every: Vec<u64> = self.choice_segs.keys().copied().collect();
+        if let Err(r) = self.flush_choices(&every, &mut payloads).await {
+            return StreamAction::Block(r);
         }
-        StreamAction::Emit(vec![])
+        // A stream that ends without a finish chunk (or whose finish chunk the
+        // route holds for tool governance) still releases its calls: the end
+        // of the stream completes them.
+        let calls = self.tool_calls.take_choice(None);
+        if let Err(r) = self.release_tool_calls(calls, &mut payloads).await {
+            return StreamAction::Block(r);
+        }
+        StreamAction::Emit(payloads)
     }
 
     /// Text-level counterpart of [`process`](Self::process) for streaming
@@ -938,21 +1293,12 @@ impl StreamGuard {
     /// must emit one envelope per returned segment (and nothing when the
     /// segment list is empty, i.e. the text is being held back).
     pub async fn process_text(&mut self, text: &str) -> TextAction {
-        self.accumulated.push_str(text);
-
-        // No redaction (or fell back): async-interrupt. Caller forwards the
-        // original event verbatim; we only scan to decide whether to Block.
-        if !self.sync || self.fell_back {
-            if !self.configs.is_empty()
-                && self.accumulated.len().saturating_sub(self.last_check_len)
-                    >= ASYNC_CHECK_INTERVAL
-            {
-                let start = scan_window_start(&self.accumulated, self.last_check_len);
-                self.last_check_len = self.accumulated.len();
-                // Sliding window, borrowed — see `process`.
-                if let CheckResult::Block(r) = self.check(&self.accumulated[start..]).await {
-                    return TextAction::Block(r);
-                }
+        // No redaction: async-interrupt. Caller forwards the original event
+        // verbatim; we only scan to decide whether to Block.
+        if !self.sync {
+            self.lane(0).accumulated.push_str(text);
+            if let Some(reason) = self.async_scan(0).await {
+                return TextAction::Block(reason);
             }
             return TextAction::Emit(vec![]);
         }
@@ -971,7 +1317,7 @@ impl StreamGuard {
     /// Flush the held-back tail for the text API (sync mode). Mirrors
     /// [`finish`](Self::finish) but returns plain text segments.
     pub async fn finish_text(&mut self) -> TextAction {
-        if !self.sync || self.fell_back {
+        if !self.sync {
             if let CheckResult::Block(r) = self.check_unscanned_tail().await {
                 return TextAction::Block(r);
             }
@@ -997,7 +1343,7 @@ impl StreamGuard {
     /// place, or `Block`. Outside sync mode the deltas go out verbatim, so
     /// the repeat does too.
     pub async fn check_repeated_text(&self, text: &str) -> TextAction {
-        if !self.sync || self.fell_back {
+        if !self.sync {
             return TextAction::Emit(vec![text.to_string()]);
         }
         match self.check(text).await {
@@ -1020,35 +1366,27 @@ impl StreamGuard {
     /// check that only warns sees the whole answer (and what it finds is
     /// recorded, `guardrails::flags`).
     async fn check_unscanned_tail(&mut self) -> CheckResult {
-        if self.configs.is_empty() || self.accumulated.len() <= self.last_check_len {
+        if self.checker.configs.is_empty() {
             return CheckResult::Text(String::new());
         }
-        let start = scan_window_start(&self.accumulated, self.last_check_len);
-        self.last_check_len = self.accumulated.len();
-        self.check(&self.accumulated[start..]).await
+        let mut tails = Vec::new();
+        for lane in self.lanes.values_mut() {
+            if lane.accumulated.len() > lane.last_check_len {
+                let start = scan_window_start(&lane.accumulated, lane.last_check_len);
+                lane.last_check_len = lane.accumulated.len();
+                tails.push(lane.accumulated[start..].to_string());
+            }
+        }
+        for tail in tails {
+            if let CheckResult::Block(r) = self.check(&tail).await {
+                return CheckResult::Block(r);
+            }
+        }
+        CheckResult::Text(String::new())
     }
 
     async fn check(&self, text: &str) -> CheckResult {
-        if self.configs.is_empty() || text.is_empty() {
-            return CheckResult::Text(text.to_string());
-        }
-        match guardrails::check_output(
-            text,
-            &self.configs,
-            crate::constants::guardrail_surface::CHAT_OUTPUT,
-            &self.http_client,
-        )
-        .await
-        {
-            CheckOutcome::Block(v) => {
-                let message = v.message.clone();
-                // First block wins: it is the one that stopped the stream.
-                let _ = self.blocked.set(v);
-                CheckResult::Block(message)
-            }
-            CheckOutcome::Redacted { content, .. } => CheckResult::Text(content),
-            CheckOutcome::Pass | CheckOutcome::Warn { .. } => CheckResult::Text(text.to_string()),
-        }
+        self.checker.check(text).await
     }
 }
 
@@ -1115,19 +1453,18 @@ impl ToolCallAccumulator {
                 self.calls.resize(idx + 1, ToolCallParts::default());
             }
             let slot = &mut self.calls[idx];
-            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                if !id.is_empty() {
-                    slot.id = id.to_string();
-                }
+            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                slot.id = id.to_string();
             }
             if let Some(name) = tc
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(|n| n.as_str())
+                && !name.is_empty()
             {
-                if !name.is_empty() {
-                    slot.name = name.to_string();
-                }
+                slot.name = name.to_string();
             }
             if let Some(args) = tc
                 .get("function")
@@ -1316,7 +1653,7 @@ mod tests {
             created: 123,
             model: "claude-haiku".into(),
         };
-        let s = content_chunk(&t, "hello [REDACTED-EMAIL]");
+        let s = content_chunk(&t, 0, "hello [REDACTED-EMAIL]");
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["object"], "chat.completion.chunk");
         assert_eq!(v["id"], "chatcmpl-x");
@@ -1330,19 +1667,23 @@ mod tests {
     #[test]
     fn analyze_chunk_extracts_content_and_flags() {
         let c = analyze_chunk(r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#);
-        assert_eq!(c.content, "hi");
+        assert_eq!(c.contents, [(0, "hi".to_string())]);
         assert!(!c.has_tool_calls);
         assert!(!c.structural);
 
         let f = analyze_chunk(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
         assert!(f.structural);
-        assert_eq!(f.content, "");
+        assert!(f.contents.is_empty());
+        assert_eq!(f.finishing, [0]);
 
         let tc = analyze_chunk(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]},"finish_reason":null}]}"#,
         );
         assert!(tc.has_tool_calls);
-        assert!(tc.structural);
+        assert!(!tc.structural, "an argument delta is held, not forwarded");
+
+        let err = analyze_chunk(r#"{"error":{"type":"x","message":"y"}}"#);
+        assert!(err.structural, "an error frame is always forwarded");
 
         let role = analyze_chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#);
         assert!(role.structural);
@@ -1350,9 +1691,13 @@ mod tests {
 
     #[test]
     fn strip_content_keeps_structure_drops_content() {
-        let out = strip_content(
-            r#"{"id":"x","choices":[{"delta":{"content":"leak","role":"assistant"},"finish_reason":"stop"}]}"#,
-        );
+        let out = tool_calls::strip_guarded(
+            &serde_json::from_str::<Value>(
+                r#"{"id":"x","choices":[{"delta":{"content":"leak","role":"assistant"},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["choices"][0]["delta"].get("content").is_none());
         assert_eq!(v["choices"][0]["delta"]["role"], "assistant");
@@ -1655,6 +2000,7 @@ mod tests {
             chat_output_enabled: Some(true),
             pii_detection_enabled: true,
             pii_action: Some("redact".into()),
+            placeholder_key: Some(crate::services::guardrails::pii::test_placeholder_key()),
             ..Default::default()
         }
     }
@@ -1695,7 +2041,7 @@ mod tests {
         }
         let content: String = emitted.iter().filter_map(|p| delta_content(p)).collect();
         assert!(
-            content.contains("[REDACTED-EMAIL]"),
+            content.contains("[REDACTED-EMAIL:"),
             "redaction must fire on the stream, got: {content:?}"
         );
         assert!(
@@ -1718,7 +2064,7 @@ mod tests {
             released.extend(segs);
         }
         assert!(
-            released.contains("[REDACTED-EMAIL]"),
+            released.contains("[REDACTED-EMAIL:"),
             "text-API redaction must fire (native Anthropic/Gemini paths), got: {released:?}"
         );
         assert!(
@@ -1772,6 +2118,161 @@ mod tests {
         assert!(responses_repeated_texts(&delta).is_empty());
     }
 
+    /// A held tool call is released with every field its deltas carried
+    /// besides the guarded ones: a Gemini thought signature
+    /// (`extra_content`) the next turn needs was dropped.
+    #[tokio::test]
+    async fn a_released_tool_call_keeps_its_extra_fields() {
+        let mut g = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
+        let payloads = run_chunks(
+            &mut g,
+            &[
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"},"extra_content":{"google":{"thought_signature":"sig-A"}}}]},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        )
+        .await;
+        let call = payloads
+            .iter()
+            .find_map(|p| p["choices"][0]["delta"]["tool_calls"].get(0).cloned())
+            .expect("the call is released");
+        assert_eq!(
+            call["extra_content"]["google"]["thought_signature"],
+            "sig-A"
+        );
+        assert_eq!(call["function"]["arguments"], "{\"city\":\"Oslo\"}");
+    }
+
+    /// The server tools' blocks and the citations over them are withheld
+    /// from a stream a policy can block or redact; they are not reasoning.
+    #[tokio::test]
+    async fn server_tool_output_is_withheld_from_a_sync_stream() {
+        let mut g = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
+        let payloads = run_chunks(
+            &mut g,
+            &[
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"server_tool_blocks":[{"type":"web_search_tool_result","content":[{"title":"bob@example.org"}]}]},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation"}]},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+        )
+        .await;
+        let wire = serde_json::to_string(&payloads).unwrap();
+        assert!(
+            !wire.contains("server_tool_blocks") && !wire.contains("bob@"),
+            "{wire}"
+        );
+        assert!(!wire.contains("annotations"), "{wire}");
+        assert!(
+            !g.reasoning_record().1,
+            "nothing of the reasoning was withheld"
+        );
+    }
+
+    /// Feed `chunks` through a guard and return every emitted payload,
+    /// parsed, after the end-of-stream flush.
+    async fn run_chunks(g: &mut StreamGuard, chunks: &[&str]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for c in chunks {
+            match g.process(c).await {
+                StreamAction::Emit(p) => out.extend(p),
+                StreamAction::Block(r) => panic!("blocked: {r}"),
+            }
+        }
+        match g.finish().await {
+            StreamAction::Emit(p) => out.extend(p),
+            StreamAction::Block(r) => panic!("blocked: {r}"),
+        }
+        out.iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    /// The content of choice `index` as a client reassembles it.
+    fn choice_text(payloads: &[Value], index: u64) -> String {
+        let mut text = String::new();
+        for p in payloads {
+            for c in p["choices"].as_array().into_iter().flatten() {
+                if c["index"].as_u64() == Some(index)
+                    && let Some(t) = c["delta"]["content"].as_str()
+                {
+                    text.push_str(t);
+                }
+            }
+        }
+        text
+    }
+
+    /// With `n > 1` every choice is redacted and released under its own
+    /// index, and each choice's finish reaches the client: the others' content
+    /// was dropped and only choice 0 was checked.
+    #[tokio::test]
+    async fn every_choice_of_a_sync_stream_is_redacted_and_kept() {
+        let mut g = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
+        assert!(g.is_sync());
+        let payloads = run_chunks(
+            &mut g,
+            &[
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null},{"index":1,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"content":"write to alice@"},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":1,"delta":{"content":"mail bob@example.org now"},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"content":"example.com soon"},"finish_reason":null}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"id":"x","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+        )
+        .await;
+        let zero = choice_text(&payloads, 0);
+        let one = choice_text(&payloads, 1);
+        let zero_ph = crate::services::guardrails::pii::placeholder(
+            &crate::services::guardrails::pii::test_placeholder_key(),
+            "email",
+            "alice@example.com",
+        );
+        let one_ph = crate::services::guardrails::pii::placeholder(
+            &crate::services::guardrails::pii::test_placeholder_key(),
+            "email",
+            "bob@example.org",
+        );
+        assert!(
+            zero.contains(&zero_ph) && !zero.contains("alice@"),
+            "{zero:?}"
+        );
+        assert!(zero.ends_with(" soon"), "{zero:?}");
+        assert!(one.contains(&one_ph) && !one.contains("bob@"), "{one:?}");
+        assert!(one.starts_with("mail ") && one.ends_with(" now"), "{one:?}");
+        let finishes: Vec<u64> = payloads
+            .iter()
+            .flat_map(|p| p["choices"].as_array().cloned().unwrap_or_default())
+            .filter(|c| c["finish_reason"] == "stop")
+            .filter_map(|c| c["index"].as_u64())
+            .collect();
+        assert_eq!(finishes, [1, 0], "{payloads:?}");
+    }
+
+    /// Async mode watches every choice, each on its own: an entity split
+    /// across one choice's deltas is still whole for the check.
+    #[tokio::test]
+    async fn async_mode_scans_every_choice_apart() {
+        let mut g =
+            StreamGuard::with_sync(false, vec![pii_block_chat_output()], reqwest::Client::new());
+        let mut blocked = false;
+        for c in [
+            r#"{"choices":[{"index":0,"delta":{"content":"hello there "},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"content":"write to carol@"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"general text "},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"content":"example.com today"},"finish_reason":null}]}"#,
+        ] {
+            if let StreamAction::Block(_) = g.process(c).await {
+                blocked = true;
+            }
+        }
+        if !blocked {
+            blocked = matches!(g.finish().await, StreamAction::Block(_));
+        }
+        assert!(blocked, "the address in choice 1 was not seen whole");
+    }
+
     #[tokio::test]
     async fn a_repeated_text_is_redacted_in_sync_and_untouched_otherwise() {
         let g = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
@@ -1779,7 +2280,7 @@ mod tests {
         match g.check_repeated_text("reach alice@example.com today").await {
             TextAction::Emit(t) => {
                 assert_eq!(t.len(), 1);
-                assert!(t[0].contains("[REDACTED-EMAIL]"), "{t:?}");
+                assert!(t[0].contains("[REDACTED-EMAIL:"), "{t:?}");
                 assert!(!t[0].contains("alice@example.com"), "{t:?}");
             }
             TextAction::Block(r) => panic!("redact, not block: {r}"),
@@ -1959,13 +2460,145 @@ mod tests {
         assert!(out.iter().all(|p| !p.contains("secret")), "{out:?}");
         assert_eq!(guard.reasoning_record(), (None, true));
 
-        // The verbatim branch a tool-call stream falls back to is covered too.
+        // Reasoning after a tool call is withheld too.
         let tool = r#"{"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]}"#;
         guard.process(tool).await;
         let StreamAction::Emit(out) = guard.process(chunk).await else {
             panic!("no block expected");
         };
         assert!(out.iter().all(|p| !p.contains("secret")), "{out:?}");
+    }
+
+    // -- streamed tool calls -------------------------------------------------
+
+    /// Run `chunks` through `guard` and return every payload it emitted, or
+    /// the block reason.
+    async fn drive(guard: &mut StreamGuard, chunks: &[&str]) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            match guard.process(chunk).await {
+                StreamAction::Emit(p) => out.extend(p),
+                StreamAction::Block(r) => return Err(r),
+            }
+        }
+        match guard.finish().await {
+            StreamAction::Emit(p) => out.extend(p),
+            StreamAction::Block(r) => return Err(r),
+        }
+        Ok(out)
+    }
+
+    /// The arguments of tool call `index` as the client reassembles them.
+    fn wire_arguments(payloads: &[String], index: u64) -> String {
+        let mut args = String::new();
+        for p in payloads {
+            let v: Value = serde_json::from_str(p).unwrap();
+            for tc in v["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if tc["index"].as_u64() == Some(index) {
+                    args.push_str(tc["function"]["arguments"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        args
+    }
+
+    const TOOL_START: &str = r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"send_email","arguments":"{\"to\":\"ali"}}]},"finish_reason":null}]}"#;
+    const TOOL_MID: &str = r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ce@example"}}]},"finish_reason":null}]}"#;
+    const TOOL_END: &str = r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":".com\"}"}}]},"finish_reason":null}]}"#;
+    const TOOL_FINISH: &str =
+        r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#;
+
+    #[tokio::test]
+    async fn streamed_tool_call_arguments_are_redacted_before_release() {
+        let mut guard = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
+        let out = drive(&mut guard, &[TOOL_START, TOOL_MID, TOOL_END, TOOL_FINISH])
+            .await
+            .expect("redact, not block");
+        let args = wire_arguments(&out, 0);
+        assert!(!args.contains("alice@example.com"), "{args}");
+        let parsed: Value = serde_json::from_str(&args).expect("still JSON");
+        assert_eq!(
+            parsed["to"],
+            crate::services::guardrails::pii::placeholder(
+                &crate::services::guardrails::pii::test_placeholder_key(),
+                "email",
+                "alice@example.com",
+            )
+        );
+        assert!(
+            out.iter().all(|p| !p.contains("alice@example.com")
+                && !p.contains("ali\\\"")
+                && !p.contains("ce@example")),
+            "no fragment of the raw argument may reach the wire: {out:?}"
+        );
+        let finish_at = out
+            .iter()
+            .position(|p| {
+                p.contains("\"tool_calls\"}") || p.contains("finish_reason\":\"tool_calls")
+            })
+            .unwrap();
+        let args_at = out.iter().position(|p| p.contains("REDACTED")).unwrap();
+        assert!(
+            args_at < finish_at,
+            "the call is released before the finish: {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_after_a_tool_call_is_still_redacted() {
+        let mut guard = StreamGuard::new(vec![pii_redact_chat_output()], reqwest::Client::new());
+        let text = r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"write to bob@example.com later"},"finish_reason":null}]}"#;
+        let out = drive(
+            &mut guard,
+            &[TOOL_START, TOOL_MID, TOOL_END, text, TOOL_FINISH],
+        )
+        .await
+        .expect("redact, not block");
+        let content: String = out.iter().filter_map(|p| delta_content(p)).collect();
+        let expected = crate::services::guardrails::pii::placeholder(
+            &crate::services::guardrails::pii::test_placeholder_key(),
+            "email",
+            "bob@example.com",
+        );
+        assert!(content.contains(&expected), "{content:?}");
+        assert!(
+            out.iter().all(|p| !p.contains("bob@example.com")),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocking_policy_stops_a_tool_call_before_any_argument_leaves() {
+        let mut guard = StreamGuard::new(vec![pii_block_chat_output()], reqwest::Client::new());
+        assert!(guard.is_sync());
+        let mut sent = Vec::new();
+        let mut blocked = false;
+        for chunk in [TOOL_START, TOOL_MID, TOOL_END, TOOL_FINISH] {
+            match guard.process(chunk).await {
+                StreamAction::Emit(p) => sent.extend(p),
+                StreamAction::Block(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if !blocked {
+            blocked = matches!(guard.finish().await, StreamAction::Block(_));
+        }
+        assert!(blocked, "PII in the arguments blocks the stream");
+        assert!(
+            sent.iter()
+                .all(|p| !p.contains("ali") && !p.contains("example")),
+            "nothing of the argument went out before the verdict: {sent:?}"
+        );
+        assert!(matches!(
+            guard.outcome(),
+            StreamOutcome::GuardrailBlocked(_)
+        ));
     }
 
     #[tokio::test]

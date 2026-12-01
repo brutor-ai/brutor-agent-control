@@ -168,10 +168,6 @@ output_surfaces = ["chat_output", "mcp_output", "skill_output", "a2a_outbound"]
 surfaces = dict(cur.get("surfaces", {}))
 for s in input_surfaces + output_surfaces:
     surfaces[s] = True
-# keep registration default
-surfaces.setdefault("mcp_registration", True)
-# drop response-only keys not accepted by the request model
-surfaces.pop("mcp_registration", None) if False else None
 
 b = cur.get("builtin", {})
 existing_banned = list(b.get("banned_words") or [])
@@ -213,7 +209,7 @@ patch = {
                     "image_gen_output","audio_tts_input","audio_tts_output",
                     "audio_stt_input","audio_stt_output","video_gen_input",
                     "video_gen_output","batch_input","batch_output","moderation_input",
-                    "mcp_input","mcp_output","mcp_registration","skill_input",
+                    "mcp_input","mcp_output","skill_input",
                     "skill_output","a2a_inbound","a2a_outbound",
                  }},
     "builtin": builtin,

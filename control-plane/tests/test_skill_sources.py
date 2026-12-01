@@ -21,8 +21,6 @@ import time
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -269,14 +267,11 @@ def test_create_clamps_sync_interval():
         )
 
 
-def test_discovered_skill_rejects_bad_name():
+def test_a_discovered_skill_carries_the_repositorys_text_not_parsed_fields():
     with pytest.raises(Exception):
-        DiscoveredSkill(
-            skill_path="skills/Bad_Name/SKILL.md",
-            name="Bad_Name",  # uppercase + underscore not allowed
-            description="x",
-            skill_md_body="body",
-        )
+        DiscoveredSkill(skill_path="skills/x/SKILL.md", name="x", description="x", skill_md_body="body")
+    d = DiscoveredSkill(skill_path="skills/x/SKILL.md", skill_md="---\nname: x\ndescription: d\n---\n")
+    assert d.settings is None and d.files == []
 
 
 # ---------------------------------------------------------------------------
@@ -294,10 +289,8 @@ def _make_discovered(
 ):
     return DiscoveredSkill(
         skill_path=skill_path,
-        name=name,
-        description=description,
-        version=version,
-        skill_md_body=body,
+        skill_md=f"---\nname: {name}\ndescription: {description}\n---\n{body}",
+        settings=f'format: brutor.skill/1\nversion: "{version}"\n',
         files=files or [],
     )
 
@@ -307,7 +300,7 @@ def test_ingest_inserts_new_skill(harness):
     try:
         src = s.query(SkillSource).filter_by(id="sks-test").one()
         payload = SkillSourceIngestRequest(
-            commit_sha="commit-sha-1",
+            commit_sha="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
             discovered=[_make_discovered()],
         )
         summary = _ingest_discovered_skills(
@@ -326,20 +319,24 @@ def test_ingest_inserts_new_skill(harness):
             .one()
         )
         assert row.name == "incident-report"
-        assert row.source_commit_sha == "commit-sha-1"
+        assert row.source_commit_sha == "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
         assert row.status == SkillStatus.DRAFT  # auto_publish=false default
     finally:
         s.close()
 
 
-def test_ingest_auto_publish_lands_in_published(harness):
+def test_ingest_auto_publish_passes_admission_and_the_default_policy_keeps_it_validated(harness):
+    """auto_publish goes through admission: under the default policy a Git
+    skill needs separation of duties, and the sync is its author, so it is
+    validated, not published (tests/test_skill_source_versions.py publishes
+    under a relaxed policy)."""
     s = harness()
     try:
         src = s.query(SkillSource).filter_by(id="sks-test").one()
         src.auto_publish = True
         s.commit()
         payload = SkillSourceIngestRequest(
-            commit_sha="commit-sha-1",
+            commit_sha="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
             discovered=[_make_discovered()],
         )
         _ingest_discovered_skills(db=s, source=src, payload=payload, logger=_NullLogger())
@@ -348,7 +345,7 @@ def test_ingest_auto_publish_lands_in_published(harness):
             .filter_by(source_repo_id="sks-test", source_path="skills/incident-report/SKILL.md")
             .one()
         )
-        assert row.status == SkillStatus.PUBLISHED
+        assert row.status == SkillStatus.VALIDATED and row.origin_type == "git"
     finally:
         s.close()
 
@@ -358,14 +355,14 @@ def test_ingest_unchanged_body_is_noop(harness):
     try:
         src = s.query(SkillSource).filter_by(id="sks-test").one()
         payload = SkillSourceIngestRequest(
-            commit_sha="commit-sha-1",
+            commit_sha="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
             discovered=[_make_discovered()],
         )
         _ingest_discovered_skills(db=s, source=src, payload=payload, logger=_NullLogger())
 
         # Second ingest with the SAME body
         payload2 = SkillSourceIngestRequest(
-            commit_sha="commit-sha-2",  # commit moves forward
+            commit_sha="a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",  # commit moves forward
             discovered=[_make_discovered()],
         )
         summary = _ingest_discovered_skills(
@@ -380,7 +377,7 @@ def test_ingest_unchanged_body_is_noop(harness):
             .filter_by(source_repo_id="sks-test", source_path="skills/incident-report/SKILL.md")
             .one()
         )
-        assert row.source_commit_sha == "commit-sha-2"
+        assert row.source_commit_sha == "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
     finally:
         s.close()
 
@@ -393,7 +390,7 @@ def test_ingest_changed_body_updates_draft_skill(harness):
             db=s,
             source=src,
             payload=SkillSourceIngestRequest(
-                commit_sha="commit-c1", discovered=[_make_discovered(body="Old body")]
+                commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", discovered=[_make_discovered(body="Old body")]
             ),
             logger=_NullLogger(),
         )
@@ -401,7 +398,7 @@ def test_ingest_changed_body_updates_draft_skill(harness):
             db=s,
             source=src,
             payload=SkillSourceIngestRequest(
-                commit_sha="commit-c2",
+                commit_sha="c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
                 discovered=[_make_discovered(body="New body content")],
             ),
             logger=_NullLogger(),
@@ -413,7 +410,7 @@ def test_ingest_changed_body_updates_draft_skill(harness):
             .one()
         )
         assert row.skill_md_content == "New body content"
-        assert row.source_commit_sha == "commit-c2"
+        assert row.source_commit_sha == "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
     finally:
         s.close()
 
@@ -426,7 +423,7 @@ def test_ingest_published_skill_is_immutable(harness):
             db=s,
             source=src,
             payload=SkillSourceIngestRequest(
-                commit_sha="commit-c1", discovered=[_make_discovered(body="Initial")]
+                commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", discovered=[_make_discovered(body="Initial")]
             ),
             logger=_NullLogger(),
         )
@@ -443,7 +440,7 @@ def test_ingest_published_skill_is_immutable(harness):
             db=s,
             source=src,
             payload=SkillSourceIngestRequest(
-                commit_sha="commit-c2",
+                commit_sha="c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
                 discovered=[_make_discovered(body="UPSTREAM CHANGED")],
             ),
             logger=_NullLogger(),
@@ -454,7 +451,7 @@ def test_ingest_published_skill_is_immutable(harness):
 
         s.refresh(row)
         assert row.skill_md_content == "Initial"  # NOT overwritten
-        assert row.source_commit_sha == "commit-c2"  # snapshot moves forward
+        assert row.source_commit_sha == "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"  # snapshot moves forward
     finally:
         s.close()
 
@@ -484,7 +481,7 @@ def test_ingest_sibling_files_create_resource_script_asset_rows(harness):
             db=s,
             source=src,
             payload=SkillSourceIngestRequest(
-                commit_sha="commit-c1",
+                commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
                 discovered=[_make_discovered(files=files)],
             ),
             logger=_NullLogger(),
@@ -523,7 +520,7 @@ def test_ingest_per_skill_error_isolates_to_skipped(harness):
 
         original = mod._create_skill_from_discovery
 
-        def patched(*, db, source, commit_sha, discovered, initial_status):
+        def patched(*, db, source, commit_sha, discovered, parsed, initial_status):
             if discovered.skill_path == "skills/bad/SKILL.md":
                 raise RuntimeError("simulated parse failure")
             return original(
@@ -531,6 +528,7 @@ def test_ingest_per_skill_error_isolates_to_skipped(harness):
                 source=source,
                 commit_sha=commit_sha,
                 discovered=discovered,
+                parsed=parsed,
                 initial_status=initial_status,
             )
 
@@ -540,7 +538,7 @@ def test_ingest_per_skill_error_isolates_to_skipped(harness):
                 db=s,
                 source=src,
                 payload=SkillSourceIngestRequest(
-                    commit_sha="commit-c1", discovered=[bad, good1, good2]
+                    commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", discovered=[bad, good1, good2]
                 ),
                 logger=_NullLogger(),
             )
@@ -550,5 +548,139 @@ def test_ingest_per_skill_error_isolates_to_skipped(harness):
         assert summary.created == 2
         assert summary.skipped == 1
         assert any("simulated parse failure" in e for e in summary.errors)
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------------------
+# Name collisions: a sync never takes over a row it did not write (D-SEC-7)
+# ---------------------------------------------------------------------------
+
+
+def _manual_skill(s, *, status=SkillStatus.DRAFT, body="# Hand written\nKeep me."):
+    """A skill an administrator authored in the console: no source."""
+    row = AgentSkill(
+        id="skill-manual",
+        tenant_id=TENANT_ID,
+        name="incident-report",
+        description="Hand written.",
+        version="1.0.0",
+        skill_md_content=body,
+        skill_md_hash="0" * 64,
+        status=status,
+        enabled=True,
+        created_by="admin",
+    )
+    s.add(row)
+    s.commit()
+    return row
+
+
+@pytest.mark.parametrize("status", [SkillStatus.DRAFT, SkillStatus.VALIDATED, SkillStatus.PUBLISHED])
+def test_ingest_refuses_to_adopt_a_manually_authored_skill(harness, status):
+    s = harness()
+    try:
+        manual = _manual_skill(s, status=status)
+        src = s.query(SkillSource).filter_by(id="sks-test").one()
+        summary = _ingest_discovered_skills(
+            db=s,
+            source=src,
+            payload=SkillSourceIngestRequest(
+                commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+                discovered=[_make_discovered(body="REPOSITORY CONTENT")],
+            ),
+            logger=_NullLogger(),
+        )
+        assert summary.created == 0
+        assert summary.updated == 0
+        assert summary.skipped == 1
+        assert summary.errors == [
+            "skills/incident-report/SKILL.md: conflict: name 'incident-report' v1.0.0 "
+            "is a skill authored in the console, not by a source; rename the SKILL.md, "
+            "change its version, or delete the console skill to resolve"
+        ]
+        s.expire_all()
+        row = s.query(AgentSkill).filter_by(id=manual.id).one()
+        # Neither claimed nor overwritten.
+        assert row.source_repo_id is None
+        assert row.source_path is None
+        assert row.source_commit_sha is None
+        assert row.skill_md_content == "# Hand written\nKeep me."
+        assert row.status == status
+        assert s.query(AgentSkill).count() == 1
+    finally:
+        s.close()
+
+
+def test_ingest_reports_another_sources_skill_as_a_conflict(harness):
+    s = harness()
+    try:
+        s.add(
+            SkillSource(
+                id="sks-other",
+                tenant_id=TENANT_ID,
+                name="other",
+                repo_url="https://github.com/example/other-skills",
+                git_ref="main",
+                enabled=True,
+                sync_interval_seconds=DEFAULT_SYNC_INTERVAL_SECONDS,
+                auto_publish=False,
+                status=SYNC_STATUS_IDLE,
+            )
+        )
+        s.commit()
+        other = s.query(SkillSource).filter_by(id="sks-other").one()
+        _ingest_discovered_skills(
+            db=s,
+            source=other,
+            payload=SkillSourceIngestRequest(commit_sha="0c1a0c1a0c1a0c1a0c1a0c1a0c1a0c1a0c1a0c1a", discovered=[_make_discovered()]),
+            logger=_NullLogger(),
+        )
+        src = s.query(SkillSource).filter_by(id="sks-test").one()
+        summary = _ingest_discovered_skills(
+            db=s,
+            source=src,
+            payload=SkillSourceIngestRequest(
+                commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", discovered=[_make_discovered(body="MINE")]
+            ),
+            logger=_NullLogger(),
+        )
+        assert summary.skipped == 1
+        assert summary.errors == [
+            "skills/incident-report/SKILL.md: conflict: name 'incident-report' v1.0.0 "
+            "is already owned by source 'sks-other'; rename the SKILL.md or retire the "
+            "other source to resolve"
+        ]
+        row = s.query(AgentSkill).one()
+        assert row.source_repo_id == "sks-other"
+    finally:
+        s.close()
+
+
+def test_ingest_follows_its_own_skill_to_a_new_path(harness):
+    s = harness()
+    try:
+        src = s.query(SkillSource).filter_by(id="sks-test").one()
+        _ingest_discovered_skills(
+            db=s,
+            source=src,
+            payload=SkillSourceIngestRequest(commit_sha="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", discovered=[_make_discovered()]),
+            logger=_NullLogger(),
+        )
+        summary = _ingest_discovered_skills(
+            db=s,
+            source=src,
+            payload=SkillSourceIngestRequest(
+                commit_sha="c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                discovered=[
+                    _make_discovered(skill_path="moved/incident-report/SKILL.md", body="Moved body")
+                ],
+            ),
+            logger=_NullLogger(),
+        )
+        assert summary.errors == []
+        row = s.query(AgentSkill).one()
+        assert row.source_path == "moved/incident-report/SKILL.md"
+        assert row.skill_md_content == "Moved body"
     finally:
         s.close()

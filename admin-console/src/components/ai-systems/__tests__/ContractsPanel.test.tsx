@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 const mockContracts = vi.fn();
 const mockLifecycle = vi.fn();
@@ -63,6 +63,13 @@ import type {
     DiffSummary,
     LifecycleResponse,
 } from '../../../lib/aiSystemTypes';
+
+/** A button that is disabled until the first contracts read answered: wait for it to settle, then return it. */
+async function enabledButton(testId: string) {
+    const btn = await screen.findByTestId(testId);
+    await waitFor(() => expect(btn).not.toBeDisabled());
+    return btn;
+}
 
 function diff(overrides: Partial<DiffSummary> = {}): DiffSummary {
     const widened = overrides.widened ?? [];
@@ -314,7 +321,7 @@ describe('ContractsPanel', () => {
         // The button only lights when live config differs from the governing version.
         mockContracts.mockResolvedValue(contractList([contract()], { config_drifted: true }));
         render(<ContractsPanel aiSystemId="sys-1" />);
-        fireEvent.click(await screen.findByTestId('mint-button'));
+        fireEvent.click(await enabledButton('mint-button'));
         await waitFor(() => expect(mockMint).toHaveBeenCalledWith('sys-1'));
     });
 
@@ -323,7 +330,7 @@ describe('ContractsPanel', () => {
         mockContracts.mockResolvedValue(contractList([contract()], { config_drifted: true }));
         mockMint.mockResolvedValue({ contract: contract({ version: 2 }), created: false });
         render(<ContractsPanel aiSystemId="sys-1" />);
-        fireEvent.click(await screen.findByTestId('mint-button'));
+        fireEvent.click(await enabledButton('mint-button'));
         expect(await screen.findByTestId('contract-notice')).toHaveTextContent(
             'already matches contract v2'
         );
@@ -385,8 +392,9 @@ describe('ContractsPanel', () => {
 
     it('reloads after an action so the list reflects it', async () => {
         render(<ContractsPanel aiSystemId="sys-1" />);
-        await waitFor(() => expect(mockContracts).toHaveBeenCalledTimes(1));
-        fireEvent.click(screen.getByTestId('promote-button'));
+        const promote = await screen.findByTestId('promote-button');
+        expect(mockContracts).toHaveBeenCalledTimes(1);
+        fireEvent.click(promote);
         await waitFor(() => expect(mockContracts).toHaveBeenCalledTimes(2));
     });
 
@@ -398,7 +406,7 @@ describe('ContractsPanel', () => {
         });
         render(<ContractsPanel aiSystemId="sys-1" />);
 
-        fireEvent.click(await screen.findByTestId('reattest-button'));
+        fireEvent.click(await enabledButton('reattest-button'));
 
         await waitFor(() =>
             expect(mockMint).toHaveBeenCalledWith('sys-1', { force: true })
@@ -421,7 +429,7 @@ describe('ContractsPanel', () => {
         });
         render(<ContractsPanel aiSystemId="sys-1" />);
 
-        fireEvent.click(await screen.findByTestId('mint-button'));
+        fireEvent.click(await enabledButton('mint-button'));
 
         await waitFor(() => expect(mockMint).toHaveBeenCalledWith('sys-1'));
         expect(await screen.findByTestId('contract-notice')).toHaveTextContent(
@@ -433,9 +441,10 @@ describe('ContractsPanel', () => {
         // Default fixture: one contract, no drift → nothing to record.
         render(<ContractsPanel aiSystemId="sys-1" />);
         const mint = await screen.findByTestId('mint-button');
+        // Disabled and "reading the contracts" before the read answers; the reason below exists only after.
+        await waitFor(() => expect(mint.getAttribute('title')).toMatch(/nothing new to record/i));
         expect(mint).toBeDisabled();
         expect(mint).toHaveTextContent('New version from current config');
-        expect(mint.getAttribute('title')).toMatch(/nothing new to record/i);
     });
 
     it('re-attestation is for a different approver — disabled for the one already on the version', async () => {
@@ -444,8 +453,9 @@ describe('ContractsPanel', () => {
         );
         render(<ContractsPanel aiSystemId="sys-1" />);
         const btn = await screen.findByTestId('reattest-button');
+        // The reason exists only once the contracts were read.
+        await waitFor(() => expect(btn.getAttribute('title')).toMatch(/already attested by admin/i));
         expect(btn).toBeDisabled();
-        expect(btn.getAttribute('title')).toMatch(/already attested by admin/i);
     });
 
     it('re-attestation opens for an approver not yet on the version', async () => {
@@ -453,7 +463,72 @@ describe('ContractsPanel', () => {
             contractList([contract({ status: 'active', is_active: true, is_approved: true, approved_by: 'bob' })]),
         );
         render(<ContractsPanel aiSystemId="sys-1" />);
-        expect(await screen.findByTestId('reattest-button')).not.toBeDisabled();
+        expect(await enabledButton('reattest-button')).not.toBeDisabled();
+    });
+
+    it('offers neither mint nor re-attest before the contracts were read', async () => {
+        mockContracts.mockReturnValue(new Promise(() => {}));
+        render(<ContractsPanel aiSystemId="sys-1" />);
+        for (const id of ['mint-button', 'reattest-button']) {
+            const btn = await screen.findByTestId(id);
+            expect(btn).toBeDisabled();
+            expect(btn.getAttribute('title')).toMatch(/reading the contracts/i);
+        }
+    });
+
+    it('offers neither mint nor re-attest after the first read failed', async () => {
+        // A failed read leaves nothing known: minting on that guess is what the gate exists to stop.
+        mockContracts.mockRejectedValue(new Error('control plane unreachable'));
+        render(<ContractsPanel aiSystemId="sys-1" />);
+        expect(await screen.findByText('control plane unreachable')).toBeInTheDocument();
+        for (const id of ['mint-button', 'reattest-button']) {
+            const btn = screen.getByTestId(id);
+            expect(btn).toBeDisabled();
+            expect(btn.getAttribute('title')).toMatch(/the contracts could not be read/i);
+        }
+    });
+
+    it('holds no contracts of the previous AI System while the next one is read', async () => {
+        mockContracts.mockImplementation((id: string) =>
+            id === 'sys-1'
+                ? Promise.resolve(contractList([contract({ version: 7 })], { config_drifted: true }))
+                : new Promise(() => {}),
+        );
+        const { rerender } = render(<ContractsPanel aiSystemId="sys-1" />);
+        // sys-1 read: v7 shown, drift → Mint offered.
+        await enabledButton('mint-button');
+        expect(screen.getByTestId('contract-v7')).toBeInTheDocument();
+
+        rerender(<ContractsPanel aiSystemId="sys-2" />);
+        // The very first render for sys-2 already holds nothing of sys-1.
+        expect(screen.queryByTestId('contract-v7')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('config-drifted')).not.toBeInTheDocument();
+        for (const id of ['mint-button', 'reattest-button']) {
+            const btn = screen.getByTestId(id);
+            expect(btn).toBeDisabled();
+            expect(btn.getAttribute('title')).toMatch(/reading the contracts/i);
+        }
+    });
+
+    it('drops a late answer for the previous AI System', async () => {
+        let answerSys1: (v: unknown) => void = () => {};
+        mockContracts.mockImplementation((id: string) =>
+            id === 'sys-1'
+                ? new Promise((r) => { answerSys1 = r; })
+                : Promise.resolve(contractList([contract({ version: 4, ai_system_id: 'sys-2' })])),
+        );
+        const { rerender } = render(<ContractsPanel aiSystemId="sys-1" />);
+        await waitFor(() => expect(mockContracts).toHaveBeenCalledWith('sys-1'));
+        rerender(<ContractsPanel aiSystemId="sys-2" />);
+        expect(await screen.findByTestId('contract-v4')).toBeInTheDocument();
+        // sys-1's read answers only now: it must not replace sys-2's contracts.
+        await act(async () => {
+            answerSys1(contractList([contract({ version: 9 })], { config_drifted: true }));
+            await new Promise((r) => setTimeout(r, 0));
+        });
+        expect(screen.getByTestId('contract-v4')).toBeInTheDocument();
+        expect(screen.queryByTestId('contract-v9')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('config-drifted')).not.toBeInTheDocument();
     });
 
     // -- sub-tabs -----------------------------------------------------------
@@ -599,7 +674,10 @@ describe('stamped closure', () => {
         render(<ContractsPanel aiSystemId="sys-1" />);
         const toggle = await screen.findByTestId(`closure-toggle-v${c.version}`);
         fireEvent.click(toggle);
-        return screen.findByTestId(`closure-v${c.version}`);
+        const body = await screen.findByTestId(`closure-v${c.version}`);
+        // The body opens at once with "Loading the stamped closure…"; return it once the closure settled.
+        await waitFor(() => expect(within(body).queryByText(/Loading the stamped closure/)).toBeNull());
+        return body;
     }
 
     it('shows the resources the version froze, not live config', async () => {
@@ -734,7 +812,7 @@ describe('declared outcomes on the contract', () => {
         render(<ContractsPanel aiSystemId="sys-1" />);
         await screen.findByTestId('contract-active');
         const tabs = within(screen.getByTestId('contract-subtabs')).getAllByRole('tab');
-        expect(tabs.map((t) => t.textContent)).toEqual(['Active', 'Outcomes', 'Operating envelope', 'External evidence']);
+        expect(tabs.map((t) => t.textContent)).toEqual(['Active', 'Outcomes', 'Operating envelope', 'Run continuity', 'Run policies', 'External evidence']);
         fireEvent.click(screen.getByTestId('contract-subtab-outcomes'));
         expect(await screen.findByTestId('outcomes-panel-stub')).toBeInTheDocument();
         expect(screen.queryByTestId('contract-active')).not.toBeInTheDocument();

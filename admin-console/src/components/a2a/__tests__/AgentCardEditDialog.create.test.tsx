@@ -92,3 +92,6 @@ describe('AgentCardEditDialog: creating a card', () => {
         );
     });
 });
+
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../../common/FactSourceTrustToggle', () => ({ default: () => null }));

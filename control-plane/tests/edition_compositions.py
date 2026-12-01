@@ -56,9 +56,11 @@ def _create_schema(engine: Engine) -> None:
 @contextmanager
 def scratch_database(dialect: str, tmp_path_factory) -> Iterator[Engine]:
     """An engine on an empty schema of every model's table."""
+    from app.database.stored_json import ENGINE_OPTIONS
+
     if dialect == "sqlite":
         path = tmp_path_factory.mktemp("d15") / "edition.sqlite"
-        engine = create_engine(f"sqlite:///{path}", future=True)
+        engine = create_engine(f"sqlite:///{path}", future=True, **ENGINE_OPTIONS)
         _create_schema(engine)
         try:
             yield engine
@@ -67,7 +69,7 @@ def scratch_database(dialect: str, tmp_path_factory) -> Iterator[Engine]:
         return
 
     with scratch_pg_database() as url:
-        engine = create_engine(url, future=True)
+        engine = create_engine(url, future=True, **ENGINE_OPTIONS)
         _create_schema(engine)
         try:
             yield engine
@@ -150,7 +152,44 @@ def _value_for(column: sa.Column) -> Any:
 _ROW_VALUES = {
     "kb_connectors": {"connector_type": "confluence"},
     "kb_connector_identity_mappings": {"connector_type": "confluence"},
+    "kb_embedding_spaces": {"state": "retired", "generation": 1, "qdrant_collection": "brutor_kb_default_g1"},
+    "kb_change_events": {"kind": "content"},
+    "kb_acl_resync_requests": {"reason": "event"},
+    "kb_oauth_states": {
+        "purpose": "connector_authorization", "admin_id": "1", "admin_type": "tenant",
+        "expires_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    },
+    # The Portal's sign-up links: a mailed link (no inviter), lower-case
+    # address, a digest, an expiry after the creation.
+    "portal_signup_tokens": {
+        "purpose": "verify_email",
+        "email": "someone@example.com",
+        "token_sha256": "0" * 64,
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "expires_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+    },
+    "portal_email_outbox": {"kind": "account_exists"},
+    # A Portal end user's second-factor reset, waiting for its second approver.
+    "end_user_mfa_resets": {"status": "pending", "reason": "lost the phone, checked by phone call"},
+    "policy_templates": {"category": "compliance"},
+    # The digest of the event's content: 64 lower-case hex digits.
+    "discovery_events": {"content_sha256": "0" * 64},
+    "hook_decisions": {"point": "pre_tool_call", "request_hash": "0" * 64},
+    # A claimed segment: the check has not finished, so it holds no result yet.
+    "hook_run_coverage": {"mode": "observe", "status": "checking", "algorithm": "coverage/1"},
+    # A validated manifest: a known specification version, a hash, its JSON shapes.
+    "acs_policy_attachments": {
+        "spec_version": "0.5.0-alpha.1",
+        "manifest_sha256": "0" * 64,
+        "manifest": {},
+        "bound_points": [],
+        "position": 0,
+    },
 }
+
+
+# Columns unique per tenant whose default would make a second row collide.
+_UNIQUE_WITH_A_DEFAULT = {"guardrail_configs": ("name",)}
 
 
 def community_feature_flags() -> Dict[str, bool]:
@@ -174,6 +213,10 @@ def insert_row(conn: Connection, table_name: str, **values: Any) -> Dict[str, An
 
     table = Base.metadata.tables[table_name]
     values = {**_ROW_VALUES.get(table_name, {}), **values}
+    for column in _UNIQUE_WITH_A_DEFAULT.get(table_name, ()):
+        # A column with a default that is also unique per tenant: a second row
+        # needs a value of its own.
+        values.setdefault(column, uuid.uuid4().hex[:16])
     row: Dict[str, Any] = {}
     for column in table.columns:
         if column.name in values:

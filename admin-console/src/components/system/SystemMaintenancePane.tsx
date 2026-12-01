@@ -450,7 +450,7 @@ const RestartCard: React.FC<RestartCardProps> = ({
             </h3>
         </header>
         <p className="text-xs text-secondary">
-            Records the restart in the audit trail and announces it to every replica. The
+            Records the restart in the audit trail and announces it to every instance. The
             actual rollout is operator-driven (kubectl rollout, ECS new
             deployment). Use this surface so the Audit tab shows who initiated
             the restart and when.
@@ -610,12 +610,12 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
             return (
                 'Returns the tenant to normal operation. All HTTP verbs ' +
                 'accepted; sockets stay open. Effective within ~1s on ' +
-                'every gateway replica.'
+                'every gateway instance.'
             );
         }
         if (pending.kind === 'restart') {
             return (
-                'Records the restart in the audit trail and announces it to every replica. ' +
+                'Records the restart in the audit trail and announces it to every instance. ' +
                 'NO PROCESSES RESTART from this button — this is the ' +
                 'audit-trail surface so the System → Audit feed shows ' +
                 'who initiated the rollout. You still need to kick the ' +

@@ -55,7 +55,7 @@ use brutor_cose::sign1::CoseSign1;
 /// (tests: `crates/brutor-verify/src/receipt.rs`).
 pub use brutor_verify::receipt::{Graded, grade_rfc3161, grade_scitt, head_grade};
 use sqlx::PgPool;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const RETRY_INTERVAL_SECS: u64 = 300;
@@ -71,20 +71,80 @@ pub const SKIPPED_REASON: &str = "not submitted: witness registration is switche
      (BRUTOR_EVIDENCE_WITNESS_ENABLED=false); the head stays unwitnessed until it is switched \
      on again, when the retry loop submits it";
 
-/// Whether heads are registered with witnesses
+/// Whether `env` registers heads with witnesses
 /// (`BRUTOR_EVIDENCE_WITNESS_ENABLED`, on unless it says otherwise).
-pub fn egress_enabled() -> bool {
-    crate::env_vars::process().flag(&crate::env_vars::BRUTOR_EVIDENCE_WITNESS_ENABLED)
+pub fn egress_enabled_in(env: &crate::env_registry::Env) -> bool {
+    env.flag(&crate::env_vars::BRUTOR_EVIDENCE_WITNESS_ENABLED)
 }
 
-fn client() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        outbound_policy::client_builder()
+/// Whether this process registers heads with witnesses.
+pub fn egress_enabled() -> bool {
+    egress_enabled_in(&crate::env_vars::process())
+}
+
+/// How heads reach witnesses: whether registration is switched on, the
+/// outbound policy a witness URL is checked against, and the client the
+/// request goes out on (built under that policy). Every registration takes
+/// one explicitly, so nothing below reads the process environment; the
+/// process's own is [`Egress::process`].
+#[derive(Clone)]
+pub struct Egress {
+    enabled: bool,
+    policy: Arc<outbound_policy::OutboundPolicy>,
+    client: reqwest::Client,
+}
+
+impl std::fmt::Debug for Egress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Egress")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Egress {
+    /// Registration switched on or off, under `policy`.
+    pub fn new(enabled: bool, policy: outbound_policy::OutboundPolicy) -> Self {
+        let client = outbound_policy::client_builder_with(policy.clone())
             .timeout(Duration::from_secs(20))
             .build()
-            .expect("witness http client")
-    })
+            .expect("witness http client");
+        Self {
+            enabled,
+            policy: Arc::new(policy),
+            client,
+        }
+    }
+
+    /// What `env` configures: the switch and the outbound policy.
+    pub fn from_env(env: &crate::env_registry::Env) -> Self {
+        Self::new(
+            egress_enabled_in(env),
+            outbound_policy::OutboundPolicy::from_env(env),
+        )
+    }
+
+    /// The process's: the switch as configured now, the process-wide
+    /// policy and its client (built once).
+    pub fn process() -> Self {
+        static BASE: OnceLock<Egress> = OnceLock::new();
+        let base = BASE.get_or_init(|| Egress::new(true, outbound_policy::policy().clone()));
+        Self {
+            enabled: egress_enabled(),
+            ..base.clone()
+        }
+    }
+
+    /// Whether heads are submitted.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn check_url(&self, url: &str) -> Result<(), String> {
+        self.policy
+            .check_url(url)
+            .map_err(|d| format!("outbound policy: {d:?}"))
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -102,10 +162,16 @@ pub struct Registered {
     pub tree_size: Option<i64>,
 }
 
-/// Register one head with every enabled witness. Idempotent per
-/// (head, witness): an existing `witnessed` receipt is left alone.
+/// Register one head with every enabled witness, as the process is
+/// configured ([`Egress::process`]). Idempotent per (head, witness): an
+/// existing `witnessed` receipt is left alone.
 pub async fn register_head(pool: PgPool, head_id: String) {
-    if !egress_enabled() {
+    register_head_with(&Egress::process(), pool, head_id).await
+}
+
+/// [`register_head`] through `egress`.
+pub async fn register_head_with(egress: &Egress, pool: PgPool, head_id: String) {
+    if !egress.enabled() {
         record_skipped(&pool, &head_id).await;
         return;
     }
@@ -158,8 +224,8 @@ pub async fn register_head(pool: PgPool, head_id: String) {
             continue;
         }
         let outcome = match w.kind.as_str() {
-            "scitt" => scitt_register(&w.url, &statement).await,
-            "rfc3161" => rfc3161_register(&w.url, &statement).await,
+            "scitt" => scitt_register(egress, &w.url, &statement).await,
+            "rfc3161" => rfc3161_register(egress, &w.url, &statement).await,
             other => Err(format!("witness kind {other} not supported")),
         };
         match outcome {
@@ -252,8 +318,12 @@ async fn record_skipped(pool: &PgPool, head_id: &str) {
     }
 }
 
-async fn scitt_register(url: &str, statement: &[u8]) -> Result<Registered, String> {
-    outbound_policy::check_url(url).map_err(|d| format!("outbound policy: {d:?}"))?;
+async fn scitt_register(
+    egress: &Egress,
+    url: &str,
+    statement: &[u8],
+) -> Result<Registered, String> {
+    egress.check_url(url)?;
     let endpoint = format!(
         "{}/transparency/register-statement",
         url.trim_end_matches('/')
@@ -261,7 +331,8 @@ async fn scitt_register(url: &str, statement: &[u8]) -> Result<Registered, Strin
     let body = serde_json::json!({
         "signed_statement_b64": base64::engine::general_purpose::STANDARD.encode(statement),
     });
-    let resp = client()
+    let resp = egress
+        .client
         .post(&endpoint)
         .json(&body)
         .send()
@@ -291,11 +362,16 @@ async fn scitt_register(url: &str, statement: &[u8]) -> Result<Registered, Strin
 }
 
 /// POST a `TimeStampReq` over SHA-256(statement) and return the token.
-async fn rfc3161_register(url: &str, statement: &[u8]) -> Result<Registered, String> {
-    outbound_policy::check_url(url).map_err(|d| format!("outbound policy: {d:?}"))?;
+async fn rfc3161_register(
+    egress: &Egress,
+    url: &str,
+    statement: &[u8],
+) -> Result<Registered, String> {
+    egress.check_url(url)?;
     let nonce: u64 = rand::random();
     let req = brutor_tsp::build_request(statement, nonce).map_err(|e| e.to_string())?;
-    let resp = client()
+    let resp = egress
+        .client
         .post(url)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -380,26 +456,51 @@ pub async fn retry_loop(pool: PgPool) {
     }
 }
 
-/// One pass of [`retry_loop`].
+/// The heads one query of a retry pass reads; the pass reads on until every
+/// head due has been re-driven.
+const RETRY_BATCH: i64 = 200;
+
+/// One pass of [`retry_loop`], as the process is configured.
 pub async fn retry_pending(pool: &PgPool) {
-    if !egress_enabled() {
+    retry_pending_with(&Egress::process(), pool).await
+}
+
+/// [`retry_pending`] through `egress`.
+pub async fn retry_pending_with(egress: &Egress, pool: &PgPool) {
+    if !egress.enabled() {
         return;
     }
-    let pending: Vec<(String,)> = sqlx::query_as(
-        "SELECT h.id FROM evidence_tree_heads h \
-         WHERE h.issued_at > now() - interval '30 days' \
-           AND EXISTS (SELECT 1 FROM witnesses w WHERE w.enabled \
-                       AND (w.scope = 'platform' OR w.tenant_id = h.tenant_id) \
-                       AND NOT EXISTS (SELECT 1 FROM evidence_receipts r \
-                                       WHERE r.tree_head_id = h.id AND r.witness_id = w.id \
-                                         AND r.verdict IN ('witnessed','timestamped'))) \
-         ORDER BY h.issued_at ASC LIMIT 200",
-    )
-    .fetch_all(pool)
-    .await
-    // Degrade (logged and counted): background; retry_loop re-drives the head.
-    .or_logged_default();
-    for (id,) in pending {
-        register_head(pool.clone(), id).await;
+    // Every head due, oldest first, in batches walked by (issued_at, id): a
+    // head a witness keeps refusing stays due, so a pass that took only the
+    // oldest batch would never reach a newer head while those stood.
+    let mut after: Option<(brutor_time::UtcDateTime, String)> = None;
+    loop {
+        let (after_at, after_id) = after.clone().unzip();
+        let pending: Vec<(String, brutor_time::UtcDateTime)> = sqlx::query_as(
+            "SELECT h.id, h.issued_at FROM evidence_tree_heads h \
+             WHERE h.issued_at > now() - interval '30 days' \
+               AND ($1::timestamptz IS NULL OR (h.issued_at, h.id) > ($1, $2)) \
+               AND EXISTS (SELECT 1 FROM witnesses w WHERE w.enabled \
+                           AND (w.scope = 'platform' OR w.tenant_id = h.tenant_id) \
+                           AND NOT EXISTS (SELECT 1 FROM evidence_receipts r \
+                                           WHERE r.tree_head_id = h.id AND r.witness_id = w.id \
+                                             AND r.verdict IN ('witnessed','timestamped'))) \
+             ORDER BY h.issued_at ASC, h.id ASC LIMIT $3",
+        )
+        .bind(after_at)
+        .bind(after_id)
+        .bind(RETRY_BATCH)
+        .fetch_all(pool)
+        .await
+        // Degrade (logged and counted): background; retry_loop re-drives the head.
+        .or_logged_default();
+        let full = pending.len() as i64 == RETRY_BATCH;
+        after = pending.last().map(|(id, at)| (*at, id.clone()));
+        for (id, _) in pending {
+            register_head_with(egress, pool.clone(), id).await;
+        }
+        if !full {
+            break;
+        }
     }
 }

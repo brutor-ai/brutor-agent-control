@@ -39,7 +39,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test_brutor")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -100,6 +99,9 @@ def _stub_execute(rows_by_query: dict[str, list[tuple]]):
             if needle in haystack:
                 cursor = MagicMock()
                 cursor.fetchall.return_value = rows
+                # The GDPR and HIPAA exports stream: they iterate the
+                # result rather than fetch it whole.
+                cursor.__iter__.side_effect = lambda: iter(rows)
                 # _count_rows_by_tag calls `.first()`; other handlers
                 # use `.fetchall()`. Some call `.scalar()`. Expose
                 # all three so the same stub services every regime.
@@ -342,3 +344,23 @@ class TestIso42001ActivityExport:
             "breakdown; a missing surface means the auditor can't "
             "explain a gap in the total."
         )
+
+
+class TestAFailingExportQueryIsNeverA200:
+    """The exports stream; the query runs before the response starts, so a
+    query that fails is an error status, never a 200 whose body stops short."""
+
+    @pytest.mark.parametrize("path", ["gdpr/article-30", "hipaa/phi-access"])
+    @pytest.mark.parametrize("fmt", ["json", "csv"])
+    def test_the_failure_is_the_status(self, path, fmt):
+        mock_db = MagicMock()
+
+        def boom(query, params=None, *args, **kwargs):
+            if "FROM proxy_logs" in str(query):
+                raise RuntimeError("the database refused the query")
+            return _stub_execute({})(query, params)
+
+        mock_db.execute.side_effect = boom
+        client = TestClient(_build_client(mock_db).app, raise_server_exceptions=False)
+        resp = client.get(f"/api/v1/admin/compliance/{path}", params={"format": fmt})
+        assert resp.status_code == 500

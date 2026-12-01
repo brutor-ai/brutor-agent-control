@@ -40,7 +40,7 @@ async fn topology(pool: &PgPool) -> String {
         .await;
     common::seed_server_config(pool, "sc-skills", T, "ms-skills").await;
     common::bind_server_config_to_rg(pool, "sc-skills", RG).await;
-    common::seed_agent_skill(
+    common::seed_agent_skill_draft(
         pool,
         "sk-report",
         T,
@@ -67,6 +67,7 @@ async fn topology(pool: &PgPool) -> String {
         .await
         .expect("seed script");
     }
+    common::publish_seeded_skill(pool, "sk-report").await;
     common::seed_api_key(pool, T, RG, Some(9400), "k-skill-allow").await
 }
 

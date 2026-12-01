@@ -17,6 +17,7 @@ import {
 import { useAuth } from '../../hooks/useAuth';
 import { useGateway } from '../../hooks/useGateway';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
+import { Pagination } from '../ui/Pagination';
 import {
     SessionEntry,
     SessionKind,
@@ -54,6 +55,8 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
  */
 
 const POLL_INTERVAL_MS = 30_000;
+/** Sessions per page; the server pages the list (`limit` + `offset` against `total`). */
+const PAGE_SIZE = 50;
 const PERM_OPERATE = 'system:operate';
 
 interface Props {
@@ -67,21 +70,21 @@ const KIND_TABS: { id: SessionKind; label: string; icon: React.FC<{ className?: 
         label: 'Admin',
         icon: Users,
         description:
-            'Live tenant-admin sessions. Revoke ends the session and every Control Plane replica stops accepting it immediately.',
+            'Live tenant-admin sessions. Revoke ends the session and every Control Plane instance stops accepting it immediately.',
     },
     {
         id: 'portal',
         label: 'Portal',
         icon: Globe,
         description:
-            'End-user portal sessions, inferred from request activity in the last 24 hours. Revoke puts the session token on the deny list of every gateway replica.',
+            'End-user portal sessions, inferred from request activity in the last 24 hours. Revoke puts the session token on the deny list of every gateway instance.',
     },
     {
         id: 'api_key',
         label: 'API keys',
         icon: Key,
         description:
-            'API keys that pass authentication right now. Revoke disables the key and every gateway replica stops accepting it before the next request.',
+            'API keys that pass authentication right now. Revoke disables the key and every gateway instance stops accepting it before the next request.',
     },
 ];
 
@@ -91,6 +94,7 @@ const SystemSessionsPane: React.FC<Props> = () => {
     const canOperate = hasPermission(PERM_OPERATE);
 
     const [activeKind, setActiveKind] = useState<SessionKind>('admin');
+    const [offset, setOffset] = useState(0);
     const [data, setData] = useState<SessionListResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -101,10 +105,10 @@ const SystemSessionsPane: React.FC<Props> = () => {
     const [revokeError, setRevokeError] = useState<string | null>(null);
 
     const fetchSessions = useCallback(
-        async (kind: SessionKind) => {
+        async (kind: SessionKind, at: number) => {
             try {
                 setLoading(true);
-                const resp = await gatewayClient.listSystemSessions(kind);
+                const resp = await gatewayClient.listSystemSessions(kind, at, PAGE_SIZE);
                 setData(resp);
                 setError(null);
                 setLastFetchedAt(new Date());
@@ -124,14 +128,14 @@ const SystemSessionsPane: React.FC<Props> = () => {
     // loop the effect.
      
     useEffect(() => {
-        runBackground(fetchSessions(activeKind), 'sessions');
+        runBackground(fetchSessions(activeKind, offset), 'sessions');
         const id = setInterval(() => {
             if (document.visibilityState === 'visible') {
-                runBackground(fetchSessions(activeKind), 'sessions');
+                runBackground(fetchSessions(activeKind, offset), 'sessions');
             }
         }, POLL_INTERVAL_MS);
         return () => clearInterval(id);
-    }, [activeKind]);
+    }, [activeKind, offset]);
 
     const activeMeta = useMemo(
         () => KIND_TABS.find(t => t.id === activeKind) ?? KIND_TABS[0],
@@ -156,6 +160,7 @@ const SystemSessionsPane: React.FC<Props> = () => {
                 setData({
                     ...data,
                     items: data.items.filter(it => it.id !== revokeTarget.id),
+                    total: Math.max(0, data.total - 1),
                 });
             }
             setRevokeTarget(null);
@@ -182,7 +187,10 @@ const SystemSessionsPane: React.FC<Props> = () => {
                                 key={id}
                                 type="button"
                                 data-testid={`system-sessions-kind-${id}`}
-                                onClick={() => setActiveKind(id)}
+                                onClick={() => {
+                                    setActiveKind(id);
+                                    setOffset(0);
+                                }}
                                 className={`inline-flex items-center gap-2 px-3 py-1.5 text-sm font-medium border-r border-default last:border-r-0 ${
                                     isActive
                                         ? 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'
@@ -197,7 +205,7 @@ const SystemSessionsPane: React.FC<Props> = () => {
                 </div>
                 <button
                     type="button"
-                    onClick={asyncHandler(() => fetchSessions(activeKind), 'click')}
+                    onClick={asyncHandler(() => fetchSessions(activeKind, offset), 'click')}
                     data-testid="system-sessions-refresh"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md border border-default hover:bg-surface-muted"
                     title={
@@ -321,6 +329,17 @@ const SystemSessionsPane: React.FC<Props> = () => {
                 </table>
             </div>
 
+            {data && data.total > 0 && (
+                <Pagination
+                    offset={offset}
+                    pageSize={PAGE_SIZE}
+                    total={data.total}
+                    onChange={setOffset}
+                    testIdPrefix="system-sessions"
+                    noun="sessions"
+                />
+            )}
+
             <footer className="text-xs text-tertiary pt-2 border-t border-default">
                 {data && (
                     <>
@@ -392,7 +411,7 @@ const RevokeConfirmModal: React.FC<ConfirmProps> = ({
                     </h3>
                     <p className="text-sm text-secondary mt-1">
                         This will deactivate the credential and propagate the revoke to
-                        every gateway replica. The action is audited.
+                        every gateway instance. The action is audited.
                     </p>
                 </div>
             </div>

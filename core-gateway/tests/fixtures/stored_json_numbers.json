@@ -1,0 +1,159 @@
+{
+  "about": "How the control plane writes a number into a JSON column, and what the gateway reads from that row. `written`: the number as the control plane holds it (`python`: float or int). `stored`: the exact JSON text it binds (app.database.stored_json.dumps). `f64_bits`: the double both sides read back, on Postgres (jsonb) and SQLite. A float keeps its decimal point (jsonb numeric drops an exponent and prints the integer), negative zero is written as zero (numeric has no signed zero), an integer is written as it is. Read by control-plane/tests/test_stored_json_numbers.py and tests/integration/argument_policy_stored_numbers.rs.",
+  "cases": [
+    {
+      "case": "the largest double",
+      "python": "float",
+      "written": "1.7976931348623157e+308",
+      "stored": "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0",
+      "f64_bits": "0x7fefffffffffffff"
+    },
+    {
+      "case": "the most negative double",
+      "python": "float",
+      "written": "-1.7976931348623157e+308",
+      "stored": "-179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0",
+      "f64_bits": "0xffefffffffffffff"
+    },
+    {
+      "case": "1e308",
+      "python": "float",
+      "written": "1e+308",
+      "stored": "100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0",
+      "f64_bits": "0x7fe1ccf385ebc8a0"
+    },
+    {
+      "case": "1.5e300",
+      "python": "float",
+      "written": "1.5e+300",
+      "stored": "1500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0",
+      "f64_bits": "0x7e41eb2d66005835"
+    },
+    {
+      "case": "1e16: the first double Python writes with an exponent",
+      "python": "float",
+      "written": "1e+16",
+      "stored": "10000000000000000.0",
+      "f64_bits": "0x4341c37937e08000"
+    },
+    {
+      "case": "1e20 as a float",
+      "python": "float",
+      "written": "1e+20",
+      "stored": "100000000000000000000.0",
+      "f64_bits": "0x4415af1d78b58c40"
+    },
+    {
+      "case": "-1.25e17",
+      "python": "float",
+      "written": "-1.25e+17",
+      "stored": "-125000000000000000.0",
+      "f64_bits": "0xc37bc16d674ec800"
+    },
+    {
+      "case": "2**53 as a float",
+      "python": "float",
+      "written": "9007199254740992.0",
+      "stored": "9007199254740992.0",
+      "f64_bits": "0x4340000000000000"
+    },
+    {
+      "case": "the least subnormal",
+      "python": "float",
+      "written": "5e-324",
+      "stored": "5e-324",
+      "f64_bits": "0x0000000000000001"
+    },
+    {
+      "case": "minus the least subnormal",
+      "python": "float",
+      "written": "-5e-324",
+      "stored": "-5e-324",
+      "f64_bits": "0x8000000000000001"
+    },
+    {
+      "case": "the least normal double",
+      "python": "float",
+      "written": "2.2250738585072014e-308",
+      "stored": "2.2250738585072014e-308",
+      "f64_bits": "0x0010000000000000"
+    },
+    {
+      "case": "negative zero",
+      "python": "float",
+      "written": "-0.0",
+      "stored": "0.0",
+      "f64_bits": "0x0000000000000000"
+    },
+    {
+      "case": "zero as a float",
+      "python": "float",
+      "written": "0.0",
+      "stored": "0.0",
+      "f64_bits": "0x0000000000000000"
+    },
+    {
+      "case": "0.1",
+      "python": "float",
+      "written": "0.1",
+      "stored": "0.1",
+      "f64_bits": "0x3fb999999999999a"
+    },
+    {
+      "case": "1e-07",
+      "python": "float",
+      "written": "1e-07",
+      "stored": "1e-07",
+      "f64_bits": "0x3e7ad7f29abcaf48"
+    },
+    {
+      "case": "1000.5",
+      "python": "float",
+      "written": "1000.5",
+      "stored": "1000.5",
+      "f64_bits": "0x408f440000000000"
+    },
+    {
+      "case": "1e20 as an integer",
+      "python": "int",
+      "written": "100000000000000000000",
+      "stored": "100000000000000000000",
+      "f64_bits": "0x4415af1d78b58c40"
+    },
+    {
+      "case": "the largest double as an integer",
+      "python": "int",
+      "written": "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368",
+      "stored": "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368",
+      "f64_bits": "0x7fefffffffffffff"
+    },
+    {
+      "case": "2**53 + 1 as an integer",
+      "python": "int",
+      "written": "9007199254740993",
+      "stored": "9007199254740993",
+      "f64_bits": "0x4340000000000000"
+    },
+    {
+      "case": "2**64 as an integer",
+      "python": "int",
+      "written": "18446744073709551616",
+      "stored": "18446744073709551616",
+      "f64_bits": "0x43f0000000000000"
+    },
+    {
+      "case": "zero as an integer",
+      "python": "int",
+      "written": "0",
+      "stored": "0",
+      "f64_bits": "0x0000000000000000"
+    },
+    {
+      "case": "1000 as an integer",
+      "python": "int",
+      "written": "1000",
+      "stored": "1000",
+      "f64_bits": "0x408f400000000000"
+    }
+  ]
+}

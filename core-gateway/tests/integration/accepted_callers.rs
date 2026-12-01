@@ -89,6 +89,19 @@ async fn topology(pool: &PgPool, upstream: &str, enforce: bool) -> Keys {
     .execute(pool)
     .await
     .expect("capability");
+    // The legacy inbound route runs the capability's skill (the root's).
+    common::bind_capability_to_skill(pool, T, ROOT, "cap-accept").await;
+    // The handler a v1 message runs: the built-in demonstration, enabled
+    // for the suite.
+    sqlx::query(
+        "INSERT INTO agent_card_capabilities \
+         (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-accept-v1', $1, 'v1-demo', 'multi_turn_demo', 'demo', true)",
+    )
+    .bind(CARD)
+    .execute(pool)
+    .await
+    .expect("v1 capability");
     for g in [ROOT, STRANGER, PLAIN, SVC] {
         common::bind_agent_card_to_rg(pool, CARD, g).await;
     }
@@ -364,6 +377,7 @@ async fn a_brutor_hosted_service_refuses_an_unaccepted_caller_inbound(pool: PgPo
     assert_refusals_name_the_card(&pool).await;
 
     // The listed caller is served on both.
+    common::ok_skill_runner().await;
     let req = common::build_post_request(
         "/v1/proxy/a2a/inbound",
         json!({"target_card_id": CARD, "capability": "echo", "message": {"text": "hi"}}),
@@ -371,10 +385,11 @@ async fn a_brutor_hosted_service_refuses_an_unaccepted_caller_inbound(pool: PgPo
         Some(T),
     );
     let resp = a2a_app(&state).oneshot(req).await.expect("router");
+    let status = resp.status();
+    let body = body_json(resp).await;
     assert!(
-        resp.status().is_success(),
-        "listed caller inbound: {}",
-        resp.status()
+        common::legacy_inbound_served(status, &body),
+        "listed caller inbound: {status} {body}"
     );
     assert_eq!(hits(&upstream).await, 0, "inbound never calls out");
 }

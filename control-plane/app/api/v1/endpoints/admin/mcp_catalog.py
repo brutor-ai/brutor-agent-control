@@ -8,6 +8,7 @@ CRUD for catalog entries + import action that creates linked
 MCPServer / IdPServer / OAuthAppClient / ServerConfig records.
 """
 
+from app.services.outbound_policy import check_mcp_endpoint_path
 from typing import Any, Optional, Union
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session
 
+from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.mcp_catalog_entry import MCPCatalogEntry
@@ -23,7 +25,6 @@ from app.database.models.mcp_server import MCPServer
 from app.database.models.idp_server import IdPServer
 from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.server_config import ServerConfig
-from app.database.models.resource_group import ResourceGroup
 from app.database.models.admin import TenantAdmin
 
 from app.api.v1.models.admin.mcp_catalog import (
@@ -448,12 +449,12 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
     # ========================================================================
     @router.post(
         "/{entry_id}/sign",
-        summary="Sign catalog entry with tenant Ed25519 key",
+        summary="Sign a catalog entry with the tenant's Agent Card keys",
         description=(
-            "Apply an Ed25519 signature over the entry's canonical-"
-            "JSON body. Reuses the tenant's A2A signing key. Mutates "
-            "the entry to trust_tier='tenant_signed'. Revoked entries "
-            "cannot be re-signed."
+            "Signs the RFC 8785 form of the entry's body with each published Agent Card key of the "
+            "tenant (ES256, RFC 7515), as an Agent Card is signed, and sets trust_tier='tenant_signed'. "
+            "400 for a revoked entry, which cannot be re-signed; 503 when no key of the tenant signs "
+            "now or its key does not open."
         ),
     )
     def sign_catalog_entry_endpoint(
@@ -465,6 +466,7 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
     ):
         from app.services.mcp.catalog_signing import (
             CatalogSigningError,
+            CatalogSigningUnavailable,
             sign_catalog_entry as _sign,
         )
         tenant_id = acting_tenant_id(request, admin)
@@ -478,23 +480,15 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
         if not entry:
             raise HTTPException(status_code=404, detail="Catalog entry not found")
 
-        # The tenant's signing key is stored encrypted: signing reads it
-        # with the router's encryption service.
-        if encryption_service is None:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "The entry cannot be signed: this control plane has no encryption service "
-                    "(ENCRYPTION_KEY) to read the tenant's signing key with."
-                ),
-            )
         try:
             _sign(
                 db=db,
                 entry=entry,
                 signed_by=str(admin.id),
-                encryption_service=encryption_service,
             )
+        except CatalogSigningUnavailable as e:
+            db.rollback()
+            raise HTTPException(status_code=503, detail=str(e))
         except CatalogSigningError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -671,20 +665,18 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
                 container_gate = HOOKS.one(MCP_CATALOG_CONTAINER_GATE)
                 container_install = HOOKS.one(MCP_CATALOG_CONTAINER_INSTALL)
                 if container_gate is None or container_install is None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail={
-                            "error": "enterprise_edition_feature",
-                            "feature": DEPLOYMENT,
-                            "message": (
-                                "Containerised install is part of the Brutor "
-                                "Enterprise Edition. This installation runs "
-                                "the Community Edition, which does not deploy "
-                                "MCP servers: import the entry without "
-                                "deploying it, run the server yourself and "
-                                "set its URL on the imported MCP server."
-                            ),
-                        },
+                    raise Refusal(
+                        400,
+                        "enterprise_edition_feature",
+                        (
+                            "Containerised install is part of the Brutor "
+                            "Enterprise Edition. This installation runs "
+                            "the Community Edition, which does not deploy "
+                            "MCP servers: import the entry without "
+                            "deploying it, run the server yourself and "
+                            "set its URL on the imported MCP server."
+                        ),
+                        feature=DEPLOYMENT,
                     )
                 # Refuses (400) on the tenant's policy or when the
                 # installation has no container backend.
@@ -708,6 +700,14 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
 
         server_name = body.name_override or entry.name
         creds = body.credentials
+
+        # The imported server is granted to the tenant's Default group:
+        # MCP servers are denied by default, so a config bound to no group
+        # would reach no one. Default by name (the tenant has two system
+        # groups; Unbound has no members). A tenant without it is a
+        # configuration error, refused before anything is written.
+        from app.services.llm.model.llm_access_service import LLMAccessService
+        default_group_id = LLMAccessService.resolve_default_group_id(db, tenant_id)
 
         # Generate IDs
         mcp_server_id = f"mcp-{ULID()}"
@@ -779,6 +779,11 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
             # Placeholder URL — updated after container deployment
             base_url = f"http://localhost:{internal_port}"
             mcp_endpoint_path = cc.get("path", "/")
+            # The catalog entry's path is joined onto the base by the gateway:
+            # a plain path only (`check_mcp_endpoint_path`).
+            refused = check_mcp_endpoint_path(mcp_endpoint_path)
+            if refused:
+                raise HTTPException(status_code=400, detail=f"Catalog entry: {refused}")
 
         # A token that could not be stored encrypted: refused before
         # anything is written or deployed.
@@ -852,7 +857,7 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
             base_url=base_url,
             mcp_endpoint_path=mcp_endpoint_path,
             auth_type=auth_type,
-            auth_token=server_token.seal(encryption_service, auth_token),
+            auth_token=server_token.seal(encryption_service, mcp_server_id, tenant_id, auth_token),
             idp_id=idp_server_id,
             timeout=30.0,
             enabled=body.enabled,
@@ -863,11 +868,6 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
         # ----------------------------------------------------------------
         # Create ServerConfig
         # ----------------------------------------------------------------
-        # Find default resource group
-        default_group = db.query(ResourceGroup).filter(
-            ResourceGroup.tenant_id == tenant_id,
-            ResourceGroup.is_system == True,
-        ).first()
 
         server_config = ServerConfig(
             id=server_config_id,
@@ -885,15 +885,14 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
         db.add(server_config)
         db.flush()
 
-        # Bind to default resource group
-        if default_group:
-            from app.database.models.resource_group import resource_group_server_configs
-            db.execute(
-                resource_group_server_configs.insert().values(
-                    resource_group_id=default_group.id,
-                    server_config_id=server_config_id,
-                )
+        # Bind to the Default group
+        from app.database.models.resource_group import resource_group_server_configs
+        db.execute(
+            resource_group_server_configs.insert().values(
+                resource_group_id=default_group_id,
+                server_config_id=server_config_id,
             )
+        )
 
         # ----------------------------------------------------------------
         # Copy icon from catalog entry URL to MCP server binary icon

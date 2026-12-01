@@ -10,9 +10,8 @@
 //!
 //! The control-plane fixture is written to
 //! `$BRUTOR_CONTROL_REPO/tests/fixtures/evidence_interop_v1.json`, else to
-//! the control plane beside this repository (`../brutor-gateway-control/`,
-//! or `../control-plane/` in the public monorepo); it is skipped (with a
-//! note) when none exists. `tests/vectors.rs` fails when the committed
+//! the control plane beside this directory (`../control-plane/`); it is
+//! skipped (with a note) when it does not exist. `tests/vectors.rs` fails when the committed
 //! files differ from what this produces.
 
 #[path = "../tests/corpus/mod.rs"]

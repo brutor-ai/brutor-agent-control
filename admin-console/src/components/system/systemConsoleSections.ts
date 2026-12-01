@@ -9,7 +9,7 @@
 // exports only its component: a module exporting both a component and data
 // opts out of Fast Refresh (react-refresh/only-export-components). Tests also
 // import SUB_SECTIONS directly to pin the canonical tab order.
-import { DatabaseZap, FileText, Gauge, LayoutDashboard, ListChecks, Plug, ScrollText, Users, Wrench, ShieldCheck } from 'lucide-react';
+import { DatabaseZap, FileText, Gauge, LayoutDashboard, ListChecks, Plug, ScrollText, Users, Wrench, ShieldCheck, ArchiveRestore } from 'lucide-react';
 
 // The catalogue is the single source of truth for:
 //   * the route id the sidebar dispatches on (e.g. 'system-overview')
@@ -31,6 +31,7 @@ export type SystemSubSection =
     | 'tasks'
     | 'sessions'
     | 'logs'
+    | 'usage-dead-letters'
     | 'maintenance';
 
 export interface SubSectionMeta {
@@ -64,7 +65,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
         label: 'Caches',
         icon: DatabaseZap,
         description:
-            'Stats and flush controls for the 5 cache layers — group cache, semantic LLM cache, MCP tool cache, OAuth-token cache, and identity-mapping cache. Each flush is scope-restricted (tenant / group / all) and applied on every replica.',
+            'Stats and flush controls for the 5 cache layers — group cache, semantic LLM cache, MCP tool cache, OAuth-token cache, and identity-mapping cache. Each flush is scope-restricted (tenant / group / all) and applied on every instance.',
     },
     {
         id: 'chains',
@@ -96,7 +97,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
         label: 'Background Tasks',
         icon: ListChecks,
         description:
-            'Status and manual controls for every long-running job — KB connector sync, KB ingest worker, A2A delegation sweeper, log retention vacuum, semantic-cache GC. Pause / resume / trigger-now; the state persists across replicas and restarts.',
+            'Status and manual controls for every long-running job — KB connector sync, KB ingest worker, A2A delegation sweeper, log retention vacuum, semantic-cache GC. Pause / resume / trigger-now; the state persists across instances and restarts.',
     },
     {
         id: 'sessions',
@@ -104,7 +105,7 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
         label: 'Sessions',
         icon: Users,
         description:
-            'Browse and revoke live admin sessions, portal user sessions, and API keys in use right now. Three tabs match the three credential types; revoke reaches every replica in milliseconds.',
+            'Browse and revoke live admin sessions, portal user sessions, and API keys in use right now. Three tabs match the three credential types; revoke reaches every instance in milliseconds.',
     },
     {
         id: 'logs',
@@ -112,7 +113,15 @@ export const SUB_SECTIONS: SubSectionMeta[] = [
         label: 'Logs',
         icon: FileText,
         description:
-            'Multi-replica live tail with per-module level sliders. Dial up debug on `mcp::vmcp` for 5 minutes without restarting the proxy; ship the tail to download for incident response. Replaces SSH-to-the-box for routine triage.',
+            'Multi-instance live tail with per-module level sliders. Dial up debug on `mcp::vmcp` for 5 minutes without restarting the proxy; ship the tail to download for incident response. Replaces SSH-to-the-box for routine triage.',
+    },
+    {
+        id: 'usage-dead-letters',
+        routeId: 'system-usage-dead-letters',
+        label: 'Usage Dead Letters',
+        icon: ArchiveRestore,
+        description:
+            'Usage records the database kept refusing, which the gateway set aside outside the usage ledger after its last retry. Read the record and the refusal, correct it, and re-insert it; a re-insert is idempotent and audited.',
     },
     {
         id: 'maintenance',

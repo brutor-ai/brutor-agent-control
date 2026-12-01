@@ -19,9 +19,11 @@ import {
     Sparkles,
     Loader2,
     CheckSquare,
+    ShieldCheck,
     Trash2
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useAuth } from '../../hooks/useAuth';
 import { useLocalStorageString } from '../../hooks/useLocalStorage';
 import {
     AgentSkillConfig,
@@ -34,6 +36,10 @@ import AgentSkillCard from './AgentSkillCard';
 import AgentSkillListItem from './AgentSkillListItem';
 import AgentSkillDetailPanel from './AgentSkillDetailPanel';
 import AgentSkillImportModal from './AgentSkillImportModal';
+import SkillAdmissionPolicyDialog from './SkillAdmissionPolicyDialog';
+import { asDecision, publishRefusalReasons } from '../../lib/skillAdmission';
+import { serverRefusal } from '../../lib/serverRefusal';
+import { lifecycleRefusalWords, SKILL_REVOKE, SKILL_VERSION_IN_USE } from '../../lib/skillLifecycle';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import { failureSentence, errorKind, errorMessage } from '../../lib/narrow';
 import { saveFailure } from '../../lib/validationErrors';
@@ -58,7 +64,18 @@ const newSkillStub = (): AgentSkillConfig => ({
     execution_count: 0,
     is_global: false,
     group_ids: [],
+    gateway_config: {},
 });
+
+/** Say a refused deprecate or archive: `skill_version_in_use` says what to move first, and stays on screen long enough to read. */
+const toastLifecycleFailure = (error: unknown, fallback: string): void => {
+    const refusal = serverRefusal(error);
+    if (refusal?.code === SKILL_VERSION_IN_USE) {
+        toast.error(lifecycleRefusalWords(refusal.code, refusal.message, fallback), { duration: 10000 });
+        return;
+    }
+    toast.error(errorMessage(error, fallback));
+};
 
 const AgentSkillsTab: React.FC = () => {
     const {
@@ -68,6 +85,13 @@ const AgentSkillsTab: React.FC = () => {
         listSkillScripts, getSkillScript, createSkillScript, updateSkillScript, deleteSkillScript,
         listSkillAssets, getSkillAsset, createSkillAsset, updateSkillAsset, deleteSkillAsset,
     } = useGateway();
+    const { hasPermission } = useAuth();
+    // Written out so each is a check the console can be held to (permissionStrings.test.ts).
+    const canPublish = hasPermission('agent_skill:publish');
+    const canScan = hasPermission('agent_skill:update') || canPublish;
+    const canManageAdmission = hasPermission('agent_skill:admission:manage');
+    const canRevoke = hasPermission(SKILL_REVOKE);
+    const [policyOpen, setPolicyOpen] = useState(false);
 
     // Data state
     const [skills, setSkills] = useState<Record<string, AgentSkillConfig>>({});
@@ -83,9 +107,9 @@ const AgentSkillsTab: React.FC = () => {
     // via stub-skill detection.
     const [isImporting, setIsImporting] = useState(false);
     const [detailSkill, setDetailSkill] = useState<AgentSkillConfig | null>(null);
-    const [detailTab, setDetailTab] = useState<'overview' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'executions'>('overview');
+    const [detailTab, setDetailTab] = useState<'overview' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'executions' | 'conformance' | 'admission'>('overview');
 
-    const openDetail = (skill: AgentSkillConfig, tab: 'overview' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'executions' = 'overview') => {
+    const openDetail = (skill: AgentSkillConfig, tab: 'overview' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'executions' | 'conformance' | 'admission' = 'overview') => {
         setDetailSkill(skill);
         setDetailTab(tab);
     };
@@ -169,12 +193,17 @@ const AgentSkillsTab: React.FC = () => {
                 skill_md_content: data.skill_md_content,
                 version: data.version || '1.0.0',
                 license: data.license,
-                compatibility: data.compatibility,
-                allowed_tools: data.allowed_tools,
+                compatibility: data.compatibility ?? undefined,
+                allowed_tools: data.allowed_tools ?? undefined,
                 disclosure_mode: data.disclosure_mode,
-                metadata: data.metadata,
+                metadata: data.metadata ?? undefined,
+                gateway_config: data.gateway_config,
                 enabled: data.enabled ?? true,
                 group_ids: data.group_ids,
+                // The declared price, when the panel set one before the create.
+                ...(data.pricing ? { pricing: data.pricing } : {}),
+                egress_allowlist: data.egress_allowlist ?? [],
+                risk_classes: data.risk_classes ?? null,
             });
 
             toast.success(`Skill "${data.name}" created`);
@@ -203,20 +232,24 @@ const AgentSkillsTab: React.FC = () => {
             // never sent.
             const update: AgentSkillUpdateRequest & Pick<
                 SkillFormData,
-                'name' | 'version' | 'tenant_limits'
+                'name' | 'version' | 'tenant_limits' | 'egress_allowlist' | 'risk_classes'
             > = {
                 name: data.name,
                 version: data.version,
                 description: data.description,
                 skill_md_content: data.skill_md_content,
                 license: data.license,
-                compatibility: data.compatibility,
-                allowed_tools: data.allowed_tools,
+                compatibility: data.compatibility ?? undefined,
+                allowed_tools: data.allowed_tools ?? undefined,
                 disclosure_mode: data.disclosure_mode,
-                metadata: data.metadata,
+                metadata: data.metadata ?? undefined,
+                gateway_config: data.gateway_config,
                 enabled: data.enabled,
                 tenant_limits: data.tenant_limits,
                 group_ids: data.group_ids,
+                egress_allowlist: data.egress_allowlist,
+                // Left out (undefined): unchanged; null: not declared.
+                risk_classes: data.risk_classes,
             };
             const response = await gatewayClient.updateAgentSkill(skillId, update);
 
@@ -331,11 +364,34 @@ const AgentSkillsTab: React.FC = () => {
     const handlePublish = async (skillId: string) => {
         try {
             await gatewayClient.publishAgentSkill(skillId);
-            toast.success('Skill published! It is now immutable and available for execution.');
+            toast.success('Skill published: its content is fixed and it is available for execution.');
             await loadSkills();
         } catch (error) {
+            const refusal = serverRefusal(error);
+            if (refusal?.code === 'admission_refused') {
+                // The admission policy did not admit this version: say which requirements fail, and show them.
+                const decision = asDecision(refusal.context.admission);
+                const reasons = decision ? publishRefusalReasons(decision) : [];
+                toast.error(
+                    [refusal.message ?? 'The admission policy does not admit this version.', ...reasons.map((r) => `- ${r}`)].join('\n'),
+                    { duration: 10000 },
+                );
+                const skill = skills[skillId];
+                if (skill) openDetail(skill, 'admission');
+                return;
+            }
             toast.error(errorMessage(error, 'Failed to publish skill'));
         }
+    };
+
+    // A change to a version that is not a draft is a new version: a draft
+    // copy, which the panel then shows.
+    const handleNewVersion = async (skillId: string, version?: string) => {
+        const created = await gatewayClient.createAgentSkillVersion(skillId, version);
+        toast.success(`Draft v${created.version} created; edit it, then validate and publish`);
+        await loadSkills();
+        setDetailSkill(created);
+        setDetailTab('overview');
     };
 
     const handleDeprecate = async (skillId: string, reason: string) => {
@@ -344,7 +400,7 @@ const AgentSkillsTab: React.FC = () => {
             toast.success('Skill deprecated');
             await loadSkills();
         } catch (error) {
-            toast.error(errorMessage(error, 'Failed to deprecate skill'));
+            toastLifecycleFailure(error, 'Failed to deprecate skill');
         }
     };
 
@@ -354,7 +410,7 @@ const AgentSkillsTab: React.FC = () => {
             toast.success('Skill archived');
             await loadSkills();
         } catch (error) {
-            toast.error(errorMessage(error, 'Failed to archive skill'));
+            toastLifecycleFailure(error, 'Failed to archive skill');
         }
     };
 
@@ -371,9 +427,10 @@ const AgentSkillsTab: React.FC = () => {
             description: source.description,
             version: source.version,
             license: source.license,
-            compatibility: source.compatibility,
-            allowed_tools: source.allowed_tools,
-            metadata: source.metadata,
+            compatibility: source.compatibility ?? undefined,
+            allowed_tools: source.allowed_tools ?? undefined,
+            metadata: source.metadata ?? undefined,
+            gateway_config: source.gateway_config,
             skill_md_content: source.skill_md_content,
         });
         setDetailTab('overview');
@@ -390,12 +447,12 @@ const AgentSkillsTab: React.FC = () => {
             const term = searchTerm.toLowerCase();
             const matchesName = skill.name.toLowerCase().includes(term);
             const matchesDesc = skill.description?.toLowerCase().includes(term);
-            const matchesTags = skill.metadata?.tags?.some(t => t.toLowerCase().includes(term));
+            const matchesTags = skill.gateway_config?.tags?.some(t => t.toLowerCase().includes(term));
             if (!matchesName && !matchesDesc && !matchesTags) return false;
         }
         if (statusFilter && skill.status !== statusFilter) return false;
         if (categoryFilter) {
-            const skillCategory = skill.metadata?.category || 'Other';
+            const skillCategory = skill.gateway_config?.category || 'Other';
             if (skillCategory !== categoryFilter) return false;
         }
         return true;
@@ -414,7 +471,7 @@ const AgentSkillsTab: React.FC = () => {
     }, {} as Record<string, number>);
 
     // Unique categories
-    const categories = [...new Set(allSkills.map(s => s.metadata?.category || 'Other'))].sort();
+    const categories = [...new Set(allSkills.map(s => s.gateway_config?.category || 'Other'))].sort();
 
     // ========================================================================
     // Render
@@ -457,6 +514,15 @@ const AgentSkillsTab: React.FC = () => {
                         >
                             <CheckSquare className="w-4 h-4" />
                             <span className="text-sm font-medium">{selectionMode ? 'Cancel' : 'Select'}</span>
+                        </button>
+                        <button
+                            onClick={() => setPolicyOpen(true)}
+                            className="px-4 py-2 bg-surface text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors flex items-center space-x-2"
+                            data-testid="skill-admission-policy-open"
+                            title="What a skill version needs before it can be published"
+                        >
+                            <ShieldCheck className="w-4 h-4" />
+                            <span className="text-sm font-medium">Admission policy</span>
                         </button>
                         <button
                             onClick={() => setIsImporting(true)}
@@ -660,9 +726,9 @@ const AgentSkillsTab: React.FC = () => {
                                 onDelete={() => handleDeleteSkill(skill.id)}
                                 onCopy={() => handleCopySkill(skill)}
                                 onOpenTab={(tab) => openDetail(skill, tab)}
-                                onPublish={asyncHandler(() => handlePublish(skill.id), 'publish')}
+                                onPublish={canPublish ? asyncHandler(() => handlePublish(skill.id), 'publish') : undefined}
                                 onValidate={asyncHandler(() => handleValidate(skill.id), 'validate')}
-                                onArchive={asyncHandler(() => handleArchive(skill.id), 'archive')}
+                                onArchive={skill.status === 'revoked' ? undefined : asyncHandler(() => handleArchive(skill.id), 'archive')}
                                 selectable={selectionMode}
                                 selected={selectedIds.has(skill.id)}
                                 onToggleSelect={() => toggleSelect(skill.id)}
@@ -678,7 +744,7 @@ const AgentSkillsTab: React.FC = () => {
                             <div className="w-32 text-center flex-shrink-0">Category</div>
                             <div className="w-28 text-center flex-shrink-0">Status</div>
                             <div className="w-20 text-center flex-shrink-0">Executions</div>
-                            <div className="w-20 text-center flex-shrink-0">Cost Est.</div>
+                            <div className="w-28 text-center flex-shrink-0" title="Declared price per invocation: what the gateway charges a run">Price</div>
                             <div className="w-16 text-center flex-shrink-0">Approval</div>
                             <div className="min-w-[200px] max-w-[280px] flex-shrink-0 mx-3">Access</div>
                             <div className="w-10 flex-shrink-0" />
@@ -693,9 +759,9 @@ const AgentSkillsTab: React.FC = () => {
                                 onDelete={() => handleDeleteSkill(skill.id)}
                                 onCopy={() => handleCopySkill(skill)}
                                 onOpenTab={(tab) => openDetail(skill, tab)}
-                                onPublish={asyncHandler(() => handlePublish(skill.id), 'publish')}
+                                onPublish={canPublish ? asyncHandler(() => handlePublish(skill.id), 'publish') : undefined}
                                 onValidate={asyncHandler(() => handleValidate(skill.id), 'validate')}
-                                onArchive={asyncHandler(() => handleArchive(skill.id), 'archive')}
+                                onArchive={skill.status === 'revoked' ? undefined : asyncHandler(() => handleArchive(skill.id), 'archive')}
                                 selectable={selectionMode}
                                 selected={selectedIds.has(skill.id)}
                                 onToggleSelect={() => toggleSelect(skill.id)}
@@ -739,9 +805,18 @@ const AgentSkillsTab: React.FC = () => {
                         setDetailSkill(null);
                     }}
                     onPublish={asyncHandler(() => handlePublish(detailSkill.id), 'publish')}
+                    canPublish={canPublish}
+                    canScan={canScan}
+                    canManageAdmission={canManageAdmission}
+                    canRevoke={canRevoke}
+                    onRevoked={(result) => {
+                        setDetailSkill({ ...detailSkill, ...result.skill });
+                        runBackground(loadSkills(), 'skills');
+                    }}
                     onValidate={asyncHandler(() => handleValidate(detailSkill.id), 'validate')}
                     onDeprecate={asyncHandler((reason) => handleDeprecate(detailSkill.id, reason), 'deprecate')}
                     onArchive={asyncHandler(() => handleArchive(detailSkill.id), 'archive')}
+                    onNewVersion={(version) => handleNewVersion(detailSkill.id, version)}
                     loadExecutions={async (skillId, offset, limit) => {
                         const result = await gatewayClient.listAgentSkillExecutions(skillId, { offset, limit });
                         return result;
@@ -786,11 +861,14 @@ const AgentSkillsTab: React.FC = () => {
                 />
             )}
 
+            {policyOpen && <SkillAdmissionPolicyDialog canManage={canManageAdmission} onClose={() => setPolicyOpen(false)} />}
+
             {/* Import Skills Modal */}
             {isImporting && (
                 <AgentSkillImportModal
                     onClose={() => setIsImporting(false)}
                     onImport={(files) => gatewayClient.importAgentSkills(files)}
+                    onCheck={(files) => gatewayClient.checkAgentSkillUploads(files)}
                     onImportComplete={asyncHandler(loadSkills, 'import complete')}
                     limits={importLimits}
                 />

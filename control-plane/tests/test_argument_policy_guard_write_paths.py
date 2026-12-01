@@ -24,7 +24,7 @@ import yaml
 from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
 from app.core.logging_system import BrutorLogger
 from app.database.models.argument_policy import ArgumentPolicy
-from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database, patch_at_current_revision
 
 BASE = "/v1/admin/argument-policies"
 _n = {"i": 0}
@@ -51,7 +51,7 @@ def _body(**over) -> dict:
     return {
         "name": f"band-{_n['i']}",
         "surface": "mcp_input",
-        "target": "transfer_funds",
+        "target": "payments/transfer_funds",
         "argument_key": "*",
         "analyzer": "json",
         "rules": [PRESENT, THRESHOLD],
@@ -70,7 +70,7 @@ def _guarded(h, **over) -> dict:
 
 
 def _patch(h, policy_id: str, body: dict):
-    return h.client.patch(f"{BASE}/{policy_id}", json=body, headers=h.headers("t1"))
+    return patch_at_current_revision(h.client, f"{BASE}/{policy_id}", body, h.headers("t1"))
 
 
 def _row(h, policy_id: str) -> dict:

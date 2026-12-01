@@ -24,10 +24,12 @@ const gatewayClient = {
     signA2AAgentCard: vi.fn(),
     revokeA2AAgentCard: vi.fn(),
     deleteA2AAgentCard: vi.fn(),
-    getA2ATenantPublicKey: vi.fn(),
+    getA2ATenantKeys: vi.fn(),
+    getA2ASettings: vi.fn(),
     fetchGroupHierarchyTree: vi.fn(),
+    getAgentIdentity: vi.fn(),
 };
-const auth = { gatewayClient };
+const auth = { gatewayClient, hasPermission: () => true };
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 const confirm = vi.fn<(o: { title: string; message: string; confirmLabel: string; variant: string }) => Promise<boolean>>();
 
@@ -449,8 +451,9 @@ describe('AgentCardsTab', () => {
             // Defaults for an interface that does not state its binding.
             expect(screen.getByText('JSONRPC / 1.0')).toBeTruthy();
             expect(screen.getByText('Capabilities (2)')).toBeTruthy();
-            expect(screen.getByText('skill → fraud-skill')).toBeTruthy();
-            expect(screen.getByText('noop', { selector: 'span' })).toBeTruthy();
+            expect(screen.getByText(/skill → fraud-skill · risk: not declared/)).toBeTruthy();
+            // A capability bound to no handler says the gateway refuses its inbound calls.
+            expect(screen.getByText(/no handler \(inbound calls refused\)/)).toBeTruthy();
             expect(screen.getByText('Risk Team')).toBeTruthy();
             expect(screen.getByText('ops')).toBeTruthy();
         });
@@ -573,47 +576,107 @@ describe('AgentCardsTab', () => {
         });
     });
 
-    describe('tenant public key', () => {
-        const KEY = {
-            tenant_id: 't-1',
-            key_algorithm: 'Ed25519',
-            created_at: '2026-07-01T00:00:00Z',
-            rotated_at: '2026-08-01T00:00:00Z',
-            public_key: 'pubkey-b64',
-        };
-
-        function open() {
-            fireEvent.click(screen.getByRole('button', { name: 'Tenant Public Key' }));
-        }
-
-        it('shows the key, copies it, and fetches only once', async () => {
-            gatewayClient.getA2ATenantPublicKey.mockResolvedValue(KEY);
-            const writeText = vi.fn().mockResolvedValue(undefined);
-            Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    describe('unsigned-card warning', () => {
+        it('flags every unsigned card in the list and not the signed ones', async () => {
+            gatewayClient.getA2ASettings.mockResolvedValue({ tenant_id: 't-1', require_signed_cards: false });
             await loadList();
-            open();
-
-            expect(await screen.findByDisplayValue('pubkey-b64')).toBeTruthy();
-            expect(screen.getByText('Ed25519')).toBeTruthy();
-            expect(screen.getByText('Rotated')).toBeTruthy();
-
-            fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
-            await waitFor(() => expect(writeText).toHaveBeenCalledWith('pubkey-b64'));
-            expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy();
-
-            fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-            expect(screen.queryByDisplayValue('pubkey-b64')).toBeNull();
-            open();
-            expect(await screen.findByDisplayValue('pubkey-b64')).toBeTruthy();
-            expect(gatewayClient.getA2ATenantPublicKey).toHaveBeenCalledTimes(1);
+            expect(within(rowOf('Fraud Screener')).getByTestId('unsigned-card-badge')).toBeTruthy();
+            expect(within(rowOf('Scoring')).queryByTestId('unsigned-card-badge')).toBeNull();
         });
 
-        it('closes the modal and reports when the key cannot be loaded', async () => {
-            gatewayClient.getA2ATenantPublicKey.mockRejectedValue(new Error('no key'));
+        it('flags no card as trusted while the tenant requires signed cards', async () => {
+            gatewayClient.getA2ASettings.mockResolvedValue({ tenant_id: 't-1', require_signed_cards: true });
             await loadList();
-            open();
-            await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Load failed', 'no key'));
-            await waitFor(() => expect(screen.queryByText('Tenant A2A public key')).toBeNull());
+            await waitFor(() => expect(gatewayClient.getA2ASettings).toHaveBeenCalled());
+            await waitFor(() => expect(screen.queryByTestId('unsigned-card-badge')).toBeNull());
+        });
+
+        it('still warns when the tenant setting cannot be read', async () => {
+            gatewayClient.getA2ASettings.mockRejectedValue(new Error('denied'));
+            await loadList();
+            expect(within(rowOf('Fraud Screener')).getByTestId('unsigned-card-badge')).toBeTruthy();
+        });
+
+        it('says the tenant setting could not be read, with what the other side said', async () => {
+            gatewayClient.getA2ASettings.mockRejectedValue(new Error('denied'));
+            await loadList();
+            expect(await screen.findByTestId('read-failed')).toHaveTextContent(/Failed to read whether the tenant requires signed cards.*denied/);
+        });
+
+        it('opens the setting from the badge', async () => {
+            gatewayClient.getA2ASettings.mockResolvedValue({ tenant_id: 't-1', require_signed_cards: false });
+            gatewayClient.getA2ATenantKeys.mockResolvedValue({
+                tenant_id: 't-1', jwks_path: '/p', jwks: { keys: [] }, keys: [],
+                default_overlap_secs: 1, max_overlap_secs: 2, activation_delay_min_secs: 1, activation_delay_max_secs: 2,
+            });
+            await loadList();
+            fireEvent.click(within(rowOf('Fraud Screener')).getByRole('button', { name: /setting/i }));
+            expect(await screen.findByTestId('trust-rule')).toBeTruthy();
+        });
+
+        it('shows the full warning on the card detail', async () => {
+            gatewayClient.getA2ASettings.mockResolvedValue({ tenant_id: 't-1', require_signed_cards: false });
+            gatewayClient.getA2AAgentCard.mockResolvedValue(DETAIL);
+            await openDetail();
+            expect(await screen.findByTestId('unsigned-card-notice')).toBeTruthy();
+        });
+    });
+
+    describe('signing keys', () => {
+        const KEYS = {
+            tenant_id: 't-1',
+            jwks_path: '/.well-known/a2a-jwks/t-1',
+            jwks: { keys: [{ kid: 'kid-active' }] },
+            keys: [{
+                kid: 'kid-active', algorithm: 'ES256', status: 'active', recorded_status: 'active', published: true,
+                public_jwk: {}, created_at: '2026-07-01T00:00:00Z',
+            }],
+            default_overlap_secs: 604800,
+            max_overlap_secs: 7776000,
+            activation_delay_min_secs: 120,
+            activation_delay_max_secs: 604800,
+        };
+
+        it('opens the keys and the unsigned-card rule in a dialog, and closes it', async () => {
+            gatewayClient.getA2ATenantKeys.mockResolvedValue(KEYS);
+            gatewayClient.getA2ASettings.mockResolvedValue({ tenant_id: 't-1', require_signed_cards: false });
+            await loadList();
+            fireEvent.click(screen.getByRole('button', { name: 'Signing Keys' }));
+            expect(await screen.findByText('kid-active')).toBeTruthy();
+            expect(screen.getByText('/.well-known/a2a-jwks/t-1')).toBeTruthy();
+            expect(screen.getByTestId('trust-rule')).toBeTruthy();
+            fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+            expect(screen.queryByText('kid-active')).toBeNull();
+        });
+    });
+
+    describe('the serving agent identity on the detail', () => {
+        it('names the identity that serves the card', async () => {
+            gatewayClient.getA2AAgentCard.mockResolvedValue({ ...DETAIL, serving_agent_id: 'agent-1' });
+            gatewayClient.getAgentIdentity.mockResolvedValue({ id: 'agent-1', name: 'fraud-bot' });
+            await openDetail();
+            const row = await screen.findByTestId('card-serving-agent');
+            await waitFor(() => expect(row).toHaveTextContent('fraud-bot'));
+            expect(row).toHaveTextContent('agent-1');
+            expect(gatewayClient.getAgentIdentity).toHaveBeenCalledWith('agent-1');
+        });
+
+        it('says a card with none is refused where a delegation depth limit applies', async () => {
+            gatewayClient.getA2AAgentCard.mockResolvedValue({ ...DETAIL, serving_agent_id: null });
+            await openDetail();
+            const row = await screen.findByTestId('card-serving-agent');
+            expect(row).toHaveTextContent('None');
+            expect(row).toHaveTextContent('refused wherever a delegation depth limit applies');
+            expect(gatewayClient.getAgentIdentity).not.toHaveBeenCalled();
+        });
+
+        it('shows the id when the identity cannot be read', async () => {
+            gatewayClient.getA2AAgentCard.mockResolvedValue({ ...DETAIL, serving_agent_id: 'agent-9' });
+            gatewayClient.getAgentIdentity.mockRejectedValue(new Error('404'));
+            await openDetail();
+            const row = await screen.findByTestId('card-serving-agent');
+            await waitFor(() => expect(gatewayClient.getAgentIdentity).toHaveBeenCalled());
+            expect(row).toHaveTextContent('agent-9');
         });
     });
 });

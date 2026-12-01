@@ -1,0 +1,471 @@
+{
+  "schema": "brutor/source-network-cases/1",
+  "description": "Where a credential is used from, reduced to what detection reads: the network (the /24 of an IPv4 address, the /48 of an IPv6 one in its canonical text form; an IPv4-mapped address is the IPv4 one) and its class, the label of a cloud provider's published range or of an operator's IP intelligence database, the client label of a user agent, and the key a credential's sightings are stored under. prefix_cases hold without any range file. With range files, special ranges are decided first, then the longest published prefix; equal prefixes go by provider order aws, gcp, azure, then by order in the file; labels are lower-cased, every character outside [a-z0-9._-] becomes '-', and a label is cut to 64 characters. A file is read only when PROVENANCE.json lists it under its provider's own file name with the SHA-256 of its bytes; a file fetched more than 30 days before the clock is stale. A test writes each set of files byte for byte to an empty directory. The Core Gateway and the Control Plane both read this file.",
+  "prefix_cases": [
+    {
+      "ip": "203.0.113.77",
+      "source_network": "203.0.113.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "::ffff:203.0.113.77",
+      "source_network": "203.0.113.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:db8:1:2:3::7",
+      "source_network": "2001:db8:1::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:db8::7",
+      "source_network": "2001:db8::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:0DB8:0012:ffff::1",
+      "source_network": "2001:db8:12::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:db8:aa:1:1111:2222:3333:4444",
+      "source_network": "2001:db8:aa::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:db8:aa:ff:1::1",
+      "source_network": "2001:db8:aa::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:0:0:1::1",
+      "source_network": "2001::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "2001:db8:0:1::1",
+      "source_network": "2001:db8::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "127.0.0.1",
+      "source_network": "127.0.0.0/24",
+      "network_class": "loopback"
+    },
+    {
+      "ip": "127.255.255.255",
+      "source_network": "127.255.255.0/24",
+      "network_class": "loopback"
+    },
+    {
+      "ip": "::1",
+      "source_network": "::/48",
+      "network_class": "loopback"
+    },
+    {
+      "ip": "::ffff:127.0.0.1",
+      "source_network": "127.0.0.0/24",
+      "network_class": "loopback"
+    },
+    {
+      "ip": "10.0.0.0",
+      "source_network": "10.0.0.0/24",
+      "network_class": "private"
+    },
+    {
+      "ip": "10.255.255.255",
+      "source_network": "10.255.255.0/24",
+      "network_class": "private"
+    },
+    {
+      "ip": "172.16.0.0",
+      "source_network": "172.16.0.0/24",
+      "network_class": "private"
+    },
+    {
+      "ip": "172.31.255.255",
+      "source_network": "172.31.255.0/24",
+      "network_class": "private"
+    },
+    {
+      "ip": "172.15.255.255",
+      "source_network": "172.15.255.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "172.32.0.0",
+      "source_network": "172.32.0.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "192.168.0.1",
+      "source_network": "192.168.0.0/24",
+      "network_class": "private"
+    },
+    {
+      "ip": "192.169.0.1",
+      "source_network": "192.169.0.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "fc00::1",
+      "source_network": "fc00::/48",
+      "network_class": "private"
+    },
+    {
+      "ip": "fdff:ffff::1",
+      "source_network": "fdff:ffff::/48",
+      "network_class": "private"
+    },
+    {
+      "ip": "fe00::1",
+      "source_network": "fe00::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "100.64.0.0",
+      "source_network": "100.64.0.0/24",
+      "network_class": "cgnat"
+    },
+    {
+      "ip": "100.127.255.255",
+      "source_network": "100.127.255.0/24",
+      "network_class": "cgnat"
+    },
+    {
+      "ip": "100.63.255.255",
+      "source_network": "100.63.255.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "100.128.0.0",
+      "source_network": "100.128.0.0/24",
+      "network_class": "other"
+    },
+    {
+      "ip": "169.254.1.1",
+      "source_network": "169.254.1.0/24",
+      "network_class": "link_local"
+    },
+    {
+      "ip": "fe80::1",
+      "source_network": "fe80::/48",
+      "network_class": "link_local"
+    },
+    {
+      "ip": "febf::1",
+      "source_network": "febf::/48",
+      "network_class": "link_local"
+    },
+    {
+      "ip": "fec0::1",
+      "source_network": "fec0::/48",
+      "network_class": "other"
+    },
+    {
+      "ip": "not-an-address",
+      "source_network": null,
+      "network_class": null
+    },
+    {
+      "ip": "",
+      "source_network": null,
+      "network_class": null
+    },
+    {
+      "ip": "1.2.3.4:80",
+      "source_network": null,
+      "network_class": null
+    }
+  ],
+  "client_label_cases": [
+    {
+      "user_agent": "python-requests/2.32.3",
+      "client_label": "python-requests/2"
+    },
+    {
+      "user_agent": "curl/8.7.1",
+      "client_label": "curl/8"
+    },
+    {
+      "user_agent": "curl/8.11.0",
+      "client_label": "curl/8"
+    },
+    {
+      "user_agent": "Mozilla/5.0 (X11; Linux)",
+      "client_label": "mozilla/5"
+    },
+    {
+      "user_agent": "brutor-agent-auth/0.1.0 python/3.12",
+      "client_label": "brutor-agent-auth/0"
+    },
+    {
+      "user_agent": "okhttp",
+      "client_label": "okhttp"
+    },
+    {
+      "user_agent": "Go-http-client/beta",
+      "client_label": "go-http-client"
+    },
+    {
+      "user_agent": "<script>alert(1)</script>",
+      "client_label": "-script-alert-1--"
+    },
+    {
+      "user_agent": "Ünïcødé/3",
+      "client_label": "-n-c-d-/3"
+    },
+    {
+      "user_agent": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1.0",
+      "client_label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1"
+    },
+    {
+      "user_agent": "x/99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "client_label": "x/99999999999999999999"
+    },
+    {
+      "user_agent": "/1.0",
+      "client_label": "none"
+    },
+    {
+      "user_agent": "",
+      "client_label": "none"
+    },
+    {
+      "user_agent": "   ",
+      "client_label": "none"
+    },
+    {
+      "user_agent": null,
+      "client_label": "none"
+    }
+  ],
+  "sighting_key_cases": [
+    {
+      "credential_kind": "api_key",
+      "credential_ref": "api_key:k1",
+      "sighting_key": "api_key:k1"
+    },
+    {
+      "credential_kind": "workload_token",
+      "credential_ref": "token:idp-1:spiffe://e.org/a",
+      "sighting_key": "token:idp-1:spiffe://e.org/a"
+    },
+    {
+      "credential_kind": "brutor_token",
+      "credential_ref": "brutor_token:j1←token:idp-1:sub",
+      "sighting_key": "token:idp-1:sub"
+    },
+    {
+      "credential_kind": "x509_svid",
+      "credential_ref": "x509:spiffe://e.org/a#ab12",
+      "sighting_key": "x509:spiffe://e.org/a"
+    },
+    {
+      "credential_kind": "platform_service",
+      "credential_ref": "api_key:k1",
+      "sighting_key": null
+    },
+    {
+      "credential_kind": "human_session",
+      "credential_ref": "session:u1",
+      "sighting_key": null
+    },
+    {
+      "credential_kind": "anonymous",
+      "credential_ref": "x",
+      "sighting_key": null
+    },
+    {
+      "credential_kind": "api_key",
+      "credential_ref": "",
+      "sighting_key": null
+    },
+    {
+      "credential_kind": "brutor_token",
+      "credential_ref": "brutor_token:j←",
+      "sighting_key": null
+    }
+  ],
+  "cloud_range_constants": {
+    "files": {"aws": "aws-ip-ranges.json", "gcp": "google-cloud.json", "azure": "azure-service-tags.json"},
+    "stale_after_days": 30,
+    "label_max": 64,
+    "provider_order": ["aws", "gcp", "azure"]
+  },
+  "cloud_range_files": {
+    "aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n",
+    "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n",
+    "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n",
+    "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"
+  },
+  "classification_cases": [
+    {
+      "ip": "198.51.100.7",
+      "source_network": "198.51.100.0/24",
+      "network_class": "cloud",
+      "network_label": "aws:eu-west-1"
+    },
+    {
+      "ip": "198.51.100.200",
+      "source_network": "198.51.100.0/24",
+      "network_class": "cloud",
+      "network_label": "aws:us-east-1"
+    },
+    {
+      "ip": "::ffff:198.51.100.200",
+      "source_network": "198.51.100.0/24",
+      "network_class": "cloud",
+      "network_label": "aws:us-east-1"
+    },
+    {
+      "ip": "192.0.2.9",
+      "source_network": "192.0.2.0/24",
+      "network_class": "cloud",
+      "network_label": "aws:global"
+    },
+    {
+      "ip": "192.0.2.200",
+      "source_network": "192.0.2.0/24",
+      "network_class": "other",
+      "network_label": null
+    },
+    {
+      "ip": "203.0.113.70",
+      "source_network": "203.0.113.0/24",
+      "network_class": "cloud",
+      "network_label": "azure:westeurope"
+    },
+    {
+      "ip": "203.0.113.10",
+      "source_network": "203.0.113.0/24",
+      "network_class": "cloud",
+      "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"
+    },
+    {
+      "ip": "203.0.113.5",
+      "source_network": "203.0.113.0/24",
+      "network_class": "cloud",
+      "network_label": "azure:global"
+    },
+    {
+      "ip": "203.0.113.200",
+      "source_network": "203.0.113.0/24",
+      "network_class": "cloud",
+      "network_label": "gcp:us-central1"
+    },
+    {
+      "ip": "10.1.2.3",
+      "source_network": "10.1.2.0/24",
+      "network_class": "private",
+      "network_label": null
+    },
+    {
+      "ip": "100.64.1.1",
+      "source_network": "100.64.1.0/24",
+      "network_class": "cgnat",
+      "network_label": null
+    },
+    {
+      "ip": "2001:db8:1234::1",
+      "source_network": "2001:db8:1234::/48",
+      "network_class": "cloud",
+      "network_label": "aws:eu-central-1"
+    },
+    {
+      "ip": "2001:db8:b000:1::1",
+      "source_network": "2001:db8:b000::/48",
+      "network_class": "cloud",
+      "network_label": "gcp:asia-east1"
+    },
+    {
+      "ip": "2001:db8:c001::1",
+      "source_network": "2001:db8:c001::/48",
+      "network_class": "cloud",
+      "network_label": "azure:global"
+    },
+    {
+      "ip": "fd00::1",
+      "source_network": "fd00::/48",
+      "network_class": "private",
+      "network_label": null
+    },
+    {
+      "ip": "2001:db8:d000::1",
+      "source_network": "2001:db8:d000::/48",
+      "network_class": "other",
+      "network_label": null
+    },
+    {
+      "ip": "8.8.8.8",
+      "source_network": "8.8.8.0/24",
+      "network_class": "other",
+      "network_label": null
+    }
+  ],
+  "cloud_range_variants": [
+    {
+      "name": "all_three_providers_load",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "gcp:us-central1"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "cloud", "network_label": "gcp:asia-east1"}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_hash_mismatch_skips_that_provider_only",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"d367fff0798ddd6fb1db284da3cccc2cb8e0478140045724e634eee3474f55c6\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "d367fff0798ddd6fb1db284da3cccc2cb8e0478140045724e634eee3474f55c6", "prefixes": 0, "loaded": false, "error": "sha256_mismatch", "stale": false, "level": null}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "gcp:us-central1"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "cloud", "network_label": "gcp:asia-east1"}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "other", "network_label": null}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_file_fetched_more_than_30_days_ago_is_stale_and_still_loaded",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-10-24T11:59:59Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-10-24T11:59:59Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": true, "level": "stale"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": true, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "gcp:us-central1"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "cloud", "network_label": "gcp:asia-east1"}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_file_fetched_exactly_30_days_ago_is_not_stale",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-10-24T12:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-10-24T12:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "critical"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "gcp:us-central1"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "cloud", "network_label": "gcp:asia-east1"}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_file_the_provenance_does_not_list_is_not_read",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_listed_file_that_is_missing_is_skipped",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 0, "loaded": false, "error": "missing", "stale": false, "level": null}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_file_that_does_not_parse_is_skipped",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\"prefixes\": [{\"ipv4Prefix\": \"not-a-cidr\", \"scope\": \"x\"}]}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"804fea1d41d42a7b338691e376e15295e0ea4f8d8116316916b33032c9ea992d\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 5, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "804fea1d41d42a7b338691e376e15295e0ea4f8d8116316916b33032c9ea992d", "prefixes": 0, "loaded": false, "error": "unparsable", "stale": false, "level": null}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:eu-west-1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "aws:us-east-1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "cloud", "network_label": "aws:global"}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "cloud", "network_label": "aws:eu-central-1"}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "a_file_name_that_is_not_the_providers_is_refused",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n", "PROVENANCE.json": "{\n  \"files\": [\n    {\n      \"provider\": \"aws\",\n      \"file\": \"../aws-ip-ranges.json\",\n      \"source_url\": \"https://ip-ranges.amazonaws.com/ip-ranges.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59\"\n    },\n    {\n      \"provider\": \"gcp\",\n      \"file\": \"google-cloud.json\",\n      \"source_url\": \"https://www.gstatic.com/ipranges/cloud.json\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5\"\n    },\n    {\n      \"provider\": \"azure\",\n      \"file\": \"azure-service-tags.json\",\n      \"source_url\": \"file:operator-supplied\",\n      \"fetched_at\": \"2026-11-20T00:00:00Z\",\n      \"sha256\": \"e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da\"\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [{"provider": "aws", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "71a2f4334bc6f3c2a79714885d73a117729fe419dba9b983581e6034be2d6e59", "prefixes": 0, "loaded": false, "error": "file_name_invalid", "stale": false, "level": null}, {"provider": "gcp", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "1ccedad0957f9c4a2cbdab73d88b5b0271aad058475ea38b502751ad9cb73bb5", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}, {"provider": "azure", "fetched_at": "2026-11-20T00:00:00Z", "sha256": "e1d4aca6e57512e28710bb9e300ad2410f6a11d653cd68667b091159fd5336da", "prefixes": 4, "loaded": true, "error": null, "stale": false, "level": "fresh"}], "stale": false, "error": null},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "gcp:europe-west1"}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "gcp:europe-west1"}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "cloud", "network_label": "gcp:europe-west1"}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:westeurope"}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:a-region-name-that-is-far-longer-than-any-label-may-be-sto"}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "cloud", "network_label": "gcp:us-central1"}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "cloud", "network_label": "gcp:asia-east1"}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "cloud", "network_label": "azure:global"}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    },
+    {
+      "name": "no_provenance_loads_nothing",
+      "clock": "2026-11-23T12:00:00Z",
+      "files": {"aws-ip-ranges.json": "{\n  \"syncToken\": \"1795132800\",\n  \"createDate\": \"2026-11-20-00-00-00\",\n  \"prefixes\": [\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.0/24\",\n      \"region\": \"eu-west-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"eu-west-1\"\n    },\n    {\n      \"ip_prefix\": \"198.51.100.128/25\",\n      \"region\": \"us-east-1\",\n      \"service\": \"EC2\",\n      \"network_border_group\": \"us-east-1\"\n    },\n    {\n      \"ip_prefix\": \"192.0.2.0/25\",\n      \"region\": \"GLOBAL\",\n      \"service\": \"CLOUDFRONT\",\n      \"network_border_group\": \"GLOBAL\"\n    },\n    {\n      \"ip_prefix\": \"10.0.0.0/8\",\n      \"region\": \"us-west-2\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"us-west-2\"\n    }\n  ],\n  \"ipv6_prefixes\": [\n    {\n      \"ipv6_prefix\": \"2001:db8:1000::/36\",\n      \"region\": \"eu-central-1\",\n      \"service\": \"AMAZON\",\n      \"network_border_group\": \"eu-central-1\"\n    }\n  ]\n}\n", "google-cloud.json": "{\n  \"syncToken\": \"1795132800000\",\n  \"creationTime\": \"2026-11-20T00:00:00.000000\",\n  \"prefixes\": [\n    {\n      \"ipv4Prefix\": \"198.51.100.0/24\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"europe-west1\"\n    },\n    {\n      \"ipv4Prefix\": \"203.0.113.128/25\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-central1\"\n    },\n    {\n      \"ipv6Prefix\": \"2001:db8:b000::/36\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"asia-east1\"\n    },\n    {\n      \"ipv6Prefix\": \"fd00::/8\",\n      \"service\": \"Google Cloud\",\n      \"scope\": \"us-east4\"\n    }\n  ]\n}\n", "azure-service-tags.json": "{\n  \"changeNumber\": 412,\n  \"cloud\": \"Public\",\n  \"values\": [\n    {\n      \"name\": \"AzureCloud\",\n      \"id\": \"AzureCloud\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"\",\n        \"regionId\": 0,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.0/24\",\n          \"2001:db8:c000::/36\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.westeurope\",\n      \"id\": \"AzureCloud.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.64/26\"\n        ]\n      }\n    },\n    {\n      \"name\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"id\": \"AzureCloud.a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"a-region-name-that-is-far-longer-than-any-label-may-be-stored-as-text\",\n        \"regionId\": 99,\n        \"platform\": \"Azure\",\n        \"systemService\": \"\",\n        \"addressPrefixes\": [\n          \"203.0.113.8/29\"\n        ]\n      }\n    },\n    {\n      \"name\": \"Storage.westeurope\",\n      \"id\": \"Storage.westeurope\",\n      \"properties\": {\n        \"changeNumber\": 412,\n        \"region\": \"westeurope\",\n        \"regionId\": 18,\n        \"platform\": \"Azure\",\n        \"systemService\": \"AzureStorage\",\n        \"addressPrefixes\": [\n          \"192.0.2.128/25\"\n        ]\n      }\n    }\n  ]\n}\n"},
+      "expect_status": {"configured": true, "providers": [], "stale": false, "error": "provenance_missing"},
+      "classification_cases": [{"ip": "198.51.100.7", "source_network": "198.51.100.0/24", "network_class": "other", "network_label": null}, {"ip": "198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "other", "network_label": null}, {"ip": "::ffff:198.51.100.200", "source_network": "198.51.100.0/24", "network_class": "other", "network_label": null}, {"ip": "192.0.2.9", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "192.0.2.200", "source_network": "192.0.2.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.70", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.10", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.5", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "203.0.113.200", "source_network": "203.0.113.0/24", "network_class": "other", "network_label": null}, {"ip": "10.1.2.3", "source_network": "10.1.2.0/24", "network_class": "private", "network_label": null}, {"ip": "100.64.1.1", "source_network": "100.64.1.0/24", "network_class": "cgnat", "network_label": null}, {"ip": "2001:db8:1234::1", "source_network": "2001:db8:1234::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:b000:1::1", "source_network": "2001:db8:b000::/48", "network_class": "other", "network_label": null}, {"ip": "2001:db8:c001::1", "source_network": "2001:db8:c001::/48", "network_class": "other", "network_label": null}, {"ip": "fd00::1", "source_network": "fd00::/48", "network_class": "private", "network_label": null}, {"ip": "2001:db8:d000::1", "source_network": "2001:db8:d000::/48", "network_class": "other", "network_label": null}, {"ip": "8.8.8.8", "source_network": "8.8.8.0/24", "network_class": "other", "network_label": null}]
+    }
+  ]
+}

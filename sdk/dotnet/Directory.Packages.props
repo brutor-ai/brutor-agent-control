@@ -1,0 +1,16 @@
+<Project>
+  <!-- Every package version, exact. The helper itself depends on the BCL only; the Spiffe and Aws
+       packages carry their own dependencies; the rest are build and test tools. -->
+  <ItemGroup>
+    <PackageVersion Include="Grpc.Net.Client" Version="[2.85.0]" />
+    <PackageVersion Include="Google.Protobuf" Version="[3.36.2]" />
+    <PackageVersion Include="Grpc.Tools" Version="[2.85.0]" />
+    <PackageVersion Include="AWSSDK.Core" Version="[4.0.103]" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="[5.6.0]" />
+    <!-- Tests only. -->
+    <PackageVersion Include="Grpc.AspNetCore" Version="[2.85.0]" />
+    <PackageVersion Include="xunit.v3" Version="[4.0.3]" />
+    <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="[11.0.1]" />
+    <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="[18.12.0]" />
+  </ItemGroup>
+</Project>

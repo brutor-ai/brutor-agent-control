@@ -27,7 +27,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
+from app.core.model_base import BrutorModel
+from app.services.llm.drop_param_paths import DropParamPaths
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
 
@@ -169,7 +171,7 @@ class LLProviderCreate(ResourceVersionField):
             f"new-model form. One of: {sorted(VALID_AUTH_TYPES)}."
         ),
     )
-    additional_drop_params: Optional[List[str]] = Field(
+    additional_drop_params: Optional[DropParamPaths] = Field(
         default=None,
         description=(
             "Provider-wide drop list applied at runtime to every "
@@ -254,7 +256,7 @@ class LLProviderUpdate(ResourceVersionField):
     icon_url: Optional[str] = None
     default_api_url: Optional[str] = None
     default_auth_type: Optional[str] = None
-    additional_drop_params: Optional[List[str]] = None
+    additional_drop_params: Optional[DropParamPaths] = None
     notes: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     enabled: Optional[bool] = Field(None, description=PROVIDER_ENABLED_DESCRIPTION)
@@ -354,7 +356,7 @@ class LLProviderResponse(ResourceMetaFields):
     model_count: Optional[int] = None
 
 
-class LLProviderListResponse(BaseModel):
+class LLProviderListResponse(BrutorModel):
     """Wraps a list of providers in a stable shape (mirrors
     `AvailableModelsResponse` and the rest of the admin API)."""
 

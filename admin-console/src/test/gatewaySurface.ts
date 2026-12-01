@@ -27,14 +27,27 @@ import type { Mock } from 'vitest';
 
 /** [hook method, client method, argument count] */
 export type PassThroughRow = [string, string, number];
-/** [hook method, client method, argument count, banner code, banner resource, auth failures stay silent] */
-export type ReportingRow = [string, string, number, string, string | null, boolean];
+/**
+ * [hook method, client method, argument count, banner code, banner resource, auth failures stay silent, supplied]
+ *
+ * `supplied` names the arguments the hook puts into the client call itself, by
+ * their place in that call (`{ 1: true }`: the second argument is always `true`);
+ * the others are the hook's, in order.
+ */
+export type ReportingRow = [string, string, number, string, string | null, boolean, Record<number, unknown>?];
 
 export type HookFn = (...args: unknown[]) => Promise<unknown>;
 type Hook = Record<string, HookFn>;
 
 export const hookFn = (current: unknown, name: string) => (current as Hook)[name];
 export const args = (n: number) => Array.from({ length: n }, (_, i) => ({ arg: i }));
+/** What the client is called with: the hook's arguments, and `supplied` at its places. */
+export const clientArgs = (n: number, supplied: Record<number, unknown> = {}): unknown[] => {
+    const own = args(n);
+    const out: unknown[] = [];
+    for (let at = 0; out.length < n + Object.keys(supplied).length; at++) out.push(at in supplied ? supplied[at] : own.shift());
+    return out;
+};
 export const httpError = (status: number, message: string, details?: unknown) =>
     Object.assign(new Error(message), { status, details });
 
@@ -88,13 +101,13 @@ export const PASS_THROUGH: PassThroughRow[] = [
     ['fetchSystemHealth', 'fetchSystemHealth', 2],
     ['fetchAssuranceReport', 'fetchAssuranceReport', 2],
     ['captureAssuranceReport', 'captureAssuranceReport', 2],
-    ['fetchAssuranceHistory', 'fetchAssuranceHistory', 1],
+    ['fetchAssuranceHistory', 'fetchAssuranceHistory', 2],
     ['fetchResponsePolicies', 'fetchResponsePolicies', 2],
     ['createResponsePolicy', 'createResponsePolicy', 2],
     ['previewResponsePolicy', 'previewResponsePolicy', 2],
     ['updateResponsePolicy', 'updateResponsePolicy', 2],
     ['deleteResponsePolicy', 'deleteResponsePolicy', 1],
-    ['fetchResponseHistory', 'fetchResponseHistory', 1],
+    ['fetchResponseHistory', 'fetchResponseHistory', 2],
     ['restoreAutonomy', 'restoreAutonomy', 2],
     ['fetchDataScope', 'fetchDataScope', 1],
     ['updateDataScope', 'updateDataScope', 2],
@@ -107,6 +120,16 @@ export const PASS_THROUGH: PassThroughRow[] = [
     ['fetchReplayStatus', 'fetchReplayStatus', 2],
     ['buildReplaySuite', 'buildReplaySuite', 2],
     ['requestReplayRun', 'requestReplayRun', 2],
+    ['listReplayCases', 'listReplayCases', 2],
+    ['updateReplayCase', 'updateReplayCase', 4],
+    ['acceptRemovedReplayCases', 'acceptRemovedReplayCases', 2],
+    ['getChangeOptions', 'getChangeOptions', 1],
+    ['createChangePreview', 'createChangePreview', 3],
+    ['listChangePreviews', 'listChangePreviews', 1],
+    ['getChangePreview', 'getChangePreview', 2],
+    ['replayChangePreview', 'replayChangePreview', 3],
+    ['applyChangePreview', 'applyChangePreview', 2],
+    ['discardChangePreview', 'discardChangePreview', 2],
     ['fetchAISystemLifecycle', 'fetchAISystemLifecycle', 1],
     ['transitionAISystemLifecycle', 'transitionAISystemLifecycle', 2],
     ['fetchAISystemEnvelope', 'fetchAISystemEnvelope', 1],
@@ -220,7 +243,7 @@ export const PASS_THROUGH: PassThroughRow[] = [
     ['createArgumentPolicy', 'createArgumentPolicy', 1],
     ['updateArgumentPolicy', 'updateArgumentPolicy', 2],
     ['deleteArgumentPolicy', 'deleteArgumentPolicy', 1],
-    ['setArgumentPolicyGroups', 'setArgumentPolicyGroups', 2],
+    ['setArgumentPolicyGroups', 'setArgumentPolicyGroups', 3],
     ['exportArgumentPoliciesYaml', 'exportArgumentPoliciesYaml', 0],
     ['importArgumentPoliciesYaml', 'importArgumentPoliciesYaml', 1],
 ];
@@ -243,9 +266,9 @@ export const REPORTING: ReportingRow[] = [
     ['fetchProxyStats', 'fetchProxyStats', 1, 'FETCH_PROXY_STATS_ERROR', 'proxy_stats', false],
     ['exportProxyLogs', 'exportProxyLogs', 2, 'EXPORT_PROXY_LOGS_ERROR', 'proxy_logs', false],
     ['exportAuditLogs', 'exportAuditLogs', 2, 'EXPORT_AUDIT_LOGS_ERROR', 'audit_logs', false],
-    ['createServer', 'createServer', 1, 'CREATE_SERVER_ERROR', 'server', false],
+    ['createServer', 'createServer', 2, 'CREATE_SERVER_ERROR', 'server', false, { 1: true }],
     ['updateServer', 'updateServer', 2, 'UPDATE_SERVER_ERROR', 'server', false],
-    ['refreshServerCapabilities', 'refreshServerCapabilities', 1, 'REFRESH_CAPABILITIES_ERROR', 'server', false],
+    ['refreshServerCapabilities', 'refreshServerCapabilities', 2, 'REFRESH_CAPABILITIES_ERROR', 'server', false],
     ['deleteServer', 'deleteServer', 1, 'DELETE_SERVER_ERROR', 'server', false],
     ['uploadServerIcon', 'uploadServerIcon', 2, 'UPLOAD_ICON_ERROR', 'server_icon', false],
     ['deleteServerIcon', 'deleteServerIcon', 1, 'DELETE_ICON_ERROR', 'server_icon', false],
@@ -267,7 +290,7 @@ export const REPORTING: ReportingRow[] = [
     ['fetchAuditExportDestinations', 'fetchAuditExportDestinations', 0, 'FETCH_AUDIT_EXPORT_DESTINATIONS_ERROR', 'audit_export_destinations', false],
     ['fetchAuditExportDestination', 'fetchAuditExportDestination', 1, 'FETCH_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
     ['createAuditExportDestination', 'createAuditExportDestination', 1, 'CREATE_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
-    ['updateAuditExportDestination', 'updateAuditExportDestination', 2, 'UPDATE_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
+    ['updateAuditExportDestination', 'updateAuditExportDestination', 3, 'UPDATE_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
     ['deleteAuditExportDestination', 'deleteAuditExportDestination', 1, 'DELETE_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
     ['runAuditExportDestinationNow', 'runAuditExportDestinationNow', 1, 'RUN_AUDIT_EXPORT_DESTINATION_ERROR', null, false],
     ['fetchEndUsers', 'fetchEndUsers', 1, 'FETCH_END_USERS_ERROR', 'end_users', false],
@@ -319,7 +342,7 @@ export function describeGatewaySurface({ name, render: renderGateway, clientFn, 
             expect(got).toBe(reply);
         });
 
-        it.each(REPORTING)('%s calls %s with its arguments and returns the result', async (hook, client, count) => {
+        it.each(REPORTING)('%s calls %s with its arguments and returns the result', async (hook, client, count, _code, _resource, _silent, supplied) => {
             const reply = { reply: hook };
             clientFn(client).mockResolvedValue(reply);
             const { result } = renderGateway();
@@ -329,7 +352,7 @@ export function describeGatewaySurface({ name, render: renderGateway, clientFn, 
                 got = await hookFn(result.current, hook)(...args(count));
             });
 
-            expect(clientFn(client)).toHaveBeenCalledWith(...args(count));
+            expect(clientFn(client)).toHaveBeenCalledWith(...clientArgs(count, supplied));
             expect(got).toBe(RESOLVES_EMPTY.has(hook) ? undefined : reply);
         });
     });

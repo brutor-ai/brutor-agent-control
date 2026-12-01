@@ -17,6 +17,12 @@ This module is the one place CP code builds those requests:
   (`evidence_disabled`, `core_unreachable`, `invalid_record`, …), one per
   input record, and the caller saves its row with `record_id = NULL`
   ("not sealed");
+* `seal_many_retrying(tenant_id, records, reconcile=…)` — `seal_many` with
+  an immediate, bounded retry of a transient failure (`retry_class`), a
+  hook that adopts a record the core already holds (a lost answer is not
+  sealed twice) and a per-tenant breaker: a tenant whose retries just
+  failed gets one attempt per call for `BREAKER_SECONDS`, so a down core
+  does not stall a loop that seals many records;
 * `reference`, `references`, `text_digest`, `json_digest` — digest helpers
   (free text and structured payloads enter records only as digests).
 
@@ -30,8 +36,10 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from app.services.evidence import core_client
 
@@ -73,6 +81,9 @@ class SealOutcome:
     log_id: Optional[str] = None
     seq: Optional[int] = None
     payload_digest: Optional[str] = None
+    #: Calls made for this record (`seal_many_retrying`); 0 when an
+    #: existing record was adopted without a call.
+    attempts: int = 1
 
     @property
     def sealed(self) -> bool:
@@ -215,6 +226,117 @@ def seal(tenant_id: str, record_type: str, **fields: Any) -> SealOutcome:
     return seal_many(tenant_id, [build_record(record_type, **fields)])[0]
 
 
+# ---------------------------------------------------------------------------
+# Retrying
+# ---------------------------------------------------------------------------
+
+#: Retry at once (in the call) and later (the caller's retry pass): the
+#: core could not be reached or failed.
+RETRY_NOW = "retry_now"
+#: Retry later only: the programme is unavailable for the tenant (no
+#: signing key, the tenant's key unusable), something it depends on is
+#: not sealed yet, or the failure is not one this module knows. Another
+#: attempt in the same second would answer the same.
+RETRY_LATER = "retry_later"
+#: Never retry: the core refused the record itself.
+RETRY_NEVER = "never"
+
+_RETRY_NOW = frozenset({core_client.ERROR_CORE_UNREACHABLE, core_client.ERROR_CORE})
+_RETRY_NEVER = frozenset({core_client.ERROR_INVALID_RECORD, core_client.ERROR_PAYLOADS_UNAVAILABLE, "not_judged"})
+
+
+def retry_class(error: Optional[str]) -> str:
+    """How a failed seal with this error code is retried."""
+    if error in _RETRY_NOW:
+        return RETRY_NOW
+    if error in _RETRY_NEVER:
+        return RETRY_NEVER
+    return RETRY_LATER
+
+
+#: Pauses between the in-call attempts (three attempts in all).
+IN_CALL_DELAYS = (0.25, 1.0)
+#: How long a tenant whose in-call retries all failed gets a single
+#: attempt per call.
+BREAKER_SECONDS = 30.0
+
+_sleep: Callable[[float], None] = time.sleep
+_monotonic: Callable[[], float] = time.monotonic
+_breaker_lock = threading.Lock()
+_breaker_open_until: Dict[str, float] = {}
+
+
+def reset_breakers() -> None:
+    with _breaker_lock:
+        _breaker_open_until.clear()
+
+
+def _breaker_open(tenant_id: str) -> bool:
+    with _breaker_lock:
+        until = _breaker_open_until.get(tenant_id)
+        return until is not None and _monotonic() < until
+
+
+def _set_breaker(tenant_id: str, open_: bool) -> None:
+    with _breaker_lock:
+        if open_:
+            _breaker_open_until[tenant_id] = _monotonic() + BREAKER_SECONDS
+        else:
+            _breaker_open_until.pop(tenant_id, None)
+
+
+Reconcile = Callable[[Sequence[Dict[str, Any]]], Mapping[str, str]]
+
+
+def seal_many_retrying(
+    tenant_id: str,
+    records: Sequence[Dict[str, Any]],
+    *,
+    reconcile: Optional[Reconcile] = None,
+) -> List[SealOutcome]:
+    """`seal_many`, with the records whose seal failed transiently sent
+    again after each pause of `IN_CALL_DELAYS`. Before a resend,
+    `reconcile(records)` (when given) maps `action_id` → `record_id` for
+    those the core already holds (the answer was lost, the record was
+    sealed): they are adopted, not sealed twice. Every record should carry
+    a stable `action_id` for that. Never raises."""
+    records = list(records or [])
+    out: List[Optional[SealOutcome]] = [None] * len(records)
+    waiting = list(range(len(records)))
+    delays = () if _breaker_open(tenant_id) else IN_CALL_DELAYS
+    attempt = 0
+    while waiting:
+        attempt += 1
+        outcomes = seal_many(tenant_id, [records[i] for i in waiting])
+        retry: List[int] = []
+        for i, outcome in zip(waiting, outcomes):
+            outcome.attempts = attempt
+            out[i] = outcome
+            if not outcome.sealed and retry_class(outcome.error) == RETRY_NOW:
+                retry.append(i)
+        if not retry or attempt > len(delays):
+            break
+        _sleep(delays[attempt - 1])
+        if reconcile is not None:
+            try:
+                held = reconcile([records[i] for i in retry]) or {}
+            except Exception as exc:  # noqa: BLE001 — a failed lookup means "send again"
+                log.warning("seal reconcile for tenant %s failed: %s", tenant_id, exc)
+                held = {}
+            for i in list(retry):
+                rid = held.get(records[i].get("action_id"))
+                if rid:
+                    out[i] = SealOutcome(record_id=rid, attempts=attempt)
+                    retry.remove(i)
+        waiting = retry
+    final = [o for o in out if o is not None]
+    if any(o.sealed for o in final):
+        _set_breaker(tenant_id, False)
+    elif any(retry_class(o.error) == RETRY_NOW for o in final) and delays:
+        _set_breaker(tenant_id, True)
+    return final
+
+
 __all__ = [
     "CP_RECORD_TYPES",
     "RECORD_ADJUDICATION",
@@ -227,13 +349,19 @@ __all__ = [
     "RECORD_REPORT",
     "RECORD_RUBRIC",
     "RECORD_RUN_ABORT",
+    "RETRY_LATER",
+    "RETRY_NEVER",
+    "RETRY_NOW",
     "SealOutcome",
     "build_record",
     "canonical_bytes",
     "json_digest",
     "reference",
     "references",
+    "reset_breakers",
+    "retry_class",
     "seal",
     "seal_many",
+    "seal_many_retrying",
     "text_digest",
 ]

@@ -45,6 +45,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.database import Base
+from app.services.keyring.context import Row
 
 CHANNEL_KIND_SLACK = "slack_webhook"
 CHANNEL_KIND_WEBHOOK = "webhook"
@@ -90,7 +91,8 @@ class NotificationChannel(Base):
     name = Column(String(255), nullable=False)
     kind = Column(String(32), nullable=False)
 
-    # ENCRYPTED JSON (Fernet/envelope via EncryptionService), never plaintext:
+    # ENCRYPTED JSON (a keyring envelope via EncryptionService, sealed for
+    # this row: `config_row`), never plaintext:
     #   slack_webhook: {"webhook_url": "..."}
     #   webhook:       {"url": "...", "secret": "..."}  (secret signs HMAC)
     config_encrypted = Column(Text, nullable=False)
@@ -115,6 +117,14 @@ class NotificationChannel(Base):
             "kind IN ('slack_webhook','webhook')", name="ck_nchan_kind"
         ),
     )
+
+    @staticmethod
+    def config_row_of(channel_id: str, tenant_id: str) -> Row:
+        """The row a channel's configuration is sealed for."""
+        return Row("notification_channels", "config_encrypted", channel_id, tenant_id)
+
+    def config_row(self) -> Row:
+        return self.config_row_of(self.id, self.tenant_id)
 
     def to_dict(self) -> dict:
         """Config is NEVER serialized — masked summaries are produced at the

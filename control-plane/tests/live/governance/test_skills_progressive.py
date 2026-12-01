@@ -278,7 +278,8 @@ def test_verb_level_argument_policy_governs_run_script(
         json={
             "name": "gov-verb-run-script-flags",
             "description": "Deny destructive flags on a skills__run_script call (verb-level).",
-            "surface": "mcp_input", "target": "skills__run_script", "argument_key": "script",
+            # An mcp_input policy names its server.
+            "surface": "mcp_input", "target": f"{agent_skill_server}/skills__run_script", "argument_key": "script",
             "analyzer": "shell", "severity": "deny", "group_ids": [skills["sales_group"]],
             "rules": [{
                 "deny_if": "flag_present", "values": ["-rf", "--force", "-f"],

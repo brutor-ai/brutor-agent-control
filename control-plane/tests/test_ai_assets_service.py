@@ -16,8 +16,6 @@ In-memory SQLite harness. Covers:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -28,6 +26,8 @@ from sqlalchemy.pool import StaticPool
 from app.core.logging_system import BrutorLogger
 from app.database import Base
 from app.database.models.agent_card import AgentCard
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
+from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.ai_asset import AiAsset
 from app.database.models.llm_catalog import LlmCatalog
@@ -54,6 +54,8 @@ REQUIRED_TABLES = [
     LLModel.__table__,
     LLMRoutingGroup.__table__,
     MCPServer.__table__,
+    MCPServerToolFactTrust.__table__,
+    OAuthAppClient.__table__,
     SkillSource.__table__,   # agent_skills.source_repo_id FKs here
     AgentSkill.__table__,
     AgentCard.__table__,
@@ -483,7 +485,7 @@ class TestIconAndEnabled:
         skill = AgentSkill(id="skill-9", tenant_id="t1", name="summarise",
                            description="d", skill_md_content="# x",
                            skill_md_hash="h")
-        skill.set_metadata_value("icon_name", "BarChart3")
+        skill.gateway_config = {"icon_name": "BarChart3"}
         db.add(skill)
         db.commit()
         svc.sync_tenant(db, "t1")

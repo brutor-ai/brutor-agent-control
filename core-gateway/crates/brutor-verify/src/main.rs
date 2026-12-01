@@ -26,7 +26,7 @@ use std::process::ExitCode;
 #[command(
     name = "brutor-verify",
     version,
-    about = "Offline verification of Brutor evidence: action records, Signed Statements, tree heads, witness receipts and evidence bundles",
+    about = "Offline verification of Brutor evidence: action records, Signed Statements, tree heads, witness receipts, evidence bundles and audit chains",
     long_about = None
 )]
 struct Cli {
@@ -39,7 +39,7 @@ struct KeyArgs {
     /// A /.well-known/brutor-evidence-keys.json document (repeatable).
     #[arg(long = "keys", value_name = "FILE")]
     keys: Vec<PathBuf>,
-    /// A trusted Ed25519 public key in hex (repeatable).
+    /// A trusted evidence key in hex (repeatable): Ed25519 (64 hex) or the DER SubjectPublicKeyInfo of a P-256 key (182 hex).
     #[arg(long = "key", value_name = "HEX")]
     key: Vec<String>,
 }
@@ -61,12 +61,23 @@ enum Cmd {
         /// The digest the producer sealed (its ai.brutor.bundle record).
         #[arg(long, value_name = "HEX")]
         expected_digest: Option<String>,
-        /// Pinned Ed25519 key (hex) of a witness whose scitt receipts to check.
+        /// Pinned key (hex) of a witness whose scitt receipts to check: Ed25519, or a P-256 SubjectPublicKeyInfo.
         #[arg(long = "witness-key", value_name = "HEX")]
         witness_key: Vec<String>,
         /// Pinned TSA certificate (PEM file or SHA-256 hex of its DER).
         #[arg(long = "tsa-pin", value_name = "PEM-FILE|HEX")]
         tsa_pin: Vec<String>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Verify an exported audit chain: row linkage, checkpoints, sealed
+    /// prune records and how each gap is accounted for.
+    AuditChain {
+        file: PathBuf,
+        /// A trusted audit public key in hex: Ed25519 (raw or SPKI) or
+        /// P-256 (SPKI) (repeatable).
+        #[arg(long = "key", value_name = "HEX")]
+        key: Vec<String>,
         #[command(flatten)]
         out: Output,
     },
@@ -233,6 +244,10 @@ fn run(cli: Cli) -> Fallible<(Report, bool)> {
             };
             (brutor_verify::verify_bundle(bundle, &opts), out.json)
         }
+        Cmd::AuditChain { file, key, out } => (
+            brutor_verify::audit::verify_audit_chain(&read_json(&file)?, &key),
+            out.json,
+        ),
         Cmd::Record {
             file,
             statement,

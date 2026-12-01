@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>Brutor.AgentAuth.Spiffe</RootNamespace>
+    <PackageId>Brutor.AgentAuth.Spiffe</PackageId>
+    <Description>The SPIFFE Workload API for Brutor.AgentAuth: the spiffe source (a JWT-SVID) and mutual TLS with the X.509-SVID, over gRPC on the Workload API's Unix socket.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Brutor.AgentAuth/Brutor.AgentAuth.csproj" />
+    <PackageReference Include="Grpc.Net.Client" />
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
+    <!-- The SPIFFE Workload API definition, vendored unchanged (Protos/VENDORED.md); the generated
+         client is internal to this assembly. -->
+    <Protobuf Include="Protos/workload.proto" GrpcServices="Client" Access="Internal" />
+    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
+    <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="" />
+  </ItemGroup>
+</Project>

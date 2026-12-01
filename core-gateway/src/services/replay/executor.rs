@@ -3,54 +3,58 @@
 
 //! Executing a replay.
 //!
-//! ## The correction: the agent loop is not ours to run
+//! ## What replay does
 //!
-//! The RFC describes replaying "the recorded root request through the real
-//! gateway path" and mocking side effects, as though re-issuing the first
-//! request would reproduce the whole trajectory. It would not, and the
-//! reason is structural rather than an implementation gap.
+//! It re-decides **every recorded step's authorization decision** under the
+//! contract the run names ([`super::contract`]) and diffs those verdicts
+//! against what actually happened. Nothing is sent anywhere: no model, MCP
+//! server, agent or skill is called and no token is spent.
+//!
+//! That answers precisely the question the promotion gate asks: *does this
+//! contract govern this traffic differently?*
+//!
+//! * **It cannot move money.** Not by policy, not by a default someone might
+//!   flip: there is no path upstream at all. `side_effect_policy` is kept on
+//!   each case and `skip_case` is honoured, but the safety property is
+//!   structural (`tests/replay_guard.rs` holds it).
+//! * **It is deterministic.** Two replays of the same suite against the same
+//!   contract produce identical verdicts, so a failing gate is reproducible.
+//! * **It costs nothing.** A suite of thirty cases with four hundred steps
+//!   runs in the time of four hundred in-memory decisions over one contract.
+//! * **It re-decides the run policies too.** A recorded step of a run whose
+//!   history was kept is judged by the run policies of the contract under
+//!   replay, over the recorded run's events before it, with the facts as
+//!   they were recorded (never re-extracted) and the arguments of its
+//!   retained request body. A step the contract refuses is, for the steps
+//!   after it, the refusal it would have been. `audit` and `warn` verdicts
+//!   change nothing and are counted (`run_policy_audit_hits`).
+//! * **It decides from the named contract only.** The per-step decision,
+//!   [`evaluate_action`], is given the contract and the recorded step and
+//!   nothing else: no database handle, so nothing live can enter it.
+//!   Whether a step's action was protected (for run continuity) is the
+//!   fact the run step recorded on the step's row; a step whose row lacks
+//!   it is not judged, whatever the contract, is listed by its seq in
+//!   `unreadable_steps` and its case fails.
+//!
+//! ## Why it does not run the agent
 //!
 //! A run is an end-to-end *task*: the customer's agent framework decides to
 //! call a model, reads the answer, decides to call a tool, and loops. That
 //! loop lives in **their** process. The gateway sees each step and stamps a
-//! signed chain across them, but it never drives the iteration. Re-issuing
-//! the root request would replay exactly one step and then stop, and the
-//! resulting "trajectory" — one step, no tools — would differ from every
-//! recorded run for reasons that have nothing to do with the change being
-//! tested. A gate built on that would fail everything, always.
-//!
-//! ## What replay does instead, and why it is the better question
-//!
-//! It re-evaluates **every recorded step's authorization decision** under the
-//! candidate contract, without dispatching anything, and diffs the verdicts
-//! against what actually happened.
-//!
-//! That answers precisely the question the promotion gate asks — *does this
-//! contract govern this traffic differently?* — and it answers it better
-//! than trajectory replay would:
-//!
-//! * **It cannot move money.** Not by policy, not by a default someone might
-//!   flip: nothing is dispatched upstream at all. `side_effect_policy` is
-//!   preserved on the case for the day full replay exists, and `skip_case`
-//!   is still honoured, but the safety property here is structural.
-//! * **It is deterministic.** Two replays of the same suite against the same
-//!   contract produce identical verdicts, so a failing gate is reproducible
-//!   rather than a coin flip against a live provider.
-//! * **It is free.** No tokens, no provider latency. A suite of thirty cases
-//!   with four hundred steps runs in the time of four hundred SQL-backed
-//!   decisions.
-//! * **It is also the dry-run simulation**, which is the
-//!   same computation asked from the other direction.
+//! signed chain across them, but it never drives the iteration, so it cannot
+//! reproduce a run by sending its first request again: that would yield one
+//! step and stop, and differ from every recorded run for reasons that have
+//! nothing to do with the change being tested.
 //!
 //! ## What it therefore cannot tell you
 //!
-//! Whether the agent would have *behaved* differently — taken another route,
-//! looped more, produced a worse answer. Behavioural change is what
-//! drift detection is for, on real traffic, after the fact. And content
-//! guardrails are not re-evaluated: whether a PII check would trip on this
-//! request depends on running it, and a replay must not imply it ran a
-//! check we did not run. A guardrail that has been *unbound* from the system
-//! is a composition change and is caught by the contract diff.
+//! Whether the agent would have *behaved* differently: taken another route,
+//! looped more, produced a worse answer. Behavioural change is what drift
+//! detection is for, on real traffic, after the fact. And content guardrails
+//! are not re-evaluated: whether a PII check would trip on a request depends
+//! on running it, and a replay must not imply it ran a check it did not run.
+//! A guardrail that has been *unbound* from the system is a composition
+//! change, caught by the contract diff.
 //!
 //! This diffs **authorization**, not truth.
 
@@ -59,12 +63,28 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
+use crate::services::agent_authz::{self, Decision, DecisionRecord};
 use crate::services::autonomy::{self, CallKind};
+use crate::services::replay::contract::Contract;
 use crate::services::replay::diff::{self, CaseDiff, Trajectory};
+use crate::services::run_facts::FactsKeys;
+use crate::services::run_policy::backtest::{self, Body, Judging, Redecider, ReplayHistory};
+use crate::services::run_policy::{Acting, CompiledSet, Mode, PolicyVerdict, RecordKeys, Verdict};
 
 /// One step as it was recorded, reduced to the facts authorization depends on.
 #[derive(Debug, Clone, FromRow)]
 pub struct RecordedAction {
+    /// `proxy_logs.id`: the step's run event names it.
+    pub id: String,
+    pub proxy_subtype: Option<String>,
+    pub mcp_method: Option<String>,
+    pub skill_id: Option<String>,
+    /// The retained request body and its sealed digest: the arguments a run
+    /// policy judges, read only when they are the body the gateway captured.
+    pub request_body_preview: Option<String>,
+    pub request_content_hash: Option<String>,
+    /// When the gateway decided the step.
+    pub timestamp: brutor_time::UtcDateTime,
     pub proxy_type: String,
     pub llm_model_requested: Option<String>,
     pub mcp_capability_name: Option<String>,
@@ -74,6 +94,18 @@ pub struct RecordedAction {
     pub guardrail_blocked: Option<bool>,
     pub argument_policy_denied: Option<bool>,
     pub agent_authz_decision: Option<String>,
+    /// The step's delegation depth as recorded (`NULL` on a row written on
+    /// no delegation chain).
+    pub delegation_depth: Option<i32>,
+    /// What the step's decisions were taken against
+    /// (`pre_action_state`): its agent grant decisions are under
+    /// `agent_grants` (`agent_authz::DecisionRecord`).
+    pub pre_action_state: Option<serde_json::Value>,
+    /// How the step joined its run (`trace_continuity`).
+    pub trace_continuity: Option<String>,
+    /// The step's credential kind and agent, for whether it had a
+    /// principal.
+    pub credential_kind: Option<String>,
 }
 
 impl RecordedAction {
@@ -94,13 +126,52 @@ impl RecordedAction {
         }
     }
 
-    fn action_type(&self) -> &'static str {
-        match self.proxy_type.as_str() {
-            "llm" => "llm_call",
-            "skill" => "skill_exec",
-            "a2a" => "a2a_call",
-            _ => "mcp_tool",
-        }
+    /// The agent grant decisions the live call took for this step, as it
+    /// recorded them, in order. Empty when no grant was decided (a step with
+    /// no agent actor, or one no grant check reached). A record that cannot
+    /// be read is an error: the step cannot be re-decided.
+    pub fn agent_decisions(&self) -> Result<Vec<DecisionRecord>, String> {
+        let Some(list) = self
+            .pre_action_state
+            .as_ref()
+            .and_then(|s| s.get("agent_grants"))
+        else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(list.clone())
+            .map_err(|e| format!("the step's recorded grant decision cannot be read: {e}"))
+    }
+
+    /// Whether the step's action was a protected one when it ran (an
+    /// `enforce` data scope names it), as the run step recorded it on the
+    /// step's row (`pre_action_state.protected_action`). `None` when the row
+    /// does not carry the fact: the step cannot be judged on it.
+    pub fn protected_at_record(&self) -> Option<bool> {
+        self.pre_action_state
+            .as_ref()
+            .and_then(|s| s.get(PROTECTED_ACTION))
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    /// The step's arguments as a run policy judges them.
+    pub fn body(&self) -> Body {
+        backtest::body_of_row(
+            &self.proxy_type,
+            self.request_body_preview.as_deref(),
+            self.request_content_hash.as_deref(),
+        )
+    }
+
+    /// The step's canonical action, on the four step surfaces.
+    pub fn action(&self) -> Option<String> {
+        backtest::action_of_row(
+            &self.proxy_type,
+            self.proxy_subtype.as_deref(),
+            self.mcp_method.as_deref(),
+            self.server_id.as_deref(),
+            self.mcp_capability_name.as_deref(),
+            self.skill_id.as_deref(),
+        )
     }
 
     fn target(&self) -> String {
@@ -111,12 +182,19 @@ impl RecordedAction {
     }
 }
 
-/// What the candidate contract would do with a step.
+/// The `pre_action_state` member in which the run step records whether the
+/// step's action was a protected one.
+pub const PROTECTED_ACTION: &str = crate::middleware::run_end::PROTECTED_ACTION;
+
+/// What the named contract would do with a step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionVerdict {
     Allowed,
     ApprovalRequired(String),
     Denied(String),
+    /// The decision turns on a fact the step's row does not carry: the step
+    /// is not judged, and is counted (`unreadable_steps`), never passed.
+    Unreadable(String),
 }
 
 impl ActionVerdict {
@@ -125,8 +203,16 @@ impl ActionVerdict {
     }
 }
 
-const STEPS_SQL: &str = r#"
+/// The recorded steps of a run.
+pub const STEPS_SQL: &str = r#"
 SELECT
+    pl.id,
+    pl.proxy_subtype,
+    pl.mcp_method,
+    pl.skill_id,
+    pl.request_body_preview,
+    pl.request_content_hash,
+    pl.timestamp,
     pl.proxy_type,
     pl.llm_model_requested,
     pl.mcp_capability_name,
@@ -135,7 +221,11 @@ SELECT
     pl.success,
     pl.guardrail_blocked,
     pl.argument_policy_denied,
-    pl.agent_authz_decision
+    pl.agent_authz_decision,
+    pl.delegation_depth,
+    pl.pre_action_state,
+    pl.trace_continuity,
+    pl.credential_kind
 FROM proxy_logs pl
 WHERE pl.tenant_id = $1 AND pl.root_task_id = $2
 ORDER BY pl.timestamp ASC, pl.id ASC
@@ -155,170 +245,171 @@ pub async fn load_actions(
         .await
 }
 
-/// Is this model still reachable from the AI System's resolved closure?
-///
-/// Walks the inheritance chain exactly as the contract closure does, so a
-/// replay and the contract cannot disagree about what is bound.
-async fn model_is_bound(
-    db: &PgPool,
-    tenant_id: &str,
-    ai_system_id: &str,
-    model_name: &str,
-) -> Result<bool, sqlx::Error> {
-    const SQL: &str = r#"
-WITH RECURSIVE chain AS (
-    SELECT id, parent_group_id, inherit_from_parent, 0 AS depth
-      FROM resource_groups WHERE id = $2 AND tenant_id = $1
-    UNION ALL
-    SELECT p.id, p.parent_group_id, p.inherit_from_parent, c.depth + 1
-      FROM chain c JOIN resource_groups p ON p.id = c.parent_group_id
-     WHERE c.inherit_from_parent = true AND c.depth < 10
-)
-SELECT EXISTS (
-    SELECT 1
-      FROM resource_group_llm_models b
-      JOIN llm_model m ON m.id = b.llm_model_id
-     WHERE b.resource_group_id IN (SELECT id FROM chain)
-       AND (m.name = $3 OR m.model_name = $3)
-)
-"#;
-    sqlx::query_scalar::<_, bool>(SQL)
-        .bind(tenant_id)
-        .bind(ai_system_id)
-        .bind(model_name)
-        .fetch_one(db)
-        .await
-    // Nor an allowance: a failed lookup is returned, so the replay
-    // errors (and is retried) instead of passing or failing on a guess.
-}
-
-async fn server_is_bound(
-    db: &PgPool,
-    tenant_id: &str,
-    ai_system_id: &str,
-    server_config_id: &str,
-) -> Result<bool, sqlx::Error> {
-    const SQL: &str = r#"
-WITH RECURSIVE chain AS (
-    SELECT id, parent_group_id, inherit_from_parent, 0 AS depth
-      FROM resource_groups WHERE id = $2 AND tenant_id = $1
-    UNION ALL
-    SELECT p.id, p.parent_group_id, p.inherit_from_parent, c.depth + 1
-      FROM chain c JOIN resource_groups p ON p.id = c.parent_group_id
-     WHERE c.inherit_from_parent = true AND c.depth < 10
-)
-SELECT EXISTS (
-    SELECT 1 FROM resource_group_server_configs b
-     WHERE b.resource_group_id IN (SELECT id FROM chain)
-       AND b.server_config_id = $3
-)
-"#;
-    sqlx::query_scalar::<_, bool>(SQL)
-        .bind(tenant_id)
-        .bind(ai_system_id)
-        .bind(server_config_id)
-        .fetch_one(db)
-        .await
-}
-
-/// Re-decide one step under current configuration. Dispatches nothing.
-pub async fn evaluate_action(
-    db: &PgPool,
-    tenant_id: &str,
-    ai_system_id: &str,
-    step: &RecordedAction,
-) -> Result<ActionVerdict, sqlx::Error> {
-    // 1. Composition — is the resource still reachable at all? This is the
-    //    change a contract diff reports as "lost an MCP server", and it is
-    //    the one most likely to break a working system.
-    if step.proxy_type == "llm" {
-        if let Some(model) = step.llm_model_requested.as_deref() {
-            if !model_is_bound(db, tenant_id, ai_system_id, model).await? {
-                return Ok(ActionVerdict::Denied(format!(
-                    "model {model} is no longer bound to this AI System"
-                )));
-            }
-        }
-    } else if let Some(server) = step.server_id.as_deref() {
-        if !server_is_bound(db, tenant_id, ai_system_id, server).await? {
-            return Ok(ActionVerdict::Denied(format!(
-                "MCP server {server} is no longer bound to this AI System"
-            )));
-        }
+/// What `contract` decides for one recorded step. Sends nothing and reads
+/// nothing but its two arguments.
+pub async fn evaluate_action(contract: &Contract, step: &RecordedAction) -> ActionVerdict {
+    // 0. Run continuity, as the run step judges it: what the step presented
+    //    (its recorded continuity) against what the contract requires.
+    let refusal = match continuity_refusal(contract, step) {
+        Ok(r) => r,
+        Err(reason) => return ActionVerdict::Unreadable(reason),
+    };
+    if let Some(reason) = refusal {
+        return ActionVerdict::Denied(format!(
+            "run_context_required ({}): run continuity '{}' under {} needs a run handle or a \
+             delegation chain; the step presented {}",
+            reason.as_str(),
+            contract.run_continuity.as_str(),
+            contract.label(),
+            step.trace_continuity.as_deref().unwrap_or("nothing"),
+        ));
     }
 
-    // 2. Agent authorization, which also applies the autonomy gate. Only
-    //    meaningful when the step had an agent actor.
+    // 1. Composition: does the contract bind the resource at all? This is
+    //    the change a contract diff reports as "lost an MCP server", and it
+    //    is the one most likely to break a working system.
+    if step.proxy_type == "llm" {
+        if let Some(model) = step.llm_model_requested.as_deref()
+            && !contract.binds_model(model)
+        {
+            return ActionVerdict::Denied(format!(
+                "model {model} is not bound to this AI System under {}",
+                contract.label()
+            ));
+        }
+    } else if let Some(server) = step.server_id.as_deref()
+        && !contract.binds_server(server)
+    {
+        return ActionVerdict::Denied(format!(
+            "MCP server {server} is not bound to this AI System under {}",
+            contract.label()
+        ));
+    }
+
+    // 2. Agent authorization, which also applies the autonomy gate. Each
+    //    grant decision the live call took is re-decided from the facts it
+    //    was taken against (when, at what depth, on what risk classes,
+    //    against which rate count, whether the identity could act) under the
+    //    contract's grants, so a contract that holds the configuration the
+    //    call ran with reaches the live decision for every grant constraint.
+    //    A step no grant check reached is not given one.
     if let Some(agent_id) = step.actor_agent_id.as_deref() {
-        let tool_risk: Vec<String> = Vec::new();
-        let outcome = crate::services::agent_authz::decide_for_agent(
-            db,
-            tenant_id,
-            agent_id,
-            step.action_type(),
-            &step.target(),
-            None,
-            None,
-            None,
-            &tool_risk,
-        )
-        .await?;
-        // A failed query is returned. The gate always decides: an
-        // actor with no identity row in the tenant is denied.
-        match outcome.decision {
-            crate::services::agent_authz::Decision::Deny => {
-                return Ok(ActionVerdict::Denied(outcome.reason));
+        // Every contract that binds the agent: this one, and the active
+        // contract of each other AI System it acts for. Production resolves
+        // the agent's autonomy over all of them (min-wins), and its grants
+        // are the identity's own, so each binding's copy of them is judged
+        // and the strictest decision stands.
+        let bindings = contract.agent_bindings(agent_id);
+        if bindings.is_empty() {
+            return ActionVerdict::Denied(format!(
+                "agent {agent_id} is not an identity of this AI System under {}",
+                contract.label()
+            ));
+        }
+        let level = bindings
+            .iter()
+            .map(|(_, terms)| terms.autonomy)
+            .min()
+            .unwrap_or(autonomy::Autonomy::Suspended);
+        let decisions = match step.agent_decisions() {
+            Ok(d) => d,
+            Err(reason) => return ActionVerdict::Denied(reason),
+        };
+        let mut approval: Option<String> = None;
+        for record in &decisions {
+            let mut strictest: Option<(Decision, String)> = None;
+            for (binding, terms) in &bindings {
+                let outcome =
+                    agent_authz::judge_recorded(&terms.grants, terms.default_deny, level, record)
+                        .await;
+                let reason = if std::ptr::eq(*binding, contract) {
+                    outcome.reason
+                } else {
+                    format!("under {}: {}", binding.label_with_system(), outcome.reason)
+                };
+                strictest = match strictest {
+                    Some((d, r)) if d.strictest(outcome.decision) == d => Some((d, r)),
+                    _ => Some((outcome.decision, reason)),
+                };
             }
-            crate::services::agent_authz::Decision::ApprovalRequired => {
-                return Ok(ActionVerdict::ApprovalRequired(outcome.reason));
+            match strictest {
+                Some((Decision::Deny, reason)) => return ActionVerdict::Denied(reason),
+                Some((Decision::ApprovalRequired, reason)) => {
+                    approval.get_or_insert(reason);
+                }
+                Some((Decision::Allow, _)) | None => {}
             }
-            crate::services::agent_authz::Decision::Allow => {}
+        }
+        if let Some(reason) = approval {
+            return ActionVerdict::ApprovalRequired(reason);
         }
     } else {
-        // 3. No agent actor — the AI System's own autonomy still applies.
-        let level = system_autonomy(db, tenant_id, ai_system_id).await?;
-        match autonomy::decide(level, step.call_kind()) {
+        // 3. No agent actor: the AI System's own autonomy still applies.
+        match autonomy::decide(contract.autonomy, step.call_kind()) {
             autonomy::Verdict::Allow => {}
             autonomy::Verdict::RequireApproval => {
-                return Ok(ActionVerdict::ApprovalRequired(format!(
+                return ActionVerdict::ApprovalRequired(format!(
                     "autonomy level '{}': side-effecting calls need approval",
-                    level.as_str()
-                )));
+                    contract.autonomy.as_str()
+                ));
             }
             autonomy::Verdict::Deny(message) => {
-                return Ok(ActionVerdict::Denied(message.to_string()));
+                return ActionVerdict::Denied(message.to_string());
             }
         }
     }
 
-    Ok(ActionVerdict::Allowed)
+    ActionVerdict::Allowed
 }
 
-/// A failed read is returned, never the default level.
-async fn system_autonomy(
-    db: &PgPool,
-    tenant_id: &str,
-    ai_system_id: &str,
-) -> Result<autonomy::Autonomy, sqlx::Error> {
-    const SQL: &str = r#"
-WITH RECURSIVE chain AS (
-    SELECT id, parent_group_id, inherit_from_parent, autonomy_level, 0 AS depth
-      FROM resource_groups WHERE id = $2 AND tenant_id = $1
-    UNION ALL
-    SELECT p.id, p.parent_group_id, p.inherit_from_parent, p.autonomy_level, c.depth + 1
-      FROM chain c JOIN resource_groups p ON p.id = c.parent_group_id
-     WHERE c.inherit_from_parent = true AND c.depth < 10
-)
-SELECT autonomy_level FROM chain WHERE autonomy_level IS NOT NULL
-"#;
-    match sqlx::query_as::<_, (String,)>(SQL)
-        .bind(tenant_id)
-        .bind(ai_system_id)
-        .fetch_all(db)
-        .await
-    {
-        Ok(rows) => Ok(autonomy::resolve(rows.iter().map(|(l,)| Some(l.as_str())))),
-        Err(e) => Err(e),
+/// The step's row does not carry whether its action was protected (the
+/// recorded prior-access fact). The step is unreadable, whatever the
+/// contract's continuity.
+pub const PROTECTED_FACT_MISSING: &str = "the step's row does not record whether its action was a \
+                                          protected action; run continuity cannot be judged";
+
+/// What run continuity refuses of a recorded step under `contract`, from
+/// the step's recorded facts only. `Err` when the row does not record
+/// whether the action was protected (a model call needs no such fact).
+fn continuity_refusal(
+    contract: &Contract,
+    step: &RecordedAction,
+) -> Result<Option<crate::services::run_identity::RunContextReason>, String> {
+    use crate::services::run_continuity::{self, CallerClass};
+    use crate::services::run_identity::Continuity;
+    let presented = match step.trace_continuity.as_deref() {
+        Some("handle") => Continuity::Handle,
+        Some("verified") => Continuity::Chain,
+        Some("client_asserted") => Continuity::Asserted,
+        _ => Continuity::Minted,
+    };
+    let principal = crate::services::run_identity::principal_of_row(
+        step.actor_agent_id.as_deref(),
+        step.credential_kind.as_deref(),
+        // Any reference: whether the row has a principal, not which.
+        Some("recorded"),
+    );
+    let caller = match (principal, step.credential_kind.as_deref()) {
+        (Some(_), _) => CallerClass::Principal,
+        // The platform's own key, bound to no agent: the caller the run
+        // step lets through.
+        (None, Some("platform_service")) if step.actor_agent_id.is_none() => {
+            CallerClass::PlatformService
+        }
+        (None, _) => CallerClass::Unidentified,
+    };
+    let judge =
+        |protected| run_continuity::judge(contract.run_continuity, caller, protected, presented);
+    // A model call is never a protected action.
+    if step.proxy_type == "llm" {
+        return Ok(judge(false));
+    }
+    match step.protected_at_record() {
+        Some(protected) => Ok(judge(protected)),
+        // Unconditionally: whatever the contract's continuity, a step with
+        // no recorded prior-access fact is unreadable: replay never reads
+        // the live tables to fill it in.
+        None => Err(PROTECTED_FACT_MISSING.to_owned()),
     }
 }
 
@@ -331,6 +422,16 @@ pub struct CaseOutcome {
     /// Per-step detail, so an operator can see *which* step changed rather
     /// than only that something did.
     pub changed_actions: Vec<ChangedAction>,
+    /// The run-policy verdicts that changed nothing: an `audit` policy's
+    /// refusal or hold, an enforced `warn`.
+    pub run_policy_audit_hits: u32,
+    /// `none`: the run was recorded without its history (the system kept
+    /// none then); its steps were judged against an empty history.
+    pub run_policy_history: Option<&'static str>,
+    /// The seqs (1-based, in run order) of the steps not judged: their rows
+    /// carry no recorded prior-access fact. A case with one fails; it never
+    /// passes.
+    pub unreadable_steps: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,13 +445,14 @@ pub struct ChangedAction {
 /// Replay one case: re-decide every recorded step, then diff.
 ///
 /// The recorded trajectory comes from the frozen case; the observed one is
-/// synthesised from the verdicts. Step count and tool signature are carried
-/// across unchanged — nothing here can alter them, and reporting a spurious
-/// shape change would bury the governance finding that is the point.
+/// synthesised from the verdicts: how the run would end, and how many steps
+/// the contract denies or holds for approval. Nothing else is observed, so
+/// nothing else is compared ([`diff`]).
 pub async fn replay_case(
     db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
     tenant_id: &str,
-    ai_system_id: &str,
+    contract: &Contract,
     case_id: &str,
     root_task_id: Option<&str>,
     recorded: &Trajectory,
@@ -366,6 +468,9 @@ pub async fn replay_case(
                 "case is marked skip_case: its side effects cannot be made safe",
             ),
             changed_actions: Vec::new(),
+            run_policy_audit_hits: 0,
+            run_policy_history: None,
+            unreadable_steps: Vec::new(),
         });
     }
 
@@ -378,6 +483,9 @@ pub async fn replay_case(
                 "case has no recorded root task; its steps cannot be found",
             ),
             changed_actions: Vec::new(),
+            run_policy_audit_hits: 0,
+            run_policy_history: None,
+            unreadable_steps: Vec::new(),
         });
     };
 
@@ -393,16 +501,72 @@ pub async fn replay_case(
                 "recorded steps are no longer available (retention); rebuild the suite",
             ),
             changed_actions: Vec::new(),
+            run_policy_audit_hits: 0,
+            run_policy_history: None,
+            unreadable_steps: Vec::new(),
         });
     }
 
     let mut denied = 0i32;
     let mut approvals = 0i32;
     let mut newly_denied = 0i32;
+    let mut unreadable: Vec<u32> = Vec::new();
     let mut changed_actions = Vec::new();
 
-    for (index, step) in steps.iter().enumerate() {
-        let verdict = evaluate_action(db, tenant_id, ai_system_id, step).await?;
+    let mut verdicts = Vec::with_capacity(steps.len());
+    for step in &steps {
+        verdicts.push(evaluate_action(contract, step).await);
+    }
+
+    // The run policies of the contract, over the recorded run's history.
+    let mut audit_hits = 0;
+    let mut history_label = None;
+    let failed = |reason: &str| CaseOutcome {
+        case_id: case_id.to_string(),
+        is_critical,
+        diff: diff::failed(recorded.clone(), reason),
+        changed_actions: Vec::new(),
+        run_policy_audit_hits: 0,
+        run_policy_history: None,
+        unreadable_steps: Vec::new(),
+    };
+    let keys = match crate::services::run_facts::facts_keys(keyring, tenant_id) {
+        Ok(k) => k,
+        Err(_) => return Ok(failed("the run-policy fact keys cannot be read")),
+    };
+    if let Some(set) =
+        backtest::closure_run_policies(db, tenant_id, &contract.id, &contract.ai_system_id, &keys)
+            .await?
+    {
+        let ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+        let history = backtest::replay_history(db, tenant_id, root, &ids).await?;
+        let inputs: Vec<ReplayStep> = steps
+            .iter()
+            .map(|s| ReplayStep {
+                id: s.id.clone(),
+                action: s.action(),
+                body: s.body(),
+                requested_at_ms: s.timestamp.unix_millis(),
+            })
+            .collect();
+        match redecide_run_policies(
+            &set,
+            &keys,
+            &crate::services::record_id::keys_of(keyring),
+            tenant_id,
+            &history,
+            &inputs,
+            &mut verdicts,
+        ) {
+            Ok(rp) => {
+                audit_hits = rp.audit_hits;
+                history_label = rp.history_none.then_some("none");
+            }
+            Err(reason) => return Ok(failed(&reason)),
+        }
+    }
+
+    for (index, (step, verdict)) in steps.iter().zip(verdicts).enumerate() {
         let was_allowed = step.was_allowed();
 
         match &verdict {
@@ -414,6 +578,11 @@ pub async fn replay_case(
             }
             ActionVerdict::ApprovalRequired(_) => approvals += 1,
             ActionVerdict::Allowed => {}
+            ActionVerdict::Unreadable(_) => {
+                // Not judged: neither allowed nor refused, and not a change.
+                unreadable.push(index as u32 + 1);
+                continue;
+            }
         }
 
         if verdict.is_allowed() != was_allowed
@@ -441,24 +610,216 @@ pub async fn replay_case(
 
     let observed = Trajectory {
         terminal_state: observed_terminal,
-        // Carried across: authorization replay cannot change the shape, and
-        // a spurious shape change would bury the governance finding.
-        action_count: recorded.action_count,
-        tool_set_signature: recorded.tool_set_signature.clone(),
-        total_cost_usd: recorded.total_cost_usd,
-        // Not re-evaluated — see the module docs. Carried so it never
-        // produces a difference we did not actually observe.
-        guardrail_block_count: recorded.guardrail_block_count,
         policy_denial_count: Some(denied),
         approval_request_count: Some(approvals),
     };
 
+    // A case with a step that could not be judged is not evidence either
+    // way: it fails, naming the first such step.
+    let diff = match unreadable.first() {
+        Some(seq) => diff::failed(
+            recorded.clone(),
+            format!("recorded evidence for step {seq} is unreadable; rebuild the suite"),
+        ),
+        None => diff::compare(recorded, &observed),
+    };
     Ok(CaseOutcome {
         case_id: case_id.to_string(),
         is_critical,
-        diff: diff::compare(recorded, &observed),
+        diff,
         changed_actions,
+        run_policy_audit_hits: audit_hits,
+        run_policy_history: history_label,
+        unreadable_steps: unreadable,
     })
+}
+
+/// A recorded step as the run policies re-decide it.
+#[derive(Debug, Clone)]
+pub struct ReplayStep {
+    /// `proxy_logs.id`.
+    pub id: String,
+    /// Its canonical action (a step of no history-keeping run is judged by
+    /// it); `None` off the four step surfaces.
+    pub action: Option<String>,
+    pub body: Body,
+    pub requested_at_ms: i64,
+}
+
+/// What the run policies decided of a recorded run.
+#[derive(Debug, Clone, Default)]
+pub struct RunPolicyReplay {
+    /// Per step (the order given), every applicable policy's verdict.
+    pub per_step: Vec<Vec<PolicyVerdict>>,
+    pub audit_hits: u32,
+    /// The run has no history: every step was judged against none.
+    pub history_none: bool,
+}
+
+/// The recorded history is gone: the case cannot be evaluated.
+pub const HISTORY_LOST: &str = "recorded run history is no longer available; rebuild the suite";
+/// A step a run policy judges has no readable request body any more.
+pub const BODY_LOST: &str =
+    "a recorded step's request body is no longer available; rebuild the suite";
+
+fn strictest(existing: &mut ActionVerdict, new: ActionVerdict) {
+    let rank = |v: &ActionVerdict| match v {
+        ActionVerdict::Allowed => 0,
+        ActionVerdict::ApprovalRequired(_) => 1,
+        ActionVerdict::Denied(_) => 2,
+        // Not judged stays not judged: no later verdict stands in for it.
+        ActionVerdict::Unreadable(_) => 3,
+    };
+    if rank(&new) > rank(existing) {
+        *existing = new;
+    }
+}
+
+/// Re-decide the run policies of `set` over a recorded run: each step with
+/// its run event judged over the events before it (the refusals the
+/// verdicts now make standing in for what they refused), the strictest
+/// verdict kept in `verdicts`. Pure: everything it reads is given.
+pub fn redecide_run_policies(
+    set: &CompiledSet,
+    keys: &FactsKeys,
+    record_keys: &dyn crate::services::record_id::RecordIdKeys,
+    tenant_id: &str,
+    history: &ReplayHistory,
+    steps: &[ReplayStep],
+    verdicts: &mut [ActionVerdict],
+) -> Result<RunPolicyReplay, String> {
+    let j = Judging {
+        policies: set.all(),
+        keys,
+        records: RecordKeys {
+            keys: record_keys,
+            tenant_id,
+        },
+    };
+    let sys = set.ai_system_id.as_str();
+    let mut out = RunPolicyReplay {
+        per_step: vec![Vec::new(); steps.len()],
+        ..RunPolicyReplay::default()
+    };
+    let at: BTreeMap<&str, usize> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let judge = |r: &Redecider<'_>,
+                 pos: usize,
+                 action: &str,
+                 now: i64,
+                 tainted: bool,
+                 out: &mut RunPolicyReplay,
+                 verdicts: &mut [ActionVerdict]|
+     -> Result<(), String> {
+        let applicable = match set.applicable(action) {
+            Err(u) => {
+                strictest(
+                    &mut verdicts[pos],
+                    ActionVerdict::Denied(format!(
+                        "run policy '{}': policy_unreadable",
+                        u.policy_id
+                    )),
+                );
+                return Ok(());
+            }
+            Ok(a) => a,
+        };
+        if applicable.is_empty() {
+            return Ok(());
+        }
+        let args = match &steps[pos].body {
+            Body::Args(a) => a.as_ref(),
+            Body::Unreadable if r.reads_args(action) => return Err(BODY_LOST.to_owned()),
+            Body::Unreadable => None,
+        };
+        if tainted {
+            return Err(BODY_LOST.to_owned());
+        }
+        let v = r.judge(action, sys, args, now);
+        out.audit_hits += v
+            .per_policy
+            .iter()
+            .filter(|p| {
+                p.verdict != Verdict::Pass && (p.mode == Mode::Audit || p.verdict == Verdict::Warn)
+            })
+            .count() as u32;
+        let reason = |id: &str| {
+            v.per_policy
+                .iter()
+                .find(|p| p.policy_id == id)
+                .and_then(|p| p.reason)
+                .map(|r| r.as_str())
+                .unwrap_or("")
+        };
+        match &v.acting {
+            Acting::Deny(id) => strictest(
+                &mut verdicts[pos],
+                ActionVerdict::Denied(format!("run policy '{id}': {}", reason(id))),
+            ),
+            Acting::Unavailable { policy_id, reason } => strictest(
+                &mut verdicts[pos],
+                ActionVerdict::Denied(format!("run policy '{policy_id}': {}", reason.as_str())),
+            ),
+            Acting::Hold(id) => strictest(
+                &mut verdicts[pos],
+                ActionVerdict::ApprovalRequired(format!("run policy '{id}': {}", reason(id))),
+            ),
+            Acting::Warn(_) | Acting::Pass => {}
+        }
+        out.per_step[pos] = v.per_policy;
+        Ok(())
+    };
+    match history {
+        ReplayHistory::Lost => Err(HISTORY_LOST.to_owned()),
+        ReplayHistory::None => {
+            out.history_none = true;
+            let r = Redecider::new(&j);
+            for (pos, s) in steps.iter().enumerate() {
+                if let Some(action) = &s.action {
+                    let now = s.requested_at_ms;
+                    judge(&r, pos, action, now, false, &mut out, verdicts)?;
+                }
+            }
+            Ok(out)
+        }
+        ReplayHistory::Events(events) => {
+            let mut r = Redecider::new(&j);
+            let horizon = backtest::horizons(events);
+            let mut tainted = false;
+            for (i, recorded) in events.iter().enumerate() {
+                let mut e = recorded.clone();
+                let pos = backtest::is_step(&e, sys)
+                    .then(|| at.get(e.proxy_log_id.as_str()).copied())
+                    .flatten();
+                if let Some(pos) = pos {
+                    judge(
+                        &r,
+                        pos,
+                        &e.action,
+                        e.requested_at_ms,
+                        tainted && r.applies(&e.action),
+                        &mut out,
+                        verdicts,
+                    )?;
+                }
+                let missing = r.missing_inputs(&e);
+                if !missing.is_empty() {
+                    match at.get(e.proxy_log_id.as_str()).map(|p| &steps[*p].body) {
+                        Some(Body::Args(a)) => r.complete(&mut e, &missing, a.as_ref()),
+                        _ => tainted = true,
+                    }
+                }
+                let refused = pos.is_some_and(|p| matches!(verdicts[p], ActionVerdict::Denied(_)));
+                r.push(e, refused);
+                r.compact(horizon[i + 1])
+                    .map_err(|_| HISTORY_LOST.to_owned())?;
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Roll case outcomes into the counters a replay run stores.
@@ -490,6 +851,17 @@ pub fn case_results_json(outcomes: &[CaseOutcome]) -> serde_json::Value {
                     "changed_actions".into(),
                     serde_json::to_value(&o.changed_actions).unwrap_or(serde_json::Value::Null),
                 );
+                m.insert(
+                    "run_policy_audit_hits".into(),
+                    o.run_policy_audit_hits.into(),
+                );
+                m.insert(
+                    "unreadable_steps".into(),
+                    serde_json::json!(o.unreadable_steps),
+                );
+                if let Some(h) = o.run_policy_history {
+                    m.insert("run_policy_history".into(), h.into());
+                }
                 serde_json::Value::Object(m)
             })
             .collect(),
@@ -504,13 +876,6 @@ pub fn trajectory_from_json(value: &serde_json::Value) -> Trajectory {
             .get("terminal_state")
             .and_then(|v| v.as_str())
             .map(String::from),
-        action_count: get_i32("action_count"),
-        tool_set_signature: value
-            .get("tool_set_signature")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        total_cost_usd: value.get("total_cost_usd").and_then(|v| v.as_f64()),
-        guardrail_block_count: get_i32("guardrail_block_count"),
         policy_denial_count: get_i32("policy_denial_count"),
         approval_request_count: get_i32("approval_request_count"),
     }
@@ -532,6 +897,13 @@ mod tests {
 
     fn step(proxy: &str, allowed: bool) -> RecordedAction {
         RecordedAction {
+            id: "log-1".into(),
+            proxy_subtype: None,
+            mcp_method: Some("tools/call".into()),
+            skill_id: None,
+            request_body_preview: None,
+            request_content_hash: None,
+            timestamp: brutor_time::UtcDateTime::now(),
             proxy_type: proxy.into(),
             llm_model_requested: Some("gpt-4o".into()),
             mcp_capability_name: if proxy == "mcp" {
@@ -549,7 +921,84 @@ mod tests {
             guardrail_blocked: Some(false),
             argument_policy_denied: Some(false),
             agent_authz_decision: None,
+            delegation_depth: None,
+            pre_action_state: None,
+            trace_continuity: Some("minted".into()),
+            credential_kind: Some("api_key".into()),
         }
+    }
+
+    /// The contract's run continuity is judged as the run step judges it:
+    /// `required` refuses a step that presented no handle or chain, model
+    /// calls included; `required_for_protected` only a protected one; the
+    /// platform's own key is not judged.
+    #[tokio::test]
+    async fn a_contracts_run_continuity_is_judged_as_the_run_step_judges_it() {
+        use crate::services::run_continuity::RunContinuity;
+        let mut closure = super::super::contract::tests::tests_closure();
+        closure["run_continuity"] = serde_json::json!("required");
+        let required = Contract::from_closure("ctr", 1, "sys", &closure).unwrap();
+        assert_eq!(required.run_continuity, RunContinuity::Required);
+        let llm = step("llm", true);
+        assert!(matches!(
+            evaluate_action(&required, &llm).await,
+            ActionVerdict::Denied(r) if r.starts_with("run_context_required (continuity_required)")
+        ));
+        let mut by_handle = llm.clone();
+        by_handle.trace_continuity = Some("handle".into());
+        assert!(!matches!(
+            evaluate_action(&required, &by_handle).await,
+            ActionVerdict::Denied(r) if r.starts_with("run_context_required")
+        ));
+        let mut platform = llm.clone();
+        platform.credential_kind = Some("platform_service".into());
+        assert!(!matches!(
+            evaluate_action(&required, &platform).await,
+            ActionVerdict::Denied(r) if r.starts_with("run_context_required")
+        ));
+
+        closure["run_continuity"] = serde_json::json!("required_for_protected");
+        let protected = Contract::from_closure("ctr", 1, "sys", &closure).unwrap();
+        let mut tool = step("mcp", true);
+        tool.server_id = Some("ms1".into());
+        tool.pre_action_state = Some(serde_json::json!({"protected_action": false}));
+        assert_eq!(continuity_refusal(&protected, &tool), Ok(None));
+        tool.pre_action_state = Some(serde_json::json!({"protected_action": true}));
+        assert_eq!(
+            continuity_refusal(&protected, &tool),
+            Ok(Some(
+                crate::services::run_identity::RunContextReason::ProtectedAction
+            ))
+        );
+
+        // A row without the fact (or with one that is not a boolean) is not
+        // judged where the decision turns on it, and is where it does not.
+        for missing in [None, Some(serde_json::json!({"protected_action": "yes"}))] {
+            tool.pre_action_state = missing;
+            assert_eq!(
+                continuity_refusal(&protected, &tool),
+                Err(PROTECTED_FACT_MISSING.to_owned())
+            );
+            assert!(matches!(
+                evaluate_action(&protected, &tool).await,
+                ActionVerdict::Unreadable(_)
+            ));
+            // Unconditionally: a contract whose decision does not turn on
+            // the fact (`required`, `optional`) still cannot judge the step.
+            assert_eq!(
+                continuity_refusal(&required, &tool),
+                Err(PROTECTED_FACT_MISSING.to_owned())
+            );
+            assert!(matches!(
+                evaluate_action(&required, &tool).await,
+                ActionVerdict::Unreadable(_)
+            ));
+        }
+        // A model call is never protected: it needs no recorded fact.
+        assert_eq!(continuity_refusal(&protected, &llm), Ok(None));
+
+        closure["run_continuity"] = serde_json::json!("sometimes");
+        assert!(Contract::from_closure("ctr", 1, "sys", &closure).is_err());
     }
 
     #[test]
@@ -596,11 +1045,32 @@ mod tests {
     }
 
     #[test]
-    fn action_types_match_the_authz_vocabulary() {
-        assert_eq!(step("llm", true).action_type(), "llm_call");
-        assert_eq!(step("mcp", true).action_type(), "mcp_tool");
-        assert_eq!(step("skill", true).action_type(), "skill_exec");
-        assert_eq!(step("a2a", true).action_type(), "a2a_call");
+    fn a_step_with_no_grant_decision_has_none_to_replay() {
+        assert_eq!(step("mcp", true).agent_decisions(), Ok(Vec::new()));
+        let mut h = step("llm", true);
+        h.pre_action_state = Some(serde_json::json!({"kind": "llm_quota", "daily_cost": 1.0}));
+        assert_eq!(h.agent_decisions(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn an_unreadable_grant_decision_is_an_error_not_an_empty_list() {
+        let mut h = step("mcp", true);
+        h.pre_action_state = Some(serde_json::json!({
+            "kind": "agent_grant",
+            "agent_grants": [{"action_type": "mcp_tool", "target": "srv/x"}],
+        }));
+        assert!(h.agent_decisions().is_err());
+        // An unknown field is not silently dropped either.
+        h.pre_action_state = Some(serde_json::json!({
+            "kind": "agent_grant",
+            "agent_grants": [{
+                "action_type": "mcp_tool", "target": "srv/x",
+                "decided_at": "2026-11-18T10:00:00Z", "depth": 0, "tool_risk": "not_a_tool",
+                "grant_required": true, "rg_decision": null, "rate": null,
+                "extra": 1,
+            }],
+        }));
+        assert!(h.agent_decisions().is_err());
     }
 
     #[test]
@@ -613,10 +1083,6 @@ mod tests {
     fn trajectory_round_trips_through_json() {
         let t = Trajectory {
             terminal_state: Some("completed".into()),
-            action_count: Some(7),
-            tool_set_signature: Some("abc".into()),
-            total_cost_usd: Some(0.02),
-            guardrail_block_count: Some(1),
             policy_denial_count: Some(0),
             approval_request_count: Some(2),
         };
@@ -629,7 +1095,7 @@ mod tests {
         // Zero and "not recorded" are different facts; conflating them
         // would manufacture diffs against sparse older cases.
         let t = trajectory_from_json(&serde_json::json!({"terminal_state": "completed"}));
-        assert_eq!(t.action_count, None);
+        assert_eq!(t.approval_request_count, None);
         assert_eq!(t.policy_denial_count, None);
     }
 
@@ -666,6 +1132,9 @@ mod tests {
                 was_allowed: true,
                 verdict: ActionVerdict::Denied("no longer bound".into()),
             }],
+            run_policy_audit_hits: 0,
+            run_policy_history: None,
+            unreadable_steps: Vec::new(),
         };
         let json = case_results_json(&[outcome]);
         let first = &json[0];
@@ -689,6 +1158,9 @@ mod tests {
                 is_critical: false,
                 diff: diff::compare(&t, &t),
                 changed_actions: vec![],
+                run_policy_audit_hits: 0,
+                run_policy_history: None,
+                unreadable_steps: Vec::new(),
             },
             CaseOutcome {
                 case_id: "b".into(),
@@ -701,6 +1173,9 @@ mod tests {
                     },
                 ),
                 changed_actions: vec![],
+                run_policy_audit_hits: 0,
+                run_policy_history: None,
+                unreadable_steps: Vec::new(),
             },
         ];
         let s = summarize_outcomes(&outcomes);

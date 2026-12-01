@@ -1,9 +1,10 @@
-# What the community image's install resolves to on linux/arm64 (python:3.13-slim, Python 3.13.18 aarch64):
+# What the community image's install resolves to on linux/arm64 (python:3.14-slim-trixie, Python 3.14.10 aarch64):
 # pip freeze --all, recorded by scripts/record_linux_resolution.sh. Do not edit.
 alembic==1.20.1
 annotated-doc==0.0.6
 annotated-types==0.8.0
 anyio==4.16.0
+asn1crypto==1.5.1
 attrs==26.1.0
 bcrypt==4.3.0
 boto3==1.44.3
@@ -44,6 +45,7 @@ PyOTP==2.12.0
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
 python-multipart==0.0.34
+python-pkcs11==0.10.1
 python-ulid==2.7.0
 PyYAML==6.0.3
 qrcode==8.2

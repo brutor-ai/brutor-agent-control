@@ -116,6 +116,9 @@ pub fn sensitivity(system_kind: Option<&str>, metric_key: &str) -> Sensitivity {
         // -- outcomes: universal. For a service the outcome IS its
         //    reliability as seen by the systems that depend on it.
         metric::TERMINAL_STATE_MIX | metric::ERROR_RATE => Primary,
+        // -- what a delegate says its outcome rests on: opted in per
+        //    system, then watched on every kind.
+        metric::BASIS_DEVIATION_RATE => Primary,
 
         // -- model + input: universal. Input drift is the disambiguator
         //    that separates "the system changed" from "the questions
@@ -149,10 +152,37 @@ pub fn metrics_for(basis: &str) -> &'static [&'static str] {
     }
 }
 
+/// What an AI System opted in to beyond its kind's profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricOptIns {
+    /// `resource_groups.delegate_basis_health`: its basis deviations as a
+    /// delegate count, so the segment basis learns `basis_deviation_rate`.
+    pub delegate_basis: bool,
+}
+
+/// The opt-in metrics of a basis: only what the system opted in to.
+pub fn opted_in_metrics(basis: &str, opt_ins: MetricOptIns) -> &'static [&'static str] {
+    if basis == super::basis::SEGMENTS && opt_ins.delegate_basis {
+        &OPT_IN_SEGMENT_METRICS
+    } else {
+        &[]
+    }
+}
+
 /// Metrics worth computing a baseline for, given a basis and a system's kind.
 pub fn collected_metrics(basis: &str, system_kind: Option<&str>) -> Vec<&'static str> {
+    collected_metrics_with(basis, system_kind, MetricOptIns::default())
+}
+
+/// [`collected_metrics`] plus what the system opted in to.
+pub fn collected_metrics_with(
+    basis: &str,
+    system_kind: Option<&str>,
+    opt_ins: MetricOptIns,
+) -> Vec<&'static str> {
     metrics_for(basis)
         .iter()
+        .chain(opted_in_metrics(basis, opt_ins))
         .copied()
         .filter(|m| sensitivity(system_kind, m).is_collected())
         .collect()
@@ -160,8 +190,18 @@ pub fn collected_metrics(basis: &str, system_kind: Option<&str>) -> Vec<&'static
 
 /// Metrics that may raise an alert without an explicit opt-in.
 pub fn alertable_metrics(basis: &str, system_kind: Option<&str>) -> Vec<&'static str> {
+    alertable_metrics_with(basis, system_kind, MetricOptIns::default())
+}
+
+/// [`alertable_metrics`] plus what the system opted in to.
+pub fn alertable_metrics_with(
+    basis: &str,
+    system_kind: Option<&str>,
+    opt_ins: MetricOptIns,
+) -> Vec<&'static str> {
     metrics_for(basis)
         .iter()
+        .chain(opted_in_metrics(basis, opt_ins))
         .copied()
         .filter(|m| sensitivity(system_kind, m).is_alertable())
         .collect()
@@ -185,7 +225,10 @@ pub fn is_categorical(metric_key: &str) -> bool {
 pub fn is_rate(metric_key: &str) -> bool {
     matches!(
         metric_key,
-        metric::TOOL_ERROR_RATE | metric::EXHAUSTION_RATE | metric::ERROR_RATE
+        metric::TOOL_ERROR_RATE
+            | metric::EXHAUSTION_RATE
+            | metric::ERROR_RATE
+            | metric::BASIS_DEVIATION_RATE
     )
 }
 
@@ -253,6 +296,10 @@ pub const SEGMENT_METRICS: [&str; 11] = [
     metric::TOOL_ERROR_RATE,
 ];
 
+/// The segment metrics a system opts in to (`delegate_basis_health`): not
+/// in [`SEGMENT_METRICS`], so a system that did not opt in never learns it.
+pub const OPT_IN_SEGMENT_METRICS: [&str; 1] = [metric::BASIS_DEVIATION_RATE];
+
 pub const SYSTEM_KINDS: [&str; 6] = [
     "agent",
     "assistant",
@@ -265,6 +312,45 @@ pub const SYSTEM_KINDS: [&str; 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_basis_deviation_rate_is_learned_only_for_a_system_that_opted_in() {
+        use crate::services::drift::basis;
+        let on = MetricOptIns {
+            delegate_basis: true,
+        };
+        let off = MetricOptIns::default();
+        let m = metric::BASIS_DEVIATION_RATE;
+        assert!(!SEGMENT_METRICS.contains(&m) && !ALL_METRICS.contains(&m));
+        for kind in SYSTEM_KINDS {
+            assert!(
+                !collected_metrics(basis::SEGMENTS, Some(kind)).contains(&m),
+                "{kind}"
+            );
+            assert!(
+                !collected_metrics_with(basis::SEGMENTS, Some(kind), off).contains(&m),
+                "{kind}"
+            );
+            assert!(
+                collected_metrics_with(basis::SEGMENTS, Some(kind), on).contains(&m),
+                "{kind}"
+            );
+            assert!(
+                alertable_metrics_with(basis::SEGMENTS, Some(kind), on).contains(&m),
+                "{kind}"
+            );
+            // A run is not a served call: never on the runs basis.
+            assert!(
+                !collected_metrics_with(basis::RUNS, Some(kind), on).contains(&m),
+                "{kind}"
+            );
+        }
+        assert!(is_rate(m) && !is_categorical(m) && !is_bucketed(m));
+        assert_eq!(
+            drift_class_for(m),
+            crate::services::drift::drift_class::BEHAVIOURAL
+        );
+    }
 
     #[test]
     fn context_is_watched_on_agents_and_only_charted_where_a_person_sets_the_pace() {

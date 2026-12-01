@@ -29,6 +29,7 @@ import {
 } from '../../../lib/groupTypes';
 import { errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { TopEightNote } from '../../common/TopEightNote';
 
 interface Props {
     /** Resource group the member belongs to. */
@@ -333,6 +334,7 @@ const GroupMemberUsageModal: React.FC<Props> = ({
                                                     ))}
                                                 </tbody>
                                             </table>
+<TopEightNote total={llm.top_models.length} noun="models" />
                                         </div>
                                     )}
                                 </section>
@@ -374,6 +376,7 @@ const GroupMemberUsageModal: React.FC<Props> = ({
                                                     ))}
                                                 </tbody>
                                             </table>
+<TopEightNote total={mcp.top_tools.length} noun="tools" />
                                         </div>
                                     )}
                                 </section>
@@ -413,6 +416,7 @@ const GroupMemberUsageModal: React.FC<Props> = ({
                                                     ))}
                                                 </tbody>
                                             </table>
+<TopEightNote total={a2a.top_cards.length} noun="agent cards" />
                                         </div>
                                     )}
                                 </section>

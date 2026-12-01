@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-CostMetricsService — FinOps aggregations over usage_logs (Mission Control Cost
-tab). Seeds governed + observed ledger rows on SQLite and asserts the
+CostMetricsService — FinOps aggregations for Mission Control's Cost tab.
+Governed traffic is read from the audit log (proxy_logs), observed traffic
+from imported usage_logs rows. Seeds both on SQLite and asserts the
 per-dimension breakdown, the governed/observed split, and budget burn-down +
 projection.
 """
@@ -11,7 +12,6 @@ projection.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -31,12 +31,23 @@ from app.database.models.end_user_group import (
 )
 from app.database.models.resource_group import ResourceGroup, resource_group_llm_models
 from app.database.models.resource_group_membership import ResourceGroupMembership
+from app.database.models.agent_card import AgentCard
+from app.database.models.agent_skill import AgentSkill
+from app.database.models.cost_rollup import CostRollupDaily, CostRollupDay
+from app.database.models.mcp_server import MCPServer
+from app.database.models.proxy_log import ProxyLog
 from app.database.models.usage_log import UsageLog
 from app.services.cost_metrics_service import CostMetricsService
 
 TENANT = "t-cost"
 REQUIRED = [
     UsageLog.__table__,
+    ProxyLog.__table__,
+    CostRollupDaily.__table__,
+    CostRollupDay.__table__,
+    MCPServer.__table__,
+    AgentSkill.__table__,
+    AgentCard.__table__,
     EndUser.__table__,
     EndUserGroup.__table__,
     end_user_group_members,
@@ -64,7 +75,16 @@ def db() -> Session:
         engine.dispose()
 
 
-def _log(**kw) -> UsageLog:
+def _log(**kw):
+    """A ledger row: governed (`source="gateway"`, the default) is an audit
+    row, as the gateway writes it; anything else an imported usage row."""
+    if kw.get("source", "gateway") == "gateway":
+        return _audit(**kw)
+    return _usage(**kw)
+
+
+def _usage(**kw) -> UsageLog:
+    """A usage row (the budgets' burn-down still reads them)."""
     base = dict(
         tenant_id=TENANT,
         resource_type="llm",
@@ -76,6 +96,40 @@ def _log(**kw) -> UsageLog:
     )
     base.update(kw)
     return UsageLog(**base)
+
+
+def _audit(**kw) -> ProxyLog:
+    """An audit row: a model call, or (resource_type="mcp") a priced tool call."""
+    at = kw.get("created_at") or datetime.now(timezone.utc)
+    row = dict(
+        id=str(uuid.uuid4()),
+        tenant_id=TENANT,
+        timestamp=at,
+        created_at=at,
+        http_method="POST",
+        endpoint="/v1/proxy/llm/chat/completions",
+        end_user_session_id="sess-1",
+        success=True,
+        http_status_code=200,
+        resource_group_id=kw.get("group_id"),
+        gateway_user_id=None if kw.get("user_id") is None else str(kw["user_id"]),
+    )
+    if kw.get("resource_type", "llm") == "llm":
+        row.update(
+            proxy_type="llm",
+            llm_provider=kw.get("provider"),
+            llm_model_used=kw.get("model_name"),
+            llm_total_tokens=kw.get("total_tokens"),
+            llm_estimated_cost_usd=kw.get("estimated_cost", 0.0),
+        )
+    else:
+        row.update(
+            proxy_type="mcp", server_id="mcp-1", mcp_method="tools/call",
+            mcp_capability_name="lookup", priced_kind="tool",
+            tool_cost_usd=kw.get("estimated_cost", 0.0),
+            tool_list_currency="USD", tool_list_price=kw.get("estimated_cost", 0.0), tool_fx_rate=1,
+        )
+    return ProxyLog(**row)
 
 
 @pytest.fixture()
@@ -101,6 +155,9 @@ def seeded(db):
     ])
     db.add(EndUser(id=1, tenant_id=TENANT, username="alice", email="a@x.com",
                    display_name="Alice", password_hash="x"))
+    # Audit rows carry the group's id; its name is the group's own.
+    db.add(ResourceGroup(id="g-sales", tenant_id=TENANT, name="Sales",
+                         hierarchy_level=0, hierarchy_path="g-sales", is_active=True))
     db.commit()
     return db
 
@@ -182,9 +239,9 @@ def test_budgets_burndown_and_projection(db, svc):
         hierarchy_level=0, hierarchy_path="g-sales", is_active=True,
         llm_global_limits={"budget": {"monthly_limit_usd": 4.0, "monthly_warning_percent": 80}},
     ))
-    db.add(_log(provider="openai", model_name="gpt-5.2", group_id="g-sales",
-                group_name="Sales", ancestry_path="g-sales",
-                total_tokens=300, estimated_cost=3.0, created_at=month_start))
+    db.add(_usage(provider="openai", model_name="gpt-5.2", group_id="g-sales",
+                  group_name="Sales", ancestry_path="g-sales",
+                  total_tokens=300, estimated_cost=3.0, created_at=month_start))
     db.commit()
 
     r = svc.budgets(db, tenant_id=TENANT)
@@ -556,11 +613,14 @@ class TestFocusExport:
         assert llm["ProviderName"] == "openai"
         assert llm["ServiceCategory"] == "AI and Machine Learning"
 
-    def test_non_llm_rows_bill_in_calls_not_tokens(self, focus_db, svc):
+    def test_declared_price_rows_bill_in_calls_not_tokens(self, focus_db, svc):
         rows = list(svc.focus_rows(focus_db, tenant_id=TENANT, period_hours=0))
-        mcp = next(r for r in rows if r["ResourceType"] == "mcp")
-        assert mcp["ConsumedUnit"] == "calls"
-        assert mcp["ConsumedQuantity"] == 1
+        tool = next(r for r in rows if r["ResourceType"] == "tool")
+        assert tool["ConsumedUnit"] == "calls"
+        assert tool["ConsumedQuantity"] == 1
+        assert tool["ChargeDescription"] == "Declared tool price"
+        assert tool["x_ToolName"] == "lookup"
+        assert tool["x_PriceKind"] == "tool"
 
     def test_plane_tag_reflects_provenance(self, focus_db, svc):
         rows = list(svc.focus_rows(focus_db, tenant_id=TENANT, period_hours=0))

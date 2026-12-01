@@ -35,6 +35,7 @@ import {
     Package,
     Users,
     Settings,
+    ArrowLeftRight,
     Network,
     Share2,
     FileText,
@@ -61,6 +62,7 @@ import {
     Wrench,
     Library,
     Inbox,
+    ArchiveRestore,
 } from 'lucide-react';
 
 import MCPIcon from '../components/common/MCPIcon';
@@ -221,7 +223,7 @@ export const NAV_SECTIONS: NavSection[] = [
                             { id: 'a2a-identities', label: 'Identities', icon: Bot },
                             { id: 'a2a-tasks', label: 'Tasks', icon: ListChecks },
                             { id: 'a2a-delegation-graphs', label: 'Delegation Graphs', icon: GitBranch },
-                            { id: 'a2a-tenant-key', label: 'Signing Key', icon: KeyRound },
+                            { id: 'a2a-tenant-key', label: 'Signing Keys', icon: KeyRound },
                         ],
                     },
                 ],
@@ -306,6 +308,8 @@ export const NAV_SECTIONS: NavSection[] = [
             // Tenant gateway settings. Labelled "Settings" so that, next to the
             // System runtime console, the two cannot be confused.
             { id: 'config', label: 'Settings', icon: Settings, requiresTenantAdmin: true },
+            // What prices declared in another currency are converted at.
+            { id: 'exchange-rates', label: 'Exchange rates', icon: ArrowLeftRight, requiresPermission: 'currency_rate:read' },
             // System Operations Console. Gated on `system:read`.
             // The sub-section ids match the routes SystemConsoleTab
             // dispatches on. Nav gates visibility; pages gate destructive
@@ -325,6 +329,7 @@ export const NAV_SECTIONS: NavSection[] = [
                     { id: 'system-tasks',       label: 'Background Tasks', icon: ListChecks },
                     { id: 'system-sessions',    label: 'Sessions',         icon: Users },
                     { id: 'system-logs',        label: 'Logs',             icon: FileText },
+                    { id: 'system-usage-dead-letters', label: 'Usage Dead Letters', icon: ArchiveRestore },
                     { id: 'system-maintenance', label: 'Maintenance',      icon: Wrench },
                 ],
             },

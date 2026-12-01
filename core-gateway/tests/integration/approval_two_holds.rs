@@ -49,7 +49,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn runner() -> MockServer {
     let runner = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(common::runner_answer(json!({
             "success": true,
             "output": "ran",
             "error": null,
@@ -76,11 +76,22 @@ async fn runner_calls(runner: &MockServer) -> usize {
 /// Tenant, group, member key; a skill with one script bound to the group; an
 /// A2A card whose capability runs the skill; the system skills server.
 async fn topology(pool: &PgPool) -> String {
+    topology_with(pool, false).await
+}
+
+/// [`topology`], with a skill whose own default asks for approval
+/// (`metadata.approval_required`): part of the version's content, so it is
+/// set before the version is published.
+async fn topology_asking_for_approval(pool: &PgPool) -> String {
+    topology_with(pool, true).await
+}
+
+async fn topology_with(pool: &PgPool, skill_asks_for_approval: bool) -> String {
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
     common::seed_end_user(pool, 9760, T).await;
     common::add_direct_membership(pool, 9760, RG, T).await;
-    common::seed_agent_skill(
+    common::seed_agent_skill_draft(
         pool,
         SKILL_ID,
         T,
@@ -90,6 +101,9 @@ async fn topology(pool: &PgPool) -> String {
     )
     .await;
     common::bind_skill_to_rg(pool, SKILL_ID, RG).await;
+    if skill_asks_for_approval {
+        common::require_approval_of_seeded_skill(pool, SKILL_ID).await;
+    }
     sqlx::query(
         "INSERT INTO agent_skill_scripts \
          (id, tenant_id, skill_id, filename, script_content, script_hash, language, execution_mode) \
@@ -101,6 +115,7 @@ async fn topology(pool: &PgPool) -> String {
     .execute(pool)
     .await
     .expect("seed script");
+    common::publish_seeded_skill(pool, SKILL_ID).await;
 
     common::seed_agent_card(pool, CARD, T, CARD_NAME).await;
     common::bind_agent_card_to_rg(pool, CARD, RG).await;
@@ -606,7 +621,7 @@ async fn seed_tool_band(pool: &PgPool) {
         pool,
         "two-holds-tool-band",
         "mcp_input",
-        agent_skill::TOOL_RUN_SCRIPT,
+        &format!("{SKILLS_SERVER}/{}", agent_skill::TOOL_RUN_SCRIPT),
         json!([{"deny_if": "field_gt", "field": "args.amount", "value": 500,
                 "severity": "approval_required",
                 "message": "Script runs over 500 require approval"}]),
@@ -697,7 +712,13 @@ async fn a_grant_and_a_capability_filter_on_one_tool_call_share_one_approval(poo
     common::seed_mcp_server_with_base_url(&pool, "ms-two-holds", T, "mail", &upstream.uri()).await;
     common::seed_server_config(&pool, "sc-two-holds", T, "ms-two-holds").await;
     common::bind_server_config_to_rg(&pool, "sc-two-holds", RG).await;
-    bind_agent(&pool, "mcp_tool", "send_email", "approval_required").await;
+    bind_agent(
+        &pool,
+        "mcp_tool",
+        "ms-two-holds/send_email",
+        "approval_required",
+    )
+    .await;
     sqlx::query(
         "INSERT INTO resource_group_mcp_capabilities \
          (id, tenant_id, resource_group_id, server_config_id, capability_type, \
@@ -1230,12 +1251,24 @@ async fn everything_logged(pool: &PgPool, at_least: i64) -> String {
 
 /// A token carried in the tool's `approval_token` argument, in the skill
 /// route's body and in the `X-Approval-Token` header is in no audit row,
-/// whether it was redeemed or kept.
+/// whether it was redeemed or kept. The tenant keeps the bodies of skill
+/// traffic (`store_skill_content`; off, none is stored at all), so the rows
+/// hold what was asked and the token is still in none of them.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn no_audit_row_holds_an_approval_token(pool: PgPool) {
     let _serial = SERIAL.lock().await;
     let _runner = runner().await;
     let key = topology(&pool).await;
+    sqlx::query(
+        "UPDATE tenants SET data_retention = \
+         coalesce(data_retention, '{}'::jsonb) || '{\"store_skill_content\": true}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(T)
+    .execute(&pool)
+    .await
+    .expect("the tenant keeps skill traffic's bodies");
+    brutor_gateway_core::services::data_retention::invalidate(T);
 
     // `skills__run_script`, the token in the argument and in a header.
     let mut arguments = script_arguments(100);
@@ -1299,15 +1332,6 @@ async fn assignment_governance(pool: &PgPool, group: &str, governance: Value) {
     .expect("assignment governance")
     .rows_affected();
     assert_eq!(changed, 1, "the skill is assigned to {group}");
-}
-
-async fn skill_asks_for_approval(pool: &PgPool) {
-    sqlx::query("UPDATE agent_skills SET metadata = $2 WHERE id = $1")
-        .bind(SKILL_ID)
-        .bind(json!({"approval_required": true}))
-        .execute(pool)
-        .await
-        .expect("skill metadata");
 }
 
 /// `POST /v1/proxy/skills/execute` on `state`, as part of `run` when given.
@@ -1467,8 +1491,7 @@ async fn the_groups_execution_mode_alone_holds_the_call(pool: PgPool) {
 async fn the_skills_own_default_alone_holds_the_call(pool: PgPool) {
     let _serial = SERIAL.lock().await;
     let runner = runner().await;
-    let key = topology(&pool).await;
-    skill_asks_for_approval(&pool).await;
+    let key = topology_asking_for_approval(&pool).await;
     is_held_then_runs_with_the_token(&pool, &key, &runner).await;
     let held = approvals(&pool).await;
     assert_eq!(
@@ -1722,9 +1745,8 @@ async fn the_approved_run_of_a_held_skill_supersedes_the_record_of_its_hold(pool
 async fn a_disabled_mode_refuses_and_raises_no_hold(pool: PgPool) {
     let _serial = SERIAL.lock().await;
     let runner = runner().await;
-    let key = topology(&pool).await;
     // The other sources ask for a person; the strictest wins.
-    skill_asks_for_approval(&pool).await;
+    let key = topology_asking_for_approval(&pool).await;
     group_mode(&pool, json!({"execution_mode": "approval_required"})).await;
     assignment_governance(&pool, RG, json!({"execution_mode": "disabled"})).await;
 
@@ -2121,9 +2143,8 @@ async fn run_script_under_a_tool_band_and_the_skills_mode_names_both_and_runs_wi
 ) {
     let _serial = SERIAL.lock().await;
     let runner = runner().await;
-    let key = topology(&pool).await;
+    let key = topology_asking_for_approval(&pool).await;
     seed_tool_band(&pool).await;
-    skill_asks_for_approval(&pool).await;
 
     let (status, body) = run_script(&pool, &key, script_arguments(8_000), &[]).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -2148,4 +2169,65 @@ async fn run_script_under_a_tool_band_and_the_skills_mode_names_both_and_runs_wi
     assert_eq!(runner_calls(&runner).await, 1, "{body}");
     let held = approvals(&pool).await;
     assert_eq!(statuses(&held), ["consumed", "consumed"], "{held:?}");
+}
+
+/// A hold raised under one keyring version and redeemed after a rotation
+/// made another version the encrypting one: the approval still answers the
+/// call (its content binding names the version it was made under, which
+/// still decrypts), and the call runs once. Without that, the person would
+/// be asked again for a call they approved.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_approval_bound_before_a_keyring_rotation_is_redeemed_after_it(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    use brutor_gateway_core::services::encryption::maintenance;
+    let runner = runner().await;
+    let key = topology(&pool).await;
+    seed_a2a_policy_hold(&pool).await;
+    seed_skill_band(&pool).await;
+    seed_redacting_guardrail(&pool).await;
+
+    let send = |tokens: Vec<&'static str>| {
+        let pool = pool.clone();
+        let key = key.clone();
+        async move {
+            let state = common::build_test_state(pool.clone());
+            maintenance::install_configured(&state.encryption, &state.config.encryption_key, &pool)
+                .await
+                .expect("the keyring loads");
+            let app = axum::Router::new()
+                .nest("/v1/proxy/a2a", routes::a2a::router())
+                .layer(middleware::tenant::TenantLayer::new(state.clone()))
+                .layer(middleware::run_end::RunEndLayer::new(
+                    state.mcp_sessions.clone(),
+                ))
+                .with_state(state);
+            let req = common::build_post_request(
+                "/v1/proxy/a2a/inbound",
+                json!({"target_card_id": CARD, "capability": "transfer",
+                       "message": {"amount": 8_000, "note": format!("receipt to {EMAIL}")}}),
+                Some(&key),
+                Some(T),
+            );
+            send(app, with_tokens(req, &tokens)).await
+        }
+    };
+
+    // Held under the bootstrap version.
+    let (status, body) = send(vec![]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let held = approvals(&pool).await;
+    assert_eq!(held.len(), 2, "{held:?} {body}");
+    approve(&pool, of_type(&held, "a2a_call"), "tok-card").await;
+    approve(&pool, of_type(&held, "skill_exec"), "tok-skill").await;
+
+    // The keyring rotates: a new version encrypts, the bootstrap one still
+    // decrypts.
+    let (doc, _, _) =
+        super::keyring_maintenance::rotated_document("test-encryption-key-32-chars-ok!").await;
+    super::keyring_maintenance::write_table(&pool, &doc).await;
+
+    let (status, body) = send(vec!["tok-card", "tok-skill"]).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(runner_calls(&runner).await, 1, "{body}");
+    assert_eq!(approvals(&pool).await.len(), 2, "nothing was asked again");
 }

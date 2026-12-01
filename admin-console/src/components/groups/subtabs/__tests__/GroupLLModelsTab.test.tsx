@@ -196,7 +196,8 @@ describe('GroupLLModelsTab', () => {
         );
         expect(onUpdate).toHaveBeenCalledTimes(1);
         expect(gateway.fetchEffectiveLLMModels).toHaveBeenCalledTimes(2);
-        expect(screen.queryByPlaceholderText('Enter "gpt-5"')).toBeNull();
+        // The toast fires before the modal's state is cleared and rendered.
+        await waitFor(() => expect(screen.queryByPlaceholderText('Enter "gpt-5"')).toBeNull());
     });
 
     it('a refused removal stays open and shows the reason', async () => {

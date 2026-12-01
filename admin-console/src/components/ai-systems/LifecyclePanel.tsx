@@ -25,14 +25,18 @@
  * discover by failing it is a gate people resent and route around.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowRight, Check, RefreshCw, X } from 'lucide-react';
 
 import { HelpTip } from '../ui/HelpTip';
 import { AgentReleaseChip } from '../agent/AgentReleaseBadges';
 import { agentImplementationLink, newReleaseOf } from '../../lib/agentRelease';
+import { isHighRiskTier } from '../../lib/aiAssetTypes';
 import { StageDiagram } from './ContractLifecycleDiagram';
 import { OffendingCredentials } from './OffendingCredentials';
+import { OffendingRunPolicies } from './OffendingRunPolicies';
+import { LevelNotPresentable } from './LevelNotPresentable';
+import { floorEvidenceOf } from '../../lib/identityPolicy';
 import { useGateway } from '../../hooks/useGateway';
 import { useAdminUsername } from '../../hooks/useAdminUsername';
 import {
@@ -52,7 +56,7 @@ import ReadFailureNotice from '../common/ReadFailureNotice';
 /** Where the Lifecycle tab sends an operator for a fix it does not own. */
 export type LifecycleHandoff =
     | { section: 'signals' }
-    | { section: 'contract'; sub: 'active' | 'envelope' | 'evidence' };
+    | { section: 'contract'; sub: 'active' | 'envelope' | 'evidence' | 'run-policies' };
 
 interface LifecyclePanelProps {
     aiSystemId: string;
@@ -66,12 +70,15 @@ interface LifecyclePanelProps {
 
 /**
  * Gate requirements an operator can go and fix elsewhere, mapped to where
- * the field lives. An AI System *is* a resource group, so the
- * system id doubles as the group id and the link needs nothing else.
+ * it is fixed (`<tab>:<section>` of the group). An AI System *is* a
+ * resource group, so the system id doubles as the group id and the link
+ * needs nothing else. Workload identity is met under Governance → Identity:
+ * the system's identity policy, and its gate exceptions.
  */
 const REQUIREMENT_FIX_LOCATION: Record<string, { section: string; label: string }> = {
-    owner_set: { section: 'ownership', label: 'Open the ownership fields' },
-    intended_use_set: { section: 'ownership', label: 'Open the ownership fields' },
+    owner_set: { section: 'general:ownership', label: 'Open the ownership fields' },
+    intended_use_set: { section: 'general:ownership', label: 'Open the ownership fields' },
+    workload_identity_enforced: { section: 'governance:identity', label: 'Open Governance → Identity' },
 };
 
 /** Which contract an "Approve contract" gate action signs: the newest one
@@ -264,7 +271,16 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                     <div className="min-w-0">
                         <span className="text-sm text-red-800">{error}</span>
                         {refused.map((r) => (
-                            <OffendingCredentials key={r.key} requirement={r} testId={`refused-offending-${r.key}`} />
+                            <Fragment key={r.key}>
+                                <LevelNotPresentable
+                                    requirement={r}
+                                    aiSystemId={aiSystemId}
+                                    testId={`refused-not-presentable-${r.key}`}
+                                    setActiveTab={setActiveTab}
+                                />
+                                <OffendingCredentials requirement={r} testId={`refused-offending-${r.key}`} />
+                                <OffendingRunPolicies requirement={r} testId={`refused-offending-policies-${r.key}`} onOpen={() => onOpen?.({ section: 'contract', sub: 'run-policies' })} />
+                            </Fragment>
                         ))}
                     </div>
                 </div>
@@ -284,6 +300,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                             currentStage={lifecycle.current_stage}
                             transitions={lifecycle.transitions}
                             riskTier={lifecycle.eu_ai_act_risk_tier}
+                            frameworks={lifecycle.compliance_frameworks}
                             onAction={onAction}
                             busy={busy}
                         />
@@ -343,7 +360,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                                         type="button"
                                         onClick={() =>
                                             setActiveTab(
-                                                `groups:${aiSystemId}:general:` +
+                                                `groups:${aiSystemId}:` +
                                                     REQUIREMENT_FIX_LOCATION[`${editing}_set`].section,
                                             )
                                         }
@@ -361,6 +378,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                         lifecycle={lifecycle}
                         aiSystemId={aiSystemId}
                         setActiveTab={setActiveTab}
+                        onOpenRunPolicies={onOpen ? () => onOpen({ section: 'contract', sub: 'run-policies' }) : undefined}
                         busy={busy}
                         focusStage={focusStage}
                         onFocused={() => setFocusStage(null)}
@@ -464,6 +482,7 @@ function TransitionList({
     onTransition,
     aiSystemId,
     setActiveTab,
+    onOpenRunPolicies,
     focusStage,
     onFocused,
     currentAdmin,
@@ -473,6 +492,7 @@ function TransitionList({
     onTransition: (stage: string, extra: Record<string, unknown>) => void;
     aiSystemId: string;
     setActiveTab?: (tab: string) => void;
+    onOpenRunPolicies?: () => void;
     focusStage?: string | null;
     onFocused?: () => void;
     currentAdmin?: string | null;
@@ -490,7 +510,7 @@ function TransitionList({
                         approved by {lifecycle.history[0].approved_by ?? lifecycle.history[0].recorded_by}
                     </span>
                 )}
-                {lifecycle.eu_ai_act_risk_tier === 'high' && (
+                {isHighRiskTier(lifecycle.eu_ai_act_risk_tier, lifecycle.compliance_frameworks) && (
                     <span
                         className="inline-flex px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800"
                         data-testid="high-risk-badge"
@@ -560,6 +580,7 @@ function TransitionList({
                     onGo={(extra) => onTransition(t.to_stage, extra)}
                     aiSystemId={aiSystemId}
                     setActiveTab={setActiveTab}
+                    onOpenRunPolicies={onOpenRunPolicies}
                     highlight={focusStage === t.to_stage}
                     onFocused={onFocused}
                     currentAdmin={currentAdmin}
@@ -576,6 +597,7 @@ function TransitionRow({
     onGo,
     aiSystemId,
     setActiveTab,
+    onOpenRunPolicies,
     highlight,
     onFocused,
     currentAdmin,
@@ -586,6 +608,7 @@ function TransitionRow({
     onGo: (extra: Record<string, unknown>) => void;
     aiSystemId: string;
     setActiveTab?: (tab: string) => void;
+    onOpenRunPolicies?: () => void;
     highlight?: boolean;
     onFocused?: () => void;
     currentAdmin?: string | null;
@@ -772,7 +795,7 @@ function TransitionRow({
                                         type="button"
                                         onClick={() =>
                                             setActiveTab(
-                                                `groups:${aiSystemId}:general:` +
+                                                `groups:${aiSystemId}:` +
                                                 REQUIREMENT_FIX_LOCATION[r.key].section,
                                             )
                                         }
@@ -783,11 +806,53 @@ function TransitionRow({
                                     </button>
                                 </>
                             )}
+                            <LevelNotPresentable
+                                requirement={r}
+                                aiSystemId={aiSystemId}
+                                testId={`not-presentable-${option.to_stage}`}
+                                setActiveTab={setActiveTab}
+                            />
                             <OffendingCredentials requirement={r} testId={`offending-${option.to_stage}`} />
+                            <OffendingRunPolicies requirement={r} testId={`offending-policies-${option.to_stage}`} onOpen={onOpenRunPolicies} />
+                            <FloorEvidence requirement={r} testId={`floor-evidence-${option.to_stage}`} />
                         </span>
                     </li>
                 ))}
             </ul>
+        </div>
+    );
+}
+
+/**
+ * What met the workload identity requirement when a lowered production floor
+ * did: the tenant setting (its prefixes, who turned it on and when) and the
+ * gate exception in force. The move stores the same evidence with its event.
+ */
+function FloorEvidence({ requirement, testId }: { requirement: GateRequirement; testId: string }) {
+    if (!requirement.satisfied) return null;
+    const evidence = floorEvidenceOf(requirement);
+    if (!evidence) return null;
+    const { tenant_setting: setting, gate_exception: exception } = evidence;
+    return (
+        <div className="mt-1 ml-5 text-xs text-amber-800 space-y-0.5" data-testid={testId}>
+            <p>Met at bound_key, network-attributed: the production floor is lowered.</p>
+            {evidence.lowered_by.includes('tenant_setting') && (
+                <p>
+                    The tenant setting: network-bound keys accepted in production
+                    {setting
+                        ? ` (networks at least /${setting.min_ipv4_prefix_length} IPv4, /${setting.min_ipv6_prefix_length} IPv6; turned on` +
+                          `${setting.enabled_by ? ` by ${setting.enabled_by}` : ''}${setting.enabled_at ? ` on ${new Date(setting.enabled_at).toLocaleString()}` : ''})`
+                        : ''}
+                    .
+                </p>
+            )}
+            {evidence.lowered_by.includes('gate_exception') && (
+                <p>
+                    {exception
+                        ? `A gate exception granted by ${exception.granted_by}, ending ${new Date(exception.expires_at).toLocaleString()}: ${exception.justification}`
+                        : 'A gate exception of this AI System.'}
+                </p>
+            )}
         </div>
     );
 }

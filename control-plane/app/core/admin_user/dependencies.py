@@ -8,25 +8,35 @@ Supports both SystemAdmin (platform-wide) and TenantAdmin (tenant-scoped) users
 
 from typing import Optional, List, Callable, Union
 from fastapi import Depends, HTTPException, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.security import APIKeyCookie, HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
-from app.env_vars import JWT_SECRET
+from app.core.refusal import Refusal
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
 from app.database import get_db
 from app.database.models.resource_mixins import set_current_actor
 from app.database.models.admin import TenantAdmin
+from app.core.admin_user import browser_session
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.tenant import Tenant
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.composition.principals import PRINCIPALS
-from app.core.jwt_settings import jwt_algorithm
 from app.middleware.trusted_proxies import client_ip
 
-# Security scheme
+# The two ways an administrator's session is presented, as the OpenAPI
+# document states them: a bearer token, or the Admin Console's cookie
+# (`browser_session`). Both are read by `browser_session.presented`.
 security = HTTPBearer(auto_error=False)
+session_cookie = APIKeyCookie(
+    name=browser_session.SESSION_COOKIE,
+    auto_error=False,
+    description=(
+        "The Admin Console's session (HttpOnly). A write sent with it also carries "
+        "X-CSRF-Token and comes from a listed origin."
+    ),
+)
 
 # Global service instances
 _auth_service: Optional[UnifiedAuthService] = None
@@ -38,11 +48,7 @@ def get_auth_service() -> UnifiedAuthService:
     global _auth_service
 
     if not _auth_service:
-        jwt_secret = JWT_SECRET.exact()
-        if not jwt_secret:
-            raise ValueError(JWT_SECRET.name + " environment variable is required")
-        # The same default as the token issuer's, read in one place.
-        _auth_service = UnifiedAuthService(jwt_secret=jwt_secret, jwt_algorithm=jwt_algorithm())
+        _auth_service = UnifiedAuthService()
 
     return _auth_service
 
@@ -61,13 +67,46 @@ def get_audit_logger() -> UnifiedAdminAuditLogger:
 # UNIFIED AUTHENTICATION - Works for both System and Tenant Admins
 # =============================================================================
 
+#: The codes of the two refusals of a request without a session: none was
+#: presented, or the one presented has ended (expired, signed out, revoked).
+#: The Admin Console signs out on either; any other 401 (a wrong code, a wrong
+#: current password) leaves the session alone.
+SESSION_REQUIRED = "session_required"
+SESSION_ENDED = "session_ended"
+
 #: What an administrator whose password was generated for it may do before
 #: it has changed that password: sign out, read who it is, change it.
 PASSWORD_CHANGE_ROUTES = frozenset({
     ("POST", "/admin/users/me/change-password"),
     ("POST", "/admin/users/logout"),
     ("GET", "/admin/users/me"),
+    ("GET", "/admin/session"),
 })
+
+
+def is_export_route(request: Request) -> bool:
+    """Does the request's route export (a path segment that starts with
+    `export`: `/export`, `/exports`, `/export.yaml`, `/export/csv`, ...)?"""
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) or request.url.path
+    return any(segment.startswith("export") for segment in path.split("/"))
+
+
+def limit_exports(request: Request, admin, admin_type) -> None:
+    """An export hands out much at once: limited per account and tenant
+    (`app/middleware/rate_limit.py`), once the caller has shown it may export.
+    Every route whose path has a segment that starts with `export` is one, so
+    a new export is limited too (every admin route asks a permission:
+    `tests/test_admin_route_authorization_sweep.py`)."""
+    if not is_export_route(request):
+        return
+    from app.middleware import rate_limit
+
+    rate_limit.enforce(
+        request, "admin_export",
+        account=f"{getattr(admin_type, 'value', admin_type)}:{admin.id}",
+        tenant=getattr(admin, "tenant_id", None) or request.query_params.get("tenant_id") or "platform",
+    )
 
 
 def refuse_until_password_changed(request: Request, admin) -> None:
@@ -80,38 +119,58 @@ def refuse_until_password_changed(request: Request, admin) -> None:
         path = path[len("/v1"):]
     if (request.method, path) in PASSWORD_CHANGE_ROUTES:
         return
-    raise HTTPException(
-        status_code=403,
-        detail={
-            "code": "password_change_required",
-            "message": (
-                "This account's password was generated for it and must be changed first: "
-                "POST /v1/admin/users/me/change-password."
-            ),
-        },
+    raise Refusal(
+        403,
+        "password_change_required",
+        (
+            "This account's password was generated for it and must be changed first: "
+            "POST /v1/admin/users/me/change-password."
+        ),
     )
 
 
 def get_current_admin(
     request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    _bearer: HTTPAuthorizationCredentials = Depends(security),
+    _cookie: Optional[str] = Depends(session_cookie),
     auth_service: UnifiedAuthService = Depends(get_auth_service),
     db: Session = Depends(get_db)
 ) -> tuple[AdminPrincipal, AdminType]:
     """
     Get currently authenticated admin (system or tenant)
 
+    The credential is the `Authorization: Bearer` header, or else the
+    Admin Console's session cookie (`app/core/admin_user/browser_session.py`).
+    A write authenticated by the cookie must come from a listed origin with
+    the session's CSRF token; a dead cookie is answered 401 and expired.
+
     Returns:
         Tuple of (Admin, admin_type) where admin_type is AdminType enum
     """
-    if not credentials:
-        raise HTTPException(status_code=401, detail="Authentication token required")
+    found = browser_session.presented(request)
+    if found is None:
+        raise Refusal(401, SESSION_REQUIRED, "Authentication token required: sign in.")
+    refused_headers = browser_session.clearing_headers() if found.is_cookie else None
 
-    claims = auth_service.token_claims(credentials.credentials)
-    result = auth_service.verify_claims(claims, db) if claims else None
+    # An opaque token (a service account's `bsa_...`) is verified by the
+    # principal that issues it, and never decoded as a session JWT. It is
+    # never a cookie.
+    claims = None
+    bearer = PRINCIPALS.for_bearer(found.token)
+    if bearer is not None and not found.is_cookie:
+        verified = bearer.verify_bearer(db, found.token, client_ip(request))
+        result = (verified[0], verified[1], bearer.name) if verified else None
+    elif bearer is not None:
+        result = None
+    else:
+        claims = auth_service.token_claims(found.token, db)
+        result = auth_service.verify_claims(claims, db) if claims else None
 
     if not result:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+        raise Refusal(401, SESSION_ENDED, "Invalid or expired token: sign in again.", headers=refused_headers)
+
+    if found.is_cookie:
+        browser_session.check_csrf(request, claims or {})
 
     admin, session, admin_type = result
 
@@ -123,10 +182,10 @@ def get_current_admin(
     # `session` is None for a session verified a moment ago (the verifier
     # does not look it up again); its id is the token's `jti` either way.
     request.state.admin_session = session
-    request.state.admin_session_id = getattr(session, "id", None) or claims.get("jti")
+    request.state.admin_session_id = getattr(session, "id", None) or (claims or {}).get("jti")
 
-    # For tenant admins, also store tenant_id
-    if admin_type == AdminType.TENANT_ADMIN_TYPE:
+    # For a principal pinned to a tenant, also store tenant_id
+    if not is_platform_wide(admin_type) and getattr(admin, "tenant_id", None):
         request.state.tenant_id = admin.tenant_id
 
     # Bind the acting admin for AI Resource authorship stamping.
@@ -435,7 +494,7 @@ def require_permission(permission):
                 action=f"unauthorized_access_{permission_str}",
                 admin=admin,
                 admin_type=admin_type,
-                tenant_id=admin.tenant_id if admin_type == AdminType.TENANT_ADMIN_TYPE else None,
+                tenant_id=getattr(admin, "tenant_id", None),
                 success=False,
                 resource_type="permission",
                 resource_id=permission_str,
@@ -455,6 +514,7 @@ def require_permission(permission):
                 detail=f"Permission required: {permission_str}"
             )
 
+        limit_exports(request, admin, admin_type)
         return admin
 
     # What the route requires, readable from the route (its dependant tree).
@@ -493,7 +553,7 @@ def require_permissions(permissions: List[str]) -> Callable:
                 action=f"unauthorized_access_multiple",
                 admin=admin,
                 admin_type=admin_type,
-                tenant_id=admin.tenant_id if admin_type == AdminType.TENANT_ADMIN_TYPE else None,
+                tenant_id=getattr(admin, "tenant_id", None),
                 success=False,
                 resource_type=TenantResourceTypes.PERMISSIONS.value,
                 resource_id=",".join(permissions),
@@ -513,6 +573,7 @@ def require_permissions(permissions: List[str]) -> Callable:
                 detail=f"One of these permissions required: {', '.join(permissions)}"
             )
 
+        limit_exports(request, admin, admin_type)
         return admin
 
     dependency.required_permissions = tuple(permissions)  # type: ignore[attr-defined]
@@ -575,9 +636,10 @@ def require_tenant_resource_access(
 
             return admin, tenant_id, admin_type
 
-        elif admin_type == AdminType.TENANT_ADMIN_TYPE:
-            # Tenant admin automatically uses their tenant_id
-            tenant_id = admin.tenant_id
+        elif PRINCIPALS.get(admin_type) is not None:
+            # A principal pinned to a tenant (a tenant administrator, a
+            # service account) uses its own tenant; it names no other.
+            tenant_id = PRINCIPALS.get(admin_type).resolve_tenant(admin, None)
             request.state.tenant_id = tenant_id
 
             return admin, tenant_id, admin_type

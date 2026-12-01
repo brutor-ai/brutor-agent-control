@@ -25,6 +25,8 @@ import { render, screen, waitFor } from '@testing-library/react';
 import LLModelForm from '../components/llm/config/LLModelForm';
 import { buildLLModelConfig } from '../test/llm/llmModelConfig';
 
+vi.mock('../components/common/ConfirmationDialog', () => ({ useConfirm: () => vi.fn().mockResolvedValue(true) }));
+
 vi.mock('react-hot-toast', () => ({
     default: { success: vi.fn(), error: vi.fn() },
 }));

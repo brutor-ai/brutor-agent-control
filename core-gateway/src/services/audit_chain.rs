@@ -58,10 +58,11 @@
 //! pinned by test for exactly that reason — the same discipline as the
 //! wire-contract constants.
 
+use brutor_time::UtcDateTime;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -77,9 +78,10 @@ use crate::models::db::ProxyLogInsert;
 ///
 /// The format: the tag, then [`V3_FIELDS`], then the JSON decision records
 /// ([`V4_ADDED_FIELDS`]) in their RFC 8785 canonical form, then the
-/// credential that made the call ([`V5_ADDED_FIELDS`]), length-framed
-/// ([`canonical_row_bytes`]).
-pub const CANONICAL_VERSION: &str = "v5";
+/// credential that made the call ([`V5_ADDED_FIELDS`]), then what a delegate
+/// reported and the run-policy decisions ([`V6_ADDED_FIELDS`]),
+/// length-framed ([`canonical_row_bytes`]).
+pub const CANONICAL_VERSION: &str = "v6";
 /// Every row format the verifier computes.
 pub const KNOWN_VERSIONS: &[&str] = &[CANONICAL_VERSION];
 
@@ -119,7 +121,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 /// the writer inserts is on neither list.
 ///
 /// Field ORDER here is not the hash order — [`V3_FIELDS`], then
-/// [`V4_ADDED_FIELDS`], then [`V5_ADDED_FIELDS`] fix that.
+/// [`V4_ADDED_FIELDS`], then [`V5_ADDED_FIELDS`], then [`V6_ADDED_FIELDS`]
+/// fix that.
 /// Adding a field to this struct without adding it there covers nothing;
 /// adding it there without bumping [`CANONICAL_VERSION`] breaks every
 /// historical row.
@@ -127,7 +130,7 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 pub struct CoveredFields {
     pub id: String,
     pub tenant_id: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: UtcDateTime,
     pub proxy_type: String,
     pub proxy_subtype: Option<String>,
     pub actor_agent_id: Option<String>,
@@ -212,6 +215,15 @@ pub struct CoveredFields {
     pub credential_assurance: Option<String>,
     pub credential_ref: Option<String>,
     pub credential_policy_outcome: Option<String>,
+    // v6. The outcome a step reported (a client's run-closing report, an
+    // ingested one, a delegate's on an outbound A2A row), the basis a
+    // delegate gave for it in its sealed form (record ids and the raw text
+    // only as keyed hashes, never in the clear), the gateway's judgement of
+    // that basis, and the run-policy decisions taken on the step.
+    pub outcome_id: Option<String>,
+    pub outcome_basis: Option<serde_json::Value>,
+    pub outcome_basis_conformance: Option<String>,
+    pub run_policy_decisions: Option<serde_json::Value>,
 }
 
 /// The scalar fields of the canonical row, in hash order: the contract
@@ -331,9 +343,42 @@ pub const V5_ADDED_FIELDS: &[&str] = &[
     "credential_policy_outcome",
 ];
 
+/// What a row hashes after [`V5_ADDED_FIELDS`]: the outcome the step
+/// reported (plain string), the basis a delegate gave for it in its sealed
+/// form (RFC 8785 text), the gateway's judgement of that basis (plain
+/// string), and the run-policy decisions taken on the step (RFC 8785 text).
+///
+/// Sealing a reported outcome records what was reported, untampered; it
+/// does not make the report trusted. The basis is sealed only in the form
+/// that names a record by its keyed hash (`rid1:<kid>:<hex>`) and the raw
+/// text by its keyed digest (`rraw1:<kid>:<hex>`); the clear values sit in
+/// `outcome_basis_clear`, outside the chain, where an erasure removes them.
+/// Never reorder, insert or remove: that is a new version.
+pub const V6_ADDED_FIELDS: &[&str] = &[
+    "outcome_id",
+    "outcome_basis",
+    "outcome_basis_conformance",
+    "run_policy_decisions",
+];
+
+/// The covered fields that are JSON documents, hashed as their RFC 8785
+/// text: the six of [`V4_ADDED_FIELDS`], then `outcome_basis` and
+/// `run_policy_decisions`. Every one is made exact before sealing
+/// ([`make_sealed_json_exact`]).
+pub const SEALED_JSON_FIELDS: &[&str] = &[
+    "compliance_tags",
+    "guardrails_skipped",
+    "guardrails_degraded",
+    "pre_action_state",
+    "custom_metadata",
+    "tags",
+    "outcome_basis",
+    "run_policy_decisions",
+];
+
 /// Why a `proxy_logs` column is outside the chain. Every column the writer
 /// inserts is either covered ([`V3_FIELDS`], [`V4_ADDED_FIELDS`],
-/// [`V5_ADDED_FIELDS`]) or on
+/// [`V5_ADDED_FIELDS`], [`V6_ADDED_FIELDS`]) or on
 /// [`CHAIN_EXCLUDED_COLUMNS`] with
 /// one of these reasons — the guard that stops the next column landing
 /// outside the chain by accident (as columns have before).
@@ -372,7 +417,7 @@ pub enum Excluded {
 
 /// Every `proxy_logs` column outside the chain, with the reason. The
 /// control plane pins the same map against its ORM
-/// (`tests/test_audit_chain_v3.py`, `tests/test_audit_chain_v5.py`).
+/// (`tests/test_audit_chain_v3.py`, `tests/test_audit_chain_v6.py`).
 pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
     ("chain_id", Excluded::ChainMechanics),
     ("chain_seq", Excluded::ChainMechanics),
@@ -383,12 +428,25 @@ pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
     ("request_body_preview", Excluded::RemovableContent),
     ("response_headers", Excluded::RemovableContent),
     ("response_body_preview", Excluded::RemovableContent),
+    // The keyring versions the keyed PII placeholders in the stored bodies
+    // name: derived from the bodies, which are outside the chain, and
+    // cleared with them when retention prunes or erasure removes them.
+    ("pii_placeholder_kids", Excluded::RemovableContent),
     ("idp_user_email", Excluded::ErasableIdentifier),
     ("idp_user_username", Excluded::ErasableIdentifier),
     ("gateway_user_username", Excluded::ErasableIdentifier),
     ("client_ip", Excluded::ErasableIdentifier),
+    // The client address's network (its /24 or /48) is an identifier
+    // erasure clears; its class and cloud or AS label are labels beside it.
+    ("source_network", Excluded::ErasableIdentifier),
     ("user_agent", Excluded::ErasableIdentifier),
+    // The clear record ids and raw text of a delegate's basis. The sealed
+    // `outcome_basis` holds their keyed hashes, which stay after an erasure
+    // removes these.
+    ("outcome_basis_clear", Excluded::ErasableIdentifier),
     ("api_key_name", Excluded::Label),
+    ("network_class", Excluded::Label),
+    ("network_label", Excluded::Label),
     ("correlation_id", Excluded::CallerCorrelation),
     ("parent_request_id", Excluded::CallerCorrelation),
     ("request_id", Excluded::CallerCorrelation),
@@ -399,10 +457,6 @@ pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
     ("step_id", Excluded::CallerCorrelation),
     ("step_name", Excluded::CallerCorrelation),
     ("turn_seq", Excluded::CallerCorrelation),
-    // The outcome a client (or, on an outbound A2A row, a
-    // delegate) REPORTED: a caller-asserted label judged at the run level
-    // against the contract, never a governance input of the call itself.
-    ("outcome_id", Excluded::CallerCorrelation),
     ("request_size_bytes", Excluded::Metering),
     ("response_size_bytes", Excluded::Metering),
     ("duration_ms", Excluded::Metering),
@@ -410,6 +464,17 @@ pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
     ("llm_completion_tokens", Excluded::Metering),
     ("llm_total_tokens", Excluded::Metering),
     ("llm_estimated_cost_usd", Excluded::Metering),
+    // The declared price of a dispatched priced call, the mark of an
+    // unpriced one, its price kind, and the mark of a charge waived on an
+    // error: metering beside the model cost.
+    ("tool_cost_usd", Excluded::Metering),
+    ("tool_unpriced", Excluded::Metering),
+    ("priced_kind", Excluded::Metering),
+    ("tool_charge_waived", Excluded::Metering),
+    // What the price was declared as: metering beside the price.
+    ("tool_list_currency", Excluded::Metering),
+    ("tool_list_price", Excluded::Metering),
+    ("tool_fx_rate", Excluded::Metering),
     ("media_images_generated", Excluded::Metering),
     ("media_audio_chars", Excluded::Metering),
     ("media_audio_seconds_input", Excluded::Metering),
@@ -443,7 +508,7 @@ pub const CHAIN_EXCLUDED_COLUMNS: &[(&str, Excluded)] = &[
 
 /// The `SELECT` list matching [`CoveredFields`]. Kept beside the struct so
 /// the two are edited together; a unit test pins it to [`V3_FIELDS`] +
-/// [`V4_ADDED_FIELDS`] + [`V5_ADDED_FIELDS`].
+/// [`V4_ADDED_FIELDS`] + [`V5_ADDED_FIELDS`] + [`V6_ADDED_FIELDS`].
 pub const COVERED_SELECT: &str = "\
     id, tenant_id, timestamp, proxy_type, proxy_subtype, \
     actor_agent_id, subject_id, subject_kind, api_key_id, resource_group_id, \
@@ -465,7 +530,8 @@ pub const COVERED_SELECT: &str = "\
     trace_root_kind, trace_continuity, run_end_state, deciding_model, \
     compliance_tags, guardrails_skipped, guardrails_degraded, pre_action_state, \
     custom_metadata, tags, \
-    credential_kind, credential_assurance, credential_ref, credential_policy_outcome";
+    credential_kind, credential_assurance, credential_ref, credential_policy_outcome, \
+    outcome_id, outcome_basis, outcome_basis_conformance, run_policy_decisions";
 
 impl From<&ProxyLogInsert> for CoveredFields {
     fn from(l: &ProxyLogInsert) -> Self {
@@ -548,6 +614,10 @@ impl From<&ProxyLogInsert> for CoveredFields {
             credential_assurance: l.credential_assurance.clone(),
             credential_ref: l.credential_ref.clone(),
             credential_policy_outcome: l.credential_policy_outcome.clone(),
+            outcome_id: l.outcome_id.clone(),
+            outcome_basis: l.outcome_basis.clone(),
+            outcome_basis_conformance: l.outcome_basis_conformance.clone(),
+            run_policy_decisions: l.run_policy_decisions.clone(),
         }
     }
 }
@@ -555,10 +625,10 @@ impl From<&ProxyLogInsert> for CoveredFields {
 /// The bytes a row's hash covers:
 ///
 /// ```text
-/// "v5" 0x00                                   -- the tag
+/// "v6" 0x00                                   -- the tag
 /// for each field in V3_FIELDS, then each in V4_ADDED_FIELDS (a JSON
-/// document as its RFC 8785 text), then each in V5_ADDED_FIELDS (see
-/// `row_values`), then prev_hash:
+/// document as its RFC 8785 text), then each in V5_ADDED_FIELDS, then each
+/// in V6_ADDED_FIELDS (see `row_values`), then prev_hash:
 ///     NULL       -> 0x00
 ///     present s  -> 0x01 ‖ u32_be(len(utf8(s))) ‖ utf8(s)
 /// ```
@@ -586,7 +656,7 @@ pub fn canonical_row_bytes(f: &CoveredFields, prev_hash: &str) -> Vec<u8> {
 /// on Linux carries nanoseconds, while Postgres stores (and the verifier
 /// reads back) microseconds. Truncating to microseconds here matches what
 /// `timestamptz` stores, so writer and verifier agree by construction.
-pub fn v3_timestamp(ts: &chrono::DateTime<chrono::Utc>) -> String {
+pub fn v3_timestamp(ts: &UtcDateTime) -> String {
     ts.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
@@ -678,7 +748,9 @@ pub fn v3_values(f: &CoveredFields) -> Vec<(&'static str, Option<String>)> {
 
 /// A row's field values in hash order: [`v3_values`], then each
 /// [`V4_ADDED_FIELDS`] column as its RFC 8785 text, then each
-/// [`V5_ADDED_FIELDS`] value as it is.
+/// [`V5_ADDED_FIELDS`] value as it is, then [`V6_ADDED_FIELDS`]:
+/// `outcome_id` and `outcome_basis_conformance` as they are,
+/// `outcome_basis` and `run_policy_decisions` as their RFC 8785 text.
 ///
 /// SQL NULL and a JSON `null` document are the same absence (`None`): the
 /// database driver, the ORM of an exporter and a JSON export cannot all keep
@@ -703,6 +775,13 @@ pub fn row_values(f: &CoveredFields) -> Vec<(&'static str, Option<String>)> {
             "credential_policy_outcome",
             f.credential_policy_outcome.clone(),
         ),
+        ("outcome_id", f.outcome_id.clone()),
+        ("outcome_basis", j(&f.outcome_basis)),
+        (
+            "outcome_basis_conformance",
+            f.outcome_basis_conformance.clone(),
+        ),
+        ("run_policy_decisions", j(&f.run_policy_decisions)),
     ]);
     out
 }
@@ -712,10 +791,10 @@ pub fn row_values(f: &CoveredFields) -> Vec<(&'static str, Option<String>)> {
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The sealed JSON columns of a row about to be written, in
-/// [`V4_ADDED_FIELDS`] order (pinned by `every_sealed_json_column_is_made_exact`).
+/// [`SEALED_JSON_FIELDS`] order (pinned by `every_sealed_json_column_is_made_exact`).
 fn sealed_json_columns(
     row: &mut ProxyLogInsert,
-) -> [(&'static str, &mut Option<serde_json::Value>); 6] {
+) -> [(&'static str, &mut Option<serde_json::Value>); 8] {
     [
         ("compliance_tags", &mut row.compliance_tags),
         ("guardrails_skipped", &mut row.guardrails_skipped),
@@ -723,13 +802,15 @@ fn sealed_json_columns(
         ("pre_action_state", &mut row.pre_action_state),
         ("custom_metadata", &mut row.custom_metadata),
         ("tags", &mut row.tags),
+        ("outcome_basis", &mut row.outcome_basis),
+        ("run_policy_decisions", &mut row.run_policy_decisions),
     ]
 }
 
 /// Make every integer in the row's sealed JSON
 /// columns one the row hash can tell from its neighbours.
 ///
-/// The v4 hash covers these columns as RFC 8785 text, and RFC 8785 prints
+/// The hash covers these columns as RFC 8785 text, and RFC 8785 prints
 /// every number as the IEEE-754 double it denotes: `9007199254740993` and
 /// `9007199254740992` are the same text, so the same row hash. An integer
 /// above 2^53 − 1 in a sealed column could therefore be edited within one
@@ -985,22 +1066,189 @@ pub struct ChainRange {
 // Signing
 // ---------------------------------------------------------------------------
 
-/// The process signing key, if one is configured.
+/// The key the audit shapes (checkpoints, export and report manifests,
+/// prune records) are signed with.
 ///
-/// Absent key → no checkpoints. The hash chain still runs, which is the honest
-/// degradation: rows remain internally linked (modification is detectable) but
-/// unattested (wholesale rewriting is not). Refusing to serve traffic over a
-/// missing audit key would turn an evidence-quality setting into an outage.
-fn signing_key() -> Option<&'static SigningKey> {
-    static KEY: OnceLock<Option<SigningKey>> = OnceLock::new();
-    KEY.get_or_init(|| signing_key_from(&crate::env_vars::process()).ok().flatten())
+/// Either a local Ed25519 seed (`BRUTOR_AUDIT_SIGNING_KEY`) or a key held
+/// by the keyring's key backend (`BRUTOR_AUDIT_SIGNING_KEY_REF`): an AWS
+/// KMS or Azure Key Vault key (ECDSA P-256), a Vault Transit key or a
+/// PKCS#11 private key (P-256 or Ed25519), a Cloud KMS key version. A
+/// backend key signs inside the backend; its private half never reaches
+/// the process.
+pub enum AuditSigner {
+    Local(Box<SigningKey>),
+    Backend {
+        backend: std::sync::Arc<dyn brutor_keyring::KeyBackend>,
+        key_ref: String,
+        algorithm: brutor_keyring::signing::SigningAlgorithm,
+        /// The public half in its normal form
+        /// ([`brutor_verify::audit::normalize_public_key`]).
+        public_key: String,
+    },
+}
+
+/// Why a signature could not be made.
+#[derive(Debug, thiserror::Error)]
+pub enum SignError {
+    #[error("no audit signing key is configured")]
+    NotConfigured,
+    #[error("the audit key's backend did not sign: {0}")]
+    Backend(String),
+    #[error(
+        "the audit key's backend returned a signature that does not verify under its public key"
+    )]
+    Unverifiable,
+}
+
+impl AuditSigner {
+    /// A signer for `key_ref` on `backend`, after asking the backend for its
+    /// public half: refused when the backend does not sign, the key is not
+    /// Ed25519 or P-256, or a probe signature does not verify under it.
+    pub async fn from_backend(
+        backend: std::sync::Arc<dyn brutor_keyring::KeyBackend>,
+        key_ref: &str,
+    ) -> Result<Self, String> {
+        let name = backend.name().to_owned();
+        let signer = backend
+            .signer()
+            .ok_or_else(|| format!("the key backend {name} does not sign"))?;
+        let public = signer.public_key(key_ref).await.map_err(|e| {
+            format!("the key backend {name} gave no public key for the audit key: {e}")
+        })?;
+        let (public_key, _) = brutor_verify::audit::normalize_public_key_bytes(&public.spki_der)
+            .ok_or_else(|| format!("the audit key on {name} is not an Ed25519 or P-256 key"))?;
+        let me = Self::Backend {
+            backend: backend.clone(),
+            key_ref: public.key_ref.clone(),
+            algorithm: public.algorithm,
+            public_key,
+        };
+        // A probe in a shape nothing else signs: the key answers, and its
+        // answers verify under the public half the backend named.
+        me.sign(b"brutor-audit-signer-probe\0")
+            .await
+            .map_err(|e| format!("the audit key on {name} does not sign: {e}"))?;
+        Ok(me)
+    }
+
+    /// The public half: Ed25519 raw (64 hex) or P-256 SPKI DER (182 hex).
+    pub fn public_key(&self) -> String {
+        match self {
+            Self::Local(k) => hex::encode(k.verifying_key().to_bytes()),
+            Self::Backend { public_key, .. } => public_key.clone(),
+        }
+    }
+
+    /// Where the key lives, for the health report: `local` or the backend's
+    /// name.
+    pub fn custody(&self) -> String {
+        match self {
+            Self::Local(_) => "local".to_owned(),
+            Self::Backend { backend, .. } => backend.name().to_owned(),
+        }
+    }
+
+    /// The algorithm's wire name.
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Self::Local(_) => brutor_keyring::signing::SigningAlgorithm::Ed25519.as_str(),
+            Self::Backend { algorithm, .. } => algorithm.as_str(),
+        }
+    }
+
+    /// Sign `message`; the 64-byte signature in hex. A backend's answer is
+    /// checked under the key's public half before it is used: a signature
+    /// that does not verify is never written as evidence.
+    pub async fn sign(&self, message: &[u8]) -> Result<String, SignError> {
+        match self {
+            Self::Local(k) => Ok(hex::encode(k.sign(message).to_bytes())),
+            Self::Backend {
+                backend,
+                key_ref,
+                algorithm,
+                public_key,
+            } => {
+                let signer = backend.signer().ok_or_else(|| {
+                    SignError::Backend(format!("{} does not sign", backend.name()))
+                })?;
+                let sig = signer
+                    .sign(key_ref, *algorithm, message)
+                    .await
+                    .map_err(|e| SignError::Backend(e.to_string()))?;
+                let sig = hex::encode(sig);
+                if !brutor_verify::audit::verify_signature(public_key, message, &sig) {
+                    return Err(SignError::Unverifiable);
+                }
+                Ok(sig)
+            }
+        }
+    }
+}
+
+/// The signer installed at start from a backend key
+/// ([`install_configured_signer`]).
+static BACKEND_SIGNER: OnceLock<AuditSigner> = OnceLock::new();
+
+/// The process signer: the backend key installed at start, else the local
+/// seed. `None` when neither is configured: the rows are still hash-chained
+/// and nothing is signed. The health report then shows the chain as
+/// unsigned, a critical (`signing_status`).
+pub fn signer() -> Option<&'static AuditSigner> {
+    if let Some(s) = BACKEND_SIGNER.get() {
+        return Some(s);
+    }
+    static LOCAL: OnceLock<Option<AuditSigner>> = OnceLock::new();
+    LOCAL
+        .get_or_init(|| {
+            signing_key_from(&crate::env_vars::process())
+                .ok()
+                .flatten()
+                .map(|key| AuditSigner::Local(Box::new(key)))
+        })
         .as_ref()
 }
 
-/// The signing key `env` configures (`BRUTOR_AUDIT_SIGNING_KEY`); `None`
+/// At start, after the keyring's backends are connected: when
+/// `BRUTOR_AUDIT_SIGNING_KEY_REF` names a key, install the signer for it on
+/// the active key backend. An error refuses the start: a key reference that
+/// does not sign would leave the chain unsigned while the configuration
+/// says it is signed.
+pub async fn install_configured_signer(
+    backend: Option<std::sync::Arc<dyn brutor_keyring::KeyBackend>>,
+) -> Result<(), String> {
+    let env = crate::env_vars::process();
+    let Some(key_ref) = signing_key_ref_from(&env).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    if BACKEND_SIGNER.get().is_some() {
+        return Ok(());
+    }
+    let backend = backend.ok_or_else(|| {
+        "BRUTOR_AUDIT_SIGNING_KEY_REF is set, and no key backend is configured \
+         (BRUTOR_KEYRING_BACKEND): the local backend holds no signing keys"
+            .to_owned()
+    })?;
+    let signer = AuditSigner::from_backend(backend, &key_ref).await?;
+    tracing::info!(
+        backend = %signer.custody(),
+        algorithm = signer.algorithm(),
+        public_key = %signer.public_key(),
+        "audit chain: signing with a key backend key"
+    );
+    let _ = install_signer(signer);
+    Ok(())
+}
+
+/// Install `signer` as the process signer, ahead of the local seed. The
+/// first install wins; a later one is handed back. Used at start
+/// ([`install_configured_signer`]) and by tests that need a known key.
+pub fn install_signer(signer: AuditSigner) -> Result<(), AuditSigner> {
+    BACKEND_SIGNER.set(signer)
+}
+
+/// The signing seed `env` configures (`BRUTOR_AUDIT_SIGNING_KEY`); `None`
 /// when it is unset. A value that is not a 32-byte seed in hexadecimal is
-/// refused: the gateway does not start with it (`config::check`). It used to
-/// read as "no key", and the chain ran without checkpoints.
+/// refused: the gateway does not start with it (`config::check`).
 pub fn signing_key_from(
     env: &crate::env_registry::Env,
 ) -> Result<Option<SigningKey>, crate::env_registry::EnvError> {
@@ -1013,9 +1261,92 @@ pub fn signing_key_from(
         .ok_or_else(|| crate::env_vars::invalid(var, var.accepted))
 }
 
+/// The backend key reference `env` configures
+/// (`BRUTOR_AUDIT_SIGNING_KEY_REF`). Refused together with a local seed: one
+/// key signs the chain.
+pub fn signing_key_ref_from(
+    env: &crate::env_registry::Env,
+) -> Result<Option<String>, crate::env_registry::EnvError> {
+    let var = &crate::env_vars::BRUTOR_AUDIT_SIGNING_KEY_REF;
+    let Some(raw) = env.string(var).filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if env
+        .string(&crate::env_vars::BRUTOR_AUDIT_SIGNING_KEY)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(crate::env_vars::invalid(
+            var,
+            "unset when BRUTOR_AUDIT_SIGNING_KEY is set (one key signs the audit chain)",
+        ));
+    }
+    Ok(Some(raw.trim().to_owned()))
+}
+
+/// Under `BRUTOR_REQUIRE_SIGNED_EVIDENCE_ENABLED`, the audit chain must
+/// have a key: a seed or a key reference. Checked with the rest of the
+/// configuration (`config::check`), so the start is refused.
+pub fn check_required(env: &crate::env_registry::Env) -> Result<(), crate::env_registry::EnvError> {
+    if !env.flag(&crate::env_vars::BRUTOR_REQUIRE_SIGNED_EVIDENCE_ENABLED) {
+        return Ok(());
+    }
+    let seed = env
+        .string(&crate::env_vars::BRUTOR_AUDIT_SIGNING_KEY)
+        .is_some_and(|s| !s.trim().is_empty());
+    if seed || signing_key_ref_from(env)?.is_some() {
+        return Ok(());
+    }
+    Err(crate::env_vars::invalid(
+        &crate::env_vars::BRUTOR_AUDIT_SIGNING_KEY,
+        "set (or BRUTOR_AUDIT_SIGNING_KEY_REF) while BRUTOR_REQUIRE_SIGNED_EVIDENCE_ENABLED is on",
+    ))
+}
+
+/// The signing state the health report shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct SigningStatus {
+    /// `signed` or `unsigned`.
+    pub state: &'static str,
+    /// `critical` when unsigned, else `ok`.
+    pub severity: &'static str,
+    /// `local` or the key backend's name; absent when unsigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custody: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    pub detail: &'static str,
+}
+
+/// Whether, and with what, the audit chain is signed.
+pub fn signing_status() -> SigningStatus {
+    match signer() {
+        Some(s) => SigningStatus {
+            state: "signed",
+            severity: "ok",
+            custody: Some(s.custody()),
+            algorithm: Some(s.algorithm()),
+            public_key: Some(s.public_key()),
+            detail: "every flushed batch of audit rows is covered by a signed checkpoint",
+        },
+        None => SigningStatus {
+            state: "unsigned",
+            severity: "critical",
+            custody: None,
+            algorithm: None,
+            public_key: None,
+            detail: "no audit signing key is configured: the rows are hash-chained and \
+                     nothing signs them, so whoever can write the database can rewrite \
+                     the chain undetected. Set BRUTOR_AUDIT_SIGNING_KEY or \
+                     BRUTOR_AUDIT_SIGNING_KEY_REF.",
+        },
+    }
+}
+
 /// Whether checkpointing is active in this process.
 pub fn is_signing_enabled() -> bool {
-    signing_key().is_some()
+    signer().is_some()
 }
 
 /// The bytes a checkpoint signature covers: null-separated fields, tagged
@@ -1042,15 +1373,70 @@ pub fn canonical_checkpoint_bytes_tagged(range: &ChainRange, tag: &str) -> Vec<u
     out
 }
 
-/// Sign a range. `None` when no key is configured.
-pub fn sign_range(range: &ChainRange) -> Option<SignedCheckpoint> {
-    let key = signing_key()?;
-    let sig = key.sign(&canonical_checkpoint_bytes(range));
-    Some(SignedCheckpoint {
+/// Sign a range.
+pub async fn sign_range(range: &ChainRange) -> Result<SignedCheckpoint, SignError> {
+    let signer = signer().ok_or(SignError::NotConfigured)?;
+    let signature = signer.sign(&canonical_checkpoint_bytes(range)).await?;
+    Ok(SignedCheckpoint {
         range: range.clone(),
-        signature: hex::encode(sig.to_bytes()),
-        public_key: hex::encode(key.verifying_key().to_bytes()),
+        signature,
+        public_key: signer.public_key(),
     })
+}
+
+/// Seal a prune record: `(signature, public_key)`.
+pub async fn seal_prune(
+    record: &brutor_verify::audit::PruneRecord,
+) -> Result<(String, String), SignError> {
+    let signer = signer().ok_or(SignError::NotConfigured)?;
+    let signature = signer
+        .sign(&brutor_verify::audit::canonical_prune_bytes(record))
+        .await?;
+    Ok((signature, signer.public_key()))
+}
+
+/// The prune record shapes (from `brutor-verify`, which owns their sealed
+/// bytes), for callers that link only the gateway.
+pub use brutor_verify::audit::{PruneRecord, PrunedRun, canonical_prune_bytes};
+
+/// A prune record's `pruned_at`: RFC 3339 UTC with microseconds, the
+/// precision Postgres keeps, so the stored time formats back to the sealed
+/// bytes.
+pub fn seal_time(t: UtcDateTime) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+}
+
+/// Store a prune record with its seal (`None`: no key configured).
+pub async fn insert_prune(
+    pool: &sqlx::PgPool,
+    record: &brutor_verify::audit::PruneRecord,
+    seal: Option<&(String, String)>,
+) -> Result<(), sqlx::Error> {
+    let pruned_at = UtcDateTime::parse_rfc3339(&record.pruned_at)
+        .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let row_count =
+        i32::try_from(record.row_count).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    sqlx::query(
+        "INSERT INTO audit_chain_prunes \
+         (id, chain_id, tenant_id, seq_min, seq_max, row_count, runs, reason, actor, pruned_at, \
+          signature, public_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(&record.id)
+    .bind(&record.chain_id)
+    .bind(&record.tenant_id)
+    .bind(record.seq_min)
+    .bind(record.seq_max)
+    .bind(row_count)
+    .bind(serde_json::to_value(&record.runs).unwrap_or_default())
+    .bind(&record.reason)
+    .bind(&record.actor)
+    .bind(pruned_at)
+    .bind(seal.map(|s| s.0.as_str()))
+    .bind(seal.map(|s| s.1.as_str()))
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// What an export manifest attests to.
@@ -1171,54 +1557,35 @@ pub fn canonical_report_manifest_bytes(m: &ReportManifest) -> Vec<u8> {
     out
 }
 
-/// Sign a report manifest. `None` when no key is configured.
-pub fn sign_report_manifest(m: &ReportManifest) -> Option<(String, String)> {
-    let key = signing_key()?;
-    let sig = key.sign(&canonical_report_manifest_bytes(m));
-    Some((
-        hex::encode(sig.to_bytes()),
-        hex::encode(key.verifying_key().to_bytes()),
-    ))
+/// Sign a report manifest: `(signature, public_key)`.
+pub async fn sign_report_manifest(m: &ReportManifest) -> Result<(String, String), SignError> {
+    let signer = signer().ok_or(SignError::NotConfigured)?;
+    let signature = signer.sign(&canonical_report_manifest_bytes(m)).await?;
+    Ok((signature, signer.public_key()))
 }
 
-/// Sign an export manifest. `None` when no key is configured.
-pub fn sign_manifest(m: &ExportManifest) -> Option<(String, String)> {
-    let key = signing_key()?;
-    let sig = key.sign(&canonical_manifest_bytes(m));
-    Some((
-        hex::encode(sig.to_bytes()),
-        hex::encode(key.verifying_key().to_bytes()),
-    ))
+/// Sign an export manifest: `(signature, public_key)`.
+pub async fn sign_manifest(m: &ExportManifest) -> Result<(String, String), SignError> {
+    let signer = signer().ok_or(SignError::NotConfigured)?;
+    let signature = signer.sign(&canonical_manifest_bytes(m)).await?;
+    Ok((signature, signer.public_key()))
 }
 
 /// Verify an export manifest against a trusted key.
 pub fn verify_manifest(m: &ExportManifest, signature: &str, public_key: &str) -> CheckpointTrust {
-    let Ok(sig_bytes) = hex::decode(signature) else {
-        return CheckpointTrust::BadSignature;
-    };
-    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
-        return CheckpointTrust::BadSignature;
-    };
-    let Ok(pk_bytes) = hex::decode(public_key) else {
-        return CheckpointTrust::BadSignature;
-    };
-    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
-        return CheckpointTrust::BadSignature;
-    };
-    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
-        return CheckpointTrust::BadSignature;
-    };
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
     let signed = [SIGNED_SHAPE_VERSION, SIGNED_SHAPE_VERSION_V1]
         .iter()
         .any(|tag| {
-            vk.verify_strict(&canonical_manifest_bytes_tagged(m, tag), &sig)
-                .is_ok()
+            brutor_verify::audit::verify_signature(
+                public_key,
+                &canonical_manifest_bytes_tagged(m, tag),
+                signature,
+            )
         });
     if !signed {
         return CheckpointTrust::BadSignature;
     }
-    if trusted_keys().contains(&public_key.to_ascii_lowercase()) {
+    if is_trusted_key(public_key) {
         CheckpointTrust::Trusted
     } else {
         CheckpointTrust::UntrustedKey
@@ -1248,17 +1615,17 @@ pub fn trusted_keys_from(
     env.list(var)
         .into_iter()
         .map(|candidate| {
-            let candidate = candidate.to_ascii_lowercase();
-            crate::env_vars::hex_32(&candidate)
-                .map(|_| candidate)
+            brutor_verify::audit::normalize_public_key(&candidate)
+                .map(|(key, _)| key)
                 .ok_or_else(|| crate::env_vars::invalid(var, var.accepted))
         })
         .collect()
 }
 
-/// Public keys this deployment will accept a checkpoint signature from.
+/// Public keys this deployment will accept a checkpoint signature from,
+/// besides the current signer's ([`is_trusted_key`] adds it).
 ///
-/// The current signing key's public half is always included, so a
+/// The current signing key's public half is always trusted, so a
 /// single-key deployment needs no extra configuration and rotation is purely
 /// additive.
 ///
@@ -1272,9 +1639,6 @@ fn trusted_keys() -> &'static std::collections::HashSet<String> {
     static KEYS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let mut set = std::collections::HashSet::new();
-        if let Some(key) = signing_key() {
-            set.insert(hex::encode(key.verifying_key().to_bytes()));
-        }
         set.extend(trusted_keys_from(&crate::env_vars::process()).unwrap_or_default());
         set
     })
@@ -1282,7 +1646,16 @@ fn trusted_keys() -> &'static std::collections::HashSet<String> {
 
 /// Whether any signing key is configured for this deployment.
 pub fn has_trusted_keys() -> bool {
-    !trusted_keys().is_empty()
+    signer().is_some() || !trusted_keys().is_empty()
+}
+
+/// Whether `public_key` (any spelling) is one this deployment trusts.
+pub fn is_trusted_key(public_key: &str) -> bool {
+    // The current signer's key is always trusted, read at each call: the
+    // signer can be installed after the configured set was first read.
+    brutor_verify::audit::normalize_public_key(public_key).is_some_and(|(key, _)| {
+        signer().is_some_and(|s| s.public_key() == key) || trusted_keys().contains(&key)
+    })
 }
 
 /// What a checkpoint's signature is worth.
@@ -1308,7 +1681,7 @@ pub fn verify_checkpoint_trust(cp: &SignedCheckpoint) -> CheckpointTrust {
     if !verify_signature(cp) {
         return CheckpointTrust::BadSignature;
     }
-    if trusted_keys().contains(&cp.public_key.to_ascii_lowercase()) {
+    if is_trusted_key(&cp.public_key) {
         CheckpointTrust::Trusted
     } else {
         CheckpointTrust::UntrustedKey
@@ -1318,30 +1691,16 @@ pub fn verify_checkpoint_trust(cp: &SignedCheckpoint) -> CheckpointTrust {
 /// Signature-only check, without the trust question. Private on purpose:
 /// callers should be forced to think about which key signed.
 fn verify_signature(cp: &SignedCheckpoint) -> bool {
-    let Ok(pk_bytes) = hex::decode(&cp.public_key) else {
-        return false;
-    };
-    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
-        return false;
-    };
-    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
-        return false;
-    };
-    let Ok(sig_bytes) = hex::decode(&cp.signature) else {
-        return false;
-    };
-    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
-        return false;
-    };
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
     // Current tag first; the pre-a171 tag keeps checkpoints signed before
-    // the row format first moved verifiable (they were silently reading as
-    // bad signatures while the two tags were one).
+    // the row format first moved verifiable.
     [SIGNED_SHAPE_VERSION, SIGNED_SHAPE_VERSION_V1]
         .iter()
         .any(|tag| {
-            vk.verify_strict(&canonical_checkpoint_bytes_tagged(&cp.range, tag), &sig)
-                .is_ok()
+            brutor_verify::audit::verify_signature(
+                &cp.public_key,
+                &canonical_checkpoint_bytes_tagged(&cp.range, tag),
+                &cp.signature,
+            )
         })
 }
 
@@ -1357,7 +1716,7 @@ pub fn verify_checkpoint(cp: &SignedCheckpoint) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Timelike};
+    use brutor_time::UtcDateTime;
 
     fn log(id: &str) -> ProxyLogInsert {
         let mut l = crate::services::proxy_logger::build_proxy_log(
@@ -1402,7 +1761,7 @@ mod tests {
             "corr",
         );
         l.id = id.to_string();
-        l.timestamp = chrono::Utc.with_ymd_and_hms(2026, 8, 7, 12, 0, 0).unwrap();
+        l.timestamp = UtcDateTime::from_ymd_hms(2026, 8, 7, 12, 0, 0).unwrap();
         l
     }
 
@@ -1416,7 +1775,7 @@ mod tests {
         // build pass.
         let h = hash_row(&log("row-1"), GENESIS_HASH);
         assert_eq!(
-            h, "13689782eb2fb980c5eeaa7cbfd1dfdea6eeded921f9f198a1f45374067f91df",
+            h, "ed725924c3120deb870e11cae9e65e672958eeb95e0b866ef18c4fb5604f88d1",
             "canonical row bytes changed — see the comment above before touching this",
         );
     }
@@ -1593,6 +1952,207 @@ mod tests {
         assert_eq!(verify_checkpoint_trust(&cp), CheckpointTrust::BadSignature);
     }
 
+    // -- the signer on a key backend -----------------------------------
+
+    /// A key backend that holds one Ed25519 signing key, and can be told
+    /// to answer with a signature by another key.
+    struct FakeSigningBackend {
+        key: SigningKey,
+        lie: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl brutor_keyring::KeyBackend for FakeSigningBackend {
+        fn name(&self) -> &str {
+            "fake_kms"
+        }
+        fn default_key_ref(&self) -> Option<String> {
+            None
+        }
+        async fn wrap(
+            &self,
+            key_ref: &str,
+            _plaintext: &[u8],
+            _aad: &[u8],
+        ) -> Result<brutor_keyring::WrappedKey, brutor_keyring::BackendError> {
+            Err(brutor_keyring::BackendError::Refused {
+                backend: "fake_kms".into(),
+                key_ref: key_ref.into(),
+                reason: "signing only".into(),
+            })
+        }
+        async fn unwrap(
+            &self,
+            _wrapped: &brutor_keyring::WrappedKey,
+            _aad: &[u8],
+        ) -> Result<brutor_keyring::SecretBytes, brutor_keyring::BackendError> {
+            Err(brutor_keyring::BackendError::NotConfigured(
+                "fake_kms".into(),
+            ))
+        }
+        async fn health(&self) -> brutor_keyring::BackendHealth {
+            brutor_keyring::BackendHealth::healthy(
+                "fake_kms",
+                None,
+                brutor_keyring::Protection::Software,
+                "fake",
+            )
+        }
+        fn signer(&self) -> Option<&dyn brutor_keyring::signing::KeySigner> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl brutor_keyring::signing::KeySigner for FakeSigningBackend {
+        async fn public_key(
+            &self,
+            key_ref: &str,
+        ) -> Result<brutor_keyring::signing::PublicKey, brutor_keyring::BackendError> {
+            Ok(brutor_keyring::signing::PublicKey {
+                key_ref: format!("{key_ref}/versions/1"),
+                algorithm: brutor_keyring::signing::SigningAlgorithm::Ed25519,
+                spki_der: brutor_keyring::signing::ed25519_spki(
+                    &self.key.verifying_key().to_bytes(),
+                )
+                .unwrap(),
+            })
+        }
+        async fn sign(
+            &self,
+            _key_ref: &str,
+            _algorithm: brutor_keyring::signing::SigningAlgorithm,
+            message: &[u8],
+        ) -> Result<Vec<u8>, brutor_keyring::BackendError> {
+            let key = if self.lie {
+                SigningKey::from_bytes(&[99u8; 32])
+            } else {
+                self.key.clone()
+            };
+            Ok(key.sign(message).to_bytes().to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_key_signs_checkpoints_that_verify_under_its_public_half() {
+        let backend = std::sync::Arc::new(FakeSigningBackend {
+            key: SigningKey::from_bytes(&[5u8; 32]),
+            lie: false,
+        });
+        let signer = AuditSigner::from_backend(backend.clone(), "audit-key")
+            .await
+            .unwrap();
+        // The SPKI the backend gave is normalised to the raw key.
+        assert_eq!(
+            signer.public_key(),
+            hex::encode(backend.key.verifying_key().to_bytes())
+        );
+        assert_eq!(signer.custody(), "fake_kms");
+        let range = ChainRange {
+            chain_id: "chain-k".into(),
+            seq_start: 0,
+            seq_end: 3,
+            head_hash: "ab".repeat(32),
+        };
+        let signature = signer
+            .sign(&canonical_checkpoint_bytes(&range))
+            .await
+            .unwrap();
+        let cp = SignedCheckpoint {
+            range,
+            signature,
+            public_key: signer.public_key(),
+        };
+        assert!(verify_signature(&cp));
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_signs_with_another_key_is_refused() {
+        let backend = std::sync::Arc::new(FakeSigningBackend {
+            key: SigningKey::from_bytes(&[5u8; 32]),
+            lie: true,
+        });
+        // The probe at start catches it: the gateway does not start.
+        let err = AuditSigner::from_backend(backend.clone(), "audit-key")
+            .await
+            .err()
+            .expect("refused");
+        assert!(err.contains("does not sign"), "{err}");
+        // And a signer whose backend starts lying later never returns the
+        // signature it got.
+        let signer = AuditSigner::Backend {
+            backend,
+            key_ref: "audit-key".into(),
+            algorithm: brutor_keyring::signing::SigningAlgorithm::Ed25519,
+            public_key: hex::encode(
+                SigningKey::from_bytes(&[5u8; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+        };
+        assert!(matches!(
+            signer.sign(b"x").await,
+            Err(SignError::Unverifiable)
+        ));
+    }
+
+    #[test]
+    fn a_key_reference_and_a_seed_are_refused_together() {
+        let env = crate::env_registry::Env::from_pairs(
+            &crate::env_vars::REGISTRY,
+            [
+                ("BRUTOR_AUDIT_SIGNING_KEY", "07".repeat(32).as_str()),
+                (
+                    "BRUTOR_AUDIT_SIGNING_KEY_REF",
+                    "arn:aws:kms:eu-west-1:1:key/k",
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(signing_key_ref_from(&env).is_err());
+        let env = crate::env_registry::Env::from_pairs(
+            &crate::env_vars::REGISTRY,
+            [(
+                "BRUTOR_AUDIT_SIGNING_KEY_REF",
+                "arn:aws:kms:eu-west-1:1:key/k",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            signing_key_ref_from(&env).unwrap().as_deref(),
+            Some("arn:aws:kms:eu-west-1:1:key/k")
+        );
+    }
+
+    #[test]
+    fn trusted_keys_take_p256_keys_and_normalise_ed25519_ones() {
+        let ed = hex::encode(
+            SigningKey::from_bytes(&[5u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let ed_spki =
+            hex::encode(brutor_keyring::signing::ed25519_spki(&hex::decode(&ed).unwrap()).unwrap());
+        let p256 = "3059301306072a8648ce3d020106082a8648ce3d03010703420004\
+                    6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+                    4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+        let env = crate::env_registry::Env::from_pairs(
+            &crate::env_vars::REGISTRY,
+            [(
+                "BRUTOR_AUDIT_TRUSTED_KEYS",
+                format!("{ed_spki},{p256}").as_str(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(trusted_keys_from(&env).unwrap(), vec![ed, p256.to_string()]);
+        let env = crate::env_registry::Env::from_pairs(
+            &crate::env_vars::REGISTRY,
+            [("BRUTOR_AUDIT_TRUSTED_KEYS", "abcd")],
+        )
+        .unwrap();
+        assert!(trusted_keys_from(&env).is_err());
+    }
+
     #[test]
     fn a_checkpoint_verifies_against_the_key_that_signed_it() {
         let range = ChainRange {
@@ -1756,16 +2316,13 @@ mod tests {
     // -- fixed vectors ------------------------------------------------
     //
     // The vectors below are the cross-repo contract. The control plane's
-    // reference verifier (`tests/test_audit_chain_v5.py`) builds the SAME
+    // reference verifier (`tests/test_audit_chain_v6.py`) builds the SAME
     // rows and pins the SAME hashes; a divergence in either implementation
     // fails that repo's suite, never an honest row.
 
-    fn ts(micros: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc
-            .with_ymd_and_hms(2026, 9, 27, 14, 3, 7)
-            .unwrap()
-            .with_nanosecond(micros * 1_000)
-            .unwrap()
+    fn ts(micros: u32) -> UtcDateTime {
+        UtcDateTime::from_ymd_hms(2026, 9, 27, 14, 3, 7).unwrap()
+            + brutor_time::SignedDuration::from_micros(i64::from(micros))
     }
 
     /// Every v3 field present, one of them the EMPTY string (`error_type`)
@@ -1875,6 +2432,12 @@ mod tests {
             credential_assurance: Some("key".into()),
             credential_ref: Some("api_key:key-1".into()),
             credential_policy_outcome: Some("below_policy".into()),
+            // v6 — a delegate's capped basis, sealed, and two run-policy
+            // decisions, both written with their keys out of order.
+            outcome_id: Some("screening_completed.clear".into()),
+            outcome_basis: Some(serde_json::from_str(BASIS_FULL).unwrap()),
+            outcome_basis_conformance: Some("capped".into()),
+            run_policy_decisions: Some(serde_json::from_str(DECISIONS_FULL).unwrap()),
         }
     }
 
@@ -1959,6 +2522,10 @@ mod tests {
             credential_assurance: None,
             credential_ref: None,
             credential_policy_outcome: None,
+            outcome_id: None,
+            outcome_basis: None,
+            outcome_basis_conformance: None,
+            run_policy_decisions: None,
         }
     }
 
@@ -1986,51 +2553,253 @@ mod tests {
 
     const VECTOR_PREV: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
+    // -- the v6 documents ---------------------------------------------
+    //
+    // A delegate's basis in its sealed form under the fixture's published
+    // test key (tenant `default`, key version 1, key bytes 0x00..0x1f): the
+    // record id as `id_hmac`, the raw text as `raw_hmac`. Each is a case of
+    // `tests/fixtures/outcome_basis_cases.json` (`capped`, `ok_header`,
+    // `newline_and_letter_in_metadata`), so the vectors use real gateway
+    // output. Written with their keys out of order; their RFC 8785 text is
+    // pinned on both sides.
+
+    /// `capped`: a basis whose reported expiry was capped.
+    pub(crate) const BASIS_FULL: &str = r#"{"records":[{"version":"14","kind":"application","id_hmac":"rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f"}],"received_at":"2026-11-18T10:02:12.000000Z","expires_effective":"2026-11-18T10:17:11.000000Z","ruleset":"fc-rules@2026.11.3","as_of":"2026-11-18T10:02:11.000000Z","expires":"2026-11-18T10:30:11.000000Z","basis_signature":{"verdict":"absent"},"raw_hmac":"rraw1:kr-000000000001:210c5452003406d00c4e7570ed8e982c54f4c3a845f528e7b4d6a88c7222709b","carrier":"header"}"#;
+    pub(crate) const BASIS_FULL_JCS: &str = r#"{"as_of":"2026-11-18T10:02:11.000000Z","basis_signature":{"verdict":"absent"},"carrier":"header","expires":"2026-11-18T10:30:11.000000Z","expires_effective":"2026-11-18T10:17:11.000000Z","raw_hmac":"rraw1:kr-000000000001:210c5452003406d00c4e7570ed8e982c54f4c3a845f528e7b4d6a88c7222709b","received_at":"2026-11-18T10:02:12.000000Z","records":[{"id_hmac":"rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f","kind":"application","version":"14"}],"ruleset":"fc-rules@2026.11.3"}"#;
+    /// `ok_header`: the documented basis.
+    pub(crate) const BASIS_OK: &str = r#"{"carrier":"header","received_at":"2026-11-18T10:02:12.000000Z","basis_signature":{"verdict":"absent"},"raw_hmac":"rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e","records":[{"kind":"application","id_hmac":"rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f","version":"14"}],"as_of":"2026-11-18T10:02:11.000000Z","ruleset":"fc-rules@2026.11.3","expires_effective":"2026-11-18T10:17:11.000000Z"}"#;
+    pub(crate) const BASIS_OK_JCS: &str = r#"{"as_of":"2026-11-18T10:02:11.000000Z","basis_signature":{"verdict":"absent"},"carrier":"header","expires_effective":"2026-11-18T10:17:11.000000Z","raw_hmac":"rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e","received_at":"2026-11-18T10:02:12.000000Z","records":[{"id_hmac":"rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f","kind":"application","version":"14"}],"ruleset":"fc-rules@2026.11.3"}"#;
+    /// `newline_and_letter_in_metadata`: an invalid basis, of which only
+    /// the digest of its raw text remains.
+    pub(crate) const BASIS_INVALID: &str = r#"{"carrier":"metadata","received_at":"2026-11-18T10:02:12.000000Z","basis_signature":{"verdict":"absent"},"raw_hmac":"rraw1:kr-000000000001:c71510452b1a50ece7519017902f349e9c269e9463e63b1cbcebfc6c2fd191df","problem":"not_ascii"}"#;
+    pub(crate) const BASIS_INVALID_JCS: &str = r#"{"basis_signature":{"verdict":"absent"},"carrier":"metadata","problem":"not_ascii","raw_hmac":"rraw1:kr-000000000001:c71510452b1a50ece7519017902f349e9c269e9463e63b1cbcebfc6c2fd191df","received_at":"2026-11-18T10:02:12.000000Z"}"#;
+    /// Two run-policy decisions on one step: an enforced prerequisite that
+    /// refused it, and an audited rule that passed, relying on two earlier
+    /// events and correlated through a keyed hash.
+    pub(crate) const DECISIONS_FULL: &str = r#"[{"verdict":"deny","seq":4,"policy_id":"kyc-before-credit","mode":"enforce","kind":"requires","policy_version":3,"ai_system_id":"sys-support","reason":"no_event","relied_on_seqs":[],"decided_at":"2026-09-27T14:03:07.123456Z"},{"seq":4,"relied_on_seqs":[1,2],"policy_id":"no-export-after-pii","policy_version":1,"ai_system_id":"sys-support","kind":"forbids_after","mode":"audit","verdict":"pass","correlation_ref":"hmac:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","decided_at":"2026-09-27T14:03:07.123456Z"}]"#;
+    pub(crate) const DECISIONS_FULL_JCS: &str = r#"[{"ai_system_id":"sys-support","decided_at":"2026-09-27T14:03:07.123456Z","kind":"requires","mode":"enforce","policy_id":"kyc-before-credit","policy_version":3,"reason":"no_event","relied_on_seqs":[],"seq":4,"verdict":"deny"},{"ai_system_id":"sys-support","correlation_ref":"hmac:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","decided_at":"2026-09-27T14:03:07.123456Z","kind":"forbids_after","mode":"audit","policy_id":"no-export-after-pii","policy_version":1,"relied_on_seqs":[1,2],"seq":4,"verdict":"pass"}]"#;
+    /// One audited decision taken without a readable history: it passes and
+    /// says why.
+    pub(crate) const DECISIONS_AUDIT: &str = r#"[{"seq":2,"policy_id":"kyc-before-credit","kind":"requires","mode":"audit","verdict":"pass","reason":"history_unavailable","policy_version":1,"relied_on_seqs":[],"ai_system_id":"sys-loans","decided_at":"2026-09-27T14:03:07.000000Z"}]"#;
+    pub(crate) const DECISIONS_AUDIT_JCS: &str = r#"[{"ai_system_id":"sys-loans","decided_at":"2026-09-27T14:03:07.000000Z","kind":"requires","mode":"audit","policy_id":"kyc-before-credit","policy_version":1,"reason":"history_unavailable","relied_on_seqs":[],"seq":2,"verdict":"pass"}]"#;
+
+    /// The documented outcome vector: the sparse row with a delegate's
+    /// `ok` basis.
+    pub(crate) fn vector_outcome_basis() -> CoveredFields {
+        let mut f = vector_sparse(0);
+        f.outcome_id = Some("screening_completed.clear".into());
+        f.outcome_basis = Some(serde_json::from_str(BASIS_OK).unwrap());
+        f.outcome_basis_conformance = Some("ok".into());
+        f
+    }
+
+    /// The sparse row with an invalid basis.
+    pub(crate) fn vector_outcome_basis_invalid() -> CoveredFields {
+        let mut f = vector_sparse(0);
+        f.outcome_id = Some("screening_completed.hit".into());
+        f.outcome_basis = Some(serde_json::from_str(BASIS_INVALID).unwrap());
+        f.outcome_basis_conformance = Some("invalid".into());
+        f
+    }
+
+    /// The sparse row with a client's run-closing report only.
+    pub(crate) fn vector_outcome_reported() -> CoveredFields {
+        let mut f = vector_sparse(0);
+        f.outcome_id = Some("application_processed.loan_approved".into());
+        f
+    }
+
+    /// The sparse row with one run-policy decision.
+    pub(crate) fn vector_run_policy_decisions() -> CoveredFields {
+        let mut f = vector_sparse(0);
+        f.run_policy_decisions = Some(serde_json::from_str(DECISIONS_AUDIT).unwrap());
+        f
+    }
+
+    #[test]
+    fn the_v6_documents_are_pinned_as_their_canonical_text() {
+        for (written, jcs) in [
+            (BASIS_FULL, BASIS_FULL_JCS),
+            (BASIS_OK, BASIS_OK_JCS),
+            (BASIS_INVALID, BASIS_INVALID_JCS),
+            (DECISIONS_FULL, DECISIONS_FULL_JCS),
+            (DECISIONS_AUDIT, DECISIONS_AUDIT_JCS),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+            assert_eq!(crate::services::jcs::canonicalize(&doc), jcs);
+        }
+    }
+
+    #[test]
+    fn every_basis_document_is_a_fixture_case_and_in_sealed_form() {
+        let fixture = outcome_basis_fixture();
+        for (case, written) in [
+            ("capped", BASIS_FULL),
+            ("ok_header", BASIS_OK),
+            ("newline_and_letter_in_metadata", BASIS_INVALID),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+            let expected = fixture["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == case)
+                .unwrap_or_else(|| panic!("fixture case {case}"));
+            assert_eq!(doc, expected["expect"]["outcome_basis"], "{case}");
+            // The sealed form: no raw text, no clear record id.
+            assert!(doc.get("raw").is_none(), "{case}");
+            for r in doc["records"].as_array().into_iter().flatten() {
+                assert!(r.get("id").is_none(), "{case}");
+            }
+        }
+    }
+
+    fn outcome_basis_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/outcome_basis_cases.json"
+        ))
+        .expect("the outcome basis fixture parses")
+    }
+
+    /// The clear values a fixture case puts in front of the gateway: every
+    /// record id and raw text it expects in the clear column, and the basis
+    /// text it sends.
+    fn clear_values(case: &serde_json::Value) -> Vec<String> {
+        let mut out = Vec::new();
+        let clear = &case["expect"]["outcome_basis_clear"];
+        if let Some(raw) = clear["raw"].as_str() {
+            out.push(raw.to_string());
+        }
+        for r in clear["records"].as_array().into_iter().flatten() {
+            out.push(r["id"].as_str().expect("a clear id").to_string());
+        }
+        for v in case["header_values"].as_array().into_iter().flatten() {
+            out.push(v.as_str().expect("a header value").to_string());
+        }
+        // A JSON null in the metadata is "not reported": no clear value.
+        if let Some(v) = case.get("metadata_value").filter(|v| !v.is_null()) {
+            out.push(match v.as_str() {
+                Some(s) => s.to_string(),
+                None => v.to_string(),
+            });
+        }
+        out.retain(|s| !s.trim_matches([' ', '\t']).is_empty());
+        out
+    }
+
+    /// No case of the fixture can put a clear record id or a raw basis text
+    /// into the hashed bytes: the chain seals the keyed hashes only, and
+    /// the clear column is excluded.
+    #[test]
+    fn no_clear_record_id_is_sealed() {
+        let fixture = outcome_basis_fixture();
+        let cases = fixture["cases"].as_array().expect("cases");
+        let mut checked = 0;
+        for case in cases {
+            let values = clear_values(case);
+            let mut row = log("r-basis");
+            row.outcome_id = case["outcome_id"].as_str().map(str::to_string);
+            row.outcome_basis =
+                Some(case["expect"]["outcome_basis"].clone()).filter(|v| !v.is_null());
+            row.outcome_basis_conformance = case["expect"]["basis_conformance"]
+                .as_str()
+                .map(str::to_string);
+            row.outcome_basis_clear =
+                Some(case["expect"]["outcome_basis_clear"].clone()).filter(|v| !v.is_null());
+            let mut rows = vec![row];
+            stamp_with("chain-basis", 0, GENESIS_HASH, &mut rows).unwrap();
+            let bytes = canonical_row_bytes(&CoveredFields::from(&rows[0]), GENESIS_HASH);
+            for value in &values {
+                assert!(
+                    !bytes.windows(value.len()).any(|w| w == value.as_bytes()),
+                    "case {}: {value:?} is inside the sealed bytes",
+                    case["name"]
+                );
+                checked += 1;
+            }
+            // Editing or removing the clear column never moves the hash.
+            let sealed = rows[0].row_hash.clone().unwrap();
+            let mut f = rows[0].clone();
+            f.outcome_basis_clear = Some(serde_json::json!({"raw": "edited"}));
+            assert_eq!(hash_row(&f, GENESIS_HASH), sealed);
+            f.outcome_basis_clear = None;
+            assert_eq!(hash_row(&f, GENESIS_HASH), sealed);
+        }
+        assert!(
+            checked > cases.len(),
+            "the fixture's clear values were checked"
+        );
+    }
+
     #[test]
     fn fixed_vectors_pin_the_format() {
         // (row, prev_hash) -> hash. Mirrored verbatim in the control plane's
-        // tests/test_audit_chain_v5.py. Never edit an expectation to make a
+        // tests/test_audit_chain_v6.py. Never edit an expectation to make a
         // build pass — a new format is a new version.
         let full = vector_full();
         let sparse = vector_sparse(0);
         let sparse_ms = vector_sparse(250_000);
         let sparse_json = vector_sparse_json();
         let credential = vector_credential();
-        let cases: [(&CoveredFields, &str, &str); 5] = [
+        let outcome_basis = vector_outcome_basis();
+        let outcome_basis_invalid = vector_outcome_basis_invalid();
+        let outcome_reported = vector_outcome_reported();
+        let run_policy_decisions = vector_run_policy_decisions();
+        let cases: [(&CoveredFields, &str, &str); 9] = [
             (
                 &full,
                 GENESIS_HASH,
-                "abc22a7be36095712b93245f4bde8d4e401f016e1dcaf2161984410c3d3e555f",
+                "1e12683491721780f6329078f291f9d924509f8141bbfe1679f37076d0a43f46",
             ),
             (
                 &sparse,
                 VECTOR_PREV,
-                "ce73f839770d7046c2d308c7f607d5ec0bb8357dad02cff4b9bc245a9945b7d7",
+                "514b63c7073eb73d47284c6be719e48576b60c4ed683cd78d81cc145d0e93695",
             ),
             (
                 &sparse_ms,
                 VECTOR_PREV,
-                "ccdfd6ac60549914896b09f63a7426cc85a3589d48ac2aa3b73c8799b6d763b9",
+                "ab6b2008729840ca836d0cac7c593edb37c115d5fcb9c9173f64e20d18f596e8",
             ),
             (
                 &sparse_json,
                 VECTOR_PREV,
-                "701ddf149d26266c8c4bd09d7055be5c20ec15c3e527c3cca0e514ae3dbbfb27",
+                "d5811c8a834d27c15029adad4aee8248fe3c918458a5dcadec9f49209ffafe58",
             ),
             (
                 &credential,
                 VECTOR_PREV,
-                "3e2c71293eb42dcecf880f6cb660b948f661ceb556451dc670cff14c985b9044",
+                "09179de33c9c029c9eeb789a678d1c2c18b49c9f24c36a4966ddfbdfee1c35c7",
+            ),
+            (
+                &outcome_basis,
+                VECTOR_PREV,
+                "e5ee80edf89ad9d43a15b22acc6f93ef5147cd8b5ce22ab944879c8721002d7c",
+            ),
+            (
+                &outcome_basis_invalid,
+                VECTOR_PREV,
+                "aae6fac7dac520a3e270ee36ce09af330a7758782b42dbad7f3ec8874dd8eda4",
+            ),
+            (
+                &outcome_reported,
+                VECTOR_PREV,
+                "a118cf98b43cbfd96ef950a18c168321bd617943f33a8ac8fed2ee91753ca854",
+            ),
+            (
+                &run_policy_decisions,
+                VECTOR_PREV,
+                "a1008207a67152a7bc9a6b327d389a214811efb54044b15263088409becce2db",
             ),
         ];
-        for (row, prev, expected) in cases {
-            assert_eq!(
-                hash_fields(row, prev),
-                expected,
-                "the vector for {} changed",
-                row.id,
-            );
+        let mut wrong = Vec::new();
+        for (i, (row, prev, expected)) in cases.iter().enumerate() {
+            let got = hash_fields(row, prev);
+            if got != *expected {
+                wrong.push(format!("vector {i}: {got}"));
+            }
         }
+        assert!(wrong.is_empty(), "vectors changed: {wrong:#?}");
     }
 
     #[test]
@@ -2057,10 +2826,10 @@ mod tests {
 
     #[test]
     fn a_nanosecond_clock_read_hashes_as_the_microseconds_postgres_stores() {
-        // `Utc::now()` carries nanoseconds on Linux and the database keeps
+        // `UtcDateTime::now()` carries nanoseconds on Linux and the database keeps
         // microseconds: the row must hash the value the database will hold.
         let mut written = vector_sparse(0);
-        written.timestamp = ts(123_456).with_nanosecond(123_456_789).unwrap();
+        written.timestamp = ts(0) + brutor_time::SignedDuration::from_nanos(123_456_789);
         let stored = vector_sparse(123_456);
         assert_eq!(
             hash_fields(&written, GENESIS_HASH),
@@ -2105,10 +2874,11 @@ mod tests {
         let values = row_values(&base);
         assert_eq!(
             values.len(),
-            V3_FIELDS.len() + V4_ADDED_FIELDS.len() + V5_ADDED_FIELDS.len()
+            V3_FIELDS.len() + V4_ADDED_FIELDS.len() + V5_ADDED_FIELDS.len() + V6_ADDED_FIELDS.len()
         );
+        assert_eq!(values.len(), 82);
         for idx in 0..values.len() {
-            let mut bytes = b"v5\0".to_vec();
+            let mut bytes = b"v6\0".to_vec();
             for (j, (_, v)) in values.iter().enumerate() {
                 let v = if j == idx {
                     Some(format!("{}~", v.clone().unwrap_or_default()))
@@ -2126,7 +2896,7 @@ mod tests {
             );
         }
         // The unedited encoding is the sealed one.
-        let mut bytes = b"v5\0".to_vec();
+        let mut bytes = b"v6\0".to_vec();
         for (_, v) in &values {
             push_field(&mut bytes, v.as_deref());
         }
@@ -2151,6 +2921,9 @@ mod tests {
             Some("v1"),
             Some("v2"),
             Some("v3"),
+            Some("v4"),
+            Some("v5"),
+            Some("v7"),
             Some("v9"),
             Some(""),
         ] {
@@ -2177,11 +2950,11 @@ mod tests {
 
     // -- canonical format v4 — the JSON decision records --------------
 
-    /// `(column, setter)` for every JSON column v4 covers.
+    /// `(column, setter)` for every JSON column the format covers.
     fn json_setters() -> [(
         &'static str,
         fn(&mut CoveredFields, Option<serde_json::Value>),
-    ); 6] {
+    ); 8] {
         [
             ("compliance_tags", |f, v| f.compliance_tags = v),
             ("guardrails_skipped", |f, v| f.guardrails_skipped = v),
@@ -2189,7 +2962,19 @@ mod tests {
             ("pre_action_state", |f, v| f.pre_action_state = v),
             ("custom_metadata", |f, v| f.custom_metadata = v),
             ("tags", |f, v| f.tags = v),
+            ("outcome_basis", |f, v| f.outcome_basis = v),
+            ("run_policy_decisions", |f, v| f.run_policy_decisions = v),
         ]
+    }
+
+    #[test]
+    fn the_json_setters_are_the_sealed_json_fields() {
+        let names: Vec<&str> = json_setters().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, SEALED_JSON_FIELDS);
+        let order: Vec<&str> = covered_fields()
+            .filter(|n| SEALED_JSON_FIELDS.contains(n))
+            .collect();
+        assert_eq!(order, SEALED_JSON_FIELDS, "the JSON fields in hash order");
     }
 
     fn json_of(f: &CoveredFields, column: &str) -> serde_json::Value {
@@ -2200,7 +2985,9 @@ mod tests {
             "pre_action_state" => f.pre_action_state.clone(),
             "custom_metadata" => f.custom_metadata.clone(),
             "tags" => f.tags.clone(),
-            other => panic!("{other} is not a v4 JSON column"),
+            "outcome_basis" => f.outcome_basis.clone(),
+            "run_policy_decisions" => f.run_policy_decisions.clone(),
+            other => panic!("{other} is not a sealed JSON column"),
         }
         .expect("vector_full sets every JSON column")
     }
@@ -2321,12 +3108,14 @@ mod tests {
     #[test]
     fn the_byte_layout_is_exactly_as_documented() {
         // Hand-built from the documented layout: the framing under the tag
-        // `v5`, the v3 fields, the six JSON fields as JCS text, then the
-        // four credential fields as plain text.
+        // `v6`, the v3 fields, the six JSON fields as JCS text, the four
+        // credential fields as plain text, then the outcome fields and the
+        // run-policy decisions (here a reported outcome, the rest NULL).
         let mut row = vector_sparse_json();
         row.credential_kind = Some("api_key".into());
         row.credential_ref = Some("api_key:k".into());
-        let mut want = b"v5\0".to_vec();
+        row.outcome_id = Some("application_processed.loan_approved".into());
+        let mut want = b"v6\0".to_vec();
         let field = |out: &mut Vec<u8>, s: &str| {
             out.push(1);
             out.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -2336,6 +3125,7 @@ mod tests {
             .iter()
             .chain(V4_ADDED_FIELDS)
             .chain(V5_ADDED_FIELDS)
+            .chain(V6_ADDED_FIELDS)
         {
             match *name {
                 "id" => field(&mut want, "01K6V3VECTOR0000000000SPARSE"),
@@ -2356,6 +3146,7 @@ mod tests {
                 ),
                 "credential_kind" => field(&mut want, "api_key"),
                 "credential_ref" => field(&mut want, "api_key:k"),
+                "outcome_id" => field(&mut want, "application_processed.loan_approved"),
                 _ => want.push(0),
             }
         }
@@ -2374,14 +3165,22 @@ mod tests {
         rows[0].credential_assurance = Some("key".into());
         rows[0].credential_ref = Some("api_key:k-1".into());
         rows[0].credential_policy_outcome = Some("refused".into());
+        rows[0].outcome_id = Some("screening_completed.clear".into());
+        rows[0].outcome_basis = Some(serde_json::from_str(BASIS_OK).unwrap());
+        rows[0].outcome_basis_conformance = Some("ok".into());
+        rows[0].outcome_basis_clear = Some(serde_json::json!({
+            "raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3",
+            "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]
+        }));
+        rows[0].run_policy_decisions = Some(serde_json::from_str(DECISIONS_FULL).unwrap());
         stamp_with("chain-json", 0, GENESIS_HASH, &mut rows).unwrap();
         let sealed = rows[0].row_hash.clone().unwrap();
-        assert_eq!(rows[0].chain_version.as_deref(), Some("v5"));
+        assert_eq!(rows[0].chain_version.as_deref(), Some("v6"));
         let f = CoveredFields::from(&rows[0]);
-        assert!(row_matches(&f, Some("v5"), GENESIS_HASH, &sealed));
+        assert!(row_matches(&f, Some("v6"), GENESIS_HASH, &sealed));
         let mut edited = f.clone();
         edited.pre_action_state = Some(serde_json::json!({"kind": "llm_quota", "used": 4}));
-        assert!(!row_matches(&edited, Some("v5"), GENESIS_HASH, &sealed));
+        assert!(!row_matches(&edited, Some("v6"), GENESIS_HASH, &sealed));
         // A refused call rewritten as one that met its policy, a key
         // rewritten as a workload token: each breaks the row.
         let edits: [fn(&mut CoveredFields); 5] = [
@@ -2394,8 +3193,85 @@ mod tests {
         for edit in edits {
             let mut edited = f.clone();
             edit(&mut edited);
-            assert!(!row_matches(&edited, Some("v5"), GENESIS_HASH, &sealed));
+            assert!(!row_matches(&edited, Some("v6"), GENESIS_HASH, &sealed));
         }
+        // What a delegate reported, and the run-policy decisions: one hex
+        // digit of a record's keyed hash, its key version, the raw digest,
+        // the verdict, a decision's verdict or the events it relied on, or
+        // NULLing any of them, each breaks the row.
+        let flip = |s: &str| {
+            let last = s.chars().last().unwrap();
+            let to = if last == '0' { '1' } else { '0' };
+            format!("{}{to}", &s[..s.len() - 1])
+        };
+        let mut edits: Vec<CoveredFields> = Vec::new();
+        let mut e = f.clone();
+        let id = e.outcome_basis.as_ref().unwrap()["records"][0]["id_hmac"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        e.outcome_basis.as_mut().unwrap()["records"][0]["id_hmac"] = flip(&id).into();
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_basis.as_mut().unwrap()["records"][0]["id_hmac"] = id
+            .replacen("rid1:kr-000000000001:", "rid1:kr-000000000002:", 1)
+            .into();
+        edits.push(e);
+        let mut e = f.clone();
+        let raw = e.outcome_basis.as_ref().unwrap()["raw_hmac"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        e.outcome_basis.as_mut().unwrap()["raw_hmac"] = flip(&raw).into();
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_basis.as_mut().unwrap()["records"][0]["version"] = "15".into();
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_basis = None;
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_basis_conformance = Some("capped".into());
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_basis_conformance = None;
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_id = Some("screening_completed.hit".into());
+        edits.push(e);
+        let mut e = f.clone();
+        e.outcome_id = None;
+        edits.push(e);
+        let mut e = f.clone();
+        e.run_policy_decisions.as_mut().unwrap()[0]["verdict"] = "pass".into();
+        edits.push(e);
+        let mut e = f.clone();
+        e.run_policy_decisions.as_mut().unwrap()[1]["relied_on_seqs"] = serde_json::json!([1]);
+        edits.push(e);
+        let mut e = f.clone();
+        e.run_policy_decisions.as_mut().unwrap()[0]["mode"] = "audit".into();
+        edits.push(e);
+        let mut e = f.clone();
+        e.run_policy_decisions = None;
+        edits.push(e);
+        for (i, edited) in edits.iter().enumerate() {
+            assert!(
+                !row_matches(edited, Some("v6"), GENESIS_HASH, &sealed),
+                "v6 edit {i} not detected"
+            );
+        }
+        // The clear basis is outside: editing or erasing it is not an edit
+        // of the sealed row.
+        let mut row = rows[0].clone();
+        row.outcome_basis_clear = None;
+        assert!(row_matches(
+            &CoveredFields::from(&row),
+            Some("v6"),
+            GENESIS_HASH,
+            &sealed
+        ));
+        row.outcome_basis_clear = Some(serde_json::json!({"raw": "something else"}));
+        assert_eq!(hash_row(&row, GENESIS_HASH), sealed);
     }
 
     // -- the column-coverage guard ------------------------------------
@@ -2406,6 +3282,7 @@ mod tests {
             .iter()
             .chain(V4_ADDED_FIELDS)
             .chain(V5_ADDED_FIELDS)
+            .chain(V6_ADDED_FIELDS)
             .copied()
     }
 
@@ -2437,7 +3314,7 @@ mod tests {
         assert!(
             undecided.is_empty(),
             "proxy_logs columns written by the core but neither in the audit chain \
-             (audit_chain::V3_FIELDS / V4_ADDED_FIELDS / V5_ADDED_FIELDS) nor on audit_chain::CHAIN_EXCLUDED_COLUMNS: {undecided:?}. \
+             (audit_chain::V3_FIELDS / V4_ADDED_FIELDS / V5_ADDED_FIELDS / V6_ADDED_FIELDS) nor on audit_chain::CHAIN_EXCLUDED_COLUMNS: {undecided:?}. \
              Decide: cover it (a new canonical version) or exclude it with a reason.",
         );
         // Covered fields are real inserted columns...
@@ -2455,7 +3332,7 @@ mod tests {
         );
         assert_eq!(
             covered.len(),
-            V3_FIELDS.len() + V4_ADDED_FIELDS.len() + V5_ADDED_FIELDS.len(),
+            V3_FIELDS.len() + V4_ADDED_FIELDS.len() + V5_ADDED_FIELDS.len() + V6_ADDED_FIELDS.len(),
             "a covered field is listed twice"
         );
         assert_eq!(
@@ -2490,7 +3367,7 @@ mod tests {
         let order: Vec<&str> = covered_fields().collect();
         assert_eq!(
             names, order,
-            "row_values is not V3_FIELDS, then V4_ADDED_FIELDS, then V5_ADDED_FIELDS"
+            "row_values is not V3_FIELDS, then V4_ADDED_FIELDS, then V5_ADDED_FIELDS, then V6_ADDED_FIELDS"
         );
         let mut select: Vec<&str> = COVERED_SELECT.split(',').map(str::trim).collect();
         let mut fields: Vec<&str> = order.clone();
@@ -2509,7 +3386,10 @@ mod tests {
         let src = include_str!("background_writer.rs");
         let start = src.find("async fn insert_logs(").expect("insert_logs");
         let end = start + src[start..].find("qb.build()").expect("qb.build");
-        let binds = src[start..end].matches(".push_bind(").count();
+        // A value cast in SQL (an exact decimal bound as text) is bound
+        // unseparated inside its cast: one value all the same.
+        let binds = src[start..end].matches(".push_bind(").count()
+            + src[start..end].matches(".push_bind_unseparated(").count();
         assert_eq!(binds, insert_columns().len(), "binds vs INSERT columns");
     }
 
@@ -2585,6 +3465,8 @@ mod tests {
         f.pre_action_state = reread(&row.pre_action_state);
         f.custom_metadata = reread(&row.custom_metadata);
         f.tags = reread(&row.tags);
+        f.outcome_basis = reread(&row.outcome_basis);
+        f.run_policy_decisions = reread(&row.run_policy_decisions);
         row_matches(
             &f,
             row.chain_version.as_deref(),
@@ -2693,7 +3575,7 @@ mod tests {
         f.custom_metadata = Some(stored);
         assert_eq!(
             hash_fields(&f, VECTOR_PREV),
-            "00477ad359799f7356e51b1595329de7ee306e170e73fb30bc004d11c3f1f176",
+            "7ee9254dc3906178edff309c42c3c5b2536e3fbc204123455ea4df7c7177f810",
         );
         // One less, the same double: another hash (the verifier's too).
         f.custom_metadata = Some(serde_json::json!({
@@ -2702,7 +3584,7 @@ mod tests {
         }));
         assert_eq!(
             hash_fields(&f, VECTOR_PREV),
-            "1c8a1144252a0b4858e60b19fd3d996ae8f88cd3319960637de612c42d60a5db",
+            "ae0f0c155ab515282b0e685de20f712d1ba044c2f2adfc32f76c095cebf54433",
         );
     }
 
@@ -2715,7 +3597,8 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, V4_ADDED_FIELDS);
+        assert_eq!(names, SEALED_JSON_FIELDS);
+        assert_eq!(names.len(), 8);
 
         for (_, column) in sealed_json_columns(&mut row) {
             *column = Some(serde_json::json!([9_007_199_254_740_993_u64]));
@@ -2723,7 +3606,7 @@ mod tests {
         let replaced = make_sealed_json_exact(&mut row);
         assert_eq!(
             replaced,
-            V4_ADDED_FIELDS
+            SEALED_JSON_FIELDS
                 .iter()
                 .map(|c| format!("{c}: $[0]"))
                 .collect::<Vec<_>>(),

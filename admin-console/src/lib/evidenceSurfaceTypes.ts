@@ -21,6 +21,7 @@
 import type { ApiResponse } from './api/controlPlaneTypes';
 import { normalizeVerifyResult, type EvidenceVerifyFinding } from './complianceEvidenceTypes';
 import { getArray, getBoolean, getNumber, getRecord, getString, isRecord } from './narrow';
+import { refusalCode } from './serverRefusal';
 
 // ─── Wire types ──────────────────────────────────────────────────────────────
 
@@ -272,8 +273,7 @@ export function isUnwitnessedFinding(grade: string | null | undefined, issuedAt:
 
 // ─── Error shapes ────────────────────────────────────────────────────────────
 
-/** The `{detail: {error: code}}` code a CP pass-through error carries. */
+/** The code of the Control Plane's refusal a caught value carries. */
 export function errorCode(e: unknown): string | undefined {
-    const details = getRecord(e, 'details');
-    return getString(getRecord(details, 'detail'), 'error') ?? getString(details, 'error');
+    return refusalCode(e);
 }

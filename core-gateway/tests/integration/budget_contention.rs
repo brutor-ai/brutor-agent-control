@@ -68,8 +68,7 @@ async fn slow_upstream() -> MockServer {
 
 /// A replica whose usage counters live in a shared, REAL Redis.
 async fn replica(pool: &PgPool) -> SharedState {
-    let url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string());
+    let url = common::test_redis_url();
     let client = redis::Client::open(url.as_str()).expect("redis url");
     let conn = redis::aio::ConnectionManager::new(client)
         .await

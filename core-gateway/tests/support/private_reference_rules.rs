@@ -82,6 +82,24 @@ pub const NOT_SCANNED: &[(&str, &str)] = &[
         "crates/brutor-aac/vectors/registry/",
         "the registry text of the public agent-action-capsule project, kept unchanged",
     ),
+    (
+        "enterprise/tests/fixtures/agent_hooks/0.1/",
+        "the Agent Hooks 0.1 specification's schemas and conformance vectors, copied byte for \
+         byte from its published tag and checked against the checksums in VENDORED.md; they \
+         cite sections of that specification",
+    ),
+    (
+        "enterprise/src/runtime_hooks/schema/",
+        "the Agent Hooks 0.1 specification's JSON schemas, copied byte for byte from its \
+         published tag and compiled in by runtime_hooks/spec.rs; they cite sections of that \
+         specification",
+    ),
+    (
+        "enterprise/tests/fixtures/acs/0.4.0-beta.2/",
+        "the Agent Control Specification 0.4.0-beta.2's schemas and conformance cases, copied \
+         byte for byte from its published tag (VENDORED.md); they cite its sections and its \
+         own numbered design items",
+    ),
 ];
 
 /// Public things this repository cites: `(kind as the scanner reports it,
@@ -100,6 +118,11 @@ pub const PUBLIC_HERE: &[(&str, &str, &str)] = &[
     ),
     (
         "internal RFC",
+        "RFC 4193",
+        "Unique Local IPv6 Unicast Addresses",
+    ),
+    (
+        "internal RFC",
         "RFC 4231",
         "Identifiers and Test Vectors for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and \
          HMAC-SHA-512",
@@ -107,16 +130,42 @@ pub const PUBLIC_HERE: &[(&str, &str, &str)] = &[
     ("internal RFC", "RFC 5322", "Internet Message Format"),
     (
         "internal RFC",
+        "RFC 5952",
+        "A Recommendation for IPv6 Address Text Representation",
+    ),
+    (
+        "internal RFC",
         "RFC 5737",
         "IPv4 Address Blocks Reserved for Documentation",
+    ),
+    (
+        "internal RFC",
+        "RFC 5869",
+        "HMAC-based Extract-and-Expand Key Derivation Function (HKDF)",
     ),
     (
         "internal RFC",
         "RFC 6266",
         "Use of the Content-Disposition Header Field in the Hypertext Transfer Protocol (HTTP)",
     ),
+    (
+        "internal RFC",
+        "RFC 6598",
+        "IANA-Reserved IPv4 Prefix for Shared Address Space",
+    ),
     ("internal RFC", "RFC 6585", "Additional HTTP Status Codes"),
     ("internal RFC", "RFC 6962", "Certificate Transparency"),
+    (
+        "internal RFC",
+        "RFC 6960",
+        "X.509 Internet Public Key Infrastructure Online Certificate Status Protocol - OCSP",
+    ),
+    (
+        "internal RFC",
+        "RFC 5019",
+        "The Lightweight Online Certificate Status Protocol (OCSP) Profile for High-Volume Environments",
+    ),
+    ("internal RFC", "RFC 7638", "JSON Web Key (JWK) Thumbprint"),
     (
         "internal RFC",
         "RFC 7231",
@@ -128,11 +177,22 @@ pub const PUBLIC_HERE: &[(&str, &str, &str)] = &[
         "Hypertext Transfer Protocol (HTTP/1.1): Authentication",
     ),
     ("internal RFC", "RFC 7239", "Forwarded HTTP Extension"),
+    ("internal RFC", "RFC 7638", "JSON Web Key (JWK) Thumbprint"),
+    (
+        "internal RFC",
+        "RFC 7800",
+        "Proof-of-Possession Key Semantics for JSON Web Tokens (JWTs)",
+    ),
     (
         "internal RFC",
         "RFC 8037",
         "CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and \
          Encryption (JOSE)",
+    ),
+    (
+        "internal RFC",
+        "RFC 8705",
+        "OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens",
     ),
     (
         "internal RFC",
@@ -146,8 +206,18 @@ pub const PUBLIC_HERE: &[(&str, &str, &str)] = &[
     ),
     (
         "internal RFC",
+        "RFC 9053",
+        "CBOR Object Signing and Encryption (COSE): Initial Algorithms",
+    ),
+    (
+        "internal RFC",
         "RFC 9162",
         "Certificate Transparency Version 2.0",
+    ),
+    (
+        "internal RFC",
+        "RFC 9449",
+        "OAuth 2.0 Demonstrating Proof of Possession (DPoP)",
     ),
     (
         "internal RFC",

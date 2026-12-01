@@ -31,6 +31,7 @@ from typing import Any, Dict
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -44,9 +45,13 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import validates
 from sqlalchemy.sql import func, text
 
+from app.composition.edition import schema_values_check
+from app.composition.hooks import GRANT_ACTION_TYPES as GRANT_ACTION_TYPES_POINT, vocabulary
 from app.database.models.ai_system_contract import AUTONOMY_LEVELS
 from app.database.models.resource_mixins import ResourceAuthorshipMixin
 from app.database import Base
+from app.services.policy_revisions import CK_REVISION
+from app.services.mcp_targets import GRANT_TARGET_CHECK
 
 # ── Vocabularies ─────────────────────────────────────────────────────────
 
@@ -59,7 +64,11 @@ AGENT_SOURCES = frozenset({SOURCE_MANUAL, SOURCE_IDP, SOURCE_DISCOVERED})
 
 AGENT_STATUS_ACTIVE = "active"
 AGENT_STATUS_SUSPENDED = "suspended"
-AGENT_STATUSES = frozenset({AGENT_STATUS_ACTIVE, AGENT_STATUS_SUSPENDED})
+#: A tombstone: the identity was deleted, and its row is kept so that what
+#: references it (runs, releases, approval history, keys, holds, evidence)
+#: stays verifiable. Set only by the delete route, with `deleted_at`.
+AGENT_STATUS_DELETED = "deleted"
+AGENT_STATUSES = frozenset({AGENT_STATUS_ACTIVE, AGENT_STATUS_SUSPENDED, AGENT_STATUS_DELETED})
 
 # Enforcement mode for the agent's runtime authz. `enforce` blocks on a
 # non-allow decision; `dry_run` records a "would-block" on proxy_logs and lets
@@ -67,6 +76,14 @@ AGENT_STATUSES = frozenset({AGENT_STATUS_ACTIVE, AGENT_STATUS_SUSPENDED})
 ENFORCEMENT_ENFORCE = "enforce"
 ENFORCEMENT_DRY_RUN = "dry_run"
 ENFORCEMENT_MODES = frozenset({ENFORCEMENT_ENFORCE, ENFORCEMENT_DRY_RUN})
+
+# Which credential forms authenticate the agent. `any`: every form its
+# identity can present; `token`: a bearer token only; `mtls`: only a
+# credential presented over mutual TLS (an X.509-SVID, or a token bound to
+# the connection's certificate); `pop`: only a credential that proves
+# possession of a private key (mTLS or a DPoP proof, RFC 9449).
+CREDENTIAL_BINDING_ANY = "any"
+CREDENTIAL_BINDINGS = (CREDENTIAL_BINDING_ANY, "token", "mtls", "pop")
 
 # Governed actions an agent grant can target.
 ACTION_LLM_CALL = "llm_call"
@@ -95,6 +112,12 @@ def grant_effect_rank(effect: Any) -> int:
     if isinstance(effect, str) and effect in GRANT_EFFECT_RANK:
         return GRANT_EFFECT_RANK[effect]
     return GRANT_EFFECT_RANK[EFFECT_DENY]
+
+
+# The credential bindings an API key (a bearer secret) can never satisfy:
+# a key is not bound to such an agent, and an agent with a live key is not
+# moved to one (the gateway refuses such a key on every request too).
+AGENT_BINDINGS_REFUSING_API_KEYS = ("mtls", "pop")
 
 
 class AgentIdentity(ResourceAuthorshipMixin, Base):
@@ -182,6 +205,31 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
         comment="A run with no name/version is a finding",
     )
 
+    # Claims a workload token must carry, exactly (same JSON value and
+    # type), at its top level to authenticate as this agent.
+    required_claims = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment="Claims a workload token must carry, exactly, at its top level; NULL = no claim constraint",
+    )
+
+    credential_binding = Column(
+        String(16),
+        nullable=False,
+        default=CREDENTIAL_BINDING_ANY,
+        server_default=CREDENTIAL_BINDING_ANY,
+        comment="Which credential forms authenticate this agent: any | token | mtls | pop",
+    )
+
+    # A tombstone (`status` deleted): when, and by whom. Set exactly when the
+    # status is `deleted` (ck_agent_identities_deleted).
+    deleted_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the identity was deleted; set exactly when status is deleted (a tombstone)",
+    )
+    deleted_by = Column(String(255), nullable=True, comment="The administrator who deleted the identity")
+
     # created_by / updated_by come from ResourceAuthorshipMixin — one
     # definition, stamped automatically on flush. (AgentGrant below keeps
     # its own: a grant is not an AI Resource.)
@@ -191,10 +239,34 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("tenant_id", "name", name="uix_agent_identities_tenant_name"),
-        UniqueConstraint("idp_server_id", "idp_subject", name="uix_agent_identities_idp_subject"),
+        # Over the identities that are not deleted: a tombstone frees its
+        # name and its workload subject.
+        Index(
+            "uix_agent_identities_tenant_name", "tenant_id", "name", unique=True,
+            postgresql_where=text("deleted_at IS NULL"), sqlite_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "uix_agent_identities_idp_subject", "idp_server_id", "idp_subject", unique=True,
+            postgresql_where=text("deleted_at IS NULL"), sqlite_where=text("deleted_at IS NULL"),
+        ),
+        CheckConstraint(
+            "(status = 'deleted') = (deleted_at IS NOT NULL)",
+            name="ck_agent_identities_deleted",
+        ),
+        # The key a row of another table names this identity by together
+        # with its tenant (a certificate denial): a child of another
+        # tenant's identity cannot exist.
+        UniqueConstraint("tenant_id", "id", name="uq_agent_identities_tenant_id"),
         Index("ix_agent_identities_tenant", "tenant_id"),
         Index("ix_agent_identities_tenant_status", "tenant_id", "status"),
+        CheckConstraint(
+            "credential_binding IN ('any', 'token', 'mtls', 'pop')",
+            name="ck_agent_identities_credential_binding",
+        ),
+        CheckConstraint(
+            "required_claims IS NULL OR jsonb_typeof(required_claims) = 'object'",
+            name="ck_agent_identities_required_claims",
+        ).ddl_if(dialect="postgresql"),
     )
 
     @validates("source")
@@ -214,6 +286,14 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
         if v not in ENFORCEMENT_MODES:
             raise ValueError(
                 f"Invalid enforcement_mode {v!r}; expected {sorted(ENFORCEMENT_MODES)}"
+            )
+        return v
+
+    @validates("credential_binding")
+    def _v_credential_binding(self, _k, v):
+        if v not in CREDENTIAL_BINDINGS:
+            raise ValueError(
+                f"Invalid credential_binding {v!r}; expected {list(CREDENTIAL_BINDINGS)}"
             )
         return v
 
@@ -250,6 +330,10 @@ class AgentIdentity(ResourceAuthorshipMixin, Base):
             "implementation_name": self.implementation_name,
             "approved_versions": list(self.approved_versions or []),
             "require_release": bool(self.require_release),
+            "required_claims": self.required_claims,
+            "credential_binding": self.credential_binding or CREDENTIAL_BINDING_ANY,
+            "deleted_at": self.deleted_at.isoformat() if self.deleted_at else None,
+            "deleted_by": self.deleted_by,
             "created_by": self.created_by,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
@@ -270,12 +354,16 @@ class AgentGrant(Base):
         String(255), ForeignKey("agent_identities.id", ondelete="CASCADE"), nullable=False,
     )
     action_type = Column(String(16), nullable=False)
-    # Glob over the action target (model name / tool name / agent-card id / skill
-    # id). "*" matches anything of that action_type.
+    # Glob over the action target (model name / agent-card id / skill id).
+    # "*" matches anything of that action_type. An `mcp_tool` target names
+    # the server and its tool, `<server id>/<tool>`, each part a glob
+    # (`app/services/mcp_targets.py`).
     target = Column(String(512), nullable=False, default="*", server_default="*")
     # 'approval_required' is 17 chars — needs > 16.
     effect = Column(String(32), nullable=False)
-    constraints = Column(JSONB, nullable=True)  # {time_window, max_depth, rate, …}
+    # {rate, time_window, max_delegation_depth, deny_tool_risk (mcp_tool only)};
+    # the closed schema is app/services/grant_constraints.py.
+    constraints = Column(JSONB, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True, server_default="true")
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_by = Column(String(255), nullable=True)
@@ -283,16 +371,40 @@ class AgentGrant(Base):
     updated_at = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False,
     )
+    # The row's revision: 1 when created, one more on every write
+    # (`version_id_col` below; `app/services/policy_revisions.py`). The
+    # gateway names it beside the id in every decision the grant made.
+    revision = Column(Integer, nullable=False, default=1, server_default=text("1"))
 
     __table_args__ = (
         Index("ix_agent_grants_agent", "agent_id"),
         Index("ix_agent_grants_tenant_agent_action", "tenant_id", "agent_id", "action_type"),
+        # The schema admits the Community action types and the ones only an
+        # Enterprise feature writes (`app/composition/edition.py`).
+        CheckConstraint(
+            schema_values_check(
+                "action_type",
+                (ACTION_LLM_CALL, ACTION_MCP_TOOL, ACTION_A2A_CALL, ACTION_SKILL_EXEC),
+                "agent_grants.action_type",
+            ),
+            name="ck_agent_grants_action_type",
+        ),
+        CheckConstraint(CK_REVISION, name="ck_agent_grants_revision"),
+        # An `mcp_tool` grant names the server whose tool it governs
+        # (`app/services/mcp_targets.py`; migration `mct1_mcp_server_targets`).
+        CheckConstraint(GRANT_TARGET_CHECK, name="ck_agent_grants_mcp_target").ddl_if(
+            dialect="postgresql"
+        ),
     )
+    __mapper_args__ = {"version_id_col": revision}
 
     @validates("action_type")
     def _v_action(self, _k, v):
-        if v not in GRANT_ACTION_TYPES:
-            raise ValueError(f"Invalid action_type {v!r}; expected {sorted(GRANT_ACTION_TYPES)}")
+        # The Community action types and the ones a composed feature
+        # registered: the feature writes its own through the model.
+        accepted = vocabulary(GRANT_ACTION_TYPES_POINT).all
+        if v not in accepted:
+            raise ValueError(f"Invalid action_type {v!r}; expected {sorted(accepted)}")
         return v
 
     @validates("effect")
@@ -315,6 +427,7 @@ class AgentGrant(Base):
             "created_by": self.created_by,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "revision": self.revision,
         }
 
 

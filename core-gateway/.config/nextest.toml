@@ -40,16 +40,22 @@ shared-db-serial = { max-threads = 1 }
 filter = 'binary(system_alerts_resolver_tests)'
 test-group = 'shared-db-serial'
 
-# The usage spool tests own Redis database 14 and clear its spool lists on
-# start, so two at once delete each other's spooled rows.
+# The usage spool tests clear their run's spool lists on start; one at a time
+# keeps a test's replayer from taking another's rows within the run.
 [[profile.default.overrides]]
 filter = 'test(/^usage_spool::/)'
 test-group = 'shared-db-serial'
 
-# The audit spool tests own Redis database 13 and clear its spool lists on
-# start, so two at once delete each other's spooled rows.
+# The audit spool and audit durability tests clear their run's spool lists on
+# start; one at a time keeps a test's replayer from taking another's rows.
 [[profile.default.overrides]]
-filter = 'test(/^audit_spool::/)'
+filter = 'test(/^(audit_spool|audit_durable)::/)'
+test-group = 'shared-db-serial'
+
+# The A2A pending timeout sweep tests sweep the one parked set every replica
+# shares; one at a time keeps one test's sweep from deciding another's step.
+[[profile.default.overrides]]
+filter = 'test(/^run_history_park_sweep::/)'
 test-group = 'shared-db-serial'
 
 # The outbound policy refuses private destinations unless

@@ -37,9 +37,9 @@ def test_to_dicts_expose_the_new_fields():
     impl = {"agent_impl_name": "n", "agent_impl_version": "1", "agent_impl_build": "b"}
     assert {**impl, "agent_impl_source": "header", "client_label": "portal"}.items() <= ProxyLog(
         **impl, agent_impl_source="header", client_label="portal").to_dict().items()
-    run = AISystemRun(**impl, agent_impl_trust="declared", implementation_fingerprint="sha256:x")
+    run = AISystemRun(**impl, agent_impl_trust="declared", implementation_fingerprints={"instructions": ["sha256:x"]})
     assert run.to_dict()["agent_impl_trust"] == "declared"
-    assert run.to_dict()["implementation_fingerprint"] == "sha256:x"
+    assert run.to_dict()["implementation_fingerprints"] == {"instructions": ["sha256:x"]}
     seg = AISystemRunSegment(**impl, agent_impl_trust="verified").to_dict()
     assert seg["agent_impl_trust"] == "verified" and seg["agent_impl_build"] == "b"
     a = AgentIdentity(implementation_name="n", approved_versions=["1.*"], require_release=True)

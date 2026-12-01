@@ -1,321 +1,1307 @@
 {
-  "schema": "brutor/identity-policy-resolver-cases/1",
+  "schema": "brutor/identity-policy-resolver-cases/4",
   "ladder": ["key", "bound_key", "workload", "workload_pop"],
-  "policy_fields": ["mode", "min_assurance", "allow_user_keys", "allowed_issuers", "max_token_lifetime_s", "max_key_ttl_days"],
+  "policy_fields": ["mode", "min_assurance", "allow_user_keys", "allowed_issuers", "max_token_lifetime_s", "max_key_ttl_days", "network_findings_include_workload", "key_refused_network_classes"],
   "constants": {
-    "development_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+    "development_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
     "production_stages": ["active", "deprecated", "retired"],
     "production_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false},
     "high_risk_tiers": ["high", "unacceptable"],
+    "high_risk_classifications": {"korea": {"field": "classification", "values": ["high_impact"]}},
     "high_risk_floor": {"mode": "enforce", "allow_user_keys": false},
     "high_risk_production_floor": {"min_assurance": "workload_pop"},
     "token_lifetime_ceiling_s": 3600,
     "default_max_user_key_ttl_days": 90,
-    "judge_reason_order": ["below_minimum", "token_lifetime_exceeds_policy", "issuer_not_allowed", "user_key_not_allowed"]
+    "judge_reason_order": ["below_minimum", "token_lifetime_exceeds_policy", "issuer_not_allowed", "user_key_not_allowed"],
+    "production_bound_key_ttl_days": 90,
+    "bound_key_min_prefix": {"ipv4": 28, "ipv6": 64},
+    "network_classes": ["loopback", "private", "cgnat", "link_local", "cloud", "other"],
+    "strictest": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": [], "max_token_lifetime_s": 60, "max_key_ttl_days": 1, "network_findings_include_workload": true, "key_refused_network_classes": ["cgnat", "cloud", "link_local", "loopback", "other", "private"]},
+    "key_network_class_rule": {"credential_kinds": ["api_key"], "classes_without_range_data": ["loopback", "private", "cgnat", "link_local"], "classes_needing_range_data": ["cloud", "other"], "ranges_stale_after_days": 30, "ranges_warning_after_days": 14, "ranges_critical_after_days": 25, "ranges_future_slack_seconds": 86400, "outcomes": {"enforce": "refused", "audit": "would_refuse"}, "codes": {"network_class_refused": "API_KEY_NETWORK_CLASS_REFUSED", "network_class_unverified": "API_KEY_NETWORK_CLASS_UNVERIFIED"}, "status": 403},
+    "x509_svid_backdating_allowance_s": 60
   },
   "resolver_cases": [
     {
       "name": "plain_group_gets_the_development_default",
       "input": {"tenant_default": null, "chain": [{"id": "rg-team", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "ai_system_without_a_stage_gets_the_development_default",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "lifecycle_proposed_is_development",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "proposed", "risk_tier": "limited", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "lifecycle_approved_is_development",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "minimal", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "lifecycle_active_is_the_production_floor",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "lifecycle_deprecated_is_as_active",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "deprecated", "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "deprecated"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "lifecycle_retired_is_as_active",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "retired", "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "retired"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "explicit_tenant_default_applies_to_a_plain_group",
-      "input": {"tenant_default": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "max_user_key_ttl_days": 60}, "chain": [{"id": "rg-team", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30}, "sources": {"mode": {"kind": "tenant_default"}, "min_assurance": {"kind": "tenant_default"}, "allow_user_keys": {"kind": "tenant_default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "tenant_default"}, "max_key_ttl_days": {"kind": "tenant_default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30}, "max_user_key_ttl_days": 60, "put_refused_fields": []}
+      "input": {"tenant_default": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": [], "max_user_key_ttl_days": 60}, "chain": [{"id": "rg-team", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "tenant_default"}, "min_assurance": {"kind": "tenant_default"}, "allow_user_keys": {"kind": "tenant_default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "tenant_default"}, "max_key_ttl_days": {"kind": "tenant_default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 60, "put_refused_fields": []}
     },
     {
       "name": "explicit_tenant_default_tightens_an_active_system",
-      "input": {"tenant_default": {"mode": "audit", "min_assurance": "workload_pop", "allow_user_keys": true, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null, "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "tenant_default"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "tenant_default"}, "max_token_lifetime_s": {"kind": "tenant_default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "workload_pop", "allow_user_keys": true, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": [], "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "tenant_default"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "tenant_default"}, "max_token_lifetime_s": {"kind": "tenant_default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 900, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "explicit_policy_on_a_development_system_tightens_the_default",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-k8s"], "max_token_lifetime_s": 600, "max_key_ttl_days": 14}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-k8s"], "max_token_lifetime_s": 600, "max_key_ttl_days": 14}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "explicit", "group_id": "sys-a"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-a"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "sys-a"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-k8s"], "max_token_lifetime_s": 600, "max_key_ttl_days": 14, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-k8s"], "max_token_lifetime_s": 600, "max_key_ttl_days": 14, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "explicit", "group_id": "sys-a"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-a"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "sys-a"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "stricter_wins_field_by_field_down_the_hierarchy",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60}}, {"id": "rg-child", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30}, "sources": {"mode": {"kind": "explicit", "group_id": "rg-child"}, "min_assurance": {"kind": "explicit", "group_id": "sys-parent"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "intersection"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-parent"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "rg-child"}}, "inherited_floor": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60, "network_findings_include_workload": false, "key_refused_network_classes": []}}, {"id": "rg-child", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "rg-child"}, "min_assurance": {"kind": "explicit", "group_id": "sys-parent"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "intersection"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-parent"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "rg-child"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_child_cannot_relax_its_parent",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60}}, {"id": "rg-child", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": ["idp-b", "idp-c"], "max_token_lifetime_s": 3600, "max_key_ttl_days": 30}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-parent"}, "min_assurance": {"kind": "explicit", "group_id": "sys-parent"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-parent"}, "allowed_issuers": {"kind": "intersection"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-parent"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "rg-child"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys", "allowed_issuers", "max_token_lifetime_s"]}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60, "network_findings_include_workload": false, "key_refused_network_classes": []}}, {"id": "rg-child", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": ["idp-b", "idp-c"], "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-parent"}, "min_assurance": {"kind": "explicit", "group_id": "sys-parent"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-parent"}, "allowed_issuers": {"kind": "intersection"}, "max_token_lifetime_s": {"kind": "explicit", "group_id": "sys-parent"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "rg-child"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-a", "idp-b"], "max_token_lifetime_s": 1800, "max_key_ttl_days": 60, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys", "allowed_issuers", "max_token_lifetime_s"]}
     },
     {
       "name": "an_explicit_policy_cannot_relax_the_production_floor",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys"]}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys"]}
     },
     {
       "name": "a_sub_group_of_an_active_system_is_production",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}, {"id": "rg-dev", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys"]}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}, {"id": "rg-dev", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["mode", "min_assurance", "allow_user_keys"]}
     },
     {
       "name": "a_proposed_ai_system_nested_under_an_active_one_is_production",
       "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "proposed", "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_call_attributed_to_an_ancestor_system_is_judged_by_the_stricter_policy",
       "input": {"tenant_default": null, "attributed_ai_system_id": "sys-parent", "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}, {"id": "rg-worker", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "high_risk_in_approved_enforces_and_refuses_user_keys",
       "input": {"tenant_default": null, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "high", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "high_risk_in_active_requires_workload_pop",
       "input": {"tenant_default": null, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "unacceptable_risk_is_treated_as_high",
       "input": {"tenant_default": null, "chain": [{"id": "sys-x", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "unacceptable", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-x", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-x", "risk_tier": "unacceptable"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-x", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-x", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-x", "risk_tier": "unacceptable"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-x", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "unacceptable_risk_in_approved_enforces_and_refuses_user_keys",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-ua", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "unacceptable", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "risk_floor", "group_id": "sys-ua", "risk_tier": "unacceptable"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "sys-ua", "risk_tier": "unacceptable"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "an_unacceptable_risk_parent_raises_an_active_system_to_workload_pop",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": "unacceptable", "identity_policy": null}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "risk_floor", "group_id": "rg-parent", "risk_tier": "unacceptable"}, "min_assurance": {"kind": "risk_floor", "group_id": "rg-parent", "risk_tier": "unacceptable"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "rg-parent", "risk_tier": "unacceptable"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_gate_exception_is_ignored_for_unacceptable_risk",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-ux", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "unacceptable", "identity_policy": null, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-ux", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-ux", "risk_tier": "unacceptable"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-ux", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "korean_high_impact_is_treated_as_high",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-kr", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null, "frameworks": {"korea": {"classification": "high_impact"}}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-kr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-kr", "risk_tier": "high_impact"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-kr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "korean_high_impact_in_approved_enforces_and_refuses_user_keys",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-kra", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null, "frameworks": {"korea": {"classification": "high_impact"}}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "risk_floor", "group_id": "sys-kra", "risk_tier": "high_impact"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "sys-kra", "risk_tier": "high_impact"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_korean_high_impact_parent_raises_an_active_system_to_workload_pop",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-krp", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null, "frameworks": {"korea": {"classification": "high_impact"}}}, {"id": "sys-krc", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "risk_floor", "group_id": "sys-krp", "risk_tier": "high_impact"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-krp", "risk_tier": "high_impact"}, "allow_user_keys": {"kind": "risk_floor", "group_id": "sys-krp", "risk_tier": "high_impact"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_gate_exception_is_ignored_for_korean_high_impact",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-krx", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null, "frameworks": {"korea": {"classification": "high_impact"}}, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-krx", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-krx", "risk_tier": "high_impact"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-krx", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "korean_not_high_impact_is_not_high_risk",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-krn", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null, "frameworks": {"korea": {"classification": "not_high_impact"}}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-krn", "stage": "active"}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-krn", "stage": "active"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-krn", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_sub_group_of_a_high_risk_active_system_requires_workload_pop",
       "input": {"tenant_default": null, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null}, {"id": "rg-worker", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_tenant_default_cannot_lower_the_high_risk_floor",
-      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "deprecated", "risk_tier": "high", "identity_policy": null}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "deprecated"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "deprecated"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": [], "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "deprecated", "risk_tier": "high", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "deprecated"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "deprecated"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_gate_exception_lowers_the_production_floor_to_bound_key",
       "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
     },
     {
       "name": "a_gate_exception_does_not_lower_an_explicit_policy",
-      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["max_key_ttl_days"]}
     },
     {
       "name": "a_gate_exception_is_ignored_for_high_risk",
       "input": {"tenant_default": null, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
-      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_tenant_setting_lowers_the_production_floor_to_bound_key",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_tenant_setting_does_not_lower_a_development_system",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "limited", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_tenant_setting_is_ignored_for_high_risk",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-hr", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-hr", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-hr", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_tenant_setting_does_not_lower_an_explicit_policy",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "sys-a"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "exception_and_tenant_setting_both_name_themselves",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "limited", "identity_policy": null, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true, "lowered_by_tenant_setting": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true, "lowered_by_tenant_setting": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true, "lowered_by_tenant_setting": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_exception": true, "lowered_by_tenant_setting": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_tenant_setting_keeps_personal_keys_refused",
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": [], "max_user_key_ttl_days": 30}, "network_bound_keys_in_production": true, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "minimal", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-a", "stage": "active", "lowered_by_tenant_setting": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 30, "put_refused_fields": []}
+    },
+    {
+      "name": "a_sub_group_of_a_lowered_active_system_is_lowered_too",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-parent", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": null, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}, {"id": "rg-team", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active", "lowered_by_exception": true}, "min_assurance": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active", "lowered_by_exception": true}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active", "lowered_by_exception": true}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-parent", "stage": "active", "lowered_by_exception": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "an_explicit_ttl_tighter_than_90_wins_over_the_lowered_floor",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "gate_exception": {"requirement": "workload_identity_enforced", "granted_level": "bound_key"}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-a"}, "min_assurance": {"kind": "explicit", "group_id": "sys-a"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-a"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "explicit", "group_id": "sys-a"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_workload_findings_flag_defaults_to_false",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "limited", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_parent_flag_true_is_inherited_by_a_child",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "explicit", "group_id": "rg-parent"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_child_cannot_turn_off_an_inherited_flag",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "explicit", "group_id": "rg-parent"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["network_findings_include_workload"]}
+    },
+    {
+      "name": "the_production_floor_does_not_set_the_flag",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-prod", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-prod", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-prod", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-prod", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_tenant_default_flag_true_is_inherited",
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": [], "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "tenant_default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_child_may_turn_the_flag_on_under_a_parent_that_leaves_it_off",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-child"}, "min_assurance": {"kind": "explicit", "group_id": "sys-child"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-child"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "explicit", "group_id": "sys-child"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "the_refused_network_classes_default_to_none",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": "limited", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "an_explicit_refused_class_is_effective_and_stored_sorted",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["other", "cloud"]}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "explicit", "group_id": "sys-a"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_parents_refused_class_is_inherited_by_a_child",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "explicit", "group_id": "rg-parent"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_child_cannot_remove_an_inherited_refused_class",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["other"]}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "union"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": ["key_refused_network_classes"]}
+    },
+    {
+      "name": "a_child_that_clears_the_inherited_classes_is_refused",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "explicit", "group_id": "rg-parent"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "max_user_key_ttl_days": 90, "put_refused_fields": ["key_refused_network_classes"]}
+    },
+    {
+      "name": "a_child_may_add_a_class_to_the_inherited_ones",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-parent", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "union"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "two_refusing_policies_combine_by_union",
+      "input": {"tenant_default": null, "chain": [{"id": "rg-root", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cgnat"]}}, {"id": "rg-team", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}, {"id": "sys-child", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cgnat", "cloud"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "union"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cgnat", "cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_tenant_default_refused_class_is_inherited",
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"], "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": null}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "tenant_default"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_tenant_default_and_an_explicit_policy_combine_by_union",
+      "input": {"tenant_default": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"], "max_user_key_ttl_days": 90}, "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["other"]}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "union"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": ["key_refused_network_classes"]}
+    },
+    {
+      "name": "the_production_floor_does_not_set_refused_classes",
+      "input": {"tenant_default": null, "chain": [{"id": "sys-prod", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": "high", "identity_policy": null}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "sources": {"mode": {"kind": "lifecycle", "group_id": "sys-prod", "stage": "active"}, "min_assurance": {"kind": "risk_floor", "group_id": "sys-prod", "risk_tier": "high"}, "allow_user_keys": {"kind": "lifecycle", "group_id": "sys-prod", "stage": "active"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "default"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": []}
+    },
+    {
+      "name": "a_lowered_production_floor_does_not_set_refused_classes",
+      "input": {"tenant_default": null, "network_bound_keys_in_production": true, "chain": [{"id": "sys-prod", "is_ai_system": true, "lifecycle_stage": "active", "risk_tier": null, "identity_policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}]},
+      "expect": {"effective": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "sources": {"mode": {"kind": "explicit", "group_id": "sys-prod"}, "min_assurance": {"kind": "explicit", "group_id": "sys-prod"}, "allow_user_keys": {"kind": "explicit", "group_id": "sys-prod"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "lifecycle", "group_id": "sys-prod", "stage": "active", "lowered_by_tenant_setting": true}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "explicit", "group_id": "sys-prod"}}, "inherited_floor": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []}, "max_user_key_ttl_days": 90, "put_refused_fields": ["max_key_ttl_days"]}
+    },
+    {
+      "name": "a_sub_group_inherits_its_ai_systems_refused_classes_through_attribution",
+      "input": {"tenant_default": null, "attributed_ai_system_id": "sys-a", "chain": [{"id": "sys-a", "is_ai_system": true, "lifecycle_stage": "approved", "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}}, {"id": "rg-sub", "is_ai_system": false, "lifecycle_stage": null, "risk_tier": null, "identity_policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["other"]}}]},
+      "expect": {"effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}, "sources": {"mode": {"kind": "default"}, "min_assurance": {"kind": "default"}, "allow_user_keys": {"kind": "default"}, "allowed_issuers": {"kind": "default"}, "max_token_lifetime_s": {"kind": "default"}, "max_key_ttl_days": {"kind": "default"}, "network_findings_include_workload": {"kind": "default"}, "key_refused_network_classes": {"kind": "union"}}, "inherited_floor": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud"]}, "max_user_key_ttl_days": 90, "put_refused_fields": ["key_refused_network_classes"]}
     }
   ],
   "judge_cases": [
     {
       "name": "key_meets_the_development_default",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "met", "reason": null, "required": "key"}
     },
     {
       "name": "personal_key_meets_the_development_default",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": true, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "met", "reason": null, "required": "key"}
     },
     {
       "name": "key_is_refused_by_the_production_floor",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "refused", "reason": "below_minimum", "required": "workload"}
     },
     {
       "name": "key_below_an_audit_policy_is_recorded_not_refused",
-      "policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "below_policy", "reason": "below_minimum", "required": "workload"}
     },
     {
       "name": "workload_token_meets_the_production_floor",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "workload_token", "assurance": "workload", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 300},
       "expect": {"outcome": "met", "reason": null, "required": "workload"}
     },
     {
       "name": "personal_key_is_refused_where_user_keys_are_not_allowed",
-      "policy": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": true, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "refused", "reason": "user_key_not_allowed", "required": "key"}
     },
     {
       "name": "below_minimum_is_named_before_user_key",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "key", "is_user_key": true, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "refused", "reason": "below_minimum", "required": "workload"}
     },
     {
       "name": "workload_token_from_an_issuer_outside_allowed_issuers_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "workload_token", "assurance": "workload", "is_user_key": false, "idp_server_id": "idp-github", "token_lifetime_s": 300},
       "expect": {"outcome": "refused", "reason": "issuer_not_allowed", "required": "workload"}
     },
     {
       "name": "empty_allowed_issuers_accepts_no_workload_token",
-      "policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": [], "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "workload", "allow_user_keys": true, "allowed_issuers": [], "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "workload_token", "assurance": "workload", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 300},
       "expect": {"outcome": "below_policy", "reason": "issuer_not_allowed", "required": "workload"}
     },
     {
       "name": "token_longer_than_the_policy_lifetime_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "workload_token", "assurance": "workload", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 900},
       "expect": {"outcome": "refused", "reason": "token_lifetime_exceeds_policy", "required": "workload"}
     },
     {
       "name": "platform_service_is_exempt_from_the_production_floor",
-      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "platform_service", "assurance": null, "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "exempt", "reason": null, "required": "workload_pop"}
     },
     {
       "name": "human_session_is_exempt",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "human_session", "assurance": null, "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "exempt", "reason": null, "required": "workload"}
     },
     {
       "name": "anonymous_is_below_every_level",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "anonymous", "assurance": null, "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "below_policy", "reason": "below_minimum", "required": "key"}
     },
     {
       "name": "anonymous_is_refused_under_enforce",
-      "policy": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "anonymous", "assurance": null, "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "refused", "reason": "below_minimum", "required": "key"}
     },
     {
       "name": "bound_key_meets_an_exception_lowered_floor",
-      "policy": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30},
+      "policy": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "api_key", "assurance": "bound_key", "is_user_key": false, "idp_server_id": null, "token_lifetime_s": null},
       "expect": {"outcome": "met", "reason": null, "required": "bound_key"}
     },
     {
       "name": "workload_pop_meets_the_high_risk_floor",
-      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "x509_svid", "assurance": "workload_pop", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": null},
       "expect": {"outcome": "met", "reason": null, "required": "workload_pop"}
     },
     {
       "name": "workload_is_refused_by_the_high_risk_floor",
-      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "workload_token", "assurance": "workload", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 300},
       "expect": {"outcome": "refused", "reason": "below_minimum", "required": "workload_pop"}
     },
     {
       "name": "x509_svid_from_an_issuer_outside_allowed_issuers_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": ["idp-spire"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "credential": {"kind": "x509_svid", "assurance": "workload_pop", "is_user_key": false, "idp_server_id": "idp-other", "token_lifetime_s": null},
       "expect": {"outcome": "refused", "reason": "issuer_not_allowed", "required": "workload_pop"}
+    },
+    {
+      "name": "x509_svid_backdated_by_exactly_the_allowance_meets_the_lifetime",
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "credential": {"kind": "x509_svid", "assurance": "workload_pop", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 3660},
+      "expect": {"outcome": "met", "reason": null, "required": "workload_pop"}
+    },
+    {
+      "name": "x509_svid_backdated_beyond_the_allowance_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload_pop", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "credential": {"kind": "x509_svid", "assurance": "workload_pop", "is_user_key": false, "idp_server_id": "idp-spire", "token_lifetime_s": 3661},
+      "expect": {"outcome": "refused", "reason": "token_lifetime_exceeds_policy", "required": "workload_pop"}
     }
   ],
   "validation_cases": [
     {
       "name": "a_complete_policy_is_accepted",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30},
-      "valid": true
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "valid": true,
+      "stored": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []}
     },
     {
       "name": "lifetime_above_the_ceiling_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 7200, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 7200, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_token_lifetime_s"
     },
     {
       "name": "lifetime_below_60_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 59, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 59, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_token_lifetime_s"
     },
     {
       "name": "unknown_level_is_refused",
-      "policy": {"mode": "enforce", "min_assurance": "gold", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "enforce", "min_assurance": "gold", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "min_assurance"
     },
     {
       "name": "unknown_mode_is_refused",
-      "policy": {"mode": "monitor", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "monitor", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "mode"
     },
     {
       "name": "a_missing_field_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_key_ttl_days"
     },
     {
       "name": "an_extra_field_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "max_user_key_ttl_days": 30},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "max_user_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_user_key_ttl_days"
     },
     {
       "name": "key_ttl_zero_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 0},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 0, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_key_ttl_days"
     },
     {
       "name": "key_ttl_above_3650_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 3651},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 3651, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "max_key_ttl_days"
     },
     {
       "name": "duplicate_issuers_are_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-a"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": ["idp-a", "idp-a"], "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "allowed_issuers"
     },
     {
       "name": "a_string_boolean_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": "false", "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": "false", "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "allow_user_keys"
     },
     {
       "name": "an_empty_issuer_list_is_refused",
-      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": [], "max_token_lifetime_s": 3600, "max_key_ttl_days": null},
+      "policy": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": [], "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
       "valid": false,
       "field": "allowed_issuers"
+    },
+    {
+      "name": "the_workload_findings_member_missing_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "key_refused_network_classes": []},
+      "valid": false,
+      "field": "network_findings_include_workload"
+    },
+    {
+      "name": "the_workload_findings_member_as_a_string_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": "true", "key_refused_network_classes": []},
+      "valid": false,
+      "field": "network_findings_include_workload"
+    },
+    {
+      "name": "the_workload_findings_member_as_a_number_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": 1, "key_refused_network_classes": []},
+      "valid": false,
+      "field": "network_findings_include_workload"
+    },
+    {
+      "name": "the_workload_findings_member_null_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": null, "key_refused_network_classes": []},
+      "valid": false,
+      "field": "network_findings_include_workload"
+    },
+    {
+      "name": "the_workload_findings_member_true_is_accepted",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []},
+      "valid": true,
+      "stored": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": true, "key_refused_network_classes": []}
+    },
+    {
+      "name": "the_refused_classes_member_missing_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "the_refused_classes_member_null_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": null},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "the_refused_classes_member_as_a_string_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": "cloud"},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "an_unknown_network_class_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "datacenter"]},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "a_network_class_in_upper_case_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["CLOUD"]},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "a_repeated_network_class_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "cloud"]},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "a_network_class_that_is_not_a_string_is_refused",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": [1]},
+      "valid": false,
+      "field": "key_refused_network_classes"
+    },
+    {
+      "name": "no_refused_class_is_accepted",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "valid": true,
+      "stored": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []}
+    },
+    {
+      "name": "refused_classes_in_any_order_are_accepted",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["other", "cloud"]},
+      "valid": true,
+      "stored": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cloud", "other"]}
+    },
+    {
+      "name": "every_network_class_refused_is_accepted",
+      "policy": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["loopback", "private", "cgnat", "link_local", "cloud", "other"]},
+      "valid": true,
+      "stored": {"mode": "enforce", "min_assurance": "workload", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": ["cgnat", "cloud", "link_local", "loopback", "other", "private"]}
+    }
+  ],
+  "key_level_cases": [
+    {
+      "name": "an_unbound_key_is_key",
+      "key": {"allowed_cidrs": null, "expires_in_days": 30, "personal": false},
+      "client_ip": "203.0.113.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "a_bound_key_inside_its_range_with_an_expiry_is_bound_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    },
+    {
+      "name": "a_bound_key_without_an_expiry_is_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": null, "personal": false},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "a_bound_key_outside_its_range_is_refused",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.3.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": false, "refusal": "API_KEY_NETWORK_NOT_ALLOWED", "level_at_request": null, "reachable_level": "bound_key"}
+    },
+    {
+      "name": "a_bound_key_with_no_client_ip_is_refused",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": null,
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": false, "refusal": "API_KEY_NETWORK_NOT_ALLOWED", "level_at_request": null, "reachable_level": "bound_key"}
+    },
+    {
+      "name": "an_ipv4_mapped_ipv6_client_inside_an_ipv4_range_is_bound_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": "::ffff:10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    },
+    {
+      "name": "an_expiry_beyond_the_ceiling_is_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 45, "personal": false},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "an_expiry_at_the_ceiling_is_bound_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 30, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    },
+    {
+      "name": "a_lowered_floor_with_a_24_is_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": true,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "a_lowered_floor_with_a_28_is_bound_key",
+      "key": {"allowed_cidrs": ["10.1.2.16/28"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.2.20",
+      "effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": true,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    },
+    {
+      "name": "a_lowered_floor_with_a_tenant_minimum_of_30_and_a_29_is_key",
+      "key": {"allowed_cidrs": ["10.1.2.16/29"], "expires_in_days": 30, "personal": false},
+      "client_ip": "10.1.2.20",
+      "effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": true,
+      "min_prefix": {"ipv4": 30, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "a_lowered_floor_with_an_ipv6_64_is_bound_key",
+      "key": {"allowed_cidrs": ["2001:db8:1:2::/64"], "expires_in_days": 30, "personal": false},
+      "client_ip": "2001:db8:1:2::7",
+      "effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": true,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    },
+    {
+      "name": "a_lowered_floor_with_an_ipv6_56_is_key",
+      "key": {"allowed_cidrs": ["2001:db8:1:200::/56"], "expires_in_days": 30, "personal": false},
+      "client_ip": "2001:db8:1:2a0::7",
+      "effective": {"mode": "enforce", "min_assurance": "bound_key", "allow_user_keys": false, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": 90, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": true,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "key", "reachable_level": "key"}
+    },
+    {
+      "name": "a_personal_bound_key_on_a_development_system_is_bound_key",
+      "key": {"allowed_cidrs": ["10.1.2.0/24"], "expires_in_days": 30, "personal": true},
+      "client_ip": "10.1.2.7",
+      "effective": {"mode": "audit", "min_assurance": "key", "allow_user_keys": true, "allowed_issuers": null, "max_token_lifetime_s": 3600, "max_key_ttl_days": null, "network_findings_include_workload": false, "key_refused_network_classes": []},
+      "lowered": false,
+      "min_prefix": {"ipv4": 28, "ipv6": 64},
+      "expect": {"authenticates": true, "refusal": null, "level_at_request": "bound_key", "reachable_level": "bound_key"}
+    }
+  ],
+  "allowed_cidrs_cases": [
+    {
+      "name": "canonical_ipv4_and_ipv6",
+      "allowed_cidrs": ["10.1.2.0/24", "2001:db8::/48"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "a_single_host_ipv4_32",
+      "allowed_cidrs": ["192.0.2.7/32"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "a_single_host_ipv6_128",
+      "allowed_cidrs": ["2001:db8::7/128"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "the_widest_ipv4_8",
+      "allowed_cidrs": ["10.0.0.0/8"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "the_widest_ipv6_32",
+      "allowed_cidrs": ["2001:db8::/32"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "twenty_entries",
+      "allowed_cidrs": ["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24", "10.0.5.0/24", "10.0.6.0/24", "10.0.7.0/24", "10.0.8.0/24", "10.0.9.0/24", "10.0.10.0/24", "10.0.11.0/24", "10.0.12.0/24", "10.0.13.0/24", "10.0.14.0/24", "10.0.15.0/24", "10.0.16.0/24", "10.0.17.0/24", "10.0.18.0/24", "10.0.19.0/24"],
+      "expect": {"valid": true, "problems": [], "core": "parses"}
+    },
+    {
+      "name": "not_a_cidr",
+      "allowed_cidrs": ["10.1.2.0"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "10.1.2.0", "problem": "not_a_cidr"}], "core": null}
+    },
+    {
+      "name": "garbage",
+      "allowed_cidrs": ["office"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "office", "problem": "not_a_cidr"}], "core": "refuses"}
+    },
+    {
+      "name": "host_bits_set_ipv4",
+      "allowed_cidrs": ["10.1.2.7/24"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "10.1.2.7/24", "problem": "host_bits_set"}], "core": null}
+    },
+    {
+      "name": "host_bits_set_ipv6",
+      "allowed_cidrs": ["2001:db8::1/48"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "2001:db8::1/48", "problem": "host_bits_set"}], "core": null}
+    },
+    {
+      "name": "ipv4_prefix_below_8",
+      "allowed_cidrs": ["10.0.0.0/7"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "10.0.0.0/7", "problem": "prefix_out_of_range"}], "core": null}
+    },
+    {
+      "name": "ipv6_prefix_below_32",
+      "allowed_cidrs": ["2001:d00::/24"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "2001:d00::/24", "problem": "prefix_out_of_range"}], "core": null}
+    },
+    {
+      "name": "ipv4_mapped_ipv6",
+      "allowed_cidrs": ["::ffff:10.1.2.0/120"],
+      "expect": {"valid": false, "problems": [{"index": 0, "value": "::ffff:10.1.2.0/120", "problem": "ipv4_mapped"}], "core": null}
+    },
+    {
+      "name": "a_duplicate",
+      "allowed_cidrs": ["10.1.2.0/24", "10.1.2.0/24"],
+      "expect": {"valid": false, "problems": [{"index": 1, "value": "10.1.2.0/24", "problem": "duplicate"}], "core": null}
+    },
+    {
+      "name": "twenty_one_entries",
+      "allowed_cidrs": ["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24", "10.0.5.0/24", "10.0.6.0/24", "10.0.7.0/24", "10.0.8.0/24", "10.0.9.0/24", "10.0.10.0/24", "10.0.11.0/24", "10.0.12.0/24", "10.0.13.0/24", "10.0.14.0/24", "10.0.15.0/24", "10.0.16.0/24", "10.0.17.0/24", "10.0.18.0/24", "10.0.19.0/24", "10.0.20.0/24"],
+      "expect": {"valid": false, "problems": [{"index": null, "value": null, "problem": "too_many"}], "core": null}
+    },
+    {
+      "name": "an_empty_list",
+      "allowed_cidrs": [],
+      "expect": {"valid": false, "problems": [{"index": null, "value": null, "problem": "empty"}], "core": null}
+    }
+  ],
+  "tenant_setting_cases": [
+    {
+      "name": "null_is_off",
+      "value": null,
+      "expect": {"valid": true, "effective_min_prefix": null}
+    },
+    {
+      "name": "an_empty_object_takes_the_defaults",
+      "value": {},
+      "expect": {"valid": true, "effective_min_prefix": {"ipv4": 28, "ipv6": 64}}
+    },
+    {
+      "name": "the_defaults_written_out",
+      "value": {"min_ipv4_prefix_length": 28, "min_ipv6_prefix_length": 64},
+      "expect": {"valid": true, "effective_min_prefix": {"ipv4": 28, "ipv6": 64}}
+    },
+    {
+      "name": "the_narrowest",
+      "value": {"min_ipv4_prefix_length": 32, "min_ipv6_prefix_length": 128},
+      "expect": {"valid": true, "effective_min_prefix": {"ipv4": 32, "ipv6": 128}}
+    },
+    {
+      "name": "ipv4_only",
+      "value": {"min_ipv4_prefix_length": 30},
+      "expect": {"valid": true, "effective_min_prefix": {"ipv4": 30, "ipv6": 64}}
+    },
+    {
+      "name": "ipv4_27_is_wider_than_allowed",
+      "value": {"min_ipv4_prefix_length": 27},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "ipv6_63_is_wider_than_allowed",
+      "value": {"min_ipv6_prefix_length": 63},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "ipv4_33_is_out_of_range",
+      "value": {"min_ipv4_prefix_length": 33},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "a_string_length_is_refused",
+      "value": {"min_ipv4_prefix_length": "28"},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "a_boolean_is_refused",
+      "value": {"min_ipv4_prefix_length": true},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "an_unknown_member_is_refused",
+      "value": {"min_ipv4_prefix_length": 28, "trusted": true},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "enabled_at_in_the_request_is_refused",
+      "value": {"enabled_at": "2026-01-01T00:00:00Z"},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "enabled_by_in_the_request_is_refused",
+      "value": {"enabled_by": "admin"},
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    },
+    {
+      "name": "a_list_is_refused",
+      "value": [28, 64],
+      "expect": {"valid": false, "code": "network_bound_setting_invalid"}
+    }
+  ],
+  "key_network_class_cases": [
+    {
+      "name": "no_refused_class_allows_every_key",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": [],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "no_refused_class_allows_a_key_without_ranges",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": [],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "no_refused_class_allows_a_key_without_a_client_address",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": [],
+      "network_class": null,
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_from_a_refused_cloud_network_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_refused_cloud_network_would_be_refused_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "would_refuse", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_refused_private_network_would_be_refused_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": ["private"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "would_refuse", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_without_a_client_address_would_be_refused_as_unverified_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": ["cloud"],
+      "network_class": null,
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "would_refuse", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "stale_ranges_would_refuse_as_unverified_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": ["other"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": true, "error": null}], "stale": true}},
+      "expect": {"outcome": "would_refuse", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "an_allowed_key_is_allowed_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "no_refused_class_allows_a_key_in_audit_mode",
+      "credential_kind": "api_key",
+      "mode": "audit",
+      "refused_classes": [],
+      "network_class": null,
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_workload_token_is_never_judged_by_the_rule_in_audit_mode",
+      "credential_kind": "workload_token",
+      "mode": "audit",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_from_another_network_is_allowed_when_only_cloud_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_from_a_private_network_is_allowed_when_only_cloud_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_from_a_refused_other_network_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["other"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_cloud_network_is_allowed_when_only_other_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["other"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_from_a_refused_private_network_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["private"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_refused_loopback_address_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["loopback"],
+      "network_class": "loopback",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_refused_cgnat_network_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cgnat"],
+      "network_class": "cgnat",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_key_from_a_refused_link_local_address_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["link_local"],
+      "network_class": "link_local",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_refused_private_network_needs_no_range_data",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["private"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "a_private_address_is_allowed_without_range_data_when_only_cloud_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "an_other_address_is_allowed_without_range_data_when_only_special_classes_are_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cgnat", "private"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "ranges_not_configured_fail_closed_when_cloud_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "ranges_not_configured_fail_closed_when_other_is_refused",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["other"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "an_unreadable_provenance_fails_closed",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": "provenance_missing", "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "a_provenance_listing_no_provider_fails_closed",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "one_stale_provider_fails_closed",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": true, "error": null}], "stale": true}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "one_stale_provider_fails_closed_even_for_an_address_classified_cloud",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": true, "error": null}], "stale": true}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "one_provider_that_did_not_load_fails_closed",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["other"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": false, "stale": false, "error": "sha256_mismatch"}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "three_fresh_providers_decide_by_class",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}, {"provider": "azure", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_key_without_a_client_address_fails_closed",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": null,
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "a_key_without_a_client_address_fails_closed_for_a_special_class_rule",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["private"],
+      "network_class": null,
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    },
+    {
+      "name": "a_workload_token_is_never_refused_by_the_rule",
+      "credential_kind": "workload_token",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "an_x509_svid_is_never_refused_by_the_rule",
+      "credential_kind": "x509_svid",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_brutor_token_is_never_refused_by_the_rule",
+      "credential_kind": "brutor_token",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_workload_token_is_not_failed_closed_without_ranges",
+      "credential_kind": "workload_token",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "the_platform_service_key_is_never_refused_by_the_rule",
+      "credential_kind": "platform_service",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "a_person_session_is_never_refused_by_the_rule",
+      "credential_kind": "human_session",
+      "mode": "enforce",
+      "refused_classes": ["cloud"],
+      "network_class": "cloud",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "allowed", "code": null, "reason": null}
+    },
+    {
+      "name": "every_class_refused_refuses_a_private_address",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cgnat", "cloud", "link_local", "loopback", "other", "private"],
+      "network_class": "private",
+      "classification": {"cloud_ranges": {"configured": true, "error": null, "providers": [{"provider": "aws", "loaded": true, "stale": false, "error": null}, {"provider": "gcp", "loaded": true, "stale": false, "error": null}], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_REFUSED", "reason": "network_class_refused"}
+    },
+    {
+      "name": "every_class_refused_fails_closed_without_ranges_for_an_other_address",
+      "credential_kind": "api_key",
+      "mode": "enforce",
+      "refused_classes": ["cgnat", "cloud", "link_local", "loopback", "other", "private"],
+      "network_class": "other",
+      "classification": {"cloud_ranges": {"configured": false, "error": null, "providers": [], "stale": false}},
+      "expect": {"outcome": "refused", "code": "API_KEY_NETWORK_CLASS_UNVERIFIED", "reason": "network_class_unverified"}
+    }
+  ],
+  "range_age_cases": [
+    {
+      "name": "a_file_fetched_now_is_fresh",
+      "age_seconds": 0,
+      "expect": {"level": "fresh", "usable": true, "alert_severity": null}
+    },
+    {
+      "name": "a_file_fetched_a_day_ago_is_fresh",
+      "age_seconds": 86400,
+      "expect": {"level": "fresh", "usable": true, "alert_severity": null}
+    },
+    {
+      "name": "a_file_exactly_14_days_old_is_still_fresh",
+      "age_seconds": 1209600,
+      "expect": {"level": "fresh", "usable": true, "alert_severity": null}
+    },
+    {
+      "name": "a_file_older_than_14_days_raises_a_warning",
+      "age_seconds": 1209601,
+      "expect": {"level": "warning", "usable": true, "alert_severity": "medium"}
+    },
+    {
+      "name": "a_file_20_days_old_raises_a_warning",
+      "age_seconds": 1728000,
+      "expect": {"level": "warning", "usable": true, "alert_severity": "medium"}
+    },
+    {
+      "name": "a_file_exactly_25_days_old_is_still_a_warning",
+      "age_seconds": 2160000,
+      "expect": {"level": "warning", "usable": true, "alert_severity": "medium"}
+    },
+    {
+      "name": "a_file_older_than_25_days_raises_a_critical_alert",
+      "age_seconds": 2160001,
+      "expect": {"level": "critical", "usable": true, "alert_severity": "critical"}
+    },
+    {
+      "name": "a_file_exactly_30_days_old_is_critical_and_still_usable",
+      "age_seconds": 2592000,
+      "expect": {"level": "critical", "usable": true, "alert_severity": "critical"}
+    },
+    {
+      "name": "a_file_older_than_30_days_is_stale_and_not_usable",
+      "age_seconds": 2592001,
+      "expect": {"level": "stale", "usable": false, "alert_severity": "critical"}
+    },
+    {
+      "name": "a_file_a_year_old_is_stale",
+      "age_seconds": 31536000,
+      "expect": {"level": "stale", "usable": false, "alert_severity": "critical"}
+    },
+    {
+      "name": "a_fetch_time_within_a_day_ahead_of_the_clock_is_fresh",
+      "age_seconds": -86400,
+      "expect": {"level": "fresh", "usable": true, "alert_severity": null}
+    },
+    {
+      "name": "a_fetch_time_more_than_a_day_ahead_of_the_clock_is_stale",
+      "age_seconds": -86401,
+      "expect": {"level": "stale", "usable": false, "alert_severity": "critical"}
     }
   ]
 }

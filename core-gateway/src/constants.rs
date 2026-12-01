@@ -11,6 +11,10 @@
 // =========================================================================
 
 pub mod proxy {
+    // A step the agent's own host reported through the Enterprise runtime
+    // hooks. Not written by the Community Edition, so not in `ALL`.
+    pub const HOST: &str = "host";
+
     pub const MCP: &str = "mcp";
     pub const VIRTUAL_MCP: &str = "virtual-mcp";
     pub const LLM: &str = "llm";
@@ -24,13 +28,17 @@ pub mod proxy {
     // The end-user Portal API (`/v1/portal/*`: login, listings, portal
     // actions). Rows written by `portal_auth::write_portal_log_and_metric`.
     pub const PORTAL: &str = "portal";
+    // Run identity: the opening of a run (`POST /v1/runs`, or an extension
+    // opening one), and the refusals of an opening. Mirrored in the control
+    // plane's `app/constants/proxy.py`.
+    pub const RUN: &str = "run";
 
     /// Every `proxy_type` the core writes. `evidence::mint` is tested
     /// against each (a refusal on any of them is sealed), and a static test
     /// fails if a row is written with a proxy_type missing here — the batch
     /// surface's refusals went unsealed because `"batch"` was a literal no
     /// list knew about.
-    pub const ALL: &[&str] = &[MCP, VIRTUAL_MCP, LLM, SKILL, OAUTH, A2A, BATCH, PORTAL];
+    pub const ALL: &[&str] = &[MCP, VIRTUAL_MCP, LLM, SKILL, OAUTH, A2A, BATCH, PORTAL, RUN];
 }
 
 // =========================================================================
@@ -45,6 +53,13 @@ pub mod proxy {
 // =========================================================================
 
 pub mod proxy_subtype {
+    // The host's steps reported through the Enterprise runtime hooks
+    // (`proxy::HOST`): its input, a tool it ran, its output, a model call it
+    // made. Not written by the Community Edition.
+    pub const HOST_INPUT: &str = "host_input";
+    pub const HOST_TOOL: &str = "host_tool";
+    pub const HOST_OUTPUT: &str = "host_output";
+    pub const HOST_MODEL: &str = "host_model";
     // Per-agent runtime authz outcomes.
     pub const AGENT_AUTHZ_BLOCK: &str = "agent_authz_block";
     pub const AGENT_AUTHZ_SHADOW: &str = "agent_authz_shadow";
@@ -66,6 +81,13 @@ pub mod proxy_subtype {
     // before this subtype the row read as a failed call (`errored`) on the
     // action surfaces and was not sealed at all on inference.
     pub const RUN_CAP_REACHED: &str = "run_cap_reached";
+    // The run requires a declared price for the kind of call this was
+    // (`require_tool_prices`, `require_resource_prices`) and the call has
+    // none. A `denied` verdict.
+    pub const TOOL_PRICE_REQUIRED: &str = "tool_price_required";
+    // The call's declared price is above the tenant's maximum price per call
+    // (or the installation's ceiling). A `denied` verdict.
+    pub const TOOL_PRICE_ABOVE_LIMIT: &str = "tool_price_above_limit";
     // An access-control refusal that no more specific
     // subtype names: a skill not assigned to the group, execution disabled,
     // a key restricted to other skills, an unauthorised explicit group, an
@@ -106,6 +128,12 @@ pub mod proxy_subtype {
     // caps). Sealed `denied`. Written only through `services::llm_refusal`.
     // Mirrored in the CP's `ProxySubtype` (app/constants/proxy.py).
     pub const LLM_GOVERNANCE_BLOCK: &str = "llm_governance_block";
+    // The AI System's active contract does not declare the skill version or
+    // content hash the gateway resolved, and the contract refuses undeclared
+    // versions (`ai_system.enforce_declared_skills`): refused before the
+    // skill is served or run (`services::skill_contract`). Sealed `denied`.
+    // Mirrored in the CP's `ProxySubtype` (app/constants/proxy.py).
+    pub const SKILL_CONTRACT_UNDECLARED: &str = "skill_contract_undeclared";
     // A2A directional subtypes.
     pub const INBOUND: &str = "inbound";
     pub const OUTBOUND: &str = "outbound";
@@ -127,6 +155,78 @@ pub mod proxy_subtype {
     pub const SKILL_READ: &str = "skill_read";
     pub const SKILL_RUN: &str = "skill_run";
     pub const SKILL_RENDER: &str = "skill_render";
+
+    // Run identity: a run was opened (`proxy_type = run`). Mirrored in the
+    // control plane's `app/constants/proxy.py`.
+    pub const RUN_OPEN: &str = "run_open";
+    // The skill runner refused the version's content before it wrote or ran
+    // anything (the content hash or a file did not verify, a path was not in
+    // normal form) or had no working sandbox. The execution's `error_type`
+    // is the runner's code. An error of the run (502), not a policy verdict.
+    pub const SKILL_CONTENT_REFUSED: &str = "skill_content_refused";
+    // The skill version is revoked (`services::skill_lifecycle`): refused
+    // everywhere, by name and by id, at the contract check and at the
+    // runner dispatch. Sealed `denied`. Mirrored in the CP's `ProxySubtype`
+    // (app/constants/proxy.py).
+    pub const SKILL_REVOKED: &str = "skill_revoked";
+    // Standard distribution of a skill version (`services::mcp_skills_server`,
+    // the MCP Skills extension): its entry or a file handed to the caller's
+    // host. Distributed, execution unobserved. Mirrored in the CP's
+    // `ProxySubtype` (app/constants/proxy.py).
+    pub const SKILL_DISTRIBUTION: &str = "skill_distribution";
+    // The credential exchanges: each writes its own audit row on
+    // `proxy::OAUTH`, issued or refused, whose subtype is the OAuth grant it
+    // ran (and, for the MCP OAuth proxy's grants, its `oauth_flow_type`).
+    // The row records the minting of a credential, not a call made with
+    // one: the control plane's identity summary, credentials list and
+    // assurance report leave it out of an AI System's calls by this type
+    // and subtype, never by path. Mirrored in the CP's `ProxySubtype` and
+    // `CREDENTIAL_EXCHANGE_SUBTYPES` (app/constants/proxy.py).
+    //
+    // A token exchange (`POST /v1/auth/token`, `services::token_service::exchange`).
+    pub const TOKEN_EXCHANGE: &str = "token_exchange";
+    // The MCP OAuth proxy redeeming an authorization code
+    // (`POST /v1/proxy/oauth/{server}/{idp}/token`, `routes::oauth`).
+    pub const AUTHORIZATION_CODE: &str = "authorization_code";
+    // The MCP OAuth proxy refreshing a credential (the same endpoint).
+    pub const REFRESH_TOKEN: &str = "refresh_token";
+    // The gateway acquiring an MCP server's service token for a caller's
+    // call (`services::service_tokens`); the call is its own `mcp` row.
+    pub const CLIENT_CREDENTIALS: &str = "client_credentials";
+    // A request to the MCP OAuth proxy's token endpoint whose grant was not
+    // read yet: the route is classified when the call is admitted, the grant
+    // only once the form is parsed. An interrupted request recorded before
+    // that point carries this subtype (`services::audit_admission`): every
+    // request to that endpoint asks for a credential, so its row is a
+    // credential exchange whichever grant it would have run.
+    pub const TOKEN_REQUEST: &str = "token_request";
+    // Every credential exchange's subtype.
+    pub const CREDENTIAL_EXCHANGES: [&str; 5] = [
+        TOKEN_EXCHANGE,
+        AUTHORIZATION_CODE,
+        REFRESH_TOKEN,
+        CLIENT_CREDENTIALS,
+        TOKEN_REQUEST,
+    ];
+}
+
+// =========================================================================
+// `proxy_logs.source`: the value only the Enterprise runtime hooks write.
+// The host values of `proxy_type` and `proxy_subtype` are `proxy::HOST`
+// and `proxy_subtype::HOST_*`.
+//
+// Named here because they are part of the one schema's vocabulary: the
+// control plane reads them and an Enterprise database holds them. The
+// Community Edition writes none of them (none is in `proxy::ALL`), and
+// `tests/run_admission_guard.rs` holds that nothing else here names them.
+// =========================================================================
+
+/// `proxy_logs.source` values. The core's own are
+/// `services::otel_ingest::{SOURCE_GATEWAY, SOURCE_OTEL}`.
+pub mod source {
+    /// A step the agent's host reported through the runtime hooks: reported
+    /// evidence, never witnessed by the gateway.
+    pub const HOOKS: &str = "hooks";
 }
 
 // =========================================================================
@@ -601,6 +701,10 @@ pub mod system_server {
         pub const TOOL_READ_RESOURCE: &str = "skills__read_resource";
         pub const TOOL_RUN_SCRIPT: &str = "skills__run_script";
         pub const TOOL_RENDER_TEMPLATE: &str = "skills__render_template";
+        /// Close a skill activation (and its descendants): its handle stops
+        /// serving and attributing. Its restrictions stay until the run
+        /// ends (`services::skill_activation`).
+        pub const TOOL_CLOSE: &str = "skills__close";
 
         /// L1 protocol preamble — returned in the MCP `initialize` result's
         /// `instructions` field (a hint clients MAY fold into context). The
@@ -626,7 +730,10 @@ pub mod system_server {
             "and its arguments. To read a referenced file, call `skills__read_resource`. To render ",
             "a template or asset, call `skills__render_template`. Use the manifest for the exact ",
             "script / resource / template names and their input schemas. Do not use a local shell ",
-            "or fetch files directly — all execution happens in Brutor's governed sandbox."
+            "or fetch files directly — all execution happens in Brutor's governed sandbox. ",
+            "The manifest carries this skill's activation handle: pass it as `activation` on ",
+            "every `skills__read_resource`, `skills__run_script` and `skills__render_template` ",
+            "call for this skill, and call `skills__close` with it when you are done."
         );
 
         /// Convert a skill name to its MCP tool name.
@@ -859,6 +966,7 @@ mod tests {
         assert_eq!(proxy::A2A, "a2a");
         assert_eq!(proxy::BATCH, "batch");
         assert_eq!(proxy::PORTAL, "portal");
+        assert_eq!(proxy::RUN, "run");
     }
 
     #[test]
@@ -888,7 +996,13 @@ mod tests {
         // Refusal subtypes the evidence layer maps to `denied`;
         // mirrored in the CP's `ProxySubtype` (capture-gap resolvers).
         assert_eq!(proxy_subtype::RUN_CAP_REACHED, "run_cap_reached");
+        assert_eq!(proxy_subtype::TOOL_PRICE_REQUIRED, "tool_price_required");
+        assert_eq!(
+            proxy_subtype::TOOL_PRICE_ABOVE_LIMIT,
+            "tool_price_above_limit"
+        );
         assert_eq!(proxy_subtype::ACCESS_DENIED, "access_denied");
+        assert_eq!(proxy_subtype::RUN_OPEN, "run_open");
         assert_eq!(proxy_subtype::ENGINE_FAILURE, "engine_failure");
         assert_eq!(proxy_subtype::SKILL_QUOTA_EXCEEDED, "skill_quota_exceeded");
         assert_eq!(
@@ -902,6 +1016,33 @@ mod tests {
         // Accepted-caller enforcement on a shared service.
         assert_eq!(proxy_subtype::UNACCEPTED_CALLER, "unaccepted_caller");
         assert_eq!(proxy_subtype::LLM_GOVERNANCE_BLOCK, "llm_governance_block");
+        assert_eq!(
+            proxy_subtype::SKILL_CONTRACT_UNDECLARED,
+            "skill_contract_undeclared"
+        );
+        assert_eq!(
+            proxy_subtype::SKILL_CONTENT_REFUSED,
+            "skill_content_refused"
+        );
+        assert_eq!(proxy_subtype::SKILL_REVOKED, "skill_revoked");
+        // The credential exchanges' own rows (type `oauth`), which the
+        // identity views leave out of an AI System's calls; mirrored in the
+        // CP's `CREDENTIAL_EXCHANGE_SUBTYPES`.
+        assert_eq!(proxy_subtype::TOKEN_EXCHANGE, "token_exchange");
+        assert_eq!(proxy_subtype::AUTHORIZATION_CODE, "authorization_code");
+        assert_eq!(proxy_subtype::REFRESH_TOKEN, "refresh_token");
+        assert_eq!(proxy_subtype::CLIENT_CREDENTIALS, "client_credentials");
+        assert_eq!(proxy_subtype::TOKEN_REQUEST, "token_request");
+        assert_eq!(
+            proxy_subtype::CREDENTIAL_EXCHANGES,
+            [
+                "token_exchange",
+                "authorization_code",
+                "refresh_token",
+                "client_credentials",
+                "token_request"
+            ]
+        );
     }
 
     /// The portal and exports read these by name.
@@ -1008,5 +1149,27 @@ mod tests {
         );
         assert_eq!(trust::ALL, ["verified", "declared"]);
         assert_eq!(agent_impl::BROWSER_CLIENT_LABEL, "browser");
+    }
+
+    /// The host values of `proxy_logs` are named (the control plane reads
+    /// them, an Enterprise database holds them) and the Community Edition
+    /// writes none of them: none is in the list of what the core writes,
+    /// and each is distinct from every value the core does write.
+    #[test]
+    fn wire_contract_host_values_pinned_and_not_written() {
+        assert_eq!(source::HOOKS, "hooks");
+        assert_eq!(proxy::HOST, "host");
+        assert_eq!(
+            [
+                proxy_subtype::HOST_INPUT,
+                proxy_subtype::HOST_TOOL,
+                proxy_subtype::HOST_OUTPUT,
+                proxy_subtype::HOST_MODEL,
+            ],
+            ["host_input", "host_tool", "host_output", "host_model"]
+        );
+        assert!(!proxy::ALL.contains(&proxy::HOST));
+        assert_ne!(source::HOOKS, crate::services::otel_ingest::SOURCE_GATEWAY);
+        assert_ne!(source::HOOKS, crate::services::otel_ingest::SOURCE_OTEL);
     }
 }

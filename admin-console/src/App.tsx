@@ -23,8 +23,10 @@ import { ConfirmationProvider } from './components/common/ConfirmationDialog';
 // Import the hooks and libs
 import { useGateway } from './hooks/useGateway';
 import { useAuth, AuthProvider } from './hooks/useAuth';
+import { useServiceVersion } from './hooks/useServiceVersion';
 import { ThemeProvider } from './hooks/ThemeProvider';
 import { TenantThemeProvider } from './context/TenantThemeContext';
+import { TabNavigationProvider } from './context/TabNavigationContext';
 import { TenantFeaturesProvider, useTenantFeatures } from './context/TenantFeaturesContext';
 import { GroupHierarchyTree as GroupTree } from './lib/groupTypes';
 import { asyncHandler, runBackground } from './lib/asyncSafe';
@@ -54,12 +56,20 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
     } = useAuth();
 
     // Set the correct default tab whenever the authenticated user changes.
-    useEffect(() => {
-        if (isAuthenticated && user) {
-            // A contributed principal says where the console opens for it.
-            setActiveTab(principal?.landingTab ?? 'mission-control');
-        }
-    }, [isAuthenticated, user?.id, principal, isTenantAdmin]);
+    // Done while rendering, not in an effect: an effect runs after the first
+    // commit with the user, which would show (and start the reads of) the
+    // wrong screen first, and a click made in between would be overwritten by
+    // the landing tab arriving late. A contributed principal says where the
+    // console opens for it.
+    const landingFor = isAuthenticated && user ? ([user.id, user.admin_type, principal] as const) : null;
+    const [landedFor, setLandedFor] = useState<typeof landingFor>(null);
+    const landedAlready =
+        landingFor === landedFor ||
+        (landingFor !== null && landedFor !== null && landingFor.every((part, i) => Object.is(part, landedFor[i])));
+    if (!landedAlready) {
+        setLandedFor(landingFor);
+        if (landingFor) setActiveTabRaw(principal?.landingTab ?? 'mission-control');
+    }
 
     // Use the useGateway hook
     const {
@@ -73,6 +83,9 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
         fetchGroupHierarchyTree,
         fetchAssuranceInboxCounts,
     } = useGateway();
+
+    // The control plane's version, asked for once signed in (the bundle carries none).
+    const serviceVersion = useServiceVersion(isAuthenticated);
 
     // Sidebar badges for Mission Control → Inbox: unresolved findings by
     // severity, refreshed on a slow poll. Best-effort — a failed read leaves
@@ -190,6 +203,7 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
     const userIsTenantAdmin = isTenantAdmin?.() ?? false;
 
     return (
+        <TabNavigationProvider openTab={setActiveTab}>
         <div className="app-shell bg-surface-raised">
             {/* ── Left Sidebar ────────────────────────────────────────────── */}
             <AppSidebar
@@ -212,6 +226,8 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
                 groupTreeFailure={readFailure('groups')}
                 onRefreshGroupTree={refreshGroupTree}
                 hasPermission={hasPermission}
+                version={serviceVersion.version}
+                versionFailure={serviceVersion.failure}
             />
 
             {/* ── Main Content Area ───────────────────────────────────────── */}
@@ -263,6 +279,7 @@ const AppContent: React.FC<{ composition: AdminComposition }> = ({ composition }
                 </div>
             </div>
         </div>
+        </TabNavigationProvider>
     );
 };
 

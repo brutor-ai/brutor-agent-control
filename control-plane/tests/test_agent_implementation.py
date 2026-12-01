@@ -32,10 +32,10 @@ per rule, each guarding the CLASS of bug:
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import re
@@ -135,17 +135,21 @@ def release(h, aid, name, version, *, build="", trust="declared", runs=1,
 
 
 def run(h, sid, *, aid=None, name=None, version=None, build=None, trust=None, fp=None,
-        client=None, minutes_ago=60.0):
+        fps=None, client=None, minutes_ago=60.0):
+    """`fp` seeds a run that presented one value of one component (the
+    instructions); `fps` the whole `{component: [fingerprint]}` map."""
+    if fp is not None:
+        fps = {"instructions": [fp]}
     rid = f"run-{next(_n):06d}"
     at = _now() - timedelta(minutes=minutes_ago)
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
         actor_type="agent_identity" if aid else "api_key", actor_id=aid or "key-1",
         agent_id=aid, started_at=at, ended_at=at, terminal_state="completed",
-        finalized_by="explicit", is_replay=False, action_count=2, llm_call_count=1,
+        finalized_by="explicit", action_count=2, llm_call_count=1,
         chain_integrity="intact", client_label=client,
         agent_impl_name=name, agent_impl_version=version, agent_impl_build=build,
-        agent_impl_trust=trust, implementation_fingerprint=fp,
+        agent_impl_trust=trust, implementation_fingerprints=fps,
     )))
     return rid
 
@@ -361,8 +365,11 @@ class TestContract:
         sid = system(h, "cc-sys")
         aid = agent(h, "cc-agent", member_of=[sid])
         (entry,) = _closure(h, sid)["composition"]["agent_identities"]
-        # Nothing declared → the pre-RFC entry exactly (no fleet-wide rehash).
-        assert set(entry) == {"id", "name", "role", "enforcement_mode", "autonomy_level"}
+        # Nothing declared → the base entry exactly: the implementation keys
+        # are conditional. `default_deny` is always stated (a replay evaluates it).
+        assert set(entry) == {
+            "id", "name", "role", "enforcement_mode", "autonomy_level", "default_deny",
+        }
         before = hash_closure(_closure(h, sid))
 
         patch_agent(h, aid, approved_versions=["2.0.0", "1.4.*"], implementation_name="cc",
@@ -628,6 +635,144 @@ class TestUndeclaredChange:
         assert open_items(h, aid2) == [] and drift(h, sid2) == []
 
 
+def _fp(tag):
+    return "sha256:" + hashlib.sha256(tag.encode()).hexdigest()
+
+
+#: What one implementation presents, per component (as the core records it).
+LLM_UA, MCP_UA, MCP_SDK, INSTR = _fp("ua-llm"), _fp("ua-mcp"), _fp("mcp-1.9"), _fp("instr")
+LLM_ONLY = {"user_agent.llm": [LLM_UA], "instructions": [INSTR]}
+TOOL_RUN = {**LLM_ONLY, "user_agent.mcp": [MCP_UA], "mcp_client": [MCP_SDK]}
+
+
+class TestRunShapeIsNotAChange:
+    """The implementation fingerprint must not depend on a run's shape: it
+    covers what the implementation presents, never which kinds of calls one
+    run happened to make. An LLM-only run presents no MCP client; that is not a
+    different program. A changed value in a component the run DID present
+    still is — and still demotes autonomy through a response policy."""
+
+    def _system(self, h, tag):
+        sid = system(h, f"shape-{tag}", tier="high")
+        aid = agent(h, f"shape-{tag}-agent", member_of=[sid])
+        h.seed(lambda s: s.add(AISystemResponsePolicy(
+            id=f"pol-shape-{tag}", tenant_id=T1, ai_system_id=sid, name="agent drift",
+            signal_kind="drift", drift_class="agent", severity_at_least="high",
+            actions=[{"kind": "set_autonomy", "level": "approval_required"}],
+        )))
+        return sid, aid
+
+    def _runs(self, h, sid, aid, shapes, *, start=900):
+        for i, fps in enumerate(shapes):
+            run(h, sid, aid=aid, name="shape", version="1.0.0", fps=fps, minutes_ago=start - i)
+
+    def _release(self, h, aid, *components):
+        fps = sorted({fp for c in components for v in c.values() for fp in v})
+        release(h, aid, "shape", "1.0.0", runs=40, fingerprints=fps)
+
+    def _respond(self, h, sid):
+        """Apply every open agent drift finding's plan; the system's autonomy after."""
+        from app.services.ai_system_response.actuator import apply_plan, plan_for_drift
+
+        s = session(h)
+        try:
+            for ev in s.query(AISystemDriftEvent).filter_by(ai_system_id=sid, drift_class="agent"):
+                if ev.status in ("active", "acknowledged"):
+                    apply_plan(s, ev, plan_for_drift(s, ev))
+            s.commit()
+            return s.get(ResourceGroup, sid).autonomy_level
+        finally:
+            s.close()
+
+    def _autonomy(self, h, sid):
+        s = session(h)
+        try:
+            return s.get(ResourceGroup, sid).autonomy_level
+        finally:
+            s.close()
+
+    @pytest.mark.parametrize("established, then", [
+        ("tool", LLM_ONLY),  # the Demo System's case
+        ("llm", TOOL_RUN),   # the MCP client presented for the first time
+        ("mixed", {"user_agent.mcp": [MCP_UA], "mcp_client": [MCP_SDK]}),  # tools only
+    ])
+    def test_a_run_of_another_shape_is_no_change_and_no_demotion(self, h, established, then):
+        sid, aid = self._system(h, f"same-{established}")
+        before = self._autonomy(h, sid)
+        shapes = {
+            "tool": [TOOL_RUN] * 25,
+            "llm": [LLM_ONLY] * 25,
+            "mixed": [LLM_ONLY if i % 3 == 0 else TOOL_RUN for i in range(25)],
+        }[established]
+        self._runs(h, sid, aid, shapes)
+        self._release(h, aid, TOOL_RUN)
+        run(h, sid, aid=aid, name="shape", version="1.0.0", fps=then, minutes_ago=5)
+        checks(h)
+        assert items(h, aid) == []
+        assert drift(h, sid) == []
+        assert self._respond(h, sid) == before
+
+    @pytest.mark.parametrize("component, value", [
+        ("instructions", _fp("instr-rewritten")),
+        ("mcp_client", _fp("mcp-2.0")),
+        ("user_agent.llm", _fp("ua-llm-2")),
+    ])
+    def test_a_changed_component_is_still_the_undeclared_change_and_demotes(self, h, component, value):
+        sid, aid = self._system(h, f"chg-{component}")
+        # Every third run LLM-only: 21 tool runs, so every component is established.
+        self._runs(h, sid, aid, [LLM_ONLY if i % 3 == 0 else TOOL_RUN for i in range(32)])
+        changed = {**TOOL_RUN, component: [value]}
+        self._release(h, aid, TOOL_RUN, changed)
+        run(h, sid, aid=aid, name="shape", version="1.0.0", fps=changed, minutes_ago=5)
+        checks(h)
+        (item,) = open_items(h, aid, "agent.undeclared_change")
+        assert item.evidence["component"] == component
+        assert item.evidence["new_fingerprint"] == value
+        assert item.evidence["established_fingerprint"] == TOOL_RUN[component][0]
+        (ev,) = drift(h, sid)
+        assert ev.severity == "high"
+        assert self._respond(h, sid) == "approval_required"
+
+    def test_switching_shape_with_the_change_does_not_hide_it(self, h):
+        # LLM-only for 25 runs; then new instructions arrive with the first
+        # tool calls. The new components have no history, the instructions do.
+        sid, aid = self._system(h, "switch")
+        self._runs(h, sid, aid, [LLM_ONLY] * 25)
+        changed = {**TOOL_RUN, "instructions": [_fp("instr-rewritten")]}
+        self._release(h, aid, LLM_ONLY, changed)
+        run(h, sid, aid=aid, name="shape", version="1.0.0", fps=changed, minutes_ago=5)
+        checks(h)
+        (item,) = open_items(h, aid, "agent.undeclared_change")
+        assert item.evidence["component"] == "instructions"
+        assert self._respond(h, sid) == "approval_required"
+
+    def test_a_change_beside_established_values_is_not_hidden(self, h):
+        # The run also presents the established instructions: the new value
+        # beside them is still new.
+        sid, aid = self._system(h, "beside")
+        self._runs(h, sid, aid, [TOOL_RUN] * 25)
+        changed = {**TOOL_RUN, "instructions": [INSTR, _fp("instr-extra")]}
+        self._release(h, aid, changed)
+        run(h, sid, aid=aid, name="shape", version="1.0.0", fps=changed, minutes_ago=5)
+        checks(h)
+        (item,) = open_items(h, aid, "agent.undeclared_change")
+        assert item.evidence["new_fingerprint"] == _fp("instr-extra")
+
+    def test_a_component_counts_only_the_runs_that_presented_it(self, h):
+        # 25 LLM-only runs, 19 tool runs: the MCP client is still settling,
+        # so its change waits for the minimum, like any new release would.
+        from app.services.assurance_checks.agent import MIN_RUNS_FOR_UNDECLARED_CHANGE
+
+        sid, aid = self._system(h, "settle")
+        n = MIN_RUNS_FOR_UNDECLARED_CHANGE
+        self._runs(h, sid, aid, [LLM_ONLY] * 25 + [TOOL_RUN] * (n - 1))
+        changed = {**TOOL_RUN, "mcp_client": [_fp("mcp-2.0")]}
+        self._release(h, aid, TOOL_RUN, changed)
+        run(h, sid, aid=aid, name="shape", version="1.0.0", fps=changed, minutes_ago=5)
+        checks(h)
+        assert items(h, aid) == []
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle (agent.new_release)
 # ---------------------------------------------------------------------------
@@ -777,7 +922,7 @@ class TestReport:
             report = build_report(s, s.get(ResourceGroup, sid))
         finally:
             s.close()
-        assert REPORT_SPEC_VERSION == "1.10"  # judgement_exclusions (1.10: excluded approval requests)
+        assert REPORT_SPEC_VERSION == "1.17"  # judgement_exclusions (1.10: excluded approval requests); 1.11 identity_assurance; 1.12 tool_spend; 1.13 identity findings; 1.14 delegate outcome basis; 1.15 run_policies; 1.16 consumptions; 1.17 runtime_coverage
         agents = {a["id"]: a for a in report["composition"]["agents"]}
         assert agents[aid]["release"]["version"] == "2.0.0"
         assert agents[aid]["release"]["trust"] == "verified"
@@ -832,6 +977,8 @@ _DESCRIPTIVE = {
     "api/v1/models/admin/ai_system_composition.py",
     "api/v1/models/admin/ai_system_run.py",
     "api/v1/endpoints/admin/ai_system_runs.py",
+    # The live-run list shows a run's release beside its other facts.
+    "api/v1/endpoints/admin/run_interventions.py",
     # a188_audit_chain_v3 — the audit-chain reference verifier names the columns only to
     # HASH them (the canonical row format); it decides nothing.
     "services/audit_chain_canonical.py",
@@ -851,7 +998,7 @@ def test_declared_implementation_values_never_reach_an_access_path():
     approval of one) fails here, so wiring one into an authorization,
     access or routing path is a deliberate, reviewed act."""
     pattern = re.compile(
-        r"\bagent_impl_(name|version|build|source|trust)\b|\bimplementation_fingerprint\b"
+        r"\bagent_impl_(name|version|build|source|trust)\b|\bimplementation_fingerprints?\b"
         r"|\bapproved_versions\b|\bimplementation_name\b|\brequire_release\b"
         r"|AgentImplementationRelease\b"
     )

@@ -25,8 +25,11 @@ const confirm = vi.fn();
 const gateway = {
     gatewayClient: {
         request,
-        listTenantAdminSessions: (query?: { include_inactive?: boolean }) =>
-            query?.include_inactive ? request(`${SESSIONS}?include_inactive=true`) : request(SESSIONS),
+        listTenantAdminSessions: (query: { include_inactive?: boolean; offset: number; limit: number }) =>
+            request(
+                `${SESSIONS}?limit=${query.limit}&offset=${query.offset}` +
+                    (query.include_inactive ? '&include_inactive=true' : ''),
+            ),
         revokeTenantAdminSession: (id: string) => request(`${SESSIONS}/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
     },
 };
@@ -62,9 +65,19 @@ function session(id: string, over: Record<string, unknown> = {}) {
 }
 
 function serveList(...sessions: unknown[]) {
-    request.mockImplementation((url: string) =>
-        Promise.resolve(url.startsWith(LIST) && !url.endsWith('/revoke') ? { sessions } : {}),
-    );
+    request.mockImplementation((url: string) => {
+        if (!url.startsWith(LIST) || url.endsWith('/revoke')) return Promise.resolve({});
+        const q = new URL(url, 'http://console').searchParams;
+        const offset = Number(q.get('offset'));
+        const limit = Number(q.get('limit'));
+        return Promise.resolve({
+            sessions: sessions.slice(offset, offset + limit),
+            total: sessions.length,
+            limit,
+            offset,
+            current_session_id: null,
+        });
+    });
 }
 
 function rowOf(username: string): HTMLElement {
@@ -95,10 +108,31 @@ describe('TenantAdminSessions', () => {
             serveList(session('a'));
             render(<TenantAdminSessions />);
             await screen.findByText('user-a');
-            expect(request).toHaveBeenCalledWith(LIST);
+            expect(request).toHaveBeenCalledWith(`${LIST}?limit=50&offset=0`);
 
             fireEvent.click(screen.getByRole('checkbox', { name: 'Include inactive' }));
-            await waitFor(() => expect(request).toHaveBeenCalledWith(`${LIST}?include_inactive=true`));
+            await waitFor(() =>
+                expect(request).toHaveBeenCalledWith(`${LIST}?limit=50&offset=0&include_inactive=true`),
+            );
+        });
+
+        it('reaches the sessions past the first page, and a filter change starts on page 1', async () => {
+            serveList(...Array.from({ length: 60 }, (_, i) => session(`s${i}`)));
+            render(<TenantAdminSessions />);
+            await screen.findByText('user-s0');
+            expect(screen.queryByText('user-s59')).toBeNull();
+            expect(screen.getByTestId('admin-sessions-page').textContent).toContain('Page 1 of 2');
+
+            fireEvent.click(screen.getByTestId('admin-sessions-next'));
+
+            expect(await screen.findByText('user-s59')).toBeTruthy();
+            expect(request).toHaveBeenLastCalledWith(`${LIST}?limit=50&offset=50`);
+            expect(screen.getByTestId('admin-sessions-range').textContent).toContain('Showing 51–60 of 60 sessions.');
+
+            fireEvent.click(screen.getByRole('checkbox', { name: 'Include inactive' }));
+            await waitFor(() =>
+                expect(request).toHaveBeenLastCalledWith(`${LIST}?limit=50&offset=0&include_inactive=true`),
+            );
         });
 
         it('sorts this device first, then active newest first, then inactive', async () => {

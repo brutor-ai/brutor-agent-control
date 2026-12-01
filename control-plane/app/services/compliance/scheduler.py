@@ -10,8 +10,10 @@ kills the loop — the contract every CP scheduler keeps):
 
 * `incident_deadline` inbox items — deadlines due within 24 h or passed;
 * `evidence_unwitnessed` and `capture_gap` inbox items;
-* judged evidence — freeze rubrics, queue last week's blind sample,
-  `judge_uncalibrated` / `calibration_stalled` (hourly);
+* judged evidence — re-seal every rubric, verdict and grade whose seal
+  retry is due (`judged.retry_due_seals`, every tick); freeze rubrics,
+  queue last week's blind sample, `judge_uncalibrated` /
+  `calibration_stalled` (hourly);
 * Evidence Reports — yesterday's daily, last week's weekly, last month's
   monthly per enabled framework (hourly; idempotent on the period key, so a
   tick after the period closed generates it once and every later tick finds
@@ -72,6 +74,7 @@ def run_once(now: Optional[datetime] = None) -> Dict[str, int]:
     _job("incident_deadlines", lambda db: incidents.scan_deadlines(db, now=now), stats, now)
     _job("evidence_unwitnessed", lambda db: evidence_findings.scan_unwitnessed(db, now=now), stats, now)
     _job("capture_gap", lambda db: evidence_findings.scan_capture_gaps(db, now=now), stats, now)
+    _job("judged_seal_retry", lambda db: judged.retry_due_seals(db, now=now), stats, now)
     _job("judged", lambda db: judged.run_judged_cycle(db, now=now), stats, now, HOURLY)
     _job("reports", lambda db: reports.run_scheduled(db, today=now.date()), stats, now, HOURLY)
     return stats

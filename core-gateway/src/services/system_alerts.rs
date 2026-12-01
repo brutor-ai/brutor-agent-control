@@ -56,7 +56,7 @@
 //! and ignores the outcome. The DB write errors are caught and
 //! logged inside the spawned task.
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::fmt;
@@ -257,6 +257,77 @@ impl SystemAlertInput {
         }
     }
 
+    /// The limits, budgets and run state on Redis cannot be relied on
+    /// (`services::redis_policy`): the Redis may evict them, or its eviction
+    /// policy cannot be known (the gateway is not ready), or it is nearly
+    /// full (calls are about to be refused). Platform-wide. One alert for
+    /// every cause, so that putting it right resolves it.
+    pub fn redis_state_unreliable(
+        reliability: &crate::services::redis_policy::Reliability,
+        policy: Option<&str>,
+        memory: Option<crate::services::redis_policy::Memory>,
+        message: impl Into<String>,
+    ) -> Self {
+        use crate::services::redis_policy::Reliability;
+        let (severity, title) = match reliability {
+            Reliability::NearlyFull(p) if *p < 100 => (
+                Severity::High,
+                format!("Redis is at {p} % of its maxmemory: calls will soon be refused"),
+            ),
+            Reliability::NearlyFull(p) => (
+                Severity::Critical,
+                format!("Redis is at {p} % of its maxmemory: calls are refused"),
+            ),
+            _ => (
+                Severity::Critical,
+                match policy {
+                    Some(policy) => format!("Redis maxmemory-policy is {policy}, not noeviction"),
+                    None => "Redis maxmemory-policy is not known to be noeviction".to_string(),
+                },
+            ),
+        };
+        Self {
+            severity,
+            error_code: Some("redis_state_unreliable".to_string()),
+            title,
+            context: Some(serde_json::json!({
+                "maxmemory_policy": policy,
+                "used_memory": memory.map(|m| m.used_bytes),
+                "maxmemory": memory.map(|m| m.max_bytes),
+                "used_percent": memory.and_then(|m| m.used_percent),
+            })),
+            ..Self::downstream_cache("redis", None, message)
+        }
+    }
+
+    /// The Redis the usage limits live on cannot be reached
+    /// (`usage_state::store`): calls whose limits must be admitted are
+    /// refused, or, where the installation chose to, admitted against each
+    /// replica's share. Platform-wide, critical. Raised again while it lasts,
+    /// so the alert's `last_seen_at` says it still does.
+    pub fn limits_store_unavailable(
+        status: &crate::services::cache::usage_state::store::LimitsStatus,
+    ) -> Self {
+        Self {
+            severity: Severity::Critical,
+            error_code: Some(
+                crate::services::cache::usage_state::store::ALERT_ERROR_CODE.to_string(),
+            ),
+            title: if status.degraded {
+                "Usage limits are admitted per replica: Redis cannot be reached".to_string()
+            } else {
+                "Calls are refused: the usage limits on Redis cannot be reached".to_string()
+            },
+            context: Some(serde_json::json!({
+                "mode": status.mode,
+                "degraded": status.degraded,
+                "replicas": status.replicas,
+                "unreachable_since": status.unreachable_since,
+            })),
+            ..Self::downstream_cache("redis", None, status.reason.clone().unwrap_or_default())
+        }
+    }
+
     /// Vector DB (Qdrant) failure. Platform-wide by default.
     pub fn downstream_vector_db(
         service: &str, // "qdrant"
@@ -411,7 +482,7 @@ pub struct RaiseOutcome {
     /// bumped the counter (UPDATE).
     pub was_new: bool,
     pub occurrence_count: i32,
-    pub last_seen_at: DateTime<Utc>,
+    pub last_seen_at: UtcDateTime,
 }
 
 /// Persist an alert, applying dedup + observability emission.
@@ -446,10 +517,10 @@ pub async fn raise(db: &PgPool, input: SystemAlertInput) -> Result<RaiseOutcome,
     // INSERT and false for an UPDATE. Postgres sets xmax=0 on the
     // tuple produced by an INSERT.
     let row: (
-        String,        // id
-        DateTime<Utc>, // last_seen_at
-        i32,           // occurrence_count
-        bool,          // was_insert
+        String,      // id
+        UtcDateTime, // last_seen_at
+        i32,         // occurrence_count
+        bool,        // was_insert
     ) = sqlx::query_as(
         r#"
         INSERT INTO system_alerts (
@@ -509,6 +580,34 @@ pub async fn raise(db: &PgPool, input: SystemAlertInput) -> Result<RaiseOutcome,
         occurrence_count,
         last_seen_at,
     })
+}
+
+/// Resolve the active (not acknowledged) alert `input` would raise, because
+/// what it reports is over: the raiser has ground truth of the recovery.
+/// An acknowledged alert is left to the operator who claimed it. Returns
+/// how many rows it resolved.
+pub async fn resolve_recovered(
+    db: &PgPool,
+    input: &SystemAlertInput,
+    note: &str,
+) -> Result<u64, sqlx::Error> {
+    let dedup_key = compute_dedup_key(
+        input.tenant_id.as_deref(),
+        input.category,
+        &input.source,
+        input.error_code.as_deref(),
+    );
+    let r = sqlx::query(
+        "UPDATE system_alerts \
+            SET status = 'resolved', resolved_at = NOW(), resolved_by = 'auto-resolver', \
+                resolution_note = $2 \
+          WHERE dedup_key = $1 AND status = 'active'",
+    )
+    .bind(&dedup_key)
+    .bind(note)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// Fire-and-forget wrapper for request paths. Never blocks, never

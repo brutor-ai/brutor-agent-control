@@ -45,7 +45,8 @@ export function useArgumentPoliciesGateway(ctx: Pick<GatewayCore, 'gatewayClient
     const setArgumentPolicyGroups = useCallback(async (
         id: string,
         group_ids: string[],
-    ) => gatewayClient.setArgumentPolicyGroups(id, group_ids), [gatewayClient]);
+        revision: number,
+    ) => gatewayClient.setArgumentPolicyGroups(id, group_ids, revision), [gatewayClient]);
 
     const exportArgumentPoliciesYaml = useCallback(async () =>
         gatewayClient.exportArgumentPoliciesYaml(), [gatewayClient]);

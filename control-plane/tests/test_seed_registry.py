@@ -78,6 +78,7 @@ def test_install_seed_steps_are_these_in_this_order():
         ("iso42001_controls", None),
         ("compliance_frameworks", None),
         ("local_witness", None),
+        ("skill_distribution_pins", None),
     ]
 
 
@@ -90,6 +91,7 @@ def test_tenant_provisioning_steps_are_these_in_this_order():
         ("default_resource_group", None),
         ("unbound_resource_group", None),
         ("a2a_signing_key", None),
+        ("brutor_token_signing_key", None),
         ("system_mcp_servers", None),
         ("agent_skills", None),
         ("mcp_servers", None),
@@ -154,8 +156,11 @@ COMMUNITY_INSTALL_HELPERS = [
     ("app.database.seed_iso42001_controls.seed_iso42001_controls", "seed_iso42001_controls"),
     ("app.database.seed_compliance_frameworks.seed_compliance_frameworks", "seed_compliance_frameworks"),
     ("app.database.seed_local_witness.seed_local_witness", "seed_local_witness"),
+    ("app.services.agent_skill_distribution.forget_other_scanner_pins", "forget_other_scanner_pins"),
 ]
-REQUIRED_INSTALL = ["get_or_create_default_tenant", "provision_tenant", "sync_role_permissions"]
+REQUIRED_INSTALL = [
+    "get_or_create_default_tenant", "provision_tenant", "sync_role_permissions", "forget_other_scanner_pins",
+]
 
 
 # ---------------------------------------------------------------------------

@@ -64,7 +64,8 @@ pub(crate) async fn row(pool: &PgPool, tenant: &str, filter: &str) -> Row {
           ORDER BY timestamp DESC LIMIT 1"
     );
     for _ in 0..120 {
-        if let Some(r) = sqlx::query_as::<_, Row>(&sql)
+        // The test's own SQL text.
+        if let Some(r) = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(&*sql))
             .bind(tenant)
             .fetch_optional(pool)
             .await

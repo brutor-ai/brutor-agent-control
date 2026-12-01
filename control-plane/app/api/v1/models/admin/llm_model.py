@@ -8,7 +8,9 @@ With group-based access control and comprehensive completion parameters
 
 from datetime import date
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
+from pydantic import Field, field_validator, model_validator, ConfigDict
+from app.core.model_base import BrutorModel
+from app.services.llm.drop_param_paths import DropParamPaths
 from app.constants.llm import LLModelMode, LLModelProvider
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
@@ -103,6 +105,14 @@ DROP_PARAMS_DESCRIPTION = (
     "provider does not take and no list names is sent. The model's own "
     "`additional_drop_params` are removed either way."
 )
+BATCH_COST_INPUT_DESCRIPTION = (
+    "The provider's batch price for the model, USD per 1M input tokens. A batch job is "
+    "costed at it, and at cost_per_input_token where it is not set."
+)
+BATCH_COST_OUTPUT_DESCRIPTION = (
+    "The provider's batch price for the model, USD per 1M output tokens. A batch job is "
+    "costed at it, and at cost_per_output_token where it is not set."
+)
 RETIRE_DATE_DESCRIPTION = (
     "The date the model retires (YYYY-MM-DD, UTC). From that date on the gateway does not "
     "serve the model: a call that names it is answered as a call to a disabled model is, and "
@@ -122,7 +132,7 @@ RATE_LIMIT_TPM_DESCRIPTION = (
     "direct call and to a call routed to the model as a routing-group member." + _FALLBACK_NOT_COUNTED
 )
 
-class LLMModelGroupInfo(BaseModel):
+class LLMModelGroupInfo(BrutorModel):
     """Nested group information in LLM model responses"""
     id: str
     name: str
@@ -179,6 +189,8 @@ class LLModelCreate(ResourceVersionField):
     Request model for creating LLM model
     Matches database model: app.database.models.llm_model.LLModel
     """
+    model_config = ConfigDict(extra="forbid")
+
     # Basic Information
     name: str = Field(..., min_length=1, max_length=200, description="Display name")
     description: Optional[str] = Field(None, max_length=1000, description="Model description")
@@ -295,7 +307,7 @@ class LLModelCreate(ResourceVersionField):
     # fallback_models / context_window_fallback.
     model_metadata: Optional[Dict[str, Any]] = Field(None, description="Custom metadata for logging")
     drop_params: Optional[bool] = Field(default=True, description=DROP_PARAMS_DESCRIPTION)
-    additional_drop_params: Optional[List[str]] = Field(
+    additional_drop_params: Optional[DropParamPaths] = Field(
         None,
         description="List of specific parameter names to drop for this model (e.g. ['top_p', 'presence_penalty']). "
                     "Removed from every request to the model, whatever drop_params says."
@@ -338,6 +350,12 @@ class LLModelCreate(ResourceVersionField):
     # Cost Management
     cost_per_input_token: Optional[float] = Field(None, ge=0, description="USD per 1M input tokens")
     cost_per_output_token: Optional[float] = Field(None, ge=0, description="USD per 1M output tokens")
+    batch_cost_per_input_token: Optional[float] = Field(
+        None, ge=0, description=BATCH_COST_INPUT_DESCRIPTION
+    )
+    batch_cost_per_output_token: Optional[float] = Field(
+        None, ge=0, description=BATCH_COST_OUTPUT_DESCRIPTION
+    )
 
     # Image generation parameters (mode='image_generation')
     cost_per_image: Optional[float] = Field(
@@ -409,9 +427,10 @@ class LLModelCreate(ResourceVersionField):
     max_concurrent_requests: Optional[int] = Field(
         default=None, ge=1, le=1024,
         description=(
-            "Max simultaneous in-flight requests to this model, enforced by a "
-            "per-model semaphore in the Rust proxy. Leave empty for unbounded "
-            "(defer to the rate-limit rpm/tpm knobs instead)."
+            "Max simultaneous in-flight requests to this model, counted across "
+            "every gateway instance: a call beyond it is refused with 429 and "
+            "Retry-After (a routed call falls over to the next model). A changed "
+            "value applies to the next call. Leave empty for unbounded."
         ),
     )
 
@@ -619,7 +638,7 @@ class LLModelUpdate(ResourceVersionField):
     # Advanced (retry/fallback are routing-group concerns)
     model_metadata: Optional[Dict[str, Any]] = None
     drop_params: Optional[bool] = Field(None, description=DROP_PARAMS_DESCRIPTION)
-    additional_drop_params: Optional[List[str]] = Field(
+    additional_drop_params: Optional[DropParamPaths] = Field(
         None,
         description="Update list of parameters to drop. Set to empty list to clear."
     )
@@ -651,6 +670,12 @@ class LLModelUpdate(ResourceVersionField):
     # Cost Management
     cost_per_input_token: Optional[float] = Field(None, ge=0)
     cost_per_output_token: Optional[float] = Field(None, ge=0)
+    batch_cost_per_input_token: Optional[float] = Field(
+        None, ge=0, description=BATCH_COST_INPUT_DESCRIPTION
+    )
+    batch_cost_per_output_token: Optional[float] = Field(
+        None, ge=0, description=BATCH_COST_OUTPUT_DESCRIPTION
+    )
 
     # Image generation parameters (mode='image_generation')
     cost_per_image: Optional[float] = Field(None, ge=0)
@@ -740,7 +765,7 @@ class LLModelUpdate(ResourceVersionField):
 # Response Models
 # =============================================================================
 
-class LLMModelHealthStatusResponse(BaseModel):
+class LLMModelHealthStatusResponse(BrutorModel):
     """Health status nested object"""
     status: str
     last_check: Optional[str] = None
@@ -755,7 +780,7 @@ class LLMModelHealthStatusResponse(BaseModel):
     probe_type: Optional[str] = None
 
 
-class PerformanceMetricsResponse(BaseModel):
+class PerformanceMetricsResponse(BrutorModel):
     """Performance metrics nested object"""
     total_requests: int = 0
     failed_requests: int = 0
@@ -814,12 +839,62 @@ class LLModelResponse(ResourceMetaFields):
     gcp_location: Optional[str] = Field(
         None, description="The Google Cloud location stored in provider_config (Vertex AI); null when none is"
     )
+    aws_batch_role_arn: Optional[str] = Field(
+        None, description="The IAM service role Bedrock batch inference assumes (Amazon Bedrock)"
+    )
+    aws_batch_input_s3_uri: Optional[str] = Field(
+        None, description="Where the gateway writes a Bedrock batch job's input (s3://bucket/prefix)"
+    )
+    aws_batch_output_s3_uri: Optional[str] = Field(
+        None, description="Where Bedrock writes a batch job's output (s3://bucket/prefix)"
+    )
+    aws_batch_output_kms_key_id: Optional[str] = Field(
+        None, description="The KMS key Bedrock encrypts a batch job's output with; null for S3's default"
+    )
+    gcp_batch_input_gcs_uri: Optional[str] = Field(
+        None, description="Where the gateway writes a Vertex AI batch job's input (gs://bucket/prefix)"
+    )
+    gcp_batch_output_gcs_uri: Optional[str] = Field(
+        None, description="Where Vertex AI writes a batch job's predictions (gs://bucket/prefix)"
+    )
+    azure_auth_method: Optional[str] = Field(
+        None,
+        description=(
+            "How an azure_ad model signs in to Microsoft Entra ID: client_secret, client_certificate, "
+            "managed_identity or workload_identity"
+        ),
+    )
+    azure_tenant_id: Optional[str] = Field(None, description="The Entra tenant of an azure_ad model")
+    azure_client_id: Optional[str] = Field(
+        None, description="The Entra application (or user-assigned managed identity) of an azure_ad model"
+    )
+    azure_authority_host: Optional[str] = Field(
+        None, description="The Entra authority host; null for login.microsoftonline.com"
+    )
+    azure_scope: Optional[str] = Field(
+        None, description="The scope the token is asked for; null for https://cognitiveservices.azure.com/.default"
+    )
     provider_config_keys: Dict[str, bool] = Field(
         default_factory=dict,
         description=(
             "For each secret key of provider_config (aws_access_key_id, aws_secret_access_key, "
-            "aws_session_token, gcp_credentials_json): whether a value is stored. The values are "
-            "never returned."
+            "aws_session_token, gcp_credentials_json, azure_client_secret, azure_client_certificate): "
+            "whether a value is stored. The values are never returned."
+        ),
+    )
+    credential_configured: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether the model has the credential the gateway authenticates its requests with, by the "
+            "gateway's rule: Amazon Bedrock its own access key id and secret access key, Vertex AI its "
+            "own service account, a Google Speech-to-Text model with auth_type gcp_service_account its "
+            "own service account, auth_type azure_ad on Azure its Entra sign-in in provider_config "
+            "(a client secret, a certificate, or the gateway's own managed or workload identity), "
+            "auth_type none nothing, every other model its api_key. False for a stored credential this "
+            "installation cannot decrypt and for a cloud auth_type on a provider that cannot use it "
+            "(provider_auth_unsupported). Null for a routing-group model: its members carry the "
+            "credentials. It says nothing of whether the provider accepts the credential (the health "
+            "check does), and never returns a value."
         ),
     )
 
@@ -892,6 +967,8 @@ class LLModelResponse(ResourceMetaFields):
     # Cost Management
     cost_per_input_token: Optional[float] = None
     cost_per_output_token: Optional[float] = None
+    batch_cost_per_input_token: Optional[float] = None
+    batch_cost_per_output_token: Optional[float] = None
 
     # Image generation parameters (mode='image_generation')
     cost_per_image: Optional[float] = Field(
@@ -1015,12 +1092,12 @@ class LLModelResponse(ResourceMetaFields):
 # List/Detail Response Wrappers
 # =============================================================================
 
-class LLModelListResponse(BaseModel):
+class LLModelListResponse(BrutorModel):
     """Response model for listing LLM models"""
     models: Dict[str, LLModelResponse] = Field(..., description="Dictionary of models by ID")
     total: int = Field(..., description="Total number of models")
 
-class LLModelDetailResponse(BaseModel):
+class LLModelDetailResponse(BrutorModel):
     """Response model for the single LLM model detail"""
     model: LLModelResponse = Field(..., description="Model details")
 
@@ -1029,13 +1106,19 @@ class LLModelDetailResponse(BaseModel):
 # Group Assignment Models
 # =============================================================================
 
-class ModelGroupAssignment(BaseModel):
+class ModelGroupAssignment(BrutorModel):
     """Request model for assigning model to groups"""
+
+    model_config = ConfigDict(extra="forbid")
+
     group_ids: List[str] = Field(..., description="Group IDs to assign", min_length=1)
 
 
-class ModelGroupUnassignment(BaseModel):
+class ModelGroupUnassignment(BrutorModel):
     """Request model for removing model from groups"""
+
+    model_config = ConfigDict(extra="forbid")
+
     group_ids: List[str] = Field(..., description="Group IDs to remove", min_length=1)
 
 
@@ -1043,14 +1126,17 @@ class ModelGroupUnassignment(BaseModel):
 # User Access Query Models
 # =============================================================================
 
-class UserAccessibleModelsRequest(BaseModel):
+class UserAccessibleModelsRequest(BrutorModel):
     """Request to get models accessible to a specific user"""
+
+    model_config = ConfigDict(extra="forbid")
+
     user_id: Optional[str] = Field(None, description="User ID (if not provided, uses authenticated user)")
     include_global: bool = Field(default=True, description="Include global models")
     enabled_only: bool = Field(default=True, description="Only return enabled models")
 
 
-class UserAccessibleModelsResponse(BaseModel):
+class UserAccessibleModelsResponse(BrutorModel):
     """Response with models accessible to user"""
     user_id: str
     user_groups: List[str]  # Group IDs user belongs to
@@ -1062,12 +1148,15 @@ class UserAccessibleModelsResponse(BaseModel):
 # Health Check Models
 # =============================================================================
 
-class HealthCheckRequest(BaseModel):
+class HealthCheckRequest(BrutorModel):
     """Request to perform health check on model"""
+
+    model_config = ConfigDict(extra="forbid")
+
     model_id: str = Field(..., description="Model ID to health check")
 
 
-class HealthCheckResponse(BaseModel):
+class HealthCheckResponse(BrutorModel):
     """Response from health check"""
     model_id: str
     model_name: str
@@ -1099,8 +1188,11 @@ class HealthCheckResponse(BaseModel):
 # Bulk Health Check Models
 # =============================================================================
 
-class BulkHealthCheckRequest(BaseModel):
+class BulkHealthCheckRequest(BrutorModel):
     """Request to perform health check on multiple models"""
+
+    model_config = ConfigDict(extra="forbid")
+
     model_ids: Optional[List[str]] = Field(
         None,
         description="Specific model IDs to check (if None, checks all enabled models)"
@@ -1128,7 +1220,7 @@ class BulkHealthCheckRequest(BaseModel):
     )
 
 
-class LLMModelBulkHealthCheckResponse(BaseModel):
+class LLMModelBulkHealthCheckResponse(BrutorModel):
     """Response from bulk health check"""
     results: List[HealthCheckResponse] = Field(..., description="Health check results for each model")
     total_checked: int = Field(..., description="Total number of models checked")
@@ -1142,12 +1234,14 @@ class LLMModelBulkHealthCheckResponse(BaseModel):
 # Search Models
 # =============================================================================
 
-class LLModelSearchRequest(BaseModel):
+class LLModelSearchRequest(BrutorModel):
     """
     Request model for searching LLM models - ADMIN VERSION
 
     Searches ALL models in the tenant
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     # =========================================================================
     # Text Search Filters (partial, case-insensitive)
@@ -1286,13 +1380,13 @@ class LLModelSearchRequest(BaseModel):
     )
 
     # =========================================================================
-    # Tag Search (searches in capabilities JSON)
+    # Tag Search (the model's tags)
     # =========================================================================
 
     tags: Optional[List[str]] = Field(
         None,
         max_length=20,
-        description="Search by tags stored in capabilities.tags (OR logic). "
+        description="Models carrying any of these tags (whole tag, any case). "
                     "Example: ['production', 'gpt-5', 'high-quality']"
     )
 
@@ -1394,7 +1488,7 @@ class LLModelSearchRequest(BaseModel):
         return v
 
 
-class LLModelSearchResponse(BaseModel):
+class LLModelSearchResponse(BrutorModel):
     """
     Response model for LLM model search
     Includes pagination metadata
@@ -1437,7 +1531,7 @@ class LLModelSearchResponse(BaseModel):
 # Search Summary Models
 # =============================================================================
 
-class LLModelSearchSummary(BaseModel):
+class LLModelSearchSummary(BrutorModel):
     """
     Summary statistics for search results
     Useful for faceted search / filter counts
@@ -1469,7 +1563,7 @@ class LLModelSearchSummary(BaseModel):
     unhealthy_count: int
 
 
-class LLModelSearchWithSummaryResponse(BaseModel):
+class LLModelSearchWithSummaryResponse(BrutorModel):
     """
     Extended search response with summary statistics
     Useful for building search UIs with faceted filtering

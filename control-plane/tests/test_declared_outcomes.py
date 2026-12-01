@@ -28,7 +28,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -122,7 +121,7 @@ def _system(h, *, catalogue=CATALOGUE, kind="agent", active=True) -> str:
 
 def _run(h, sid, *, minutes_ago: float = 5, state="completed", outcome: Optional[str] = None,
          conformance: Optional[str] = None, counts: Optional[bool] = None, cause=None,
-         cost=0.0, actions=5, llm=1, caps=(), replay=False) -> str:
+         cost=0.0, actions=5, llm=1, caps=()) -> str:
     """One finalized run. With `outcome` and no `conformance`, the outcome is
     judged against CATALOGUE as the core would."""
     from app.services.ai_system_outcome_catalogue import judge
@@ -142,7 +141,7 @@ def _run(h, sid, *, minutes_ago: float = 5, state="completed", outcome: Optional
         s.add(AISystemRun(
             id=rid, tenant_id=TENANT, root_task_id=f"root-{rid}", ai_system_id=sid,
             started_at=ended - timedelta(seconds=5), ended_at=ended,
-            terminal_state=state, finalized_by="explicit", is_replay=replay,
+            terminal_state=state, finalized_by="explicit",
             action_count=actions, llm_call_count=llm, total_cost_usd=cost,
             chain_integrity="intact", outcome_id=outcome, outcome_conformance=conformance,
             outcome_counts_toward_baseline=counts if conformance == "declared" else None,
@@ -759,6 +758,15 @@ DEMO_DOC = [
 ]
 
 
+def _without_nulls(value):
+    """The answer's unset members are null; the normal form omits them."""
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value]
+    return value
+
+
 class TestOutcomesApi:
     def test_get_reads_live_and_active(self, h):
         sid = _system(h)
@@ -788,6 +796,60 @@ class TestOutcomesApi:
         assert again["outcomes"] == body["outcomes"]
         # The active contract still carries the old catalogue until a new one is promoted.
         assert [o["id"] for o in again["active_outcomes"]] == ["application_processed", POLL]
+
+    def test_the_basis_round_trips(self, h):
+        """The fraud screener's catalogue: what the PUT stores, normalised, the
+        PUT and GET answer — the demo's setup compares the two."""
+        sid = _system(h)
+        doc = [
+            {"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": True,
+             "variants": [{"id": "clear", "label": "Verdict: clear"},
+                          {"id": "hit", "label": "Verdict: hit"}],
+             "basis": {"require": ["ruleset", "record", "as_of"], "max_validity_seconds": 900}},
+            {"id": "signed", "label": "Signed", "counts_toward_baseline": False,
+             "basis": {"require": ["expires"], "max_validity_seconds": 60, "require_signature": True}},
+            {"id": "unsigned", "label": "Unsigned", "counts_toward_baseline": False,
+             "basis": {"require": ["record"], "max_validity_seconds": 30, "require_signature": False}},
+        ]
+        r = h.client.put(f"/v1/admin/ai-systems/{sid}/outcomes", json={"outcomes": doc},
+                         headers=h.headers())
+        assert r.status_code == 200, r.text
+        want = validate_catalogue(doc)
+        assert _without_nulls(r.json()["outcomes"]) == want
+        by_id = {o["id"]: o for o in r.json()["outcomes"]}
+        assert by_id["screening_completed"]["basis"] == {
+            "require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900,
+        }
+        assert by_id["signed"]["basis"] == {
+            "require": ["expires"], "max_validity_seconds": 60, "require_signature": True,
+        }
+        # `require_signature: false` is the member absent, as stored.
+        assert by_id["unsigned"]["basis"] == {"require": ["record"], "max_validity_seconds": 30}
+        again = h.client.get(f"/v1/admin/ai-systems/{sid}/outcomes", headers=h.headers()).json()
+        assert again["outcomes"] == r.json()["outcomes"]
+        # The active contract's catalogue carries its basis the same way.
+        h.seed(lambda s: s.query(AISystemContract).filter_by(ai_system_id=sid).update(
+            {"resolved_closure": {"outcomes": want}}))
+        again = h.client.get(f"/v1/admin/ai-systems/{sid}/outcomes", headers=h.headers()).json()
+        assert _without_nulls(again["active_outcomes"]) == want
+        # An outcome without a basis answers null, like its other unset members.
+        plain = h.client.get(
+            f"/v1/admin/ai-systems/{_system(h)}/outcomes", headers=h.headers(),
+        ).json()["outcomes"][1]
+        assert plain["basis"] is None and plain["description"] is None
+
+    def test_an_unknown_basis_key_is_refused(self, h):
+        sid = _system(h)
+        r = h.client.put(f"/v1/admin/ai-systems/{sid}/outcomes",
+                         json={"outcomes": [{"id": "a", "label": "A", "counts_toward_baseline": True,
+                                             "basis": {"require": ["record"], "max_validity_seconds": 9,
+                                                       "sign": True}}]},
+                         headers=h.headers())
+        assert r.status_code == 422
+        assert r.json()["detail"][0]["loc"] == ["outcomes", 0, "basis", "sign"]
+        r = h.client.put(f"/v1/admin/ai-systems/{sid}/outcomes",
+                         json={"outcomes": [], "basis": {}}, headers=h.headers())
+        assert r.status_code == 422
 
     def test_put_null_clears(self, h):
         sid = _system(h)

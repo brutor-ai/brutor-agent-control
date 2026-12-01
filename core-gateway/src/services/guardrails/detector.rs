@@ -219,7 +219,7 @@ pub enum DetectorError {
 /// The key `GuardrailsCache` adds to a provider entry whose secret did not
 /// decrypt; its value is the name of the field. Not a configuration key: a
 /// stored entry that carries it is unbuildable all the same.
-pub(crate) const UNREADABLE_SECRET_KEY: &str = "__unreadable_secret";
+pub const UNREADABLE_SECRET_KEY: &str = "__unreadable_secret";
 
 /// The first thing every provider detector's `build` asks its entry: an
 /// entry marked by `GuardrailsCache` as holding a secret that did not

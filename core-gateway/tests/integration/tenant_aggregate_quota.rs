@@ -323,14 +323,36 @@ async fn llm_tenant_concurrency_blocks_and_releases_across_two_groups(pool: PgPo
     let state = common::build_test_state(pool);
 
     // Acquire via g1 — takes g1's own group slot + the shared tenant slot.
-    let guard1 = usage::acquire_llm_concurrency(&state.usage_state, &state.db, &g1, "m1", None)
-        .await
-        .expect("first acquire (via g1) must succeed");
+    let guard1 = usage::acquire_llm_concurrency(
+        &state.usage_state,
+        &state.db,
+        Some(&g1),
+        usage::LlmSlotTarget {
+            tenant_id: &g1.tenant_id,
+            model_id: "m1",
+            max_concurrent_requests: None,
+            routed_via_group_id: None,
+        },
+    )
+    .await
+    .expect("first acquire (via g1) must succeed");
 
     // Acquire via g2 — g2's own group slot is free, but the shared tenant slot
     // (llm:t:{tenant}:m:m1) is taken → Err at tenant scope. (LlmConcurrencyGuard
     // is not Debug, so match rather than unwrap_err.)
-    match usage::acquire_llm_concurrency(&state.usage_state, &state.db, &g2, "m1", None).await {
+    match usage::acquire_llm_concurrency(
+        &state.usage_state,
+        &state.db,
+        Some(&g2),
+        usage::LlmSlotTarget {
+            tenant_id: &g2.tenant_id,
+            model_id: "m1",
+            max_concurrent_requests: None,
+            routed_via_group_id: None,
+        },
+    )
+    .await
+    {
         Ok(_) => panic!("second acquire (via g2) must be rejected by the tenant cap"),
         Err(err) => {
             assert_eq!(
@@ -349,8 +371,18 @@ async fn llm_tenant_concurrency_blocks_and_releases_across_two_groups(pool: PgPo
     let mut reacquired = None;
     for _ in 0..20 {
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        if let Ok(g) =
-            usage::acquire_llm_concurrency(&state.usage_state, &state.db, &g2, "m1", None).await
+        if let Ok(g) = usage::acquire_llm_concurrency(
+            &state.usage_state,
+            &state.db,
+            Some(&g2),
+            usage::LlmSlotTarget {
+                tenant_id: &g2.tenant_id,
+                model_id: "m1",
+                max_concurrent_requests: None,
+                routed_via_group_id: None,
+            },
+        )
+        .await
         {
             reacquired = Some(g);
             break;

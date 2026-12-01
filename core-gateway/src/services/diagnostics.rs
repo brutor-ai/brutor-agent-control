@@ -160,16 +160,91 @@ pub async fn capture_pg_stat_activity(
         .collect();
 
     Ok(PgActivitySnapshot {
-        captured_at_iso: chrono::Utc::now().to_rfc3339(),
+        captured_at_iso: brutor_time::UtcDateTime::now().to_rfc3339(),
         backend_count: rows.len(),
         rows,
     })
 }
 
+// ---------------------------------------------------------------------------
+// Per-checkout acquire wait
+// ---------------------------------------------------------------------------
+
+/// The tracing target sqlx reports a pool checkout on.
+pub const ACQUIRE_EVENT_TARGET: &str = "sqlx::pool::acquire";
+
+/// The field that carries the wait, in seconds (sqlx's own spelling).
+const ACQUIRE_WAIT_FIELD: &str = "aquired_after_secs";
+
+/// The options of the main pool: every checkout is reported (sqlx times it
+/// from the call to `acquire` to the connection in hand) at TRACE, slow
+/// ones included, and [`AcquireWaitLayer`] turns each report into one
+/// `proxy_db_pool_acquire_wait_seconds` observation. Only this pool reports
+/// at TRACE, so the histogram is the main pool's alone: every other pool
+/// keeps sqlx's defaults (nothing below its WARN for a checkout slower than
+/// 2 s), which the layer does not count.
+///
+/// A slow checkout is no longer a WARN line of its own: it is in the
+/// histogram's upper buckets and in `proxy_db_pool_slow_acquires_total`,
+/// and a pool that stays exhausted raises the pool-saturation alert.
+pub fn main_pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .acquire_time_level(log::LevelFilter::Trace)
+        .acquire_slow_level(log::LevelFilter::Trace)
+        .acquire_slow_threshold(SLOW_ACQUIRE)
+}
+
+/// What sqlx calls a slow checkout of the main pool.
+pub const SLOW_ACQUIRE: Duration = Duration::from_secs(2);
+
+/// The per-layer filter of [`AcquireWaitLayer`]: sqlx's checkout reports at
+/// TRACE, and nothing else. Being the layer's own filter, it does not open
+/// the log (whose filter is `RUST_LOG`) to sqlx's TRACE events.
+pub fn acquire_wait_filter() -> tracing_subscriber::filter::FilterFn {
+    tracing_subscriber::filter::filter_fn(|m| {
+        m.target() == ACQUIRE_EVENT_TARGET && *m.level() == tracing::Level::TRACE
+    })
+}
+
+/// Records each checkout of the main pool sqlx reports (see
+/// [`main_pool_options`]) in `proxy_db_pool_acquire_wait_seconds`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AcquireWaitLayer;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AcquireWaitLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != ACQUIRE_EVENT_TARGET {
+            return;
+        }
+        let mut wait = WaitField(None);
+        event.record(&mut wait);
+        if let Some(secs) = wait.0.filter(|s| s.is_finite() && *s >= 0.0) {
+            crate::services::proxy_metrics::record_db_pool_acquire_wait(secs);
+            if secs > SLOW_ACQUIRE.as_secs_f64() {
+                crate::services::proxy_metrics::record_db_pool_slow_acquire();
+            }
+        }
+    }
+}
+
+struct WaitField(Option<f64>);
+
+impl tracing::field::Visit for WaitField {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        if field.name() == ACQUIRE_WAIT_FIELD {
+            self.0 = Some(value);
+        }
+    }
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+}
+
 /// Push the current main-pool size + idle counts to Prometheus.
-/// Sampled by [`spawn_pool_sampler`] every 5 s — separate from the
-/// per-request acquire-wait histogram (which can't be wired without
-/// invasive sqlx hooks; deferred).
+/// Sampled by [`spawn_pool_sampler`] every 5 s — beside the per-checkout
+/// acquire-wait histogram ([`AcquireWaitLayer`]).
 pub fn record_pool_gauges(pool: &PgPool) {
     let size = pool.size();
     let idle = pool.num_idle();

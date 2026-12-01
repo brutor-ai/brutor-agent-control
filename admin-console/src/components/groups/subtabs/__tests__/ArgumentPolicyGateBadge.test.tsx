@@ -37,6 +37,7 @@ function policy(overrides: Partial<ArgumentPolicy> = {}): ArgumentPolicy {
         rules: [],
         enabled: true,
         severity: 'approval_required',
+        revision: 1,
         group_ids: ['rg-1'],
         ...overrides,
     };

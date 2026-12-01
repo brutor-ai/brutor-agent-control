@@ -19,9 +19,10 @@ scheduler can't poison the DB with 10MB description fields.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, SecretStr, field_validator, model_validator
+from app.core.model_base import BrutorModel
 
 from app.database.models.skill_source import (
     ALLOWED_SYNC_STATUSES,
@@ -39,7 +40,6 @@ _REPO_URL_RE = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+(?:\.git)?/?$"
 )
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._\-/]{1,255}$")
-_SKILL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?$")
 
 
 def _validate_repo_url(value: str) -> str:
@@ -75,12 +75,35 @@ def _validate_git_ref(value: str) -> str:
     return cleaned
 
 
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-.]{1,1024}$")
+
+
+def _validate_token(value: Optional[SecretStr]) -> Optional[SecretStr]:
+    """A GitHub token: printable, no whitespace. The value is never quoted
+    back."""
+    if value is None:
+        return None
+    if not _TOKEN_RE.match(value.get_secret_value()):
+        raise ValueError(
+            "github_token must be a GitHub token: up to 1024 letters, digits, "
+            "underscores, hyphens and dots"
+        )
+    return value
+
+
+_GITHUB_TOKEN_DESCRIPTION = (
+    "The tenant's own GitHub token for this repository (write-only). Tested against the "
+    "repository before it is saved, stored encrypted, never returned. Required for a "
+    "repository that is not public."
+)
+
+
 # ----------------------------------------------------------------------
 # Request models
 # ----------------------------------------------------------------------
 
 
-class SkillSourceCreate(BaseModel):
+class SkillSourceCreate(BrutorModel):
     """Admin POST body to register a new skill source."""
 
     model_config = ConfigDict(extra="forbid")
@@ -96,7 +119,12 @@ class SkillSourceCreate(BaseModel):
         le=MAX_SYNC_INTERVAL_SECONDS,
     )
     auto_publish: bool = Field(default=False)
-    github_token_secret_ref: Optional[str] = Field(default=None, max_length=512)
+    github_token: Optional[SecretStr] = Field(default=None, description=_GITHUB_TOKEN_DESCRIPTION)
+
+    @field_validator("github_token")
+    @classmethod
+    def _v_github_token(cls, v: Optional[SecretStr]) -> Optional[SecretStr]:
+        return _validate_token(v)
 
     @field_validator("repo_url")
     @classmethod
@@ -109,7 +137,7 @@ class SkillSourceCreate(BaseModel):
         return _validate_git_ref(v)
 
 
-class SkillSourceUpdate(BaseModel):
+class SkillSourceUpdate(BrutorModel):
     """Admin PATCH body. All fields optional. `repo_url` + `git_ref`
     are immutable after create (drop the source and re-register if
     you want a different target — keeps re-ingest semantics simple)."""
@@ -125,7 +153,28 @@ class SkillSourceUpdate(BaseModel):
         le=MAX_SYNC_INTERVAL_SECONDS,
     )
     auto_publish: Optional[bool] = None
-    github_token_secret_ref: Optional[str] = Field(default=None, max_length=512)
+    github_token: Optional[SecretStr] = Field(
+        default=None,
+        description=_GITHUB_TOKEN_DESCRIPTION + " A new token replaces the stored one (a rotation).",
+    )
+    clear_github_token: bool = Field(
+        default=False,
+        description=(
+            "Delete the stored credential. Refused for a repository that is not public "
+            "without one."
+        ),
+    )
+
+    @field_validator("github_token")
+    @classmethod
+    def _v_github_token(cls, v: Optional[SecretStr]) -> Optional[SecretStr]:
+        return _validate_token(v)
+
+    @model_validator(mode="after")
+    def _v_one_credential_change(self) -> "SkillSourceUpdate":
+        if self.clear_github_token and self.github_token is not None:
+            raise ValueError("send github_token or clear_github_token, not both")
+        return self
 
 
 # ----------------------------------------------------------------------
@@ -133,7 +182,37 @@ class SkillSourceUpdate(BaseModel):
 # ----------------------------------------------------------------------
 
 
-class SkillSourceResponse(BaseModel):
+class SkillSourceCredentialScope(BrutorModel):
+    """What GitHub said of the credential when it was last tested."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    repository: str
+    repository_private: bool
+    # The credential's permissions on the repository: pull, triage, push,
+    # maintain, admin.
+    permissions: List[str] = Field(default_factory=list)
+    # A classic token's OAuth scopes; null for a token GitHub states none for.
+    token_scopes: Optional[List[str]] = None
+    expires_at: Optional[str] = None
+
+
+class SkillSourceCredential(BrutorModel):
+    """The source's credential as it is shown: never its value."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    state: Literal["not_set", "valid", "invalid"]
+    # The credential's reference, new at every save; what the audit trail records.
+    ref: Optional[str] = None
+    # From the token's prefix alone (a fine-grained or classic personal access token, ...).
+    token_kind: Optional[str] = None
+    scope: Optional[SkillSourceCredentialScope] = None
+    checked_at: Optional[str] = None
+    error: Optional[str] = None
+
+
+class SkillSourceResponse(BrutorModel):
     """Full skill-source row for admin UI display."""
 
     model_config = ConfigDict(extra="ignore")
@@ -153,13 +232,18 @@ class SkillSourceResponse(BaseModel):
     last_commit_sha: Optional[str] = None
     sync_error: Optional[str] = None
     discovered_skill_count: int = 0
-    github_token_secret_ref: Optional[str] = None
+    credential: SkillSourceCredential
+    # The reference of the credential the last sync read with: a credential
+    # reference, `platform:BRUTOR_GITHUB_TOKEN` or `anonymous`.
+    last_sync_credential_ref: Optional[str] = None
+    # Whether the operator lists this repository for the platform token.
+    platform_token_allowed: bool = False
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     created_by: Optional[str] = None
 
 
-class SkillSourceListResponse(BaseModel):
+class SkillSourceListResponse(BrutorModel):
     sources: List[SkillSourceResponse]
     total: int
 
@@ -169,7 +253,7 @@ class SkillSourceListResponse(BaseModel):
 # ----------------------------------------------------------------------
 
 
-class DiscoveredSkillFile(BaseModel):
+class DiscoveredSkillFile(BrutorModel):
     """One file the scheduler found within a discovered skill directory.
     `kind` mirrors the on-disk layout: SKILL.md, scripts/, references/,
     assets/.
@@ -186,10 +270,12 @@ class DiscoveredSkillFile(BaseModel):
     mime_type: Optional[str] = Field(default=None, max_length=200)
 
 
-class DiscoveredSkill(BaseModel):
-    """One discovered skill = one SKILL.md + sibling files. The
-    scheduler has already parsed the YAML frontmatter, so we get
-    typed fields here instead of having to re-parse YAML server-side.
+class DiscoveredSkill(BrutorModel):
+    """One discovered skill = one SKILL.md + sibling files, as the
+    repository holds them. Nothing is parsed by the sender: the ingest reads
+    `skill_md` (and `settings`, the skill's `brutor.skill.yaml`) with the
+    one parser of the format (`app/services/agent_skill_format`), as a zip
+    import does, and refuses a skill that does not conform.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -197,33 +283,15 @@ class DiscoveredSkill(BaseModel):
     # The relative path of the SKILL.md within the repo, used as the
     # stable key for matching re-syncs to existing rows.
     skill_path: str = Field(..., min_length=1, max_length=1024)
-    # Parsed frontmatter:
-    name: str = Field(..., min_length=1, max_length=64)
-    description: str = Field(..., min_length=1, max_length=1024)
-    version: Optional[str] = Field(default=None, max_length=50)
-    license: Optional[str] = Field(default=None, max_length=100)
-    compatibility: Optional[List[str]] = None
-    allowed_tools: Optional[List[str]] = None
-    skill_metadata: Optional[Dict[str, Any]] = None
-    # Body text below the frontmatter:
-    skill_md_body: str = Field(..., max_length=5_000_000)  # 5 MB
+    # The SKILL.md as the repository holds it (frontmatter and body).
+    skill_md: str = Field(..., max_length=5_100_000)
+    # The skill's brutor.skill.yaml, when the repository has one.
+    settings: Optional[str] = Field(default=None, max_length=262_144)
     # Sibling files keyed by relative path:
     files: List[DiscoveredSkillFile] = Field(default_factory=list)
 
-    @field_validator("name")
-    @classmethod
-    def _v_name(cls, v: str) -> str:
-        # Same constraint the agent_skills table enforces — 1-64 chars,
-        # lowercase a-z/0-9/hyphens, no leading/trailing hyphen.
-        if not _SKILL_NAME_RE.match(v):
-            raise ValueError(
-                "skill name must be 1-64 chars of lowercase a-z, 0-9, "
-                "or hyphens (no leading/trailing/consecutive hyphens)"
-            )
-        return v
 
-
-class SkillSourceIngestRequest(BaseModel):
+class SkillSourceIngestRequest(BrutorModel):
     """The full payload the scheduler posts after walking a repo.
 
     `commit_sha` is the SHA the scheduler resolved the ref to — every
@@ -234,7 +302,9 @@ class SkillSourceIngestRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    commit_sha: str = Field(..., min_length=4, max_length=64)
+    # A full commit id (SHA-1 or SHA-256 object format): it is the
+    # synchronised versions' source digest (`git:<commit>:<path>`).
+    commit_sha: str = Field(..., pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")
     discovered: List[DiscoveredSkill] = Field(default_factory=list)
     # Skill paths that exist in the DB tagged to this source but were
     # NOT found in this sync run. Caller may decide to mark them
@@ -244,7 +314,7 @@ class SkillSourceIngestRequest(BaseModel):
     removed_paths: List[str] = Field(default_factory=list)
 
 
-class SkillSourceIngestSummary(BaseModel):
+class SkillSourceIngestSummary(BrutorModel):
     """What the ingest endpoint returns to the scheduler."""
 
     model_config = ConfigDict(extra="ignore")
@@ -256,9 +326,14 @@ class SkillSourceIngestSummary(BaseModel):
     unchanged: int = 0
     skipped: int = 0
     errors: List[str] = Field(default_factory=list)
+    # A source with auto_publish: the versions admission admitted and
+    # published, and `<path>: not published: <requirement>:<state>, ...`
+    # for each it did not (they stay validated; a person publishes them).
+    auto_published: int = 0
+    auto_publish_refused: List[str] = Field(default_factory=list)
 
 
-class SkillSourceSyncErrorRequest(BaseModel):
+class SkillSourceSyncErrorRequest(BrutorModel):
     """Posted by the scheduler when a sync attempt fails before it
     can produce an ingest payload (network error, parse error, etc.).
     Records the failure on the row so the admin UI shows it."""

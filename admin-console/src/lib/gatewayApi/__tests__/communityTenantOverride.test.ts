@@ -40,7 +40,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('reactflow/dist/style.css', () => ({}));
 
 import { CommunityApiClient } from '../../../test/communityComposition';
-import { GatewayApiBase } from '../base';
+import { GatewayApiBase, holdSession } from '../base';
 import { BUILTIN_API_MODULES, installApiModules } from '../modules';
 
 const MARK = 'tenant-probe';
@@ -135,7 +135,6 @@ interface Finding {
 }
 
 /** A session token that has not expired: some methods send nothing without one. */
-const TOKEN = `h.${btoa(JSON.stringify({ exp: 4_000_000_000 }))}.s`;
 
 /** Call `client[name]` with every argument list; report what went out. */
 async function exercise(client: GatewayApiBase, name: string): Promise<Finding> {
@@ -145,7 +144,7 @@ async function exercise(client: GatewayApiBase, name: string): Promise<Finding> 
         wire.requests = 0;
         wire.overrides = new Set();
         // A method under test may have signed the client out.
-        client.setAuthToken(TOKEN);
+        holdSession('csrf-test', null);
         try {
             const method: unknown = Reflect.get(client, name);
             if (typeof method !== 'function') throw new Error(`${name} is not a method`);

@@ -38,8 +38,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -55,9 +56,10 @@ from app.database.models.ai_system_evidence import (
     AISystemEvidence,
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
+from app.services import admin_audit
 
 
-class EvidenceResponse(BaseModel):
+class EvidenceResponse(BrutorModel):
     id: str
     ai_system_id: str
     kind: str
@@ -79,12 +81,14 @@ class EvidenceResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class EvidenceListResponse(BaseModel):
+class EvidenceListResponse(BrutorModel):
     evidence: List[EvidenceResponse]
     total: int
 
 
-class EvidenceCreateRequest(BaseModel):
+class EvidenceCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: str = Field(..., description=f"One of {sorted(EVIDENCE_KINDS)}")
     title: str = Field(..., min_length=1, max_length=500)
     notes: Optional[str] = Field(None, max_length=10_000)
@@ -112,7 +116,7 @@ class EvidenceCreateRequest(BaseModel):
     )
 
 
-class EvidenceUpdateRequest(BaseModel):
+class EvidenceUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     title: Optional[str] = Field(None, min_length=1, max_length=500)
@@ -271,6 +275,7 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         summary="Attach an evidence artifact",
     )
     def create_evidence(
+        request: Request,
         ai_system_id: str,
         payload: EvidenceCreateRequest,
         tenant_id: Optional[str] = Query(None),
@@ -307,6 +312,8 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         row.dependency_id = payload.dependency_id
 
         db.add(row)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_evidence_create",
+                           resource_type="ai_system_evidence", after=row)
         db.commit()
         db.refresh(row)
 
@@ -328,6 +335,7 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         summary="Update an evidence artifact's metadata",
     )
     def update_evidence(
+        request: Request,
         ai_system_id: str,
         evidence_id: str,
         payload: EvidenceUpdateRequest,
@@ -341,6 +349,7 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         _load_system(db, resolved, ai_system_id)
         row = _load_evidence(db, resolved, ai_system_id, evidence_id)
 
+        before = admin_audit.snapshot(row)
         data = payload.model_dump(exclude_unset=True)
         produced = data.get("produced_at", row.produced_at)
         until = data.get("valid_until", row.valid_until)
@@ -357,6 +366,8 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_evidence_update",
+                           resource_type="ai_system_evidence", before=before, after=row)
         db.commit()
         db.refresh(row)
         return _response(row)
@@ -366,6 +377,7 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         summary="Detach an evidence artifact",
     )
     def delete_evidence(
+        request: Request,
         ai_system_id: str,
         evidence_id: str,
         tenant_id: Optional[str] = Query(None),
@@ -379,6 +391,8 @@ def create_ai_system_evidence_router(logger: BrutorLogger) -> APIRouter:
         row = _load_evidence(db, resolved, ai_system_id, evidence_id)
 
         db.delete(row)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_evidence_delete",
+                           resource_type="ai_system_evidence", before=admin_audit.snapshot(row))
         db.commit()
 
         logger.info(

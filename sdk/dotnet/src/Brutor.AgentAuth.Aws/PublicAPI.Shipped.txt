@@ -1,0 +1,4 @@
+#nullable enable
+Brutor.AgentAuth.Aws.AwsRequestSigner
+Brutor.AgentAuth.Aws.AwsRequestSigner.AwsRequestSigner() -> void
+Brutor.AgentAuth.Aws.AwsRequestSigner.SignAsync(Brutor.AgentAuth.Providers.AwsSigningRequest! request, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!

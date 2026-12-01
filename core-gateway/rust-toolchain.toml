@@ -7,7 +7,7 @@
 # Bump deliberately, in its own change, after checking the release notes for
 # security fixes.
 [toolchain]
-channel = "1.97.1"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

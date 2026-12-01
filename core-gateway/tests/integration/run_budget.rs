@@ -339,8 +339,7 @@ async fn slow_upstream() -> MockServer {
 /// replica shares them, so this is the configuration where an overshoot is
 /// unbounded.
 async fn redis_state(pool: &PgPool) -> SharedState {
-    let url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string());
+    let url = common::test_redis_url();
     let client = redis::Client::open(url.as_str()).expect("redis url");
     let conn = redis::aio::ConnectionManager::new(client)
         .await

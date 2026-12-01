@@ -297,14 +297,16 @@ fn the_request_path_asks_the_hook_where_it_did_and_nowhere_else() {
     );
 
     // Sessions are opened by the chat handler (once, for both its
-    // branches), the Gemini surface (unary, streamed, and the bridge from
-    // the chat surface) and the native Anthropic pipeline (streamed and
-    // not). Each of the last five marks the body it is about to send.
+    // branches), `/v1/messages` in front of a model that is not Anthropic's
+    // (once, for both branches of the chat pipeline it runs), the Gemini
+    // surface (unary, streamed, and the bridge from the chat surface) and
+    // the native Anthropic pipeline (streamed and not). Each of the last
+    // five marks the body it is about to send.
     for (path, sessions, marks) in [
         ("src/routes/llm.rs", 1, 0),
+        ("src/routes/anthropic.rs", 1, 0),
         ("src/routes/gemini.rs", 3, 3),
         ("src/services/anthropic_adapter/mod.rs", 2, 2),
-        ("src/routes/anthropic.rs", 0, 0),
     ] {
         let src = read(path);
         assert_eq!(
@@ -319,16 +321,23 @@ fn the_request_path_asks_the_hook_where_it_did_and_nowhere_else() {
         );
     }
 
-    // The chat handler hands its session to the router, and reports a
-    // warmed cache from both of its branches.
-    let chat = read("src/routes/llm.rs");
-    assert_eq!(count(&chat, "Some(prompt_cache.as_ref()),"), 1);
-    assert_eq!(count(&chat, ".record_warm("), 2);
-    assert!(
-        warm_reports_without_a_success_check(&chat).is_empty(),
-        "a non-streamed warm report is not under `if success`:\n{}",
-        warm_reports_without_a_success_check(&chat).join("\n")
-    );
+    // The chat handler and the translated `/v1/messages` pipeline hand their
+    // session to the router, and report a warmed cache from both of their
+    // branches.
+    for path in ["src/routes/llm.rs", "src/routes/anthropic.rs"] {
+        let chat = read(path);
+        assert_eq!(
+            count(&chat, "Some(prompt_cache.as_ref()),"),
+            1,
+            "{path}: the session handed to the router"
+        );
+        assert_eq!(count(&chat, ".record_warm("), 2, "{path}: warm reports");
+        assert!(
+            warm_reports_without_a_success_check(&chat).is_empty(),
+            "{path}: a non-streamed warm report is not under `if success`:\n{}",
+            warm_reports_without_a_success_check(&chat).join("\n")
+        );
+    }
 }
 
 /// Non-streamed warm reports (`prompt_cache` itself, not the stream task's

@@ -101,6 +101,28 @@ describe('TenantSettingsTab — Data Retention', () => {
         });
     });
 
+    it('keeps skill content off by default, explains it, and sends the switch', async () => {
+        wireRequests(tenant({ data_retention: { store_bodies: 'full', store_skill_content: false } }));
+        await openRetention();
+        const box = screen.getByTestId('retention-store-skill-content');
+        expect(box).not.toBeChecked();
+        expect(screen.getByTestId('retention-skill-content-help')).toHaveTextContent('content digests');
+        expect(screen.getByTestId('retention-skill-content-help')).toHaveTextContent('Off by default');
+        fireEvent.click(box);
+        fireEvent.click(screen.getByText('Save changes'));
+        await waitFor(() => expect(lastPatchBody().data_retention).toMatchObject({ store_skill_content: true }));
+    });
+
+    it('a new policy starts with skill content off', async () => {
+        wireRequests(tenant());
+        await openRetention();
+        expect(screen.getByTestId('retention-skill-content-off')).toHaveTextContent('not stored');
+        fireEvent.click(screen.getByTestId('retention-enabled'));
+        expect(screen.getByTestId('retention-store-skill-content')).not.toBeChecked();
+        fireEvent.click(screen.getByText('Save changes'));
+        await waitFor(() => expect(lastPatchBody().data_retention).toMatchObject({ store_skill_content: false }));
+    });
+
     it('does not round-trip the policy when another tab is saved', async () => {
         wireRequests(tenant({ data_retention: { store_bodies: 'none' } }));
         render(<TenantSettingsTab />);

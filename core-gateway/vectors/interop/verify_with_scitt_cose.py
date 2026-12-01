@@ -13,11 +13,14 @@ What is cross-checked, and by whom:
 
   canon      RFC 8785 canonical bytes and digests — an independent JCS written
              here (UTF-16 member order, JSON-spec escapes, float refusal).
-  records    every Signed Statement: envelope, Ed25519 signature under the key
-             the kid names, CWT claims (label 15), hash-envelope labels 258/259,
+  keys       the keys document: every JWK names the key its kid is, under the
+             kid rules below — the cryptography package.
+  records    every Signed Statement: envelope, the kid rules, the EdDSA or
+             ES256 signature under the key the kid names (ES256 in low-S
+             form), CWT claims (label 15), hash-envelope labels 258/259,
              payload == SHA-256(JCS(record)) — scitt-cose + the JCS above.
-  heads      every tree head: Full-Content statement, content type, iss/sub,
-             the embedded consistency proof — scitt-cose.
+  heads      every tree head: Full-Content statement, the kid rules, content
+             type, iss/sub, the embedded consistency proof — scitt-cose.
   logs       every root, inclusion proof and consistency proof of the 13-entry
              log, and the stored-node set — scitt-cose (recursive RFC 6962
              definition; ours come from a node store).
@@ -29,6 +32,13 @@ What is cross-checked, and by whom:
              Transparent Statement and its receipt — scitt-cose.
   go         the same statements and receipts through the Go verifier when
              ``--go`` names its binary.
+
+The kid rules (vectors/README.md): a kid IS the signer's public key, in
+one form per algorithm — EdDSA (-8): the raw 32-byte Ed25519 key; ES256
+(-7): the DER SubjectPublicKeyInfo of the P-256 key (uncompressed point).
+Any other algorithm is ``alg_unsupported``; a kid not in the form its
+header's algorithm names is ``kid_invalid``. They are reimplemented here
+from the cryptography package's key parsers, not taken from the Rust crates.
 
 Usage:
   python vectors/interop/verify_with_scitt_cose.py [--go PATH] [--vectors DIR]
@@ -55,7 +65,7 @@ from pathlib import Path
 try:
     import cbor2
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519
     import scitt_cose
     from scitt_cose import (
         consistency_proof,
@@ -77,7 +87,10 @@ RECORD_CONTENT_TYPE = "application/vnd.brutor.action-record+json"
 TREE_HEAD_CONTENT_TYPE = "application/vnd.brutor.tree-head+cbor"
 HDR_ALG, HDR_CONTENT_TYPE, HDR_KID, HDR_CWT = 1, 3, 4, 15
 HDR_PAYLOAD_HASH_ALG, HDR_PREIMAGE_CONTENT_TYPE = 258, 259
-COSE_ALG_EDDSA, COSE_ALG_SHA256 = -8, -16
+COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_SHA256 = -8, -7, -16
+# The order of the P-256 group: an ES256 signature's s is at most half of it
+# (low-S), the form brutor-cose signs in.
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 CWT_ISS, CWT_SUB = 1, 2
 MAX_SAFE_INTEGER = (1 << 53) - 1
 
@@ -235,11 +248,55 @@ def read_json(p: Path):
     return parse_json_text(p.read_text(encoding="utf-8"))
 
 
-def pem_from_raw(kid_hex: str) -> bytes:
-    pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(kid_hex))
-    return pub.public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-    )
+def spki_der(pub) -> bytes:
+    return pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def pem_of(pub) -> bytes:
+    return pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+class KidRefused(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def p256_of_spki(kid: bytes):
+    """The P-256 key a DER SubjectPublicKeyInfo kid is, only in its normal
+    form (re-encoding gives back the same bytes); else ``kid_invalid``."""
+    try:
+        pub = serialization.load_der_public_key(kid)
+    except ValueError:
+        raise KidRefused("kid_invalid") from None
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP256R1):
+        raise KidRefused("kid_invalid")
+    if spki_der(pub) != kid:
+        raise KidRefused("kid_invalid")
+    return pub
+
+
+def key_of_kid(alg, kid: bytes):
+    """The kid rules: the public key ``kid`` is under the algorithm the
+    header declares, or KidRefused with the code brutor-verify must report."""
+    if alg == COSE_ALG_EDDSA:
+        if len(kid) != 32:
+            raise KidRefused("kid_invalid")
+        return ed25519.Ed25519PublicKey.from_public_bytes(kid)
+    if alg == COSE_ALG_ES256:
+        return p256_of_spki(kid)
+    raise KidRefused("alg_unsupported")
+
+
+def named_key(kid: bytes):
+    """The key a kid names by its own form, whatever a header says (a trust
+    set or a pin lists kids without a header): 32 bytes are Ed25519, anything
+    else must be a P-256 SubjectPublicKeyInfo."""
+    return key_of_kid(COSE_ALG_EDDSA if len(kid) == 32 else COSE_ALG_ES256, kid)
+
+
+def pem_from_kid(kid_hex: str) -> bytes:
+    return pem_of(named_key(bytes.fromhex(kid_hex)))
 
 
 def protected_map(msg: bytes) -> dict:
@@ -254,23 +311,106 @@ def kid_hex_of(msg: bytes) -> str:
     return bytes(protected_map(msg)[HDR_KID]).hex()
 
 
+def alg_of(msg: bytes):
+    return protected_map(msg).get(HDR_ALG)
+
+
+def kid_refusal(msg: bytes) -> str | None:
+    """The code the kid rules give a statement, None when they admit it."""
+    prot = protected_map(msg)
+    try:
+        key_of_kid(prot.get(HDR_ALG), bytes(prot[HDR_KID]))
+    except KidRefused as e:
+        return e.code
+    return None
+
+
+def es256_low_s(msg: bytes) -> bool:
+    sig = bytes(strict_decode(msg).value[3])
+    return len(sig) == 64 and int.from_bytes(sig[32:], "big") <= P256_ORDER // 2
+
+
 class Keys:
     def __init__(self, vectors: Path):
         wk = read_json(vectors / "keys/well-known.json")
         self.issuer = wk["issuer"]
+        self.jwks = wk["keys"]
         self.well_known = {k["kid"]: k for k in wk["keys"]}
         self.stranger = {k["kid"] for k in read_json(vectors / "keys/stranger.json")["keys"]}
         self.witness = read_json(vectors / "keys/witness.json")["witness_key_hex"]
-        for k in wk["keys"]:
-            # kid = raw public key = JWK x (base64url), an internal consistency the
-            # keys document promises.
-            x = base64.urlsafe_b64decode(k["x"] + "=" * (-len(k["x"]) % 4))
-            assert x.hex() == k["kid"], f"keys/well-known.json: kid != x for {k['kid']}"
+
+
+def b64url_d(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def jwk_key(k: dict):
+    """The public key a JWK of the keys document carries (RFC 8037 OKP
+    Ed25519, RFC 7518 EC P-256), with its COSE algorithm; None for any
+    other kind."""
+    if (k.get("kty"), k.get("crv"), k.get("alg")) == ("OKP", "Ed25519", "EdDSA"):
+        x = b64url_d(k["x"])
+        if len(x) != 32:
+            return None
+        return COSE_ALG_EDDSA, ed25519.Ed25519PublicKey.from_public_bytes(x)
+    if (k.get("kty"), k.get("crv"), k.get("alg")) == ("EC", "P-256", "ES256"):
+        x, y = b64url_d(k["x"]), b64url_d(k["y"])
+        if len(x) != 32 or len(y) != 32:
+            return None
+        nums = ec.EllipticCurvePublicNumbers(int.from_bytes(x, "big"), int.from_bytes(y, "big"), ec.SECP256R1())
+        try:
+            return COSE_ALG_ES256, nums.public_key()
+        except ValueError:  # not a point on the curve
+            return None
+    return None
+
+
+def check_keys(c: Checks, keys: Keys) -> None:
+    """Every key of the keys document is one the kid rules admit, and its JWK
+    members are that same key: an internal consistency the document promises."""
+    c.section("keys")
+    for k in keys.jwks:
+        kid = k["kid"]
+        got = jwk_key(k)
+        if not c.ok(got is not None, f"{kid[:16]}: an Ed25519 or P-256 JWK", f"{k.get('kty')}/{k.get('crv')}/{k.get('alg')}"):
+            continue
+        alg, pub = got
+        raw = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw) if alg == COSE_ALG_EDDSA else spki_der(pub)
+        c.eq(raw.hex(), kid, f"{kid[:16]}: kid is the JWK's key ({'raw Ed25519' if alg == COSE_ALG_EDDSA else 'P-256 SPKI DER'})")
+        try:
+            admitted = spki_der(key_of_kid(alg, bytes.fromhex(kid))) == spki_der(pub)
+        except KidRefused as e:
+            admitted = False
+            c.note(f"{kid[:16]}: refused by the kid rules ({e.code})")
+        c.ok(admitted, f"{kid[:16]}: the kid rules admit it under {k['alg']}")
+    for kid in sorted(keys.stranger) + [keys.witness]:
+        try:
+            named_key(bytes.fromhex(kid))
+            ok = True
+        except KidRefused:
+            ok = False
+        c.ok(ok, f"{kid[:16]}: a stranger or witness kid names a key")
+
+
+def check_kid_rules(c: Checks, name: str, msg: bytes, codes: list[str]) -> bool:
+    """The kid rules decide what brutor-verify reported; True when they admit
+    the statement's key, so its signature may be checked."""
+    refusal = kid_refusal(msg)
+    c.eq(refusal == "alg_unsupported", "alg_unsupported" in codes, f"{name}: alg is EdDSA or ES256 ({alg_of(msg)})")
+    c.eq(refusal == "kid_invalid", "kid_invalid" in codes, f"{name}: kid in the form its alg names")
+    return refusal is None
 
 
 def verify_statement(msg: bytes) -> dict:
-    """Upstream parse + verify under the key the statement's own kid names."""
-    return parse_signed_statement(msg, public_key_pem=pem_from_raw(kid_hex_of(msg)))
+    """Upstream parse + verify under the key the statement's own kid names
+    (by the kid's form; upstream then checks it against the header's alg, so a
+    statement the kid rules refuse must not verify upstream either)."""
+    return parse_signed_statement(msg, public_key_pem=pem_from_kid(kid_hex_of(msg)))
+
+
+def check_signature_form(c: Checks, name: str, msg: bytes) -> None:
+    if alg_of(msg) == COSE_ALG_ES256:
+        c.ok(es256_low_s(msg), f"{name}: ES256 signature in low-S form")
 
 
 # ---------------------------------------------------------------------------
@@ -342,14 +482,15 @@ def check_records(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None")
         st = b64d(st_b64)
         prot = protected_map(st)
         kid = bytes(prot[HDR_KID]).hex()
-        c.eq(prot.get(HDR_ALG), COSE_ALG_EDDSA, f"{name}: alg = EdDSA")
+        admitted = check_kid_rules(c, name, st, codes)
         c.ok(HDR_CONTENT_TYPE not in prot, f"{name}: no label 3 in hash-envelope mode")
         c.eq(prot.get(HDR_PAYLOAD_HASH_ALG), COSE_ALG_SHA256, f"{name}: label 258 = SHA-256")
         c.eq(prot.get(HDR_PREIMAGE_CONTENT_TYPE), RECORD_CONTENT_TYPE, f"{name}: label 259")
         parsed = verify_statement(st)
-        sig_ok = "signature_invalid" not in codes
+        sig_ok = admitted and "signature_invalid" not in codes
         c.eq(parsed["signature_verified"], sig_ok, f"{name}: upstream signature verdict")
         if parsed["signature_verified"]:
+            check_signature_form(c, name, st)
             c.eq(parsed["issuer"], keys.issuer, f"{name}: iss")
             c.ok(parsed["subject"].startswith("ai-system:"), f"{name}: sub is ai-system:<id>", parsed["subject"])
             c.eq(parsed["content_type"], None, f"{name}: upstream sees no label-3 content type")
@@ -365,7 +506,7 @@ def check_records(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None")
             retired = keys.well_known[kid]["status"] == "retired"
             c.eq(retired, "kid_retired" in codes, f"{name}: kid status")
         if go is not None:
-            go.statement(c, name, st, kid, sig_ok, iss=keys.issuer if sig_ok else None)
+            go.statement(c, name, st, sig_ok, iss=keys.issuer if sig_ok else None)
 
 
 def head_payload(msg: bytes) -> dict:
@@ -373,12 +514,16 @@ def head_payload(msg: bytes) -> dict:
     return scitt_cose.cose_sign1._plain(cbor2.loads(bytes(outer.value[2])))
 
 
-def check_head_statement(c: Checks, name: str, msg: bytes, sig_ok: bool = True) -> dict | None:
-    """Verify one tree-head Signed Statement upstream; return its payload."""
+def check_head_statement(c: Checks, name: str, msg: bytes, codes: list[str] = (), sig_invalid: bool = False) -> dict | None:
+    """Verify one tree-head Signed Statement upstream (``codes``: what
+    brutor-verify reported of its kid; ``sig_invalid``: its signature fails);
+    return its payload."""
+    admitted = check_kid_rules(c, name, msg, list(codes))
     parsed = verify_statement(msg)
-    c.eq(parsed["signature_verified"], sig_ok, f"{name}: upstream signature verdict")
+    c.eq(parsed["signature_verified"], admitted and not sig_invalid, f"{name}: upstream signature verdict")
     if not parsed["signature_verified"]:
         return None
+    check_signature_form(c, name, msg)
     c.eq(parsed["content_type"], TREE_HEAD_CONTENT_TYPE, f"{name}: content type (label 3)")
     head = head_payload(msg)
     c.eq(parsed["issuer"], head["log_id"], f"{name}: iss = log_id")
@@ -395,10 +540,10 @@ def check_heads(c: Checks, vectors: Path, go: "GoVerifier | None") -> None:
         v = read_json(f)
         codes = v["expect"]["codes"]
         st = b64d(v["statement_b64"])
-        sig_ok = "head_signature_invalid" not in codes
-        head = check_head_statement(c, name, st, sig_ok)
+        sig_invalid = "head_signature_invalid" in codes
+        head = check_head_statement(c, name, st, codes, sig_invalid)
         if go is not None:
-            go.statement(c, f"head {name}", st, kid_hex_of(st), sig_ok)
+            go.statement(c, f"head {name}", st, kid_refusal(st) is None and not sig_invalid)
         if head is None:
             continue
         e = v["expect"]
@@ -486,7 +631,7 @@ def check_receipts(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None"
         valid = "receipt_invalid" not in e["codes"]
         if v["kind"] == "scitt":
             pin = v["pin"] or keys.witness
-            r = verify_receipt(receipt, leaf_entry_hex=statement.hex(), log_public_key_pem=pem_from_raw(pin))
+            r = verify_receipt(receipt, leaf_entry_hex=statement.hex(), log_public_key_pem=pem_from_kid(pin))
             c.eq(r.ok, valid, f"{name}: upstream verdict ({'; '.join(r.errors)})")
             # Facts (tree_size, leaf_index, iat) are reported by brutor-verify
             # only for a receipt it checked and accepted; upstream decodes them
@@ -494,7 +639,7 @@ def check_receipts(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None"
             for fact, got in (("tree_size", r.tree_size), ("leaf_index", r.leaf_index), ("iat", r.iat)):
                 if e[fact] is not None or e["grade"] == "witnessed":
                     c.eq(got, e[fact], f"{name}: {fact}")
-            c.ok(not r.protected_header_ext, f"{name}: no vendor-private protected labels", str(r.protected_header_ext))
+            check_receipt_header(c, name, receipt, r, keys.witness)
             if go is not None:
                 go.receipt(c, name, receipt, statement, pin, valid, r.root)
         elif v["kind"] == "rfc3161":
@@ -511,6 +656,24 @@ def check_receipts(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None"
                     text=True,
                 )
             c.eq(proc.returncode == 0, valid, f"{name}: openssl ts -verify ({(proc.stderr or proc.stdout).strip().splitlines()[-1:]})")
+
+
+def check_receipt_header(c: Checks, name: str, receipt: bytes, r, signer_kid: str) -> None:
+    """The receipt's protected labels upstream does not process are only the
+    kid (label 4, RFC 9052 §3.1), and that kid is the key that signed it (the
+    corpus witness) in the form the receipt's alg names: nothing
+    vendor-private."""
+    ext = dict(r.protected_header_ext)
+    kid = ext.pop(HDR_KID, None)
+    c.ok(not ext, f"{name}: no vendor-private protected labels", str(ext))
+    if c.ok(isinstance(kid, (bytes, bytearray)), f"{name}: kid (label 4) carried"):
+        c.eq(bytes(kid).hex(), signer_kid, f"{name}: kid is the witness key")
+        try:
+            key_of_kid(alg_of(receipt), bytes(kid))
+            admitted = True
+        except KidRefused:
+            admitted = False
+        c.ok(admitted, f"{name}: kid in the form its alg names")
 
 
 def check_bundles(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None") -> None:
@@ -541,8 +704,9 @@ def check_bundles(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None")
             for j, rc in enumerate(h.get("receipts", [])):
                 receipt = b64d(rc["receipt_b64"])
                 c.eq(rc["kind"], "scitt", f"{name}: head {i} receipt {j} kind")
-                r = verify_receipt(receipt, leaf_entry_hex=st.hex(), log_public_key_pem=pem_from_raw(keys.witness))
+                r = verify_receipt(receipt, leaf_entry_hex=st.hex(), log_public_key_pem=pem_from_kid(keys.witness))
                 c.ok(r.ok, f"{name}: head {i} receipt {j} under the witness key", "; ".join(r.errors))
+                check_receipt_header(c, f"{name}: head {i} receipt {j}", receipt, r, keys.witness)
                 if tb64:
                     transparent = b64d(tb64)
                     c.ok(receipt in extract_receipts(transparent), f"{name}: head {i} receipt {j} carried by the Transparent Statement")
@@ -556,9 +720,11 @@ def check_bundles(c: Checks, vectors: Path, keys: Keys, go: "GoVerifier | None")
         for r in b["records"]:
             st = b64d(r["statement_b64"])
             rid = r["record"]["record_id"]
+            check_kid_rules(c, f"{name}: record {r['seq']}", st, [])
             parsed = verify_statement(st)
             c.ok(parsed["signature_verified"] is True, f"{name}: record {r['seq']} statement signature")
             if parsed["signature_verified"]:
+                check_signature_form(c, f"{name}: record {r['seq']}", st)
                 c.eq(parsed["payload"].hex(), rid, f"{name}: record {r['seq']} payload == record_id")
                 c.eq(parsed["issuer"], b["manifest"]["issuer"], f"{name}: record {r['seq']} iss = manifest issuer")
             c.eq(sha256_hex(jcs({k: x for k, x in r["record"].items() if k != "record_id"})), rid, f"{name}: record {r['seq']} record_id")
@@ -622,12 +788,17 @@ class GoVerifier:
             out = {"error": proc.stdout + proc.stderr}
         return proc.returncode, out
 
-    def statement(self, c: Checks, name: str, st: bytes, kid: str, valid: bool, iss: str | None = None) -> None:
+    def statement(self, c: Checks, name: str, st: bytes, valid: bool, iss: str | None = None) -> None:
+        """The statement under the key its kid names, checked as the algorithm
+        its header declares (an algorithm the Go verifier does not know is a
+        refusal, which is what ``valid`` False expects)."""
+        kid = kid_hex_of(st)
+        alg = scitt_cose.cose_sign1.ALG_CODE_TO_NAME.get(alg_of(st), str(alg_of(st)))
         with tempfile.TemporaryDirectory() as d:
             sp, kp = Path(d) / "statement.cose", Path(d) / "key.pem"
             sp.write_bytes(st)
-            kp.write_bytes(pem_from_raw(kid))
-            code, out = self._run(["--statement", str(sp), "--pubkey", str(kp), "--alg", "EdDSA"])
+            kp.write_bytes(pem_from_kid(kid))
+            code, out = self._run(["--statement", str(sp), "--pubkey", str(kp), "--alg", alg])
         c.eq((code == 0, out.get("valid")), (valid, valid), f"go: {name} signature ({out.get('error', '')})")
         if valid:
             c.eq(out.get("kid"), kid, f"go: {name} kid")
@@ -638,7 +809,7 @@ class GoVerifier:
         with tempfile.TemporaryDirectory() as d:
             rp, kp = Path(d) / "receipt.cose", Path(d) / "log.pem"
             rp.write_bytes(receipt)
-            kp.write_bytes(pem_from_raw(pin))
+            kp.write_bytes(pem_from_kid(pin))
             code, out = self._run(["--receipt", str(rp), "--log-pubkey", str(kp), "--leaf-entry-hex", statement.hex()])
         r = out.get("receipt") or {}
         c.eq((code == 0, r.get("ok")), (valid, valid), f"go: {name} receipt ({r.get('error', out.get('error', ''))})")
@@ -673,6 +844,7 @@ def main(argv=None) -> int:
     print(f"go verifier: {args.go or 'not run'}; openssl: {openssl or 'not run'}")
     c = Checks(args.verbose)
     keys = Keys(vectors)
+    check_keys(c, keys)
     check_canon(c, vectors)
     check_records(c, vectors, keys, go)
     check_heads(c, vectors, go)

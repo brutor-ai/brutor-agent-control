@@ -25,8 +25,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin.proxy_logs import create_unified_proxy_logs_admin_router
@@ -38,7 +36,7 @@ from app.services.proxy_log_service import UnifiedProxyLogService
 from tests.admin_endpoint_harness import build_admin_harness
 from tests.core_repo import core_revision, core_source
 
-WRITTEN = ("mcp", "virtual-mcp", "llm", "skill", "oauth", "a2a", "batch", "portal")
+WRITTEN = ("mcp", "virtual-mcp", "llm", "skill", "oauth", "a2a", "batch", "portal", "run")
 
 
 def _gateway_types():
@@ -107,7 +105,8 @@ def test_each_type_the_gateway_writes_can_be_asked_for(h, proxy_type):
     # tests/test_oauth_statistics.py.)
     r = h.client.get(f"/v1/admin/proxy-logs/statistics?proxy_types={proxy_type}", headers=h.headers())
     assert r.status_code == 200, r.text
-    assert r.json()["total_requests"] == 1
+    # The opening of a run is a row of the log, not a request.
+    assert r.json()["total_requests"] == (0 if proxy_type == ProxyType.RUN.value else 1)
 
 
 @pytest.mark.parametrize("proxy_type", ["virtual_mcp", "skills", "MCP", ""])

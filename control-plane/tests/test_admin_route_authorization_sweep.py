@@ -83,10 +83,13 @@ PUBLIC = {
 # reference data with no tenant content. Everything else needs a permission.
 ANY_ADMIN = {
     ("GET", "/v1/admin/users/me"),
+    # The caller's own session: its CSRF token and when it ends.
+    ("GET", "/v1/admin/session"),
     ("GET", "/v1/admin/users/me/2fa/status"),
     ("POST", "/v1/admin/users/me/2fa/disable"),
     ("POST", "/v1/admin/users/me/2fa/setup"),
     ("POST", "/v1/admin/users/me/2fa/verify"),
+    ("POST", "/v1/admin/users/me/2fa/recovery-codes"),
     ("POST", "/v1/admin/users/me/change-password"),
     ("POST", "/v1/admin/users/logout"),
     # Own photo needs nothing; another admin's needs ADMIN_USER_UPDATE (checked

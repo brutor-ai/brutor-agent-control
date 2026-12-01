@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 from typing import Deque, Tuple
 
 import httpx
+from app.services.first_party_http import first_party_async_client
 
 from app.constants.proxy import proxy_internal_url, gateway_service_api_key
 from app.core.logging_system import BrutorLogger
@@ -406,7 +407,7 @@ class LLMRouterService:
                 db.flush()
 
                 # Assign virtual model to Default resource group
-                # so it's accessible to all users (same as regular models)
+                # so it's available to the Default group's members (same as regular models)
                 default_group = db.query(ResourceGroup).filter(
                     ResourceGroup.tenant_id == tenant_id,
                     ResourceGroup.name == ResourceGroupName.DEFAULT.value,
@@ -1050,7 +1051,7 @@ class LLMRouterService:
             status_code: Optional[int] = None
 
             try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
+                async with first_party_async_client("core-gateway", timeout=60.0) as client:
                     resp = await client.post(
                         f"{proxy_url.rstrip('/')}{endpoint}",
                         json=payload,
@@ -1168,19 +1169,23 @@ class LLMRouterService:
         tenant_id: str,
         routing_group_id: Optional[str] = None,
         limit: int = 20,
-    ) -> List[Dict[str, Any]]:
-        """Return the recent test results for this tenant, most
-        recent first, filtered by routing group if specified.
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """One page of this tenant's recent test results (most recent
+        first, filtered by routing group if specified) and how many the
+        history holds.
 
-        Bounded by the per-tenant deque (`_TEST_HISTORY_MAX_PER_
-        TENANT`) and the `limit` argument — the Status tab UI
-        only shows ~10 at a time so the default limit is small
-        enough to keep payloads tight.
+        The history keeps the latest `_TEST_HISTORY_MAX_PER_TENANT`
+        results of a tenant (a ring buffer, not persisted across
+        restarts); every one of them is reachable page by page. A
+        `limit` below 1 or a negative `offset` is refused.
         """
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be 1 or more and offset 0 or more")
         entries = list(self._test_history.get(tenant_id, ()))
         if routing_group_id:
             entries = [e for e in entries if e.get("routing_group_id") == routing_group_id]
-        return entries[: max(0, int(limit))]
+        return entries[offset : offset + limit], len(entries)
 
     # =========================================================================
     # Deployment Operations

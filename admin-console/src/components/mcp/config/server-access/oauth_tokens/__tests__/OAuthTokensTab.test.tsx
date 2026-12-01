@@ -54,7 +54,7 @@ function token(id: number, overrides: Record<string, unknown> = {}) {
 const summaryOf = { total: 9, active: 3, expired_with_refresh: 2, expired_no_refresh: 1, revoked: 2, idp_unavailable: 1 };
 
 async function renderTokens(tokens: unknown[] = [token(1), token(2)]) {
-    gateway.fetchOAuthTokens.mockResolvedValue({ tokens, summary: summaryOf });
+    gateway.fetchOAuthTokens.mockResolvedValue({ tokens, summary: summaryOf, total: tokens.length, limit: 50, offset: 0 });
     render(<OAuthTokensTab />);
     await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenCalled());
     await screen.findAllByText(tokens.length ? /^srv-/ : 'No OAuth tokens');
@@ -87,7 +87,7 @@ describe('OAuthTokensTab', () => {
                     expires_at: new Date(Date.now() - 3 * 86400 * 1000).toISOString(),
                 }),
             ]);
-            expect(gateway.fetchOAuthTokens).toHaveBeenCalledWith({});
+            expect(gateway.fetchOAuthTokens).toHaveBeenCalledWith({ limit: 50, offset: 0 });
             const activeCard = screen.getByTitle('Show only Active');
             expect(within(activeCard).getByText('3')).toBeTruthy();
             expect(within(screen.getByTitle('Show only IdP unavailable')).getByText('1')).toBeTruthy();
@@ -122,6 +122,26 @@ describe('OAuthTokensTab', () => {
             expect(screen.getByText('forbidden')).toBeTruthy();
         });
 
+        it('reaches the tokens past the first page, and a status filter starts on page 1', async () => {
+            const all = Array.from({ length: 70 }, (_, i) => token(i + 1));
+            gateway.fetchOAuthTokens.mockImplementation((q: { offset: number; limit: number }) =>
+                Promise.resolve({ tokens: all.slice(q.offset, q.offset + q.limit), summary: { ...summaryOf, total: 70, active: 70 }, total: 70, limit: q.limit, offset: q.offset }),
+            );
+            render(<OAuthTokensTab />);
+            expect(await screen.findByText('srv-1')).toBeTruthy();
+            expect(screen.queryByText('srv-70')).toBeNull();
+            expect(screen.getByTestId('oauth-tokens-page')).toHaveTextContent('Page 1 of 2');
+
+            fireEvent.click(screen.getByTestId('oauth-tokens-next'));
+
+            expect(await screen.findByText('srv-70')).toBeTruthy();
+            expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ limit: 50, offset: 50 });
+            expect(screen.getByTestId('oauth-tokens-range')).toHaveTextContent('Showing 51–70 of 70 tokens.');
+
+            fireEvent.click(screen.getByTitle('Show only Active'));
+            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ status: 'active', limit: 50, offset: 0 }));
+        });
+
         it('tolerates a response with neither tokens nor summary', async () => {
             gateway.fetchOAuthTokens.mockResolvedValue({});
             render(<OAuthTokensTab />);
@@ -134,18 +154,18 @@ describe('OAuthTokensTab', () => {
         it('a summary card filters on the server; clicking again, or clear, drops it', async () => {
             await renderTokens();
             fireEvent.click(screen.getByTitle('Show only Revoked'));
-            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ status: 'revoked' }));
+            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ status: 'revoked', limit: 50, offset: 0 }));
             fireEvent.click(await screen.findByTitle('Clear filter'));
-            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({}));
+            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ limit: 50, offset: 0 }));
 
             fireEvent.click(await screen.findByTitle('Show only Active'));
             fireEvent.click(await screen.findByText('Clear status filter'));
-            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({}));
+            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ limit: 50, offset: 0 }));
         });
 
         it('search is local, covers server, user and scopes, and says when nothing matches', async () => {
             await renderTokens([token(1), token(2, { scopes: 'admin:all' })]);
-            const box = screen.getByPlaceholderText(/Search by MCP server/);
+            const box = screen.getByPlaceholderText(/Search this page by MCP server/);
             fireEvent.change(box, { target: { value: 'ADMIN:ALL' } });
             expect(screen.queryByText('srv-1')).toBeNull();
             expect(screen.getByText('srv-2')).toBeTruthy();
@@ -220,17 +240,18 @@ describe('OAuthTokensTab', () => {
     describe('bulk revoke', () => {
         const bulkButton = () => screen.getByTitle('Revoke every token matching the current filters');
 
-        it('counts only non-revoked rows; no filter sends an empty predicate after a clear warning', async () => {
+        it('counts every non-revoked token of the filter, not the page; no filter sends an empty predicate after a clear warning', async () => {
+            // 3 tokens on this page, the summary of all 9: 7 are not revoked.
             await renderTokens([token(1), token(2), token(3, { status: 'revoked' })]);
-            expect(bulkButton().textContent).toContain('Revoke 2');
+            expect(bulkButton().textContent).toContain('Revoke 7');
             gateway.revokeOAuthTokensBulk.mockResolvedValue({ revoked_count: 2, results: [{ idp_revoked: true }, { idp_revoked: true }] });
 
             fireEvent.click(bulkButton());
 
             await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Bulk revoke complete', expect.stringContaining('Revoked 2 tokens')));
             expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
-                title: 'Revoke 2 OAuth tokens?',
-                confirmLabel: 'Revoke 2 tokens',
+                title: 'Revoke 7 OAuth tokens?',
+                confirmLabel: 'Revoke 7 tokens',
                 message: expect.stringContaining('every non-revoked token in this tenant') as unknown as string,
             }));
             expect(gateway.revokeOAuthTokensBulk).toHaveBeenCalledWith({ status_filter: undefined });
@@ -249,10 +270,12 @@ describe('OAuthTokensTab', () => {
         it('a status filter is forwarded, and named in the confirmation', async () => {
             await renderTokens();
             fireEvent.click(screen.getByTitle('Show only Expired — re-auth required'));
-            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ status: 'expired_no_refresh' }));
+            await waitFor(() => expect(gateway.fetchOAuthTokens).toHaveBeenLastCalledWith({ status: 'expired_no_refresh', limit: 50, offset: 0 }));
             gateway.revokeOAuthTokensBulk.mockResolvedValue({ revoked_count: 1, results: [{ idp_revoked: false }] });
 
-            fireEvent.click(await screen.findByTitle('Revoke every token matching the current filters'));
+            // The button is disabled while the filtered list is still loading; clicking it then does nothing.
+            await waitFor(() => expect(bulkButton()).toBeEnabled());
+            fireEvent.click(bulkButton());
 
             await waitFor(() => expect(toast.warning).toHaveBeenCalledWith('Bulk revoke complete with IdP errors', expect.stringContaining('1 revoked locally')));
             expect(gateway.revokeOAuthTokensBulk).toHaveBeenCalledWith({ status_filter: 'expired_no_refresh' });
@@ -263,7 +286,7 @@ describe('OAuthTokensTab', () => {
 
         it('a search revokes only the matching rows one by one, never the bulk endpoint', async () => {
             await renderTokens([token(1), token(2, { scopes: 'match-me' }), token(3, { scopes: 'match-me', status: 'revoked' })]);
-            fireEvent.change(screen.getByPlaceholderText(/Search by MCP server/), { target: { value: 'match-me' } });
+            fireEvent.change(screen.getByPlaceholderText(/Search this page by MCP server/), { target: { value: 'match-me' } });
             gateway.revokeOAuthToken.mockResolvedValue({ revoked_count: 1, results: [{ idp_revoked: true }] });
 
             fireEvent.click(bulkButton());
@@ -275,7 +298,7 @@ describe('OAuthTokensTab', () => {
 
         it('a searched revoke with failures says tokens are still live, not "complete"', async () => {
             await renderTokens([token(1), token(2), token(3)]);
-            fireEvent.change(screen.getByPlaceholderText(/Search by MCP server/), { target: { value: 'read' } });
+            fireEvent.change(screen.getByPlaceholderText(/Search this page by MCP server/), { target: { value: 'read' } });
             gateway.revokeOAuthToken
                 .mockRejectedValueOnce(new Error('x'))
                 .mockResolvedValueOnce({ revoked_count: 1, results: [{ idp_revoked: true }] })
@@ -295,7 +318,7 @@ describe('OAuthTokensTab', () => {
 
         it('the reasons of the failures are told once each with their count, the most frequent first, and no more than three kinds', async () => {
             await renderTokens([token(1), token(2), token(3), token(4), token(5), token(6)]);
-            fireEvent.change(screen.getByPlaceholderText(/Search by MCP server/), { target: { value: 'read' } });
+            fireEvent.change(screen.getByPlaceholderText(/Search this page by MCP server/), { target: { value: 'read' } });
             gateway.revokeOAuthToken
                 .mockRejectedValueOnce(new Error('forbidden'))
                 .mockRejectedValueOnce(new Error('The identity provider is not reachable'))

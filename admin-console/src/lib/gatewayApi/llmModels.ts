@@ -11,22 +11,19 @@
  * call them on the client, not on this class.
  */
 
-import {
+import type {
     LLModelConfig,
-    LLModelCreateRequest,
     LLModelListResponse,
     HealthCheckResponse,
-    LLModelSearchRequest,
     LLModelSearchResponse,
     LLModelSearchWithSummaryResponse,
     ModelSearchSuggestion,
     LLMCatalogEntry,
     LLMCatalogListResponse,
-    LLMCatalogImportRequest,
-    LLMCatalogCreateRequest,
+    LLModelCreateRequest,
 } from '../llmTypes';
 import { GatewayApiBase, BULK_HEALTH_CHECK_TIMEOUT_MS, healthCheckTimeoutMs } from './base';
-import type { ApiBodyExactly, ApiQuery } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiQuery, ApiRequestBody } from '../api/controlPlaneTypes';
 
 export class LlmModelsApi extends GatewayApiBase {
 
@@ -63,7 +60,7 @@ export class LlmModelsApi extends GatewayApiBase {
     async createLLM(model: LLModelCreateRequest): Promise<LLModelConfig> {
         return this.request<LLModelConfig>('/v1/admin/llms', {
             method: 'POST',
-            body: JSON.stringify(model)
+            body: JSON.stringify(model satisfies ApiRequestBody<'/v1/admin/llms', 'post'>)
         });
     }
 
@@ -121,7 +118,6 @@ export class LlmModelsApi extends GatewayApiBase {
     ): Promise<HealthCheckResponse> {
         return this.request<HealthCheckResponse>(`/v1/admin/llms/${modelId}/health-check`, {
             method: 'POST',
-            body: JSON.stringify({}),
             timeout: healthCheckTimeoutMs(mode),
         });
     }
@@ -130,7 +126,7 @@ export class LlmModelsApi extends GatewayApiBase {
      * Trigger health check for all LLMs. The server fans out
      * probes across every keyed model regardless of mode, so the
      * fetch needs to outlast the slowest one — match the video
-     * envelope (15 min) so a single slow Imagen / Sora row doesn't
+     * envelope (15 min) so a single slow Imagen / video row doesn't
      * kill the bulk run.
      *
      * `probe` picks the cost profile: `catalog` (background sweeps) hits
@@ -143,7 +139,7 @@ export class LlmModelsApi extends GatewayApiBase {
     ): Promise<void> {
         return this.request<void>('/v1/admin/llms/health-check/bulk', {
             method: 'POST',
-            body: JSON.stringify({ probe: options.probe ?? 'endpoint' }),
+            body: JSON.stringify({ probe: options.probe ?? 'endpoint' } satisfies ApiRequestBody<'/v1/admin/llms/health-check/bulk', 'post'>),
             timeout: BULK_HEALTH_CHECK_TIMEOUT_MS,
         });
     }
@@ -199,9 +195,9 @@ export class LlmModelsApi extends GatewayApiBase {
      * getLLM — the backend wraps it under a `model` key like copyLLM, so
      * we unwrap here for caller convenience).
      */
-    async importLLMCatalogModel(
+    async importLLMCatalogModel<Sent>(
         catalogId: string,
-        overrides?: LLMCatalogImportRequest,
+        overrides?: ApiBodyExactly<'/v1/admin/llm-catalog/{catalog_id}/import', 'post', Sent>,
     ): Promise<LLModelConfig> {
         const resp = await this.request<{ model: LLModelConfig }>(
             `/v1/admin/llm-catalog/${encodeURIComponent(catalogId)}/import`,
@@ -216,8 +212,8 @@ export class LlmModelsApi extends GatewayApiBase {
     /**
      * Create a custom global catalog entry (system-admin only).
      */
-    async createLLMCatalogEntry(
-        body: LLMCatalogCreateRequest,
+    async createLLMCatalogEntry<Sent>(
+        body: ApiBodyExactly<'/v1/admin/llm-catalog', 'post', Sent>,
     ): Promise<LLMCatalogEntry> {
         return this.request<LLMCatalogEntry>(
             '/v1/admin/llm-catalog',
@@ -264,7 +260,7 @@ export class LlmModelsApi extends GatewayApiBase {
      * @param searchRequest - Search criteria and pagination
      * @returns Search results with pagination metadata
      */
-    async searchLLMs(searchRequest: LLModelSearchRequest): Promise<LLModelSearchResponse> {
+    async searchLLMs<Sent>(searchRequest: ApiBodyExactly<'/v1/admin/llms/search', 'post', Sent>): Promise<LLModelSearchResponse> {
         return this.request<LLModelSearchResponse>('/v1/admin/llms/search', {
             method: 'POST',
             body: JSON.stringify(searchRequest)
@@ -276,7 +272,7 @@ export class LlmModelsApi extends GatewayApiBase {
      * @param searchRequest - Search criteria and pagination
      * @returns Search results with summary statistics
      */
-    async searchLLMsWithSummary(searchRequest: LLModelSearchRequest): Promise<LLModelSearchWithSummaryResponse> {
+    async searchLLMsWithSummary<Sent>(searchRequest: ApiBodyExactly<'/v1/admin/llms/search/with-summary', 'post', Sent>): Promise<LLModelSearchWithSummaryResponse> {
         return this.request<LLModelSearchWithSummaryResponse>('/v1/admin/llms/search/with-summary', {
             method: 'POST',
             body: JSON.stringify(searchRequest)

@@ -50,10 +50,10 @@ const HAS_ENTERPRISE = enterpriseUnderTest()
  * Current count. LOWER THIS when you convert a method; never raise it.
  *
  * The cap is the measured count exactly, with no slack: one of slack lets a
- * new `Promise<any>` through. 41 in the Community client, 16 more in the
+ * new `Promise<any>` through. 40 in the Community client, 13 more in the
  * Enterprise feature modules.
  */
-const MAX_PROMISE_ANY = HAS_ENTERPRISE ? 56 : 41
+const MAX_PROMISE_ANY = HAS_ENTERPRISE ? 53 : 40
 
 /**
  * Methods already converted. This one may only go UP. The floor is the
@@ -93,8 +93,8 @@ describe('API typing ratchet', () => {
         // module directory that are not modules (base, modules).
         const names = CLIENT_FILES.map((f) => f.split('/').pop())
         expect(new Set(names).size).toBe(names.length)
-        // 30 Community modules; 41 with the Enterprise ones.
-        expect(names.length - 3).toBe(HAS_ENTERPRISE ? 41 : 30)
+        // 34 Community modules (partner integrations, exchange rates and run policies among them); 47 with the Enterprise ones.
+        expect(names.length - 3).toBe(HAS_ENTERPRISE ? 47 : 34)
     })
 
     it('the ratchet is not stale', () => {

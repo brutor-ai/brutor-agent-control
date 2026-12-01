@@ -137,6 +137,9 @@ class TestInboxKinds:
         width = AssuranceInboxItem.__table__.c["category"].type.length
         assert all(len(k) <= width for k in INBOX_CATEGORIES)
 
+    def test_each_kind_is_named_once(self):
+        assert len(set(INBOX_CATEGORIES)) == len(INBOX_CATEGORIES)
+
     def test_matches_admin_ui_vocabulary(self):
         ts = siblings.sibling_file("admin-console", ADMIN_INBOX_TYPES).read_text()
         block = ts.split("export const INBOX_CATEGORIES")[1].split("];")[0]

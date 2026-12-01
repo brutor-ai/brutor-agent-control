@@ -17,40 +17,44 @@
 
 import { vi } from 'vitest';
 
-class TokenExpiredError extends Error {
-    constructor(message = 'token expired') {
+class SessionEndedError extends Error {
+    constructor(message = 'session ended') {
         super(message);
-        this.name = 'TokenExpiredError';
+        this.name = 'SessionEndedError';
     }
 }
 
+/** The client's answer to `restoreSession` when the browser holds no session. */
+export const NO_SESSION = { valid: false } as const;
+
 export const mocks = {
-    TokenExpiredError,
-    validateToken: vi.fn(),
-    setAuthToken: vi.fn(),
+    SessionEndedError,
+    restoreSession: vi.fn(async (): Promise<unknown> => NO_SESSION),
     login: vi.fn(),
-    logout: vi.fn(),
+    logout: vi.fn(async () => undefined),
 };
 
 /** `lib/gatewayApiClient`. */
 export const gatewayApiClientModule = () => ({
-    TOKEN_EXPIRED_EVENT: 'gateway_token_expired',
-    TokenExpiredError: mocks.TokenExpiredError,
+    SESSION_ENDED_EVENT: 'gateway_session_ended',
+    SessionEndedError: mocks.SessionEndedError,
     GatewayApiClient: class {
-        setAuthToken = mocks.setAuthToken;
-        validateToken = mocks.validateToken;
+        restoreSession = mocks.restoreSession;
         login = mocks.login;
         logout = mocks.logout;
     },
 });
 
 /**
- * The session a sign-in left in storage: a tenant administrator's of tenant
- * `acme`, or one of another kind (`adminType`), which is of no tenant.
+ * The session the browser holds (its cookie), as `restoreSession` answers
+ * it: a tenant administrator's of tenant `acme`, or one of another kind
+ * (`adminType`), which is of no tenant.
  */
-export function seedStoredSession(adminType = 'tenant') {
-    localStorage.setItem('gateway_auth_token', 'stored-jwt');
-    localStorage.setItem('gateway_user', JSON.stringify({ username: 'real_admin' }));
-    localStorage.setItem('gateway_admin_type', adminType);
-    if (adminType === 'tenant') localStorage.setItem('gateway_tenant_id', 'acme');
+export function sessionOf(user: Record<string, unknown>, adminType = 'tenant') {
+    return { valid: true, user, admin_type: adminType, tenant_id: adminType === 'tenant' ? 'acme' : null };
+}
+
+/** The browser holds `user`'s session: what `restoreSession` answers from now on. */
+export function seedSession(user: Record<string, unknown>, adminType = 'tenant') {
+    mocks.restoreSession.mockResolvedValue(sessionOf(user, adminType));
 }

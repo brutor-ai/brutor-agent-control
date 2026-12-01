@@ -73,6 +73,77 @@ use serde_json::{Value, json};
 /// whether to refresh and retry vs. surface a login prompt.
 pub const WWW_AUTHENTICATE_BEARER: &str = r#"Bearer realm="brutor", error="invalid_token""#;
 
+/// The protection space every Bearer challenge of the gateway names.
+pub const BEARER_REALM: &str = "brutor";
+
+/// The longest `error_description` a challenge carries; a longer sentence
+/// is cut (the body keeps it whole).
+pub const MAX_BEARER_DESCRIPTION: usize = 400;
+
+/// What a refusal's sentence becomes as a challenge's `error_description`.
+///
+/// RFC 6750 §3 allows only `%x20-21 / %x23-5B / %x5D-7E` there: printable
+/// ASCII without `"` and `\`, so the value needs no escaping and can never
+/// end the quoted string early or carry a header line break. Each other
+/// character is mapped to the nearest allowed one (a double quote to a
+/// single one, a backslash to a slash, a dash or quotation mark of
+/// typography to its ASCII form, a line break or tab to a space, anything
+/// else to `?`); runs of spaces become one; the result is cut to
+/// [`MAX_BEARER_DESCRIPTION`] characters and is never empty.
+pub fn bearer_description(sentence: &str) -> String {
+    let mut out = String::with_capacity(sentence.len().min(MAX_BEARER_DESCRIPTION));
+    for c in sentence.chars() {
+        let mapped: &str = match c {
+            '"' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' => "'",
+            '\\' => "/",
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => "-",
+            '\u{2026}' => "...",
+            c if c.is_whitespace() || c.is_control() => " ",
+            c if matches!(c as u32, 0x20..=0x7E) => {
+                out.push(c);
+                continue;
+            }
+            _ => "?",
+        };
+        out.push_str(mapped);
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    for word in out.split(' ').filter(|w| !w.is_empty()) {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    if collapsed.len() > MAX_BEARER_DESCRIPTION {
+        // All ASCII: any byte index is a character boundary.
+        collapsed.truncate(MAX_BEARER_DESCRIPTION);
+        collapsed.truncate(collapsed.trim_end().len());
+    }
+    if collapsed.is_empty() {
+        collapsed.push_str("the credential was refused");
+    }
+    collapsed
+}
+
+/// The RFC 6750 §3 challenge of a 401 in `realm`: `Bearer realm="…"` for a
+/// request that carried no credential (RFC 6750: no error information), and
+/// `Bearer realm="…", error="invalid_token", error_description="…"` for one
+/// whose credential was refused, the description being `refusal`'s sentence
+/// ([`bearer_description`]).
+pub fn bearer_challenge(realm: &str, refusal: Option<&str>) -> HeaderValue {
+    let realm = bearer_description(realm);
+    let text = match refusal {
+        None => format!("Bearer realm=\"{realm}\""),
+        Some(sentence) => format!(
+            "Bearer realm=\"{realm}\", error=\"invalid_token\", error_description=\"{}\"",
+            bearer_description(sentence)
+        ),
+    };
+    // Printable ASCII only: always a valid header value.
+    HeaderValue::from_str(&text)
+        .unwrap_or_else(|_| HeaderValue::from_static(WWW_AUTHENTICATE_BEARER))
+}
+
 /// Attach the RFC 6750 §3 Bearer challenge to a response. Used by
 /// route-local `error()` helpers and inline 401 emitters whose body
 /// shape differs from the canonical envelope and therefore can't go
@@ -124,6 +195,8 @@ pub fn canonical_error_response(status: StatusCode, message: &str) -> Response {
     // resource MUST carry a `WWW-Authenticate` challenge so the client
     // knows which scheme to retry with. Without it, SDKs treat the
     // failure as opaque and either give up or retry blindly.
+    // The application's `bearer_challenges` layer states the refusal in it
+    // (or no error, to a request that carried no credential).
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut().insert(
             axum::http::header::WWW_AUTHENTICATE,
@@ -142,6 +215,52 @@ mod tests {
     async fn read_body(resp: Response) -> Value {
         let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
         serde_json::from_slice(&bytes).expect("body should be JSON")
+    }
+
+    fn nqschar(c: char) -> bool {
+        matches!(c as u32, 0x20..=0x21 | 0x23..=0x5B | 0x5D..=0x7E)
+    }
+
+    #[test]
+    fn a_description_holds_only_what_rfc_6750_allows() {
+        for hostile in [
+            r#"bad "quoted" token"#,
+            r"back\slash\",
+            "line\r\nInjected-Header: x",
+            "tab\tand\u{0}nul",
+            "OAuth token expired or revoked — please re-authenticate",
+            "smart ‘quotes’ and “double” and … and – and ✓ and 日本",
+            "\"",
+            "",
+            "   ",
+        ] {
+            let d = bearer_description(hostile);
+            assert!(!d.is_empty(), "{hostile:?}");
+            assert!(d.chars().all(nqschar), "{hostile:?} -> {d:?}");
+            assert!(
+                !d.starts_with(' ') && !d.ends_with(' ') && !d.contains("  "),
+                "{d:?}"
+            );
+        }
+        assert_eq!(bearer_description(r#"a "b" c\d"#), "a 'b' c/d");
+        assert_eq!(
+            bearer_description("expired — re-authenticate"),
+            "expired - re-authenticate"
+        );
+        assert_eq!(bearer_description("Invalid JWT: bad"), "Invalid JWT: bad");
+        let long = "x".repeat(5000);
+        assert_eq!(bearer_description(&long).len(), MAX_BEARER_DESCRIPTION);
+    }
+
+    #[test]
+    fn a_challenge_quotes_each_parameter_and_states_the_error_only_for_a_credential() {
+        let none = bearer_challenge(BEARER_REALM, None);
+        assert_eq!(none.to_str().unwrap(), r#"Bearer realm="brutor""#);
+        let refused = bearer_challenge(BEARER_REALM, Some("API key \"x\" is revoked\r\n"));
+        assert_eq!(
+            refused.to_str().unwrap(),
+            r#"Bearer realm="brutor", error="invalid_token", error_description="API key 'x' is revoked""#
+        );
     }
 
     #[tokio::test]

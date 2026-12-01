@@ -12,14 +12,15 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 LivenessMode = Literal["continuous", "scheduled", "sporadic", "on_demand"]
 #: Mirrors app.services.ai_system_liveness_state.LIVENESS_STATES.
 LivenessStateName = Literal["alive", "silent", "idle", "unstarted", "not_configured"]
 
 
-class LivenessExpectationResponse(BaseModel):
+class LivenessExpectationResponse(BrutorModel):
     """The stored (or defaulted) expectation for one AI System."""
 
     id: str = Field("", description="Empty when nothing has been saved yet")
@@ -64,7 +65,7 @@ class LivenessExpectationResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class LivenessExpectationUpdate(BaseModel):
+class LivenessExpectationUpdate(BrutorModel):
     """PATCH-style update — omitted fields are left unchanged."""
 
     model_config = ConfigDict(extra="forbid")
@@ -78,7 +79,7 @@ class LivenessExpectationUpdate(BaseModel):
     max_quiet_processed_seconds: Optional[int] = Field(None, ge=60, le=31_622_400)
 
 
-class LivenessStatusResponse(BaseModel):
+class LivenessStatusResponse(BrutorModel):
     """Expectation plus what is actually happening right now."""
 
     ai_system_id: str
@@ -133,7 +134,7 @@ class LivenessStatusResponse(BaseModel):
     work_quiet_reason: Optional[str] = None
 
 
-class CadenceProposalResponse(BaseModel):
+class CadenceProposalResponse(BrutorModel):
     """What the platform thinks the expectation should be."""
 
     mode: LivenessMode

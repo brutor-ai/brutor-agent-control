@@ -13,6 +13,8 @@
 
 import { GatewayApiBase } from './base';
 import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
+import type { TaskPricingTable } from '../declaredPrices';
+import type { OutcomeSigningJwks } from '../outcomeSigningKeys';
 
 export class A2aApi extends GatewayApiBase {
 
@@ -45,17 +47,54 @@ export class A2aApi extends GatewayApiBase {
     ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
         return this.request(`/v1/admin/agent-cards`, {
             method: 'POST',
-            body: JSON.stringify(data),
+            body: JSON.stringify(data satisfies ApiRequestBody<'/v1/admin/agent-cards', 'post'>),
         });
     }
 
+    /**
+     * Declare the price of the A2A tasks created at a card (per card skill
+     * and by default), or remove it with null. The operator's term: not part
+     * of the card the agent publishes, nor of its signature. A table the
+     * Control Plane refuses is its 422 `task_pricing_invalid`.
+     */
+    async setA2AAgentCardTaskPricing(
+        cardId: string,
+        taskPricing: TaskPricingTable | null,
+    ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
+        return this.request(`/v1/admin/agent-cards/${encodeURIComponent(cardId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ task_pricing: taskPricing } satisfies ApiRequestBody<'/v1/admin/agent-cards/{card_id}', 'patch'>),
+        });
+    }
+
+    /**
+     * Replace the public keys an agent card signs its outcome basis with
+     * (`null` clears them). The Control Plane refuses a set it would not
+     * store with a 422 that names `field` and `problem`.
+     */
+    async setA2AAgentCardOutcomeSigningKeys(
+        cardId: string,
+        keys: OutcomeSigningJwks | null,
+    ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
+        const body = { outcome_signing_jwks: keys } satisfies ApiRequestBody<'/v1/admin/agent-cards/{card_id}', 'patch'>;
+        return this.request(`/v1/admin/agent-cards/${encodeURIComponent(cardId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body),
+        });
+    }
+
+    /**
+     * Update a card. `pending` carries the serving agent identity, set
+     * beside the card's own fields; omitted, it is unchanged.
+     */
     async updateA2AAgentCard<Sent>(
         cardId: string,
         data: ApiBodyExactly<'/v1/admin/agent-cards/{card_id}', 'patch', Sent>,
+        pending: Pick<NonNullable<ApiRequestBody<'/v1/admin/agent-cards/{card_id}', 'patch'>>, 'serving_agent_id'> = {},
     ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
         return this.request(`/v1/admin/agent-cards/${cardId}`, {
             method: 'PATCH',
-            body: JSON.stringify(data),
+            body: JSON.stringify({ ...data, ...pending }),
         });
     }
 
@@ -65,9 +104,9 @@ export class A2aApi extends GatewayApiBase {
         });
     }
 
-    async signA2AAgentCard(
+    async signA2AAgentCard<Sent>(
         cardId: string,
-        data?: import('../a2aTypes').AgentCardSignRequest,
+        data?: ApiBodyExactly<'/v1/admin/agent-cards/{card_id}/sign', 'post', Sent>,
     ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
         return this.request(`/v1/admin/agent-cards/${cardId}/sign`, {
             method: 'POST',
@@ -75,9 +114,9 @@ export class A2aApi extends GatewayApiBase {
         });
     }
 
-    async revokeA2AAgentCard(
+    async revokeA2AAgentCard<Sent>(
         cardId: string,
-        data: import('../a2aTypes').AgentCardRevokeRequest,
+        data: ApiBodyExactly<'/v1/admin/agent-cards/{card_id}/revoke', 'post', Sent>,
     ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
         return this.request(`/v1/admin/agent-cards/${cardId}/revoke`, {
             method: 'POST',
@@ -85,8 +124,8 @@ export class A2aApi extends GatewayApiBase {
         });
     }
 
-    async importA2AAgentCard(
-        data: import('../a2aTypes').AgentCardImportRequest,
+    async importA2AAgentCard<Sent>(
+        data: ApiBodyExactly<'/v1/admin/agent-cards/import', 'post', Sent>,
     ): Promise<import('../a2aTypes').AgentCardDetailResponse> {
         return this.request(`/v1/admin/agent-cards/import`, {
             method: 'POST',
@@ -97,8 +136,8 @@ export class A2aApi extends GatewayApiBase {
     /** Connect step of the Add-Card wizard — fetches the well-known
      *  agent card from the URL, parses skills, and returns a preview.
      *  Never persists. */
-    async discoverA2AAgentCard(
-        data: import('../a2aTypes').AgentCardDiscoverRequest,
+    async discoverA2AAgentCard<Sent>(
+        data: ApiBodyExactly<'/v1/admin/agent-cards/discover', 'post', Sent>,
     ): Promise<import('../a2aTypes').AgentCardDiscoverResponse> {
         return this.request(`/v1/admin/agent-cards/discover`, {
             method: 'POST',
@@ -107,8 +146,8 @@ export class A2aApi extends GatewayApiBase {
     }
 
     /** Bulk-import N agent cards from external well-known URLs. Per-row outcomes. */
-    async bulkImportA2AAgentCards(
-        data: import('../a2aTypes').AgentCardBulkImportRequest,
+    async bulkImportA2AAgentCards<Sent>(
+        data: ApiBodyExactly<'/v1/admin/agent-cards/import-bulk', 'post', Sent>,
     ): Promise<import('../a2aTypes').AgentCardBulkImportResponse> {
         return this.request(`/v1/admin/agent-cards/import-bulk`, {
             method: 'POST',
@@ -153,8 +192,42 @@ export class A2aApi extends GatewayApiBase {
         return this.request(`/v1/admin/agent-cards/catalog${qs ? `?${qs}` : ''}`);
     }
 
-    async getA2ATenantPublicKey(): Promise<import('../a2aTypes').TenantA2APublicKeyResponse> {
-        return this.request(`/v1/admin/agent-cards/tenant-key`);
+    /** The tenant's Agent Card signing keys and the JWK Set partners verify with. */
+    async getA2ATenantKeys(): Promise<import('../a2aTypes').TenantCardKeysResponse> {
+        return this.request(`/v1/admin/agent-cards/tenant-keys`);
+    }
+
+    /** Stage the tenant's next card key; the current one stays published for the overlap. */
+    async rotateA2ATenantKey(
+        data: import('../a2aTypes').CardKeyRotateRequest,
+    ): Promise<import('../a2aTypes').CardKeyRotateResponse> {
+        return this.request(`/v1/admin/agent-cards/tenant-keys/rotate`, {
+            method: 'POST',
+            body: JSON.stringify(data satisfies ApiRequestBody<'/v1/admin/agent-cards/tenant-keys/rotate', 'post'>),
+        });
+    }
+
+    /** End one of the tenant's card keys now: it leaves the JWK Set. */
+    async retireA2ATenantKey(kid: string): Promise<import('../a2aTypes').CardKeyRetireResponse> {
+        return this.request(`/v1/admin/agent-cards/tenant-keys/${encodeURIComponent(kid)}/retire`, {
+            method: 'POST',
+        });
+    }
+
+    async getA2ASettings(): Promise<import('../a2aTypes').TenantA2ASettings> {
+        return this.request(`/v1/admin/agent-cards/settings`);
+    }
+
+    async updateA2ASettings(requireSignedCards: boolean): Promise<import('../a2aTypes').TenantA2ASettings> {
+        return this.request(`/v1/admin/agent-cards/settings`, {
+            method: 'PUT',
+            body: JSON.stringify({ require_signed_cards: requireSignedCards } satisfies ApiRequestBody<'/v1/admin/agent-cards/settings', 'put'>),
+        });
+    }
+
+    /** Read a partner card's key set again and verify its signatures. */
+    async verifyA2APartnerCard(cardId: string): Promise<import('../a2aTypes').AgentCardDetailResponse> {
+        return this.request(`/v1/admin/agent-cards/${cardId}/verify-partner`, { method: 'POST' });
     }
 
     /** Replace the set of resource groups bound to an agent card. PUT semantics. */

@@ -191,7 +191,9 @@ describe('ObligationsPage', () => {
     it('arrives with a focused obligation open (the cross-framework landing)', async () => {
         render(<ObligationsPage {...props('eu-ai-act', { focusObligation: 'art50-transparency' })} />);
         await screen.findByTestId('obligation-drill-in');
-        expect(getComplianceObligationDetail).toHaveBeenCalledWith('art50-transparency', expect.objectContaining({ framework: 'eu-ai-act' }));
+        await waitFor(() =>
+            expect(getComplianceObligationDetail).toHaveBeenCalledWith('art50-transparency', expect.objectContaining({ framework: 'eu-ai-act' })),
+        );
     });
 
     it('changing the window recomputes the board', async () => {

@@ -52,7 +52,8 @@ class AgentImplementationRelease(Base):
     first_seen_at = Column(DateTime(timezone=True), nullable=False)
     last_seen_at = Column(DateTime(timezone=True), nullable=False)
     run_count = Column(Integer, nullable=False, default=0, server_default="0")
-    #: Distinct implementation fingerprints seen for this release (≤ 16).
+    #: Distinct component fingerprints this release presented (≤ 16): one per
+    #: distinct User-Agent per surface, MCP client and instructions value.
     fingerprints = Column(
         JSONB, nullable=False, default=list, server_default=text("'[]'")
     )

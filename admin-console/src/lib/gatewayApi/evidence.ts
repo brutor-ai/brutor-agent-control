@@ -15,6 +15,10 @@ import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/control
 import { normalizeVerifyResult } from '../complianceEvidenceTypes';
 import { normalizeBundleBuild, normalizeBundleVerify } from '../evidenceSurfaceTypes';
 import { GatewayApiBase } from './base';
+import { everyPage } from '../paging';
+
+/** The largest page the documentation export list answers. */
+export const DOCUMENTATION_EXPORTS_PAGE_MAX = 500;
 
 export class EvidenceApi extends GatewayApiBase {
 
@@ -97,8 +101,8 @@ export class EvidenceApi extends GatewayApiBase {
         );
     }
 
-    async createEvidenceWitness(
-        body: ApiRequestBody<'/v1/admin/evidence/witnesses', 'post'>,
+    async createEvidenceWitness<Sent>(
+        body: ApiBodyExactly<'/v1/admin/evidence/witnesses', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/evidence/witnesses', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/evidence/witnesses', 'post'>>(
             `/v1/admin/evidence/witnesses`,
@@ -144,7 +148,7 @@ export class EvidenceApi extends GatewayApiBase {
     ): Promise<import('../complianceEvidenceTypes').EvidenceVerifyResult> {
         const raw = await this.request<unknown>(`/v1/admin/evidence/verify`, {
             method: 'POST',
-            body: JSON.stringify({ record_id: recordId }),
+            body: JSON.stringify({ record_id: recordId } satisfies ApiRequestBody<'/v1/admin/evidence/verify', 'post'>),
         });
         return normalizeVerifyResult(raw);
     }
@@ -194,8 +198,8 @@ export class EvidenceApi extends GatewayApiBase {
         });
     }
 
-    async buildEvidenceBundle(
-        body: ApiRequestBody<'/v1/admin/evidence/bundles', 'post'>,
+    async buildEvidenceBundle<Sent>(
+        body: ApiBodyExactly<'/v1/admin/evidence/bundles', 'post', Sent>,
     ): Promise<import('../evidenceSurfaceTypes').BundleBuildResult> {
         const raw = await this.request<unknown>(`/v1/admin/evidence/bundles`, {
             method: 'POST',
@@ -211,7 +215,7 @@ export class EvidenceApi extends GatewayApiBase {
     ): Promise<import('../evidenceSurfaceTypes').BundleVerifyResult> {
         const raw = await this.request<unknown>(`/v1/admin/evidence/bundles/verify`, {
             method: 'POST',
-            body: JSON.stringify({ bundle, bundle_digest: bundleDigest ?? null }),
+            body: JSON.stringify({ bundle, bundle_digest: bundleDigest ?? null } satisfies ApiRequestBody<'/v1/admin/evidence/bundles/verify', 'post'>),
             timeout: 60_000,
         });
         return normalizeBundleVerify(raw);
@@ -220,21 +224,22 @@ export class EvidenceApi extends GatewayApiBase {
     /** The blind queue. Pending rows never carry the judged result. */
     async listCheckReviews(
         checkId: string,
-        params: { status?: 'pending' | 'graded' | 'skipped'; limit?: number } = {},
+        params: { status?: 'pending' | 'graded' | 'skipped'; limit?: number; offset?: number } = {},
     ): Promise<ApiResponse<'/v1/admin/assurance-checks/{check_id}/reviews', 'get'>> {
         const qs = new URLSearchParams();
         if (params.status) qs.set('status', params.status);
         if (params.limit !== undefined) qs.set('limit', String(params.limit));
+        if (params.offset !== undefined) qs.set('offset', String(params.offset));
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         return this.request<ApiResponse<'/v1/admin/assurance-checks/{check_id}/reviews', 'get'>>(
             `/v1/admin/assurance-checks/${encodeURIComponent(checkId)}/reviews${suffix}`,
         );
     }
 
-    async gradeCheckReview(
+    async gradeCheckReview<Sent>(
         checkId: string,
         reviewId: string,
-        body: ApiRequestBody<'/v1/admin/assurance-checks/{check_id}/reviews/{review_id}', 'post'>,
+        body: ApiBodyExactly<'/v1/admin/assurance-checks/{check_id}/reviews/{review_id}', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/assurance-checks/{check_id}/reviews/{review_id}', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/assurance-checks/{check_id}/reviews/{review_id}', 'post'>>(
             `/v1/admin/assurance-checks/${encodeURIComponent(checkId)}/reviews/${encodeURIComponent(reviewId)}`,
@@ -259,13 +264,15 @@ export class EvidenceApi extends GatewayApiBase {
         );
     }
 
+    /** One page of an AI System's reports (`limit` from `offset`, with the `total`). */
     async listSystemComplianceReports(
         aiSystemId: string,
-        params: { framework?: string; limit?: number } = {},
+        params: { framework?: string; limit?: number; offset?: number } = {},
     ): Promise<ApiResponse<'/v1/admin/compliance/reports', 'get'>> {
         const qs = new URLSearchParams({ ai_system_id: aiSystemId });
         if (params.framework) qs.set('framework', params.framework);
         if (params.limit !== undefined) qs.set('limit', String(params.limit));
+        if (params.offset !== undefined) qs.set('offset', String(params.offset));
         return this.request<ApiResponse<'/v1/admin/compliance/reports', 'get'>>(`/v1/admin/compliance/reports?${qs.toString()}`);
     }
 
@@ -277,14 +284,21 @@ export class EvidenceApi extends GatewayApiBase {
         );
     }
 
+    /** Every documentation export of the system (of one framework), newest first: every page (at most 500 a page). */
     async listSystemDocumentationExports(
         aiSystemId: string,
         framework?: string,
     ): Promise<ApiResponse<'/v1/admin/ai-systems/{ai_system_id}/documentation/exports', 'get'>> {
-        const suffix = framework ? `?framework=${encodeURIComponent(framework)}` : '';
-        return this.request<ApiResponse<'/v1/admin/ai-systems/{ai_system_id}/documentation/exports', 'get'>>(
-            `/v1/admin/ai-systems/${encodeURIComponent(aiSystemId)}/documentation/exports${suffix}`,
+        type Page = ApiResponse<'/v1/admin/ai-systems/{ai_system_id}/documentation/exports', 'get'>;
+        const filter = framework ? `framework=${encodeURIComponent(framework)}&` : '';
+        const { rows, last } = await everyPage(
+            (page) => this.request<Page>(
+                `/v1/admin/ai-systems/${encodeURIComponent(aiSystemId)}/documentation/exports?${filter}limit=${page.limit}&offset=${page.offset}`,
+            ),
+            (r) => r.items,
+            DOCUMENTATION_EXPORTS_PAGE_MAX,
         );
+        return { ...last, items: rows, limit: rows.length, offset: 0 };
     }
 
     /** Renders (and seals, unless unchanged) the documentation skeleton. */

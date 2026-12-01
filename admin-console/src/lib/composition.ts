@@ -54,9 +54,10 @@ import {
 import type { AgentReleaseRef } from './agentIdentityTypes';
 import { CONTRIBUTED_LINKS, NO_CONTRIBUTED_LINKS, type LinkResolver } from './contributedLinks';
 import { agentImplementationLink } from './agentRelease';
-import { getArray, getBoolean, getNumber, getString } from './narrow';
-import { OUTCOME_ID_RE } from './runOutcomes';
+import { getArray, getBoolean, getNumber, getRecord, getString } from './narrow';
+import { OUTCOME_ID_RE, edgeBasisText, readEdgeBasis } from './runOutcomes';
 import { ago } from './relativeTime';
+import { edgeConsumedAgeText, edgeRecordedAgeText } from './consumptions';
 
 // ─── Categories ───────────────────────────────────────────────────────────
 
@@ -169,6 +170,20 @@ export type CompositionColumn = 'left' | 'centre' | 'right';
 export interface NodeFact {
   label: string;
   value: string;
+}
+
+/**
+ * How old the delegate's data was on a shared-service edge: when this system
+ * received it, and when one of its commits relied on it. Each is stated only
+ * where there is a sample.
+ */
+function delegateDataAgeFacts(dep: unknown): NodeFact[] {
+  const received = edgeRecordedAgeText(dep);
+  const relied = edgeConsumedAgeText(dep);
+  return [
+    ...(received ? [{ label: 'Data age at receipt', value: received }] : []),
+    ...(relied ? [{ label: 'Data age when relied on', value: relied }] : []),
+  ];
 }
 
 export interface CompositionNode {
@@ -433,6 +448,12 @@ function dependencyNode(
     { label: 'Calls', value: String(dep.observed.calls) },
     { label: 'Outcomes', value: outcomeMix(dep.observed) },
   ];
+  const edgeBasis = readEdgeBasis(getRecord(dep, 'outcome_basis'));
+  if (edgeBasis && !external)
+    observedFacts.push({
+      label: 'Delegate verdicts',
+      value: edgeBasisText(edgeBasis).replace(/^Delegate verdicts: /, ''),
+    });
   if (dep.observed.last_seen_at)
     observedFacts.push({
       label: 'Last seen',
@@ -499,6 +520,7 @@ function dependencyNode(
       ),
     },
     ...observedFacts,
+    ...delegateDataAgeFacts(dep),
   ];
   // External agents are seen at the boundary only: the task states the
   // root received are what Brutor knows of how the delegate answered.

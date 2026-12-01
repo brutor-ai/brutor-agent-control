@@ -164,4 +164,35 @@ describe('SystemOverviewPane', () => {
         vi.advanceTimersByTime(45_000);
         expect(gatewayClient.getSystemOverview).toHaveBeenCalledTimes(2);
     });
+    describe('readiness warnings', () => {
+        const WARNING = {
+            code: 'unsigned_agent_cards',
+            title: '2 unsigned Agent Cards trusted',
+            detail: 'Trusted only because signed cards are not required.',
+            count: 2,
+            items: [
+                { id: 'c1', name: 'alpha', target_route: 'a2a-agent-cards' },
+                { id: 'c2', name: 'zeta', target_route: 'a2a-agent-cards' },
+            ],
+            setting_route: 'a2a-tenant-key',
+        };
+
+        it('lists the unsigned cards with their count, names and links', async () => {
+            gatewayClient.getSystemOverview.mockResolvedValue({ ...RESPONSE, warnings: [WARNING] });
+            await open();
+            const w = within(screen.getByTestId('system-overview-warning-unsigned_agent_cards'));
+            expect(w.getByText('2 unsigned Agent Cards trusted')).toBeTruthy();
+            expect(w.getByText(/not required/)).toBeTruthy();
+            fireEvent.click(w.getByRole('button', { name: 'zeta' }));
+            expect(onTabChange).toHaveBeenCalledWith('a2a-agent-cards');
+            fireEvent.click(w.getByRole('button', { name: /require signed cards/i }));
+            expect(onTabChange).toHaveBeenCalledWith('a2a-tenant-key');
+        });
+
+        it('shows no warning section when there are none or the field is absent', async () => {
+            gatewayClient.getSystemOverview.mockResolvedValue({ ...RESPONSE, warnings: [] });
+            await open();
+            expect(screen.queryByTestId('system-overview-warnings')).toBeNull();
+        });
+    });
 });

@@ -6,6 +6,20 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "DELETE /v1/admin/agent-identities/{agent_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/agent-identities/{agent_id}/certificate-denials/{denial_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/agent-identities/{agent_id}/grants/{grant_id}": {
   "anonymous": 401,
   "system": 400,
@@ -62,6 +76,13 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "DELETE /v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "DELETE /v1/admin/ai-systems/{ai_system_id}/dependencies/{edge_id}": {
   "anonymous": 401,
   "system": 400,
@@ -76,7 +97,35 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "DELETE /v1/admin/ai-systems/{ai_system_id}/fact-extractors/{extractor_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/ai-systems/{ai_system_id}/gate-exceptions/{exception_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/ai-systems/{ai_system_id}/reach-rules/{rule_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/ai-systems/{ai_system_id}/run-policies/backtest-jobs/{job_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -132,6 +181,13 @@
   "tenant": 200,
   "tenant_other": 200
  },
+ "DELETE /v1/admin/deployments/ecs/deployments/{deployment_name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/deployments/kubernetes/deployments/{deployment_name}": {
   "anonymous": 401,
   "system": 400,
@@ -161,6 +217,13 @@
   "tenant_other": 422
  },
  "DELETE /v1/admin/end-users/{user_id}": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "DELETE /v1/admin/end-users/{user_id}/federation-links/{link_id}": {
   "anonymous": 401,
   "system": 422,
   "system_named": 422,
@@ -202,12 +265,33 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "DELETE /v1/admin/idps/{idp_id}/dcr/initial-access-tokens/{token_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/idps/{idp_id}/trust-bundle-sources/{source_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/incident-windows/{window_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 403
+ },
+ "DELETE /v1/admin/integration-credentials/{credential_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "DELETE /v1/admin/kb-connector-identities/{mapping_id}": {
   "anonymous": 401,
@@ -217,6 +301,20 @@
   "tenant_other": 404
  },
  "DELETE /v1/admin/kb-connectors/{connector_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/kb-connectors/{connector_id}/event-secret": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/kb-connectors/{connector_id}/identity-client": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -329,6 +427,13 @@
   "tenant_other": 403
  },
  "DELETE /v1/admin/oauth-app-clients/{client_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/portal/invites/{invite_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -475,6 +580,27 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "DELETE /v1/admin/runtime-hooks/agents/{agent_id}/grants/{grant_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/runtime-hooks/argument-policies/{policy_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "DELETE /v1/admin/saved-log-views/{view_id}": {
   "anonymous": 401,
   "system": 400,
@@ -510,7 +636,35 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "DELETE /v1/admin/service-accounts/{account_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/service-accounts/{account_id}/tokens/{token_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/skill-sources/{source_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/skill-versions/{name}/active": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/skill-versions/{name}/pins/{group_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -538,6 +692,13 @@
   "tenant": 403,
   "tenant_other": 403
  },
+ "DELETE /v1/admin/usage-import/connectors/{connector_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "DELETE /v1/admin/users/roles/{role_id}": {
   "anonymous": 401,
   "system": 400,
@@ -545,7 +706,21 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "DELETE /v1/admin/users/system/{admin_id}/failed-sign-ins": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
  "DELETE /v1/admin/users/tenant/{admin_id}": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "DELETE /v1/admin/users/tenant/{admin_id}/failed-sign-ins": {
   "anonymous": 401,
   "system": 404,
   "system_named": 404,
@@ -643,7 +818,14 @@
   "tenant": 502,
   "tenant_other": 403
  },
- "GET /v1/admin/agent-cards/tenant-key": {
+ "GET /v1/admin/agent-cards/settings": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/agent-cards/tenant-keys": {
   "anonymous": 401,
   "system": 400,
   "system_named": 200,
@@ -670,6 +852,13 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 403
+ },
+ "GET /v1/admin/agent-identities/{agent_id}/certificate-denials": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "GET /v1/admin/agent-identities/{agent_id}/grants": {
   "anonymous": 401,
@@ -727,6 +916,20 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "GET /v1/admin/agent-skills/{skill_id}/admission": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/admission/exceptions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/agent-skills/{skill_id}/assets": {
   "anonymous": 401,
   "system": 400,
@@ -735,6 +938,27 @@
   "tenant_other": 404
  },
  "GET /v1/admin/agent-skills/{skill_id}/assets/{asset_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/conformance": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/dependency-inventory": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/distribution": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -763,6 +987,20 @@
   "tenant_other": 404
  },
  "GET /v1/admin/agent-skills/{skill_id}/resources/{resource_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/scan-requests": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/{skill_id}/scans": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -867,6 +1105,27 @@
   "tenant": 200,
   "tenant_other": 403
  },
+ "GET /v1/admin/ai-systems/{ai_system_id}/change-previews": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/change-previews/options": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "GET /v1/admin/ai-systems/{ai_system_id}/composition": {
   "anonymous": 401,
   "system": 400,
@@ -965,6 +1224,27 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "GET /v1/admin/ai-systems/{ai_system_id}/fact-extractors": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/fact-extractors/{extractor_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/gate-exceptions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/ai-systems/{ai_system_id}/health": {
   "anonymous": 401,
   "system": 400,
@@ -972,7 +1252,21 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "GET /v1/admin/ai-systems/{ai_system_id}/identity/credential-forms": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/ai-systems/{ai_system_id}/identity/credentials": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/identity/networks": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -1028,6 +1322,13 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "GET /v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "GET /v1/admin/ai-systems/{ai_system_id}/response-policies": {
   "anonymous": 401,
   "system": 400,
@@ -1036,6 +1337,48 @@
   "tenant_other": 403
  },
  "GET /v1/admin/ai-systems/{ai_system_id}/responses": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-continuity": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-policies": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-policies/backtest-jobs/{job_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-policies/backtest-jobs/{job_id}/samples": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-policies/condition-schema": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -1068,6 +1411,13 @@
   "system": 400,
   "system_named": 200,
   "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/ai-systems/{ai_system_id}/skill-activation": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
   "tenant_other": 403
  },
  "GET /v1/admin/ai-systems/{ai_system_id}/statement": {
@@ -1216,6 +1566,13 @@
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 403
+ },
+ "GET /v1/admin/assurance-inbox/categories": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
  },
  "GET /v1/admin/assurance-inbox/counts": {
   "anonymous": 401,
@@ -1448,6 +1805,27 @@
   "tenant": 200,
   "tenant_other": 403
  },
+ "GET /v1/admin/currency-rates": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/currency-rates/currencies": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/currency-rates/{currency}/history": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "GET /v1/admin/data-erasure": {
   "anonymous": 401,
   "system": 400,
@@ -1531,6 +1909,34 @@
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 200
+ },
+ "GET /v1/admin/deployments/ecs/cluster/info": {
+  "anonymous": 401,
+  "system": 503,
+  "system_named": 503,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/deployments/ecs/deployments": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/deployments/ecs/deployments/{deployment_name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/deployments/ecs/deployments/{deployment_name}/logs": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "GET /v1/admin/deployments/kubernetes/cluster/info": {
   "anonymous": 401,
@@ -1672,6 +2078,13 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "GET /v1/admin/end-users/{user_id}/federation-links": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "GET /v1/admin/end-users/{user_id}/photo": {
   "anonymous": 422,
   "system": 422,
@@ -1805,6 +2218,13 @@
   "tenant": 200,
   "tenant_other": 200
  },
+ "GET /v1/admin/identity/network-classification": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 503,
+  "tenant": 503,
+  "tenant_other": 503
+ },
  "GET /v1/admin/idps": {
   "anonymous": 401,
   "system": 400,
@@ -1819,12 +2239,54 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "GET /v1/admin/idps/{idp_id}/dcr": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/idps/{idp_id}/dcr/initial-access-tokens": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/idps/{idp_id}/trust-bundle-sources": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/idps/{idp_id}/trust-bundle-status": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/incident-windows": {
   "anonymous": 401,
   "system": 400,
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 403
+ },
+ "GET /v1/admin/integration-credentials": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/integration-sources": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
  },
  "GET /v1/admin/iso42001/coverage": {
   "anonymous": 401,
@@ -1875,12 +2337,33 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "GET /v1/admin/kb-connectors/{connector_id}/identity-client": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/kb-connectors/{connector_id}/runs": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "GET /v1/admin/keyring": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/keyring/issuers": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 403,
+  "tenant_other": 403
  },
  "GET /v1/admin/knowledge-base/collections": {
   "anonymous": 401,
@@ -2232,6 +2715,13 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "GET /v1/admin/mcp-servers/{server_id}/tool-fact-trust": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/metrics/agents/activity": {
   "anonymous": 401,
   "system": 400,
@@ -2372,6 +2862,13 @@
   "tenant": 200,
   "tenant_other": 200
  },
+ "GET /v1/admin/mfa-resets": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
  "GET /v1/admin/mission-control/cards": {
   "anonymous": 401,
   "system": 400,
@@ -2429,6 +2926,13 @@
   "tenant_other": 404
  },
  "GET /v1/admin/oauth-tokens": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/oauth-tokens/service-tokens": {
   "anonymous": 401,
   "system": 400,
   "system_named": 200,
@@ -2525,6 +3029,34 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "GET /v1/admin/portal/end-users/{user_id}/sign-in-security": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "GET /v1/admin/portal/invites": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/portal/mfa-resets": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/portal/registration": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
  },
  "GET /v1/admin/prompt-cache/aggregates": {
   "anonymous": 401,
@@ -2974,11 +3506,109 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "GET /v1/admin/runs/{run_id}/events": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runs/{run_id}/policy-decisions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "GET /v1/admin/runs/{run_id}/trajectory": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/agents/{agent_id}/grants": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-manifest": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/coverage": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/coverage/findings": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/coverage/runs": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/required-preview": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/argument-policies": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/guardrail-configs": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/runtime-hooks/runs/{root_task_id}/decisions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
   "tenant_other": 403
  },
  "GET /v1/admin/saved-log-views": {
@@ -3093,6 +3723,55 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "GET /v1/admin/service-accounts": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/service-accounts/{account_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/service-accounts/{account_id}/tokens": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/session": {
+  "anonymous": 401,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/skill-admission/dependencies": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "GET /v1/admin/skill-admission/policy": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/skill-admission/policy/versions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
  "GET /v1/admin/skill-sources": {
   "anonymous": 401,
   "system": 400,
@@ -3101,6 +3780,13 @@
   "tenant_other": 200
  },
  "GET /v1/admin/skill-sources/{source_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/skill-versions/{name}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -3212,6 +3898,20 @@
   "tenant": 200,
   "tenant_other": 200
  },
+ "GET /v1/admin/system/usage-dead-letters": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "GET /v1/admin/system/usage-dead-letters/{dead_letter_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "GET /v1/admin/tenants": {
   "anonymous": 401,
   "system": 200,
@@ -3254,6 +3954,13 @@
   "tenant": 403,
   "tenant_other": 403
  },
+ "GET /v1/admin/tenants/{tenant_id}/kb-embedding-spaces": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
  "GET /v1/admin/tenants/{tenant_id}/kb-stats": {
   "anonymous": 401,
   "system": 404,
@@ -3289,26 +3996,40 @@
   "tenant": 403,
   "tenant_other": 403
  },
- "GET /v1/admin/usage-import/providers": {
+ "GET /v1/admin/usage-import/apis": {
   "anonymous": 401,
   "system": 400,
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 200
  },
- "GET /v1/admin/usage-import/providers/{provider_id}": {
+ "GET /v1/admin/usage-import/connectors/{connector_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
  },
- "GET /v1/admin/usage-import/providers/{provider_id}/runs": {
+ "GET /v1/admin/usage-import/connectors/{connector_id}/runs": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "GET /v1/admin/usage-import/connectors/{connector_id}/supersessions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "GET /v1/admin/usage-import/providers": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
  },
  "GET /v1/admin/user-notifications/sent": {
   "anonymous": 401,
@@ -3506,6 +4227,13 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "PATCH /v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases/{case_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 403
+ },
  "PATCH /v1/admin/argument-policies/{policy_id}": {
   "anonymous": 401,
   "system": 400,
@@ -3561,6 +4289,13 @@
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 403
+ },
+ "PATCH /v1/admin/deployments/ecs/deployments/{deployment_name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "PATCH /v1/admin/end-user-groups/{group_id}": {
   "anonymous": 401,
@@ -3625,12 +4360,26 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "PATCH /v1/admin/idps/{idp_id}/trust-bundle-sources/{source_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "PATCH /v1/admin/incident-windows/{window_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 403
+ },
+ "PATCH /v1/admin/integration-sources/{source_name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "PATCH /v1/admin/kb-connectors/{connector_id}": {
   "anonymous": 401,
@@ -3870,6 +4619,13 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "PATCH /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "PATCH /v1/admin/saved-log-views/{view_id}": {
   "anonymous": 401,
   "system": 400,
@@ -3892,6 +4648,13 @@
   "tenant_other": 403
  },
  "PATCH /v1/admin/server-configs/{config_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "PATCH /v1/admin/service-accounts/{account_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -3933,7 +4696,7 @@
   "tenant": 403,
   "tenant_other": 403
  },
- "PATCH /v1/admin/usage-import/providers/{provider_id}": {
+ "PATCH /v1/admin/usage-import/connectors/{connector_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -4003,6 +4766,20 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/agent-cards/tenant-keys/rotate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 409,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/agent-cards/tenant-keys/{kid}/retire": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "POST /v1/admin/agent-cards/{card_id}/health-check": {
   "anonymous": 401,
   "system": 400,
@@ -4024,9 +4801,30 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "POST /v1/admin/agent-cards/{card_id}/verify-partner": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "POST /v1/admin/agent-identities": {
   "anonymous": 401,
   "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/agent-identities/required-claims/check": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/agent-identities/{agent_id}/certificate-denials": {
+  "anonymous": 401,
+  "system": 400,
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
@@ -4066,6 +4864,13 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/agent-skills/conformance": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/agent-skills/import": {
   "anonymous": 401,
   "system": 400,
@@ -4079,6 +4884,20 @@
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 200
+ },
+ "POST /v1/admin/agent-skills/{skill_id}/admission/exceptions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/agent-skills/{skill_id}/admission/exceptions/{exception_id}/revoke": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
  },
  "POST /v1/admin/agent-skills/{skill_id}/archive": {
   "anonymous": 401,
@@ -4100,6 +4919,13 @@
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
+ },
+ "POST /v1/admin/agent-skills/{skill_id}/distribution/evaluate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "POST /v1/admin/agent-skills/{skill_id}/export": {
   "anonymous": 401,
@@ -4129,6 +4955,20 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/agent-skills/{skill_id}/revoke": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/agent-skills/{skill_id}/scans": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "POST /v1/admin/agent-skills/{skill_id}/scripts": {
   "anonymous": 401,
   "system": 400,
@@ -4137,6 +4977,13 @@
   "tenant_other": 422
  },
  "POST /v1/admin/agent-skills/{skill_id}/validate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/agent-skills/{skill_id}/versions": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -4171,7 +5018,35 @@
   "tenant": 422,
   "tenant_other": 403
  },
+ "POST /v1/admin/ai-systems/runs/{root_task_id}/restore-principal": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "POST /v1/admin/ai-systems/{ai_system_id}/assurance": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/change-previews": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}/apply": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}/replay": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -4195,6 +5070,27 @@
  "POST /v1/admin/ai-systems/{ai_system_id}/evidence": {
   "anonymous": 401,
   "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/fact-extractors": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/fact-extractors/test": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/gate-exceptions": {
+  "anonymous": 401,
+  "system": 400,
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
@@ -4255,6 +5151,13 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/accept-removed-cases": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "POST /v1/admin/ai-systems/{ai_system_id}/response-policies": {
   "anonymous": 401,
   "system": 422,
@@ -4270,6 +5173,41 @@
   "tenant_other": 422
  },
  "POST /v1/admin/ai-systems/{ai_system_id}/restore": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/run-policies": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/run-policies/backtest": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/run-policies/check": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/run-policies/propose": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}/backtest": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -4598,6 +5536,48 @@
   "tenant": 200,
   "tenant_other": 200
  },
+ "POST /v1/admin/deployments/ecs/deploy": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/deployments/ecs/deployments/{deployment_name}/link-mcp": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/deployments/ecs/deployments/{deployment_name}/redeploy": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/deployments/ecs/deployments/{deployment_name}/scale": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/deployments/ecs/deployments/{deployment_name}/start": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/deployments/ecs/deployments/{deployment_name}/stop": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "POST /v1/admin/deployments/kubernetes/deploy": {
   "anonymous": 401,
   "system": 400,
@@ -4646,6 +5626,13 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 403
+ },
+ "POST /v1/admin/discovery/collector-keys/{key_id}/rotate": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
  },
  "POST /v1/admin/discovery/reconcile": {
   "anonymous": 401,
@@ -4706,6 +5693,13 @@
  "POST /v1/admin/end-users/{user_id}/claude-desktop-config": {
   "anonymous": 401,
   "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/end-users/{user_id}/federation-links": {
+  "anonymous": 401,
+  "system": 422,
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
@@ -4801,6 +5795,13 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/idps/{idp_id}/dcr/initial-access-tokens": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/idps/{idp_id}/discover": {
   "anonymous": 401,
   "system": 400,
@@ -4815,9 +5816,79 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "POST /v1/admin/idps/{idp_id}/trust-bundle-sources": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/idps/{idp_id}/trust-bundle/distrust": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/idps/{idp_id}/trust-bundle/retrust": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/idps/{idp_id}/verify-certificate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/idps/{idp_id}/verify-token": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/incident-windows": {
   "anonymous": 401,
   "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/integration-credentials": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/integration-credentials/{credential_id}/reinstate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/integration-credentials/{credential_id}/renew": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/integration-credentials/{credential_id}/rotate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/integration-credentials/{credential_id}/suspend": {
+  "anonymous": 401,
+  "system": 400,
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
@@ -4843,6 +5914,34 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/kb-connectors/oauth/complete": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/kb-connectors/{connector_id}/acl-sync": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/kb-connectors/{connector_id}/event-secret": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/kb-connectors/{connector_id}/oauth/start": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/kb-connectors/{connector_id}/sync": {
   "anonymous": 401,
   "system": 400,
@@ -4856,6 +5955,55 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "POST /v1/admin/keyring/activate": {
+  "anonymous": 401,
+  "system": 409,
+  "system_named": 409,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/issuers/{issuer}/keys": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/issuers/{issuer}/keys/{kid}/retire": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/reencrypt": {
+  "anonymous": 401,
+  "system": 409,
+  "system_named": 409,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/rewrap": {
+  "anonymous": 401,
+  "system": 409,
+  "system_named": 200,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/versions": {
+  "anonymous": 401,
+  "system": 201,
+  "system_named": 409,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/keyring/versions/{kid}/retire": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
  },
  "POST /v1/admin/knowledge-base/collections": {
   "anonymous": 401,
@@ -5144,6 +6292,34 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "POST /v1/admin/mcp-servers/{server_id}/tool-pricing/resolve": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/mfa-resets": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/mfa-resets/{reset_id}/approve": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/mfa-resets/{reset_id}/cancel": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "POST /v1/admin/notifications/channels": {
   "anonymous": 401,
   "system": 422,
@@ -5227,6 +6403,41 @@
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
+ },
+ "POST /v1/admin/portal/end-users/{user_id}/failed-sign-ins/clear": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/portal/invites": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/portal/mfa-resets": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/portal/mfa-resets/{reset_id}/approve": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "POST /v1/admin/portal/mfa-resets/{reset_id}/cancel": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "POST /v1/admin/prompt-cache/policies": {
   "anonymous": 401,
@@ -5326,6 +6537,13 @@
   "tenant": 404,
   "tenant_other": 404
  },
+ "POST /v1/admin/resource-groups/api-keys/{key_id}/rotate": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
  "POST /v1/admin/resource-groups/usage-alerts/{alert_id}/acknowledge": {
   "anonymous": 401,
   "system": 500,
@@ -5362,6 +6580,55 @@
   "tenant_other": 422
  },
  "POST /v1/admin/resource-groups/{group_id}/server-configs": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runs/handles/inspect": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/agents/{agent_id}/grants": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/validate": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}/evaluate": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/argument-policies": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/runtime-hooks/decisions/{decision_id}/restore-principal": {
   "anonymous": 401,
   "system": 422,
   "system_named": 422,
@@ -5410,6 +6677,20 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/service-accounts": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/service-accounts/{account_id}/tokens": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/sessions/{session_id}/budget/reset": {
   "anonymous": 401,
   "system": 400,
@@ -5423,6 +6704,13 @@
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
+ },
+ "POST /v1/admin/skill-sources/{source_id}/credential/test": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "POST /v1/admin/skill-sources/{source_id}/refresh": {
   "anonymous": 401,
@@ -5543,6 +6831,13 @@
   "tenant": 500,
   "tenant_other": 500
  },
+ "POST /v1/admin/system/usage-dead-letters/{dead_letter_id}/reinsert": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/tenants": {
   "anonymous": 401,
   "system": 422,
@@ -5550,7 +6845,14 @@
   "tenant": 403,
   "tenant_other": 403
  },
- "POST /v1/admin/tenants/{tenant_id}/re-embed-kb": {
+ "POST /v1/admin/tenants/{tenant_id}/kb-embedding-spaces": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/tenants/{tenant_id}/kb-embedding-spaces/{space_id}/cancel": {
   "anonymous": 401,
   "system": 404,
   "system_named": 404,
@@ -5571,21 +6873,28 @@
   "tenant": 403,
   "tenant_other": 403
  },
- "POST /v1/admin/usage-import/providers/{provider_id}/backfill": {
+ "POST /v1/admin/usage-import/connectors": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/usage-import/connectors/{connector_id}/backfill": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
  },
- "POST /v1/admin/usage-import/providers/{provider_id}/run": {
+ "POST /v1/admin/usage-import/connectors/{connector_id}/run": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
  },
- "POST /v1/admin/usage-import/providers/{provider_id}/test": {
+ "POST /v1/admin/usage-import/connectors/{connector_id}/test": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -5655,6 +6964,13 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/admin/users/me/2fa/recovery-codes": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/users/me/2fa/setup": {
   "anonymous": 401,
   "system": 200,
@@ -5690,7 +7006,14 @@
   "tenant": 422,
   "tenant_other": 422
  },
- "POST /v1/admin/users/system/{admin_id}/unlock": {
+ "POST /v1/admin/users/system/{admin_id}/deactivate": {
+  "anonymous": 401,
+  "system": 404,
+  "system_named": 404,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/users/system/{admin_id}/reactivate": {
   "anonymous": 401,
   "system": 404,
   "system_named": 404,
@@ -5719,13 +7042,6 @@
   "tenant_other": 404
  },
  "POST /v1/admin/users/tenant/{admin_id}/photo": {
-  "anonymous": 401,
-  "system": 404,
-  "system_named": 404,
-  "tenant": 404,
-  "tenant_other": 404
- },
- "POST /v1/admin/users/tenant/{admin_id}/unlock": {
   "anonymous": 401,
   "system": 404,
   "system_named": 404,
@@ -5774,12 +7090,47 @@
   "tenant": 422,
   "tenant_other": 422
  },
+ "POST /v1/integrations/findings": {
+  "anonymous": 401,
+  "system": 401,
+  "system_named": 401,
+  "tenant": 401,
+  "tenant_other": 401
+ },
+ "POST /v1/internal/integrations/findings": {
+  "anonymous": 401,
+  "system": 401,
+  "system_named": 401,
+  "tenant": 401,
+  "tenant_other": 401
+ },
+ "POST /v1/internal/integrations/findings/refused": {
+  "anonymous": 401,
+  "system": 401,
+  "system_named": 401,
+  "tenant": 401,
+  "tenant_other": 401
+ },
+ "PUT /v1/admin/agent-cards/settings": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "PUT /v1/admin/agent-cards/{card_id}/resource-groups": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 403
+ },
+ "PUT /v1/admin/agent-skills/{skill_id}/distribution": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
  },
  "PUT /v1/admin/ai-systems/{ai_system_id}/data-scope": {
   "anonymous": 401,
@@ -5789,6 +7140,13 @@
   "tenant_other": 403
  },
  "PUT /v1/admin/ai-systems/{ai_system_id}/envelope": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "PUT /v1/admin/ai-systems/{ai_system_id}/fact-extractors/{extractor_id}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
@@ -5809,6 +7167,27 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "PUT /v1/admin/ai-systems/{ai_system_id}/run-continuity": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "PUT /v1/admin/ai-systems/{ai_system_id}/skill-activation": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "PUT /v1/admin/compliance/ai-systems/{ai_system_id}/profile": {
   "anonymous": 401,
   "system": 400,
@@ -5822,6 +7201,13 @@
   "system_named": 200,
   "tenant": 200,
   "tenant_other": 403
+ },
+ "PUT /v1/admin/currency-rates/{currency}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
  },
  "PUT /v1/admin/deployments/kubernetes/tenants/{tenant_id}/namespaces": {
   "anonymous": 401,
@@ -5844,6 +7230,13 @@
   "tenant": 200,
   "tenant_other": 403
  },
+ "PUT /v1/admin/idps/{idp_id}/dcr": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "PUT /v1/admin/iso42001/coverage/{control_id}": {
   "anonymous": 401,
   "system": 422,
@@ -5857,6 +7250,13 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "PUT /v1/admin/kb-connectors/{connector_id}/identity-client": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
  },
  "PUT /v1/admin/llm-router/routing-groups/{group_id}/tiers": {
   "anonymous": 401,
@@ -5879,6 +7279,20 @@
   "tenant": 503,
   "tenant_other": 503
  },
+ "PUT /v1/admin/mcp-servers/{server_id}/tool-fact-trust": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
+ },
+ "PUT /v1/admin/portal/registration": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "PUT /v1/admin/prompt-cache/policies/{policy_id}/groups": {
   "anonymous": 401,
   "system": 422,
@@ -5892,6 +7306,13 @@
   "system_named": 500,
   "tenant": 400,
   "tenant_other": 400
+ },
+ "PUT /v1/admin/resource-groups/{group_id}/approval-reminders": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 404
  },
  "PUT /v1/admin/resource-groups/{group_id}/approval-window": {
   "anonymous": 401,
@@ -5910,6 +7331,55 @@
  "PUT /v1/admin/resource-groups/{group_id}/server-configs/{config_id}/capabilities": {
   "anonymous": 401,
   "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/runtime-hooks/ai-systems/{ai_system_id}": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/{attachment_id}": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/runtime-hooks/ai-systems/{ai_system_id}/guardrail-surfaces": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "PUT /v1/admin/runtime-hooks/argument-policies/{policy_id}": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/skill-admission/policy": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/skill-versions/{name}/active": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "PUT /v1/admin/skill-versions/{name}/pins/{group_id}": {
+  "anonymous": 401,
+  "system": 400,
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422

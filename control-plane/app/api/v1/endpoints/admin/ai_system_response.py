@@ -13,6 +13,7 @@
     POST   /v1/admin/ai-systems/{id}/restore
     GET    /v1/admin/ai-systems/{id}/replay
     POST   /v1/admin/ai-systems/{id}/replay/suite      — freeze a suite
+    POST   /v1/admin/ai-systems/{id}/replay/suites/{suite_id}/accept-removed-cases
     POST   /v1/admin/ai-systems/{id}/replay/run        — request a run
     GET    /v1/admin/ai-systems/{id}/health            — the worst-of score
     GET    /v1/admin/ai-systems/{id}/assurance         — live report
@@ -52,8 +53,9 @@ from app.services.ai_system_signal_profile import (
     relaxations,
 )
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -68,6 +70,7 @@ from app.database import get_db
 from app.database.models.admin import TenantAdmin
 from app.database.models.ai_system_drift import AISystemDriftEvent
 from app.database.models.ai_system_replay import (
+    CRITICALITY_CRITICAL,
     REPLAY_RUNNING,
     AISystemReplayCase,
     AISystemReplayRun,
@@ -94,6 +97,7 @@ from app.services.ai_system_response.actuator import (
     restore as do_restore,
 )
 from app.services.ai_system_response.evaluator import plan_response
+from app.services import admin_audit
 
 
 #: How old the materialised health row may be before a read recomputes it.
@@ -102,7 +106,7 @@ from app.services.ai_system_response.evaluator import plan_response
 HEALTH_FRESHNESS_SECONDS = 300
 
 
-class PolicyResponse(BaseModel):
+class PolicyResponse(BrutorModel):
     id: str
     ai_system_id: str
     name: str
@@ -125,7 +129,7 @@ class PolicyResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class PolicyListResponse(BaseModel):
+class PolicyListResponse(BrutorModel):
     policies: List[PolicyResponse]
     total: int
     inherited_count: int = Field(
@@ -139,7 +143,9 @@ class PolicyListResponse(BaseModel):
     )
 
 
-class PolicyWriteRequest(BaseModel):
+class PolicyWriteRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = Field(None, max_length=2000)
     enabled: bool = True
@@ -152,7 +158,7 @@ class PolicyWriteRequest(BaseModel):
     response_cooldown_seconds: int = Field(3600, ge=0, le=86400)
 
 
-class PolicyPatchRequest(BaseModel):
+class PolicyPatchRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = Field(None, min_length=1, max_length=255)
@@ -166,8 +172,10 @@ class PolicyPatchRequest(BaseModel):
     response_cooldown_seconds: Optional[int] = Field(None, ge=0, le=86400)
 
 
-class PreviewRequest(BaseModel):
+class PreviewRequest(BrutorModel):
     """A candidate policy, which need not exist yet."""
+
+    model_config = ConfigDict(extra="forbid")
 
     signal_kind: str = "drift"
     drift_class: Optional[str] = None
@@ -180,7 +188,7 @@ class PreviewRequest(BaseModel):
     simulate_severity: Optional[str] = None
 
 
-class PreviewResponse(BaseModel):
+class PreviewResponse(BrutorModel):
     ai_system_id: str
     current_autonomy: Optional[str] = None
     blast_radius: Optional[Dict[str, Any]] = None
@@ -189,7 +197,7 @@ class PreviewResponse(BaseModel):
     warnings: List[str] = Field(default_factory=list)
 
 
-class ResponseRecord(BaseModel):
+class ResponseRecord(BrutorModel):
     drift_event_id: str
     detected_at: Optional[str] = None
     drift_class: str
@@ -211,9 +219,13 @@ class ResponseRecord(BaseModel):
     responded_at: Optional[str] = None
 
 
-class ResponseHistory(BaseModel):
+class ResponseHistory(BrutorModel):
+    """One page of the findings and what the loop did; the counts are over every finding."""
+
     responses: List[ResponseRecord]
-    total: int
+    total: int = Field(description="Every finding of the system, not only this page's.")
+    limit: int
+    offset: int
     acted_count: int
     pending_count: int = Field(
         0,
@@ -225,7 +237,9 @@ class ResponseHistory(BaseModel):
     )
 
 
-class BuildSuiteRequest(BaseModel):
+class BuildSuiteRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = Field(None, max_length=2000)
     target_case_count: int = Field(30, ge=1, le=500)
@@ -237,7 +251,7 @@ class BuildSuiteRequest(BaseModel):
     bind_to_gate: bool = False
 
 
-class BuildSuiteResponse(BaseModel):
+class BuildSuiteResponse(BrutorModel):
     suite_id: str
     name: str
     eligible_runs: int
@@ -251,19 +265,60 @@ class BuildSuiteResponse(BaseModel):
         ),
     )
     bound_to_gate: bool = False
+    critical_cases: int = Field(
+        0,
+        description=(
+            "Cases marked critical: their recorded run had a step refused or held "
+            "for approval. The gate requires zero outcome_changed on them."
+        ),
+    )
     warnings: List[str] = Field(default_factory=list)
 
 
-class RequestRunResponse(BaseModel):
+class ReplayCaseResponse(BrutorModel):
+    id: str
+    source_run_id: Optional[str] = None
+    source_root_task_id: Optional[str] = None
+    stratum: Optional[str] = None
+    recorded_terminal_state: Optional[str] = None
+    recorded_action_count: Optional[int] = None
+    criticality: Literal["normal", "critical"]
+    side_effect_policy: str
+    enabled: bool
+
+
+class ReplayCaseList(BrutorModel):
+    suite_id: str
+    cases: List[ReplayCaseResponse]
+    critical_cases: int
+
+
+class ReplayCaseUpdate(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+    criticality: Literal["normal", "critical"] = Field(
+        ...,
+        description=(
+            "critical: the gate requires zero outcome_changed on this case, whatever "
+            "the pass rate."
+        ),
+    )
+
+
+class RequestRunResponse(BrutorModel):
     replay_run_id: str
     status: str
+    contract_id: str = Field(
+        ..., description="The contract the run evaluates: every recorded step is re-decided under it."
+    )
+    contract_version: int
     note: str = Field(
         "Queued. The proxy executes replay runs; poll GET .../replay for the result.",
         description="Execution happens in gateway-core, which picks the row up.",
     )
 
 
-class RecentRun(BaseModel):
+class RecentRun(BrutorModel):
     run_id: str
     terminal_state: str
     # The run's class on the three questions, its declared
@@ -276,7 +331,7 @@ class RecentRun(BaseModel):
     failed: bool
 
 
-class RecentRunsVerdict(BaseModel):
+class RecentRunsVerdict(BrutorModel):
     """THE down rule over the system's own latest finished runs."""
 
     verdict: Optional[Literal["ok", "degraded", "down"]] = Field(
@@ -296,7 +351,7 @@ class RecentRunsVerdict(BaseModel):
     window_hours: Optional[int] = None
 
 
-class HealthWindows(BaseModel):
+class HealthWindows(BrutorModel):
     """What each part of the verdict is computed over, so the UI can say it."""
 
     health_period_hours: int = Field(
@@ -315,7 +370,28 @@ class HealthWindows(BaseModel):
     )
 
 
-class HealthResponse(BaseModel):
+class DelegateBasisSignal(BrutorModel):
+    """The opt-in delegate_basis signal of a delegate AI System: its served
+    outcomes whose contract asks for a basis, and how many came without a
+    valid one."""
+
+    enabled: bool = Field(..., description="The system's delegate_basis_health setting")
+    measured_segments: Optional[int] = Field(
+        None, description="Served outcomes measured (a gateway key fault excluded); null when off"
+    )
+    deviations: Optional[int] = Field(None, description="Of those, basis missing or invalid")
+    deviation_share: Optional[float] = Field(
+        None, description="deviations / measured_segments; null when off or not measured"
+    )
+    score: Optional[float] = Field(
+        None, description="1.0 at a share ≤ 1 %, 0.5 ≤ 5 %, 0.0 above; null when off or under 20"
+    )
+    min_segments: int = Field(..., description="The fewest measured outcomes the signal is scored on")
+    warn_share: float = Field(..., description="Above this share the score is 0.5")
+    fail_share: float = Field(..., description="Above this share the score is 0.0")
+
+
+class HealthResponse(BrutorModel):
     ai_system_id: str
     health_state: str
     computed_at: Optional[str] = Field(
@@ -335,6 +411,15 @@ class HealthResponse(BaseModel):
     # A new field must be added to `to_dict()`, to this model, AND to the
     # field-by-field builder below.
     oversight_score: Optional[float] = None
+    review_score: Optional[float] = None
+    delegate_basis_score: Optional[float] = Field(
+        None,
+        description=(
+            "The opt-in delegate_basis signal: null when the system has not opted in "
+            "(delegate_basis_health) or has fewer than the minimum of measured served outcomes"
+        ),
+    )
+    delegate_basis: Optional[DelegateBasisSignal] = None
     system_kind: Optional[str] = Field(
         None,
         description="The kind whose signal profile was applied to this verdict.",
@@ -407,11 +492,13 @@ class HealthResponse(BaseModel):
     windows: Optional[HealthWindows] = None
 
 
-class CaptureRequest(BaseModel):
+class CaptureRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     period_hours: int = Field(720, ge=0, le=8760)
 
 
-class AssuranceSummary(BaseModel):
+class AssuranceSummary(BrutorModel):
     id: str
     ai_system_id: str
     period_hours: int
@@ -426,12 +513,18 @@ class AssuranceSummary(BaseModel):
     verdict_status: Optional[str] = None
 
 
-class AssuranceHistory(BaseModel):
+class AssuranceHistory(BrutorModel):
+    """One page of the captured snapshots, the latest first."""
+
     reports: List[AssuranceSummary]
-    total: int
+    total: int = Field(description="Every snapshot of the system, not only this page's.")
+    limit: int
+    offset: int
 
 
-class RestoreRequest(BaseModel):
+class RestoreRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     to_level: Optional[str] = Field(
         None,
         description=(
@@ -442,7 +535,7 @@ class RestoreRequest(BaseModel):
     drift_event_id: Optional[str] = None
 
 
-class ReplayStatus(BaseModel):
+class ReplayStatus(BrutorModel):
     suite_id: Optional[str] = None
     suite_name: Optional[str] = None
     bound: bool = False
@@ -453,9 +546,42 @@ class ReplayStatus(BaseModel):
     case_count: int = 0
     coverage: Dict[str, int] = Field(default_factory=dict)
     last_run: Optional[Dict[str, Any]] = None
+    last_run_contract_version: Optional[int] = Field(
+        None, description="The version of the contract `last_run` evaluated."
+    )
+    gate_contract_id: Optional[str] = Field(
+        None,
+        description=(
+            "The contract the promotion gate binds the replay requirement to: the "
+            "latest, the one being promoted. Only a run of it counts."
+        ),
+    )
+    gate_contract_version: Optional[int] = None
     gate_state: str = Field(
         "no_suite",
-        description="no_suite | never_run | not_replayable | running | passing | failing",
+        description=(
+            "no_suite | not_replayable | disabled | stale | no_contract | config_drifted | "
+            "never_run | running | passing | failing (measured against the gate's contract)"
+        ),
+    )
+    cases_removed: int = Field(
+        0,
+        description=(
+            "Cases removed since the suite was built: their subject was erased or their "
+            "source data reached its retention window."
+        ),
+    )
+    stale_since: Optional[str] = Field(
+        None,
+        description=(
+            "Set while cases have been removed and nobody has accepted the smaller suite. "
+            "A stale suite does not gate promotion: rebuild it, or accept it."
+        ),
+    )
+    stale_reason: Optional[str] = None
+    case_set_accepted_at: Optional[str] = Field(
+        None,
+        description="When the suite was accepted without its removed cases; only a later run counts.",
     )
 
 
@@ -484,6 +610,16 @@ def _latest_suite_id(db: Session, tenant_id: str, ai_system_id: str) -> Optional
 # behaviours; the shared one refuses a mismatched ?tenant_id= rather than
 # silently answering about a different tenant.
 from app.core.admin_user.dependencies import resolve_tenant_id as _resolve_tenant_id
+
+
+def _tenant_before_body(
+    tenant_id: Optional[str] = Query(None),
+    admin_and_type: tuple = Depends(get_current_admin),
+) -> str:
+    """The tenant the request acts on, as a dependency: answered before a
+    route's body is validated."""
+    admin, admin_type = admin_and_type
+    return _resolve_tenant_id(admin, admin_type, tenant_id)
 
 
 def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
@@ -598,6 +734,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         summary="Arm a response policy",
     )
     def create_policy(
+        request: Request,
         ai_system_id: str,
         payload: PolicyWriteRequest,
         tenant_id: Optional[str] = Query(None),
@@ -638,6 +775,8 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             created_by=getattr(admin, "username", None),
         )
         db.add(policy)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_response_policy_create",
+                           resource_type="ai_system_response_policy", after=policy)
         db.commit()
         db.refresh(policy)
         return PolicyResponse(
@@ -650,6 +789,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         summary="Update a response policy",
     )
     def update_policy(
+        request: Request,
         policy_id: str,
         payload: PolicyPatchRequest,
         tenant_id: Optional[str] = Query(None),
@@ -660,6 +800,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         policy = _load_policy(db, resolved, policy_id)
+        before = admin_audit.snapshot(policy)
 
         fields = payload.model_dump(exclude_unset=True)
         # Validated against the *resulting* allow_suspend, not the stored
@@ -673,6 +814,8 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
 
         for key, value in fields.items():
             setattr(policy, key, value)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_response_policy_update",
+                           resource_type="ai_system_response_policy", before=before, after=policy)
         db.commit()
         db.refresh(policy)
         return PolicyResponse(
@@ -684,6 +827,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         summary="Disarm a response policy",
     )
     def delete_policy(
+        request: Request,
         policy_id: str,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -694,6 +838,8 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         policy = _load_policy(db, resolved, policy_id)
         db.delete(policy)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_response_policy_delete",
+                           resource_type="ai_system_response_policy", before=admin_audit.snapshot(policy))
         db.commit()
         return {"deleted": policy_id}
 
@@ -800,6 +946,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -808,27 +955,32 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
 
+        findings = db.query(AISystemDriftEvent).filter(
+            AISystemDriftEvent.tenant_id == resolved,
+            AISystemDriftEvent.ai_system_id == ai_system_id,
+        )
+        # The counts are over every finding: one column of each, read in
+        # full (what the loop did lives in a JSON document every dialect
+        # stores differently), never the page's.
+        acted = pending = total = 0
+        for (taken,) in findings.with_entities(AISystemDriftEvent.response_taken).all():
+            total += 1
+            taken = taken or {}
+            if not taken:
+                pending += 1
+            if taken.get("actions"):
+                acted += 1
         rows = (
-            db.query(AISystemDriftEvent)
-            .filter(
-                AISystemDriftEvent.tenant_id == resolved,
-                AISystemDriftEvent.ai_system_id == ai_system_id,
-            )
-            .order_by(AISystemDriftEvent.detected_at.desc())
+            findings.order_by(AISystemDriftEvent.detected_at.desc(), AISystemDriftEvent.id)
+            .offset(offset)
             .limit(limit)
             .all()
         )
 
         records: List[ResponseRecord] = []
-        acted = 0
-        pending = 0
         for e in rows:
             taken = e.response_taken or {}
-            if not taken:
-                pending += 1
             did_act = bool(taken.get("actions"))
-            if did_act:
-                acted += 1
             records.append(
                 ResponseRecord(
                     drift_event_id=e.id,
@@ -849,7 +1001,9 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
 
         return ResponseHistory(
             responses=records,
-            total=len(records),
+            total=total,
+            limit=limit,
+            offset=offset,
             acted_count=acted,
             pending_count=pending,
         )
@@ -864,6 +1018,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def restore_autonomy(
+        request: Request,
         ai_system_id: str,
         payload: RestoreRequest = Body(default=RestoreRequest()),
         tenant_id: Optional[str] = Query(None),
@@ -888,6 +1043,10 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             to_level=payload.to_level,
             drift_event_id=payload.drift_event_id,
         )
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_autonomy_restore",
+                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
+                           before={"autonomy_level": before}, after={"autonomy_level": system.autonomy_level},
+                           details={"drift_event_id": payload.drift_event_id})
         db.commit()
         return {
             "ai_system_id": ai_system_id,
@@ -971,38 +1130,42 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             key = c.stratum or "unlabelled"
             coverage[key] = coverage.get(key, 0) + 1
 
+        from app.database.models.ai_system_contract import AISystemContract
+        from app.services import ai_system_lifecycle_gate as gate
+
+        # The suite's latest run of a contract, whatever contract it
+        # evaluated: what the operator last asked for. A run of a change
+        # preview is the preview's, read there.
         latest = (
             db.query(AISystemReplayRun)
             .filter(
                 AISystemReplayRun.tenant_id == resolved,
                 AISystemReplayRun.suite_id == suite.id,
+                AISystemReplayRun.contract_id.isnot(None),
             )
             .order_by(AISystemReplayRun.started_at.desc())
             .first()
         )
+        latest_version = None
+        if latest is not None:
+            latest_version = (
+                db.query(AISystemContract.version)
+                .filter(
+                    AISystemContract.tenant_id == resolved,
+                    AISystemContract.id == latest.contract_id,
+                )
+                .scalar()
+            )
 
         # `gate_state` answers "what does the promotion gate make of this
-        # system", so when nothing is bound the answer is `no_suite` — however
-        # good the inspected suite's own last run was. Reporting `passing`
-        # while no suite gates anything would put a green state on a system
-        # nothing is actually checking, which is the precise failure this
-        # feature exists to prevent. The suite's own verdict is still returned
-        # in `last_run` for a caller that wants to read it.
-        if not is_bound:
-            gate_state = "no_suite"
-        elif not suite.replayable:
-            gate_state = "not_replayable"
-        elif latest is None:
-            gate_state = "never_run"
-        elif latest.status == REPLAY_RUNNING and latest.finished_at is None:
-            # In flight: not a pass, but not a failure either. The console
-            # showed "Last replay did not pass" for a run the proxy had not
-            # started yet, which sent operators looking for a regression.
-            gate_state = "running"
-        elif latest.passes(suite.pass_threshold):
-            gate_state = "passing"
-        else:
-            gate_state = "failing"
+        # system", from the gate's own measure (`replay_standing`: runs of
+        # the contract being promoted only). When nothing is bound the answer
+        # is `no_suite`, however good the inspected suite's own last run was:
+        # a green state on a system nothing is checking is the precise failure
+        # this feature exists to prevent. The suite's own verdict is still
+        # returned in `last_run` for a caller that wants to read it.
+        standing = gate.replay_standing(db, system, suite)
+        gate_state = standing.state if is_bound else "no_suite"
 
         return ReplayStatus(
             suite_id=suite.id,
@@ -1015,7 +1178,16 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             case_count=len(cases),
             coverage=dict(sorted(coverage.items())),
             last_run=latest.to_dict() if latest else None,
+            last_run_contract_version=latest_version,
+            gate_contract_id=standing.contract.id if standing.contract else None,
+            gate_contract_version=standing.contract.version if standing.contract else None,
             gate_state=gate_state,
+            cases_removed=int(suite.cases_removed or 0),
+            stale_since=suite.stale_since.isoformat() if suite.stale_since else None,
+            stale_reason=suite.stale_reason,
+            case_set_accepted_at=(
+                suite.case_set_accepted_at.isoformat() if suite.case_set_accepted_at else None
+            ),
         )
 
     @router.post(
@@ -1030,6 +1202,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def build_suite_endpoint(
+        request: Request,
         ai_system_id: str,
         payload: BuildSuiteRequest,
         tenant_id: Optional[str] = Query(None),
@@ -1078,6 +1251,12 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             system.replay_suite_id = suite.id
             bound = True
 
+        admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_replay_suite_create",
+            resource_type="ai_system_replay_suite", resource_id=suite.id, tenant_id=resolved,
+            after={"name": suite.name, "ai_system_id": ai_system_id, "cases_created": report["cases_created"],
+                   "eligible_runs": report["eligible_runs"], "bound_to_gate": bound},
+        )
         db.commit()
         return BuildSuiteResponse(
             suite_id=suite.id,
@@ -1087,23 +1266,191 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             coverage=report["coverage"],
             coverage_gaps=report["coverage_gaps"],
             bound_to_gate=bound,
+            critical_cases=report["critical_cases"],
             warnings=warnings,
         )
+
+    def _load_suite(db: Session, tenant_id: str, ai_system_id: str, suite_id: str) -> AISystemReplaySuite:
+        suite = (
+            db.query(AISystemReplaySuite)
+            .filter(
+                AISystemReplaySuite.id == suite_id,
+                AISystemReplaySuite.tenant_id == tenant_id,
+                AISystemReplaySuite.ai_system_id == ai_system_id,
+            )
+            .first()
+        )
+        if suite is None:
+            raise HTTPException(
+                status_code=404, detail=f"Replay suite {suite_id!r} is not a suite of this AI System"
+            )
+        return suite
+
+    def _case_response(case: AISystemReplayCase) -> ReplayCaseResponse:
+        return ReplayCaseResponse(
+            id=case.id,
+            source_run_id=case.source_run_id,
+            source_root_task_id=case.source_root_task_id,
+            stratum=case.stratum,
+            recorded_terminal_state=case.recorded_terminal_state,
+            recorded_action_count=case.recorded_action_count,
+            criticality=case.criticality,
+            side_effect_policy=case.side_effect_policy,
+            enabled=bool(case.enabled),
+        )
+
+    @router.get(
+        "/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases",
+        response_model=ReplayCaseList,
+        summary="The cases of a replay suite, with which are critical",
+    )
+    def list_replay_cases(
+        ai_system_id: str,
+        suite_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> ReplayCaseList:
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _load_system(db, resolved, ai_system_id)
+        suite = _load_suite(db, resolved, ai_system_id, suite_id)
+        cases = (
+            db.query(AISystemReplayCase)
+            .filter(
+                AISystemReplayCase.tenant_id == resolved,
+                AISystemReplayCase.suite_id == suite.id,
+            )
+            .order_by(AISystemReplayCase.id)
+            .all()
+        )
+        return ReplayCaseList(
+            suite_id=suite.id,
+            cases=[_case_response(c) for c in cases],
+            critical_cases=sum(1 for c in cases if c.criticality == CRITICALITY_CRITICAL),
+        )
+
+    @router.patch(
+        "/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases/{case_id}",
+        response_model=ReplayCaseResponse,
+        summary="Mark a replay case critical or normal",
+        description=(
+            "The lifecycle gate requires zero outcome_changed on critical cases, whatever "
+            "the pass rate. Recorded in the admin audit with the value before and after."
+        ),
+    )
+    def update_replay_case(
+        request: Request,
+        ai_system_id: str,
+        suite_id: str,
+        case_id: str,
+        payload: ReplayCaseUpdate,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        # Answered before the body is validated: a principal that acts on no
+        # tenant is refused, never told what the body lacks.
+        resolved: str = Depends(_tenant_before_body),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+    ) -> ReplayCaseResponse:
+        admin, admin_type = admin_and_type
+        _load_system(db, resolved, ai_system_id)
+        suite = _load_suite(db, resolved, ai_system_id, suite_id)
+        case = (
+            db.query(AISystemReplayCase)
+            .filter(
+                AISystemReplayCase.tenant_id == resolved,
+                AISystemReplayCase.suite_id == suite.id,
+                AISystemReplayCase.id == case_id,
+            )
+            .first()
+        )
+        if case is None:
+            raise HTTPException(
+                status_code=404, detail=f"Replay case {case_id!r} is not a case of this suite"
+            )
+        before = {"criticality": case.criticality}
+        case.criticality = payload.criticality
+        admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_replay_case_update",
+            resource_type="ai_system_replay_case", resource_id=case.id, tenant_id=resolved,
+            before=before, after={"criticality": case.criticality},
+            details={"suite_id": suite.id, "ai_system_id": ai_system_id},
+        )
+        db.commit()
+        return _case_response(case)
+
+    @router.post(
+        "/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/accept-removed-cases",
+        response_model=ReplayStatus,
+        summary="Accept a stale suite without the cases that were removed from it",
+        description=(
+            "A case is removed when its subject is erased or its source data reaches its "
+            "retention window, and its suite turns stale: the promotion gate refuses it. "
+            "Accepting records who accepted the smaller suite (admin audit); the gate then "
+            "counts only a run that started after the acceptance. The other way out is to "
+            "build a new suite from current traffic."
+        ),
+    )
+    def accept_removed_cases(
+        request: Request,
+        ai_system_id: str,
+        suite_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+    ) -> ReplayStatus:
+        from app.services.replay_data import accept_case_set
+
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _load_system(db, resolved, ai_system_id)
+        suite = _load_suite(db, resolved, ai_system_id, suite_id)
+        if suite.stale_since is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Replay suite {suite.name!r} is not stale: no case was removed since it was accepted",
+            )
+        before = {"stale_since": suite.stale_since.isoformat(), "stale_reason": suite.stale_reason,
+                  "cases_removed": suite.cases_removed}
+        accept_case_set(db, suite, accepted_by=getattr(admin, "username", None))
+        admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_replay_suite_accept_removed_cases",
+            resource_type="ai_system_replay_suite", resource_id=suite.id, tenant_id=resolved,
+            before=before,
+            after={"case_set_accepted_at": suite.case_set_accepted_at.isoformat()},
+            details={"ai_system_id": ai_system_id},
+        )
+        db.commit()
+        return replay_status(ai_system_id, tenant_id=tenant_id, suite_id=suite.id, db=db,
+                             admin_and_type=admin_and_type, _perm=None)
 
     @router.post(
         "/admin/ai-systems/{ai_system_id}/replay/run",
         response_model=RequestRunResponse,
         summary="Request a replay run",
         description=(
-            "Writes the request; the proxy executes it. The two are joined "
-            "by the row rather than a call, so neither service goes down "
-            "with the other."
+            "Writes the request; the Core Gateway executes it, re-deciding every "
+            "recorded step of the suite under the contract the run names "
+            "(`contract_id`, by default the latest: the one the promotion gate "
+            "binds to). Nothing is sent upstream. The two services are joined by "
+            "the row rather than a call, so neither goes down with the other."
         ),
     )
     def request_replay_run(
+        request: Request,
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         suite_id: Optional[str] = Query(None),
+        contract_id: Optional[str] = Query(
+            None,
+            description=(
+                "The contract to evaluate, one of this AI System's. Default: its latest "
+                "contract, the one being promoted."
+            ),
+        ),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
@@ -1140,20 +1487,54 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
                 status_code=404, detail=f"Replay suite {target!r} not found"
             )
 
-        active = contracts.current_contract(db, resolved, ai_system_id)
+        from app.database.models.ai_system_contract import AISystemContract
+
+        if contract_id:
+            contract = (
+                db.query(AISystemContract)
+                .filter(
+                    AISystemContract.tenant_id == resolved,
+                    AISystemContract.ai_system_id == ai_system_id,
+                    AISystemContract.id == contract_id,
+                )
+                .first()
+            )
+            if contract is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Contract {contract_id!r} is not a contract of this AI System",
+                )
+        else:
+            # The one being promoted: what the gate's replay requirement reads.
+            contract = contracts.latest_contract(db, resolved, ai_system_id)
+            if contract is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "This AI System has no contract. A replay evaluates a contract: "
+                        "mint one first."
+                    ),
+                )
         run = AISystemReplayRun(
             id=f"rpr-{ULID()}",
             tenant_id=resolved,
             suite_id=suite.id,
             ai_system_id=ai_system_id,
-            contract_id=active.id if active else None,
+            contract_id=contract.id,
             status=REPLAY_RUNNING,
             triggered_by=TRIGGER_MANUAL,
             triggered_by_actor=getattr(admin, "username", None),
         )
         db.add(run)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_replay_run_request",
+                           resource_type="ai_system_replay_run", after=run)
         db.commit()
-        return RequestRunResponse(replay_run_id=run.id, status=REPLAY_RUNNING)
+        return RequestRunResponse(
+            replay_run_id=run.id,
+            status=REPLAY_RUNNING,
+            contract_id=contract.id,
+            contract_version=contract.version,
+        )
 
     # ------------------------------------------------------------------
     # Health + the Assurance Report
@@ -1231,8 +1612,18 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             db, resolved, ai_system_id,
             datetime.now(timezone.utc) - timedelta(hours=DEFAULT_PERIOD_HOURS),
         )
-        levels = service_signals.signal_profile(getattr(system, "system_kind", None), ctx)
+        basis_on = bool(getattr(system, "delegate_basis_health", False))
+        levels = service_signals.signal_profile(
+            getattr(system, "system_kind", None), ctx, delegate_basis_health=basis_on)
         dependencies = dependency_health(db, system)
+        from app.constants import outcomes as outcome_constants
+        from app.services.ai_system_assurance import delegate_basis_signal
+
+        basis_since = datetime.now(timezone.utc) - timedelta(hours=DEFAULT_PERIOD_HOURS)
+        basis_facts = (
+            service_signals.delegate_basis_facts(db, resolved, ai_system_id, basis_since)
+            if basis_on else None
+        )
 
         data = row.to_dict()
         return HealthResponse(
@@ -1245,6 +1636,15 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             cost_score=data["cost_score"],
             conformance_score=data["conformance_score"],
             oversight_score=data.get("oversight_score"),
+            review_score=data.get("review_score"),
+            delegate_basis_score=data.get("delegate_basis_score") if basis_on else None,
+            delegate_basis=DelegateBasisSignal(
+                **delegate_basis_signal(
+                    basis_on, basis_facts, data.get("delegate_basis_score") if basis_on else None),
+                min_segments=outcome_constants.DELEGATE_BASIS_MIN_SEGMENTS,
+                warn_share=outcome_constants.DELEGATE_BASIS_WARN_SHARE,
+                fail_share=outcome_constants.DELEGATE_BASIS_FAIL_SHARE,
+            ),
             system_kind=getattr(system, "system_kind", None),
             # Derived from `system_kind` at read time rather than persisted:
             # a stored profile would go stale the moment an operator changed
@@ -1322,6 +1722,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def capture_assurance(
+        request: Request,
         ai_system_id: str,
         payload: CaptureRequest = Body(default=CaptureRequest()),
         tenant_id: Optional[str] = Query(None),
@@ -1341,6 +1742,9 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             period_hours=payload.period_hours,
             captured_by=getattr(admin, "username", None),
         )
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_assurance_capture",
+                           resource_type="ai_system_assurance", resource_id=row.id, tenant_id=resolved,
+                           after=row.to_dict(include_report=False))
         db.commit()
         db.refresh(row)
         data = row.to_dict(include_report=False)
@@ -1356,6 +1760,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -1366,13 +1771,14 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
 
+        reports = db.query(AISystemAssuranceReport).filter(
+            AISystemAssuranceReport.tenant_id == resolved,
+            AISystemAssuranceReport.ai_system_id == ai_system_id,
+        )
+        total = reports.count()
         rows = (
-            db.query(AISystemAssuranceReport)
-            .filter(
-                AISystemAssuranceReport.tenant_id == resolved,
-                AISystemAssuranceReport.ai_system_id == ai_system_id,
-            )
-            .order_by(AISystemAssuranceReport.created_at.desc())
+            reports.order_by(AISystemAssuranceReport.created_at.desc(), AISystemAssuranceReport.id)
+            .offset(offset)
             .limit(limit)
             .all()
         )
@@ -1381,7 +1787,7 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             data = r.to_dict(include_report=False)
             data.pop("tenant_id", None)
             summaries.append(AssuranceSummary(**data))
-        return AssuranceHistory(reports=summaries, total=len(summaries))
+        return AssuranceHistory(reports=summaries, total=total, limit=limit, offset=offset)
 
     @router.get(
         "/admin/ai-systems/{ai_system_id}/assurance/history/{report_id}/export",

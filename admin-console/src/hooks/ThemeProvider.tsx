@@ -8,8 +8,8 @@
 // Refresh (react-refresh/only-export-components).
 import React from 'react';
 
-import { ThemeProvider as SharedThemeProvider } from '../ui-style/react/index';
-import type { ThemeSettings } from '../ui-style/react/index';
+import { ThemeProvider as SharedThemeProvider } from '@brutor/ui-style';
+import type { ThemeSettings } from '@brutor/ui-style';
 import { AVAILABLE_THEMES, STORAGE_KEY } from './useTheme';
 
 /** Dark is the console's default until the operator picks a theme. */

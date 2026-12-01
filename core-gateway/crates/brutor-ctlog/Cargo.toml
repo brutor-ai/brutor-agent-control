@@ -9,7 +9,6 @@ authors = ["Brutor AI Ltd"]
 
 [dependencies]
 brutor-cose = { path = "../brutor-cose" }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 thiserror = "2"
 

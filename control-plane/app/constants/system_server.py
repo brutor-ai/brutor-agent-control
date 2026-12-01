@@ -100,7 +100,8 @@ class AgentSkillServer:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "skill_name": {"type": "string", "description": "Name of the skill to load."}
+                    "skill_name": {"type": "string", "description": "Name of the skill to load."},
+                    "activation": {"type": "string", "description": "The outer skill's activation handle, to load this skill within it."},
                 },
                 "required": ["skill_name"],
             },
@@ -114,6 +115,7 @@ class AgentSkillServer:
                 "properties": {
                     "skill_name": {"type": "string", "description": "The skill that owns the file."},
                     "path": {"type": "string", "description": "The resource filename, from the manifest."},
+                    "activation": {"type": "string", "description": "The activation handle skills__load returned for this skill."},
                 },
                 "required": ["skill_name", "path"],
             },
@@ -132,6 +134,7 @@ class AgentSkillServer:
                     "script": {"type": "string", "description": "The script filename, from the manifest."},
                     "args": {"type": "object", "additionalProperties": True, "description": "Arguments for the script."},
                     "approval_token": {"type": "string", "description": "One-time token to retry an approval-required run."},
+                    "activation": {"type": "string", "description": "The activation handle skills__load returned for this skill."},
                 },
                 "required": ["skill_name", "script"],
             },
@@ -146,8 +149,25 @@ class AgentSkillServer:
                     "skill_name": {"type": "string", "description": "The skill that owns the template."},
                     "template": {"type": "string", "description": "The template filename, from the manifest."},
                     "vars": {"type": "object", "additionalProperties": True, "description": "Variables to substitute."},
+                    "activation": {"type": "string", "description": "The activation handle skills__load returned for this skill."},
                 },
                 "required": ["skill_name", "template"],
+            },
+            "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "skills__close",
+            "description": (
+                "Close a skill activation (and any skill loaded under it) when you are done with "
+                "the skill. Its resources, scripts and templates are then no longer served on that "
+                "handle; its restrictions stay in force until the run ends."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "activation": {"type": "string", "description": "The activation handle skills__load returned for this skill."},
+                },
+                "required": ["activation"],
             },
             "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
         },
@@ -241,6 +261,15 @@ class SearchServer:
     #: risk from the seeded copy.
     ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True}
 
+    #: The server's tools as it is seeded (its stored capabilities).
+    TOOLS = [
+        {"name": TOOL_WEB, "description": "Search the web", "annotations": ANNOTATIONS},
+        {"name": TOOL_NEWS, "description": "Search news articles", "annotations": ANNOTATIONS},
+        {"name": TOOL_EXTRACT, "description": "Extract content from URL",
+         "annotations": ANNOTATIONS},
+        {"name": TOOL_IMAGES, "description": "Search for images", "annotations": ANNOTATIONS},
+    ]
+
     @staticmethod
     def tool_name(name: str) -> str:
         """Convert a search tool name to its MCP tool name.
@@ -255,3 +284,22 @@ class SearchServer:
 # class WorkflowServer:
 #     SERVER_ID = "system-workflow-server"
 #     ...
+
+
+def system_server_id(server, tenant_id: str) -> str:
+    """The id of the system server `server` (a class above) in `tenant_id`,
+    as it is seeded (`seed_system_servers`): one row per tenant."""
+    return f"{server.SERVER_ID}-{tenant_id}"
+
+
+def system_tool_servers(tenant_id: str) -> dict:
+    """`{tool name: the id of the system server that offers it}` in
+    `tenant_id`: the server an `mcp_tool` grant on a system tool names
+    (`<server id>/<tool>`)."""
+    out = {}
+    for server in (AgentSkillServer, SearchServer):
+        tools = server.VERB_TOOLS if server is AgentSkillServer else server.TOOLS
+        for t in tools:
+            out[t["name"]] = system_server_id(server, tenant_id)
+    return out
+

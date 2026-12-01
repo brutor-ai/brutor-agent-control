@@ -14,7 +14,8 @@ are intentionally loose dicts (config shape varies per asset_kind).
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 
 
 # =============================================================================
@@ -22,7 +23,7 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 
-class FactsheetUsage(BaseModel):
+class FactsheetUsage(BrutorModel):
     requests: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -41,32 +42,32 @@ class FactsheetUsage(BaseModel):
     observed_cost_usd: float = 0.0
 
 
-class FactsheetGuardrails(BaseModel):
+class FactsheetGuardrails(BrutorModel):
     guardrail_blocked: int = 0
     pii_detected: int = 0
     argument_policy_denied: int = 0
 
 
-class FactsheetCompliance(BaseModel):
+class FactsheetCompliance(BrutorModel):
     # Per-framework implicated row counts, asset-scoped.
     frameworks: Dict[str, int] = Field(default_factory=dict)
 
 
-class FactsheetResidency(BaseModel):
+class FactsheetResidency(BrutorModel):
     regions_routed_to: List[str] = Field(default_factory=list)
     residency_class_counts: Dict[str, int] = Field(default_factory=dict)
 
 
-class FactsheetResourceGroupRef(BaseModel):
+class FactsheetResourceGroupRef(BrutorModel):
     id: str
     name: Optional[str] = None
 
 
-class FactsheetAccess(BaseModel):
+class FactsheetAccess(BrutorModel):
     resource_groups: List[FactsheetResourceGroupRef] = Field(default_factory=list)
 
 
-class FactsheetMeta(BaseModel):
+class FactsheetMeta(BrutorModel):
     generated_at: str
     period_hours: int
     window_start: Optional[str] = None
@@ -78,7 +79,7 @@ class FactsheetMeta(BaseModel):
 # =============================================================================
 
 
-class FactsheetResponse(BaseModel):
+class FactsheetResponse(BrutorModel):
     """The live, on-demand factsheet dossier for an AI asset.
 
     Top-level keys mirror `FactsheetService.build_factsheet`'s dict.
@@ -94,7 +95,7 @@ class FactsheetResponse(BaseModel):
     meta: FactsheetMeta
 
 
-class FactsheetSnapshotResponse(BaseModel):
+class FactsheetSnapshotResponse(BrutorModel):
     """A persisted, point-in-time factsheet snapshot row.
 
     Field names mirror `AiAssetFactsheet.to_dict()`.
@@ -109,6 +110,6 @@ class FactsheetSnapshotResponse(BaseModel):
     created_at: Optional[str] = None
 
 
-class FactsheetSnapshotListResponse(BaseModel):
+class FactsheetSnapshotListResponse(BrutorModel):
     snapshots: List[FactsheetSnapshotResponse]
     total: int

@@ -23,6 +23,17 @@
 //! branch (`routes::gemini`). The media store's S3 client and the KMS
 //! envelope build no host themselves (the AWS SDK does, from the operator's
 //! `BRUTOR_MEDIA_S3_REGION`; the KMS unwrap is not implemented in this binary).
+//! The operator's range fetch (`--fetch-cloud-ip-ranges`) downloads the two
+//! published range files named here.
+
+/// Where AWS publishes its IP address ranges (`ip-ranges.json`), which the
+/// operator's range fetch (`--fetch-cloud-ip-ranges`) downloads. A
+/// constant: nothing configurable goes into it.
+pub const AWS_IP_RANGES_URL: &str = "https://ip-ranges.amazonaws.com/ip-ranges.json";
+
+/// Where Google publishes the IP address ranges of Google Cloud customer
+/// resources (`cloud.json`), for the same fetch.
+pub const GOOGLE_CLOUD_IP_RANGES_URL: &str = "https://www.gstatic.com/ipranges/cloud.json";
 
 /// The one rule for a name that becomes a DNS label of a cloud host: 1 to
 /// 32 of `a-z 0-9 -`, not starting or ending with `-`. Every AWS region
@@ -143,6 +154,26 @@ pub fn vertex_publisher_model_url(
     let model = vertex_model(model)?;
     Ok(format!(
         "https://{host}/v1/projects/{project}/locations/{location}/publishers/{publisher}/models/{model}"
+    ))
+}
+
+/// The Vertex AI context-cache collection of a project and location, and
+/// the resource name of a Google publisher model as that API names it:
+/// `(https://<host>/v1/projects/<project>/locations/<location>/cachedContents,
+/// projects/<project>/locations/<location>/publishers/google/models/<model>)`.
+/// Built from the same checked parts as [`vertex_publisher_model_url`].
+pub fn vertex_cached_contents(
+    location: &str,
+    project: &str,
+    model: &str,
+) -> Result<(String, String), String> {
+    let host = vertex_host(location)?;
+    let project = gcp_project(project)?;
+    let model = vertex_model(model)?;
+    let parent = format!("projects/{project}/locations/{location}");
+    Ok((
+        format!("https://{host}/v1/{parent}/cachedContents"),
+        format!("{parent}/publishers/google/models/{model}"),
     ))
 }
 
@@ -292,5 +323,43 @@ mod tests {
                 "{good}"
             );
         }
+    }
+
+    #[test]
+    fn the_vertex_cache_collection_is_built_from_checked_parts() {
+        assert_eq!(
+            vertex_cached_contents("europe-west4", "my-proj", "gemini-2.5-pro").unwrap(),
+            (
+                "https://europe-west4-aiplatform.googleapis.com/v1/projects/my-proj/locations/europe-west4/cachedContents".to_string(),
+                "projects/my-proj/locations/europe-west4/publishers/google/models/gemini-2.5-pro".to_string(),
+            )
+        );
+        assert_eq!(
+            vertex_cached_contents("global", "p", "m").unwrap().0,
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/cachedContents"
+        );
+        for bad in NOT_NAMES {
+            assert!(
+                vertex_cached_contents(bad, "p", "m").is_err(),
+                "location {bad:?}"
+            );
+        }
+        for bad in [
+            "x.attacker.example/",
+            "",
+            "-p",
+            "p?x",
+            "p#",
+            "p q",
+            "p%2e",
+            "a..b",
+            "P",
+        ] {
+            assert!(
+                vertex_cached_contents("us-central1", bad, "m").is_err(),
+                "project {bad:?}"
+            );
+        }
+        assert!(vertex_cached_contents("us-central1", "p", "m/../x").is_err());
     }
 }

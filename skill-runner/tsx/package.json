@@ -1,0 +1,9 @@
+{
+  "name": "brutor-skill-runner-tsx",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "The TypeScript runner of the Skill Runner image: tsx, installed by the Dockerfile with npm ci from this lock.",
+  "dependencies": {
+    "tsx": "4.23.15"
+  }
+}

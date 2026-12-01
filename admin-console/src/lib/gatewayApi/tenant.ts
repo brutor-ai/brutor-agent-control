@@ -11,7 +11,8 @@
  * call them on the client, not on this class.
  */
 
-import type { ApiBodyExactly, ApiResponse } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
+import { getBoolean, getString } from '../narrow';
 import { TenantThemeVariantsBundle } from '../../context/TenantThemeContext';
 import { GatewayApiBase } from './base';
 
@@ -57,6 +58,39 @@ export class TenantApi extends GatewayApiBase {
             method: 'PATCH',
             body: JSON.stringify(settings),
         });
+    }
+
+    /**
+     * Set the tenant's maximum price per call (US dollars, a decimal string).
+     * A raise is refused (409 `price_limit_raise_unconfirmed`) unless
+     * `confirmRaise`; a lowering below a stored price is refused (422
+     * `price_limit_below_declared_prices`). Answers the tenant's maximum as
+     * saved.
+     * PATCH /v1/admin/tenants/current
+     */
+    async updateTenantPriceLimit(usd: string, confirmRaise: boolean): Promise<string | null> {
+        const body = { max_price_per_call_usd: usd, ...(confirmRaise ? { confirm_price_limit_raise: true } : {}) };
+        const answer = await this.request<unknown>('/v1/admin/tenants/current', {
+            method: 'PATCH',
+            body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/tenants/current', 'patch'>),
+        });
+        return getString(answer, 'max_price_per_call_usd') ?? null;
+    }
+
+    /**
+     * Switch the tenant's MCP Skills extension (Beta) on or off: the Agent
+     * Skills server's `io.modelcontextprotocol/skills` (ext-skills v0.1.0),
+     * read-only, serving only versions whose standard distribution is on and
+     * cleared. Off by default. Answers the switch as saved.
+     * PATCH /v1/admin/tenants/current
+     */
+    async updateSkillsMcpExtension(enabled: boolean): Promise<boolean> {
+        const body = { skills_mcp_extension: enabled } satisfies ApiRequestBody<'/v1/admin/tenants/current', 'patch'>;
+        const answer = await this.request<unknown>('/v1/admin/tenants/current', {
+            method: 'PATCH',
+            body: JSON.stringify(body),
+        });
+        return getBoolean(answer, 'skills_mcp_extension') === true;
     }
 
     /**

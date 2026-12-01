@@ -1,0 +1,11 @@
+# CI ONLY (the spire-pop job, deploy/e2e/spire-pop.sh): the spire profile
+# with lifetimes short enough to watch rotate within one job: SPIRE's CA lives
+# 30 minutes, agent identities and X.509-SVIDs 5 minutes (ci/server.rotation.conf).
+# With docker-compose.mtls.yml the gateway's server certificate is renewed
+# every 2.5 minutes and the CA every 15. Never shipped in a download.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml:docker-compose.mtls.yml:spire/docker-compose.rotation-ci.yml
+
+configs:
+  spire-server-conf:
+    file: ./spire/ci/server.rotation.conf

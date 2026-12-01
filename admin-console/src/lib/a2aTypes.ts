@@ -4,6 +4,8 @@
  */
 
 import type { components } from './generated/control-plane-api';
+import type { TaskPricingTable } from './declaredPrices';
+import type { OutcomeSigningJwks } from './outcomeSigningKeys';
 
 /**
  * TypeScript types for A2A (Agent-to-Agent) admin APIs.
@@ -28,12 +30,38 @@ export type AgentCardTrustTier =
     | 'partner_signed'
     | 'revoked';
 
-/** Keep in sync with Python `HANDLER_TYPE_*`. */
-export type AgentCardCapabilityHandlerType = 'skill' | 'noop';
+/** Keep in sync with Python `HANDLER_TYPE_*`. No handler: the gateway refuses an inbound call. */
+export type AgentCardCapabilityHandlerType = 'skill' | 'multi_turn_demo';
+
+/** The risk classes a capability may declare (Python `RISK_CLASSES`). */
+export const RISK_CLASSES = ['destructive', 'idempotent', 'open_world', 'read_only'] as const;
+export type RiskClass = (typeof RISK_CLASSES)[number];
+
+/**
+ * The gateway's settings of one card skill (Python `AgentCardSkillSettings`):
+ * kept beside the card, keyed by the skill id, never in the card the agent
+ * publishes. A handler is set with its `handler_ref`.
+ */
+export interface AgentCardSkillSettings {
+    handler_type?: AgentCardCapabilityHandlerType | null;
+    handler_ref?: string | null;
+    timeout_secs?: number | null;
+    rate_limit_per_hour?: number | null;
+    data_classification?: string[] | null;
+    /** null or absent: not declared (the gateway treats the risk as unknown); []: no risk. */
+    risk_classes?: RiskClass[] | null;
+    /** false: the skill is published and never called. */
+    enabled?: boolean;
+}
+
+/** Settings per card skill id. */
+export type AgentCardSkillSettingsMap = Record<string, AgentCardSkillSettings>;
 
 export interface AgentCardCapabilityResponse {
     id: string;
     capability_name: string;
+    /** The id of the card skill the capability is. */
+    skill_id?: string | null;
     description?: string | null;
     timeout_secs?: number | null;
     rate_limit_per_hour?: number | null;
@@ -41,6 +69,8 @@ export interface AgentCardCapabilityResponse {
     // Handler fields
     handler_type?: AgentCardCapabilityHandlerType | null;
     handler_ref?: string | null;
+    /** Declared risk classes; null: not declared (the gateway treats the risk as unknown). */
+    risk_classes?: RiskClass[] | null;
     enabled: boolean;
 }
 
@@ -65,6 +95,8 @@ export interface AgentCardBulkHealthResponse {
 
 export interface AgentCardListItem {
     id: string;
+    /** Run policies may rely on facts read from this agent's task results. */
+    trusted_fact_source?: boolean;
     tenant_id: string;
     name: string;
     version: string;
@@ -74,7 +106,18 @@ export interface AgentCardListItem {
     icon_url?: string | null;
     trust_tier: AgentCardTrustTier;
     is_trusted: boolean;
-    signature_algorithm?: string | null;
+    /** The key id the card's signature verified with. */
+    signature_kid?: string | null;
+    /** The card's own rule for an unsigned card; null: the tenant's. */
+    require_signed_cards?: boolean | null;
+    /** A partner card's pinned HTTPS JWK Set. */
+    partner_jwks_url?: string | null;
+    /** A partner card that carries signatures: published byte for byte as received, never translated. */
+    published_as_received?: boolean;
+    /** The gateway's settings of the card's skills, keyed by skill id; null: none. */
+    skill_settings?: AgentCardSkillSettingsMap | null;
+    /** Where the agent is hosted (residency); null: unspecified. */
+    region?: string | null;
     signed_by?: string | null;
     signed_at?: string | null;
     revoked_at?: string | null;
@@ -89,6 +132,8 @@ export interface AgentCardListItem {
     updated_by?: string | null;
     updated_at?: string | null;
     capability_count: number;
+    /** The agent identity that serves this card's agent; null when none is bound. */
+    serving_agent_id?: string | null;
     /** Tenant-wide default Limits / Policies (min-wins with each RG). */
     tenant_limits?: Record<string, any> | null;
     tenant_governance?: Record<string, any> | null;
@@ -96,6 +141,14 @@ export interface AgentCardListItem {
      *  caller has permission to see them. */
     group_ids?: string[];
     groups?: Array<{ id: string; name: string; display_name?: string | null }>;
+    /**
+     * Declared price of each A2A task created at this agent (stored form:
+     * US dollars, with what it was declared as in `declared` when that was
+     * another currency); null = unpriced.
+     */
+    task_pricing?: TaskPricingTable | null;
+    /** Card skill ids the task price table names that the card does not publish. */
+    task_pricing_unknown_skills?: string[];
 }
 
 export interface AgentCardListResponse {
@@ -105,9 +158,12 @@ export interface AgentCardListResponse {
 
 export interface AgentCardDetailResponse extends AgentCardListItem {
     card_json: Record<string, unknown>;
-    signature?: string | null;
+    /** The card exactly as it was signed and is published, its JWS signatures included. */
+    signed_card_json?: Record<string, unknown> | null;
     signature_valid?: boolean | null;
     capabilities: AgentCardCapabilityResponse[];
+    /** The public keys the agent signs its outcome basis with (the contract types it as a free dictionary). */
+    outcome_signing_jwks?: OutcomeSigningJwks | null;
 }
 
 export interface AgentCardCreateRequest {
@@ -119,6 +175,18 @@ export interface AgentCardCreateRequest {
     card_json: Record<string, unknown>;
     /** Whether the card is created enabled. Left out, the Control Plane enables it. */
     enabled?: boolean;
+    /** Declared price per A2A task, in the currency it is declared in; left out or null: unpriced. */
+    task_pricing?: TaskPricingTable | null;
+    /** 1 to 8 public keys; left out, none are registered. */
+    outcome_signing_jwks?: OutcomeSigningJwks | null;
+    /** The agent identity that serves this card's agent; left out or null: none. */
+    serving_agent_id?: string | null;
+    /** The card's own rule for an unsigned card; left out: the tenant's. */
+    require_signed_cards?: boolean | null;
+    /** The gateway's settings of the card's skills, keyed by skill id. */
+    skill_settings?: AgentCardSkillSettingsMap | null;
+    /** Where the agent is hosted; left out or null: unspecified. */
+    region?: string | null;
 }
 
 export interface AgentCardUpdateRequest {
@@ -131,6 +199,13 @@ export interface AgentCardUpdateRequest {
     enabled?: boolean;
     tenant_limits?: Record<string, any> | null;
     tenant_governance?: Record<string, any> | null;
+    require_signed_cards?: boolean | null;
+    /** True: the card follows the tenant's rule again. */
+    clear_require_signed_cards?: boolean;
+    /** Replaces the whole map; null removes every entry. Left out: unchanged. */
+    skill_settings?: AgentCardSkillSettingsMap | null;
+    /** null removes it; left out: unchanged. */
+    region?: string | null;
 }
 
 export interface AgentCardSignRequest {
@@ -157,6 +232,23 @@ export type AgentCardImportRequest = components['schemas']['AgentCardImportReque
 export interface AgentCardDiscoverRequest {
     source_url: string;
     timeout_secs?: number;
+    /** The partner's HTTPS JWK Set to verify the card's signatures with. */
+    partner_jwks_url?: string | null;
+}
+
+/** An entry of a fetched card the preview leaves out, and why. */
+export interface DiscoverySkip {
+    index: number;
+    reason: string;
+}
+
+/** What the gateway found of a fetched card's signatures. */
+export interface CardSignatureCheck {
+    status: 'verified' | 'unverified' | 'unsigned';
+    kid?: string | null;
+    algorithm?: string | null;
+    jwks_url?: string | null;
+    reason?: string | null;
 }
 
 export interface DiscoveredCapability {
@@ -180,6 +272,9 @@ export interface AgentCardDiscoverResponse {
     provider_name?: string | null;
     capabilities: DiscoveredCapability[];
     capability_count: number;
+    /** Entries of the card the preview leaves out, each with its reason. */
+    skipped: DiscoverySkip[];
+    signature: CardSignatureCheck;
     /** Verbatim card body — the dialog can use this for an Advanced view
      *  and/or as the source-of-truth shape for the Create call. */
     card_json: Record<string, unknown>;
@@ -246,12 +341,60 @@ export interface CatalogResponse {
     cached: boolean;
 }
 
-export interface TenantA2APublicKeyResponse {
+export type CardKeyStatus = 'staged' | 'active' | 'retiring' | 'retired';
+
+/** One of the tenant's Agent Card signing keys: never its private half. */
+export interface CardSigningKey {
+    kid: string;
+    algorithm: string;
+    status: CardKeyStatus;
+    recorded_status: CardKeyStatus;
+    published: boolean;
+    public_jwk: Record<string, unknown>;
+    created_at?: string | null;
+    created_by?: string | null;
+    activate_at?: string | null;
+    retire_after?: string | null;
+    retired_at?: string | null;
+}
+
+export interface TenantCardKeysResponse {
     tenant_id: string;
-    public_key: string;
-    key_algorithm: string;
-    created_at: string;
-    rotated_at?: string | null;
+    jwks_path: string;
+    jwks: { keys: Array<Record<string, unknown>> };
+    keys: CardSigningKey[];
+    default_overlap_secs: number;
+    max_overlap_secs: number;
+    activation_delay_min_secs: number;
+    activation_delay_max_secs: number;
+}
+
+export interface CardKeyRotateRequest {
+    activation_delay_secs?: number;
+    overlap_secs?: number | null;
+}
+
+export interface CardKeyRotateResponse {
+    staged_kid: string;
+    activate_at: string;
+    previous_kid?: string | null;
+    previous_retire_after?: string | null;
+    resigned_cards: number;
+    resigned_catalog_entries: number;
+}
+
+export interface CardKeyRetireResponse {
+    kid: string;
+    status: CardKeyStatus;
+    resigned_cards: number;
+    resigned_catalog_entries: number;
+}
+
+export interface TenantA2ASettings {
+    tenant_id: string;
+    require_signed_cards: boolean;
+    updated_at?: string | null;
+    updated_by?: string | null;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

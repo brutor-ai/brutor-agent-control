@@ -117,7 +117,7 @@ def test_list_admin_sessions_excludes_inactive_and_expired(db):
     ])
     db.commit()
 
-    rows = list_admin_sessions(db, "t-acme")
+    rows, _total = list_admin_sessions(db, "t-acme")
     assert len(rows) == 1
     assert rows[0]["id"] == "sa-1"
     assert rows[0]["kind"] == KIND_ADMIN
@@ -146,7 +146,7 @@ def test_list_admin_sessions_is_tenant_scoped(db):
     ])
     db.commit()
 
-    rows = list_admin_sessions(db, "t-acme")
+    rows, _total = list_admin_sessions(db, "t-acme")
     assert [r["id"] for r in rows] == ["sa-acme"]
 
 
@@ -202,7 +202,7 @@ def test_list_api_keys_skips_revoked_disabled_expired(db):
     ])
     db.commit()
 
-    rows = list_api_keys(db, "t-acme")
+    rows, _total = list_api_keys(db, "t-acme")
     assert [r["id"] for r in rows] == ["ak-live"]
     assert rows[0]["kind"] == KIND_API_KEY
     assert rows[0]["user_label"] == "Live key"
@@ -260,7 +260,7 @@ def test_list_portal_sessions_aggregates_proxy_log(db):
     ])
     db.commit()
 
-    rows = list_portal_sessions(db, "t-acme")
+    rows, _total = list_portal_sessions(db, "t-acme")
     assert len(rows) == 1
     row = rows[0]
     assert row["kind"] == KIND_PORTAL

@@ -10,7 +10,6 @@ the block trend/top-group rollups, and the un-approved-model detection.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -135,13 +134,18 @@ def test_discovery_coverage_section(db, svc):
         DiscoveredAsset(id=f"dasset-{_uuid.uuid4()}", tenant_id=TENANT,
                         asset_key="mcp:https://x/mcp", asset_type="mcp_server",
                         governance_status="ungoverned", status="dismissed"),
+        # A configured route with no gateway traffic observed: not governed.
+        DiscoveredAsset(id=f"dasset-{_uuid.uuid4()}", tenant_id=TENANT,
+                        asset_key="llm:api.mistral.ai:443", asset_type="llm_endpoint",
+                        governance_status="registered_not_observed", status="active"),
     ])
     db.commit()
     d = svc.posture(db, tenant_id=TENANT, period_hours=0)["discovery"]
-    assert d["total"] == 2          # dismissed excluded
+    assert d["total"] == 3          # dismissed excluded
     assert d["governed"] == 1
+    assert d["registered_not_observed"] == 1
     assert d["ungoverned"] == 1
-    assert d["coverage_pct"] == pytest.approx(50.0)
+    assert d["coverage_pct"] == pytest.approx(33.3)
     assert len(d["top_ungoverned"]) == 1
     assert d["top_ungoverned"][0]["asset_key"] == "llm:api.anthropic.com:443"
 

@@ -5,15 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
 use super::*;
 use crate::services::run_ledger;
 
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 9, 26, 12, 0, 0).unwrap()
+fn t0() -> UtcDateTime {
+    UtcDateTime::from_ymd_hms(2026, 9, 26, 12, 0, 0).unwrap()
 }
 
 fn part(group: Option<&str>, actions: i64, tokens: i64, cost_units: i64, at: i64) -> GroupPart {
@@ -23,10 +23,10 @@ fn part(group: Option<&str>, actions: i64, tokens: i64, cost_units: i64, at: i64
         llm_call_count: actions,
         total_tokens: tokens,
         cost_units,
-        first_at: t0() + Duration::seconds(at),
-        last_at: t0() + Duration::seconds(at + actions),
+        first_at: t0() + SignedDuration::from_secs(at),
+        last_at: t0() + SignedDuration::from_secs(at + actions),
         // Its first call ran for half a second before it was stamped.
-        active_from: t0() + Duration::seconds(at) - Duration::milliseconds(500),
+        active_from: t0() + SignedDuration::from_secs(at) - SignedDuration::from_millis(500),
         last_id: format!("last-{at}"),
         last_success: true,
         ..Default::default()
@@ -36,7 +36,7 @@ fn part(group: Option<&str>, actions: i64, tokens: i64, cost_units: i64, at: i64
 fn outbound(id: &str, group: Option<&str>, at: i64) -> DelegationCall {
     DelegationCall {
         id: id.to_string(),
-        at: t0() + Duration::seconds(at),
+        at: t0() + SignedDuration::from_secs(at),
         group_id: group.map(str::to_string),
         server_id: Some("card-fraud".into()),
         proxy_type: "a2a".into(),
@@ -163,8 +163,8 @@ fn a_system_split_across_groups_is_one_segment() {
     let s = &p.segments[0];
     assert_eq!(s.tally.action_count, 5);
     assert_eq!(s.min_depth, 1);
-    assert_eq!(s.first_action_at, t0() + Duration::seconds(2));
-    assert_eq!(s.last_action_at, t0() + Duration::seconds(7));
+    assert_eq!(s.first_action_at, t0() + SignedDuration::from_secs(2));
+    assert_eq!(s.last_action_at, t0() + SignedDuration::from_secs(7));
     assert_eq!(s.group_ids, vec!["svc-a".to_string(), "svc-b".to_string()]);
     assert_eq!(s.tools, vec!["lookup".to_string(), "score".to_string()]);
     assert_eq!(
@@ -180,7 +180,7 @@ fn a_one_call_segment_is_active_for_its_call() {
     // One step: stamped when it finished, so first == last stamp.
     let mut svc = part(Some("g-svc"), 1, 1, 1, 5);
     svc.last_at = svc.first_at;
-    svc.active_from = svc.first_at - Duration::milliseconds(1_243);
+    svc.active_from = svc.first_at - SignedDuration::from_millis(1_243);
     let parts = vec![part(Some("g-root"), 1, 1, 1, 0), svc];
     let map = systems(&[("g-root", "root"), ("g-svc", "svc")]);
     let p = partition(&parts, &[], Some("root"), &map, &HashMap::new());
@@ -197,14 +197,14 @@ fn a_one_call_segment_is_active_for_its_call() {
 fn a_split_segment_starts_at_its_earliest_call() {
     // svc-b is stamped later but its call started first.
     let mut a = part(Some("svc-a"), 1, 1, 1, 2);
-    a.active_from = a.first_at - Duration::seconds(1);
+    a.active_from = a.first_at - SignedDuration::from_secs(1);
     let mut b = part(Some("svc-b"), 1, 1, 1, 4);
     b.active_from = t0();
     let parts = vec![part(Some("g-root"), 1, 1, 1, 0), a, b];
     let map = systems(&[("g-root", "root"), ("svc-a", "svc"), ("svc-b", "svc")]);
     let p = partition(&parts, &[], Some("root"), &map, &HashMap::new());
     let s = &p.segments[0];
-    assert_eq!(s.first_action_at, t0() + Duration::seconds(2));
+    assert_eq!(s.first_action_at, t0() + SignedDuration::from_secs(2));
     assert_eq!(s.active_from, t0());
     assert_eq!(active_span_ms(s), 5_000);
 }
@@ -214,7 +214,7 @@ fn a_start_after_the_first_stamp_is_clamped() {
     // A part can never have started after it finished; if one says so the
     // segment keeps the first stamp (the old measure), never a later one.
     let mut svc = part(Some("g-svc"), 2, 1, 1, 5);
-    svc.active_from = svc.first_at + Duration::seconds(1);
+    svc.active_from = svc.first_at + SignedDuration::from_secs(1);
     let parts = vec![part(Some("g-root"), 1, 1, 1, 0), svc];
     let map = systems(&[("g-root", "root"), ("g-svc", "svc")]);
     let p = partition(&parts, &[], Some("root"), &map, &HashMap::new());
@@ -244,7 +244,7 @@ fn an_unanswered_call_is_attributed_through_the_declared_edge() {
     assert_eq!(s.tally, Tally::default(), "it did no work — zero actions");
     assert_eq!(s.outcome, outcome::TIMED_OUT);
     assert_eq!(s.min_depth, 1);
-    assert_eq!(s.first_action_at, t0() + Duration::seconds(1));
+    assert_eq!(s.first_action_at, t0() + SignedDuration::from_secs(1));
     // It did no work of its own, so it has no active time.
     assert_eq!(s.active_from, s.first_action_at);
     assert_eq!(active_span_ms(s), 0);
@@ -440,7 +440,7 @@ fn a_segment_stopped_only_by_a_hold_records_the_hold() {
     first.approval_request_id = Some("apr-first".into());
     let mut second = first.clone();
     second.id = "b".into();
-    second.at = first.at + chrono::Duration::seconds(1);
+    second.at = first.at + SignedDuration::from_secs(1);
     second.approval_request_id = Some("apr-latest".into());
     assert_eq!(
         held_approval_request_id(&[&first, &second]).as_deref(),
@@ -932,8 +932,9 @@ fn build(sc: &Scenario) -> Built {
             .or_insert_with(|| GroupPart {
                 group_id: r.group.clone(),
                 min_depth: i32::MAX,
-                first_at: t0() + Duration::seconds(r.at),
-                active_from: t0() + Duration::seconds(r.at) - Duration::milliseconds(250),
+                first_at: t0() + SignedDuration::from_secs(r.at),
+                active_from: t0() + SignedDuration::from_secs(r.at)
+                    - SignedDuration::from_millis(250),
                 ..Default::default()
             });
         p.action_count += 1;
@@ -942,7 +943,7 @@ fn build(sc: &Scenario) -> Built {
         p.total_tokens += r.tokens;
         p.cost_units += r.cost_units;
         p.min_depth = p.min_depth.min(r.depth);
-        p.last_at = t0() + Duration::seconds(r.at);
+        p.last_at = t0() + SignedDuration::from_secs(r.at);
         p.last_id = r.id.clone();
         p.last_success = r.success;
     }
@@ -967,7 +968,7 @@ fn build(sc: &Scenario) -> Built {
         }
         calls.push(DelegationCall {
             id: r.id.clone(),
-            at: t0() + Duration::seconds(r.at),
+            at: t0() + SignedDuration::from_secs(r.at),
             group_id: r.group.clone(),
             server_id: r.card.clone(),
             proxy_type: "a2a".into(),

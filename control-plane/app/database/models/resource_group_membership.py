@@ -14,6 +14,11 @@ from typing import Dict, Any
 from app.database import Base
 
 
+#: The role a membership is given when nothing else is asked (the console's
+#: create-user form, an invitation that names no role).
+MEMBERSHIP_ROLE_MEMBER = "member"
+
+
 class ResourceGroupMembership(Base):
     """
     User Group Membership model.

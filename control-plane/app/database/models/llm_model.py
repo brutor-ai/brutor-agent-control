@@ -30,7 +30,8 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     All models belong to at least the 'Default' Resource Group. Model visibility is
     determined entirely by group membership.
 
-    Models in the 'Default' group are accessible to all users.
+    Models in the 'Default' group are available to its members (models are
+    denied by default: a group reaches only the models bound to it or inherited).
 
     Models can be:
     1. Standalone - used independently (routing_group_id = None)
@@ -96,14 +97,17 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     # Authentication
     auth_type = Column(String(50), default="api_key")  # api_key, oauth, none, aws_iam, azure_ad, gcp_service_account
-    api_key = Column(Text, nullable=True)  # Fernet-encrypted at rest (standard API key)
+    api_key = Column(Text, nullable=True)  # sealed with the keyring (standard API key)
 
-    # Cloud provider credentials (Fernet-encrypted JSON)
+    # Cloud provider credentials (JSON, sealed with the keyring)
     # Stores provider-specific auth config:
     #   aws_iam: { aws_access_key_id, aws_secret_access_key, aws_region, aws_session_token? }
-    #   azure_ad: { azure_client_id, azure_client_secret, azure_tenant_id }
+    #   azure_ad: { azure_auth_method, azure_tenant_id?, azure_client_id?, azure_client_secret? |
+    #               azure_client_certificate?, azure_authority_host?, azure_scope? }
+    #   batch (Bedrock): aws_batch_role_arn, aws_batch_input_s3_uri, aws_batch_output_s3_uri,
+    #               aws_batch_output_kms_key_id?; (Vertex AI): gcp_batch_input_gcs_uri, gcp_batch_output_gcs_uri
     #   gcp_service_account: { gcp_project_id, gcp_location, gcp_credentials_json }
-    provider_config = Column(Text, nullable=True)  # Fernet-encrypted JSON
+    provider_config = Column(Text, nullable=True)  # JSON, sealed with the keyring
 
     # =========================================================================
     # Completion parameters
@@ -223,6 +227,14 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # Cost Management (for cost-based routing)
     cost_per_input_token = Column(Float, nullable=True, comment="USD per 1M input tokens")
     cost_per_output_token = Column(Float, nullable=True, comment="USD per 1M output tokens")
+    # The provider's batch price, where it has one for the model. A batch job
+    # is costed at these; a model without them at its standard prices.
+    batch_cost_per_input_token = Column(
+        Float, nullable=True, comment="USD per 1M input tokens in a batch job"
+    )
+    batch_cost_per_output_token = Column(
+        Float, nullable=True, comment="USD per 1M output tokens in a batch job"
+    )
 
     # =========================================================================
     # Image generation parameters (mode='image_generation')
@@ -404,9 +416,8 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         Integer,
         nullable=True,
         comment=(
-            "Max simultaneous in-flight requests to this model. "
-            "Enforced by a per-model semaphore in the Rust proxy. "
-            "NULL = unbounded (honour only rate-limit rpm/tpm)."
+            "Max simultaneous in-flight requests to this model, counted across every "
+            "gateway instance. NULL = unbounded."
         ),
     )
 
@@ -667,16 +678,6 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         Index('ix_llm_model_created_at', 'tenant_id', 'created_at'),
     )
 
-    def get_decrypted_api_key(self, encryption_service) -> Optional[str]:
-        """Decrypt the api_key using the provided EncryptionService.
-        Returns the decrypted key, or None if no key is set."""
-        if not self.api_key:
-            return None
-        try:
-            return encryption_service.decrypt(self.api_key)
-        except Exception:
-            return self.api_key  # Return as-is if decryption fails
-
     @validates('api_url', 'api_url_auto_discovered')
     def validate_api_url(self, key, value):
         """
@@ -713,18 +714,6 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     def get_group_ids(self) -> List[str]:
         """Get list of group IDs this model is assigned to"""
         return [group.id for group in self.resource_groups]  # ← Use resource_groups
-
-    def is_accessible_to_user_groups(self, user_group_ids: List[str]) -> bool:
-        """Check if model is accessible to given user groups"""
-        if not user_group_ids:
-            return False
-
-        model_groups = self.resource_groups  # ← Use resource_groups
-        if not model_groups:
-            return True  # Global model
-
-        model_group_ids = {g.id for g in model_groups}
-        return bool(set(user_group_ids) & model_group_ids)
 
     # =========================================================================
     # ROUTING GROUP METHODS
@@ -917,6 +906,8 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "supports_function_calling": self.supports_function_calling,
             "supports_vision": self.supports_vision,
             "supports_batch": self.supports_batch,
+            "batch_cost_per_input_token": self.batch_cost_per_input_token,
+            "batch_cost_per_output_token": self.batch_cost_per_output_token,
             "cost_per_image": self.cost_per_image,
             "supported_image_sizes": self.supported_image_sizes,
             "supported_image_qualities": self.supported_image_qualities,

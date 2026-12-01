@@ -40,6 +40,7 @@ const BASE = {
     execution_count: 1234,
     groups: [{ id: 'g1' }, { id: 'g2' }],
     metadata: {},
+    gateway_config: {},
 } as unknown as AgentSkillConfig;
 
 function setup(skill: Partial<AgentSkillConfig> = {}, props: Record<string, unknown> = {}) {
@@ -96,22 +97,15 @@ describe('AgentSkillListItem — the row', () => {
         expect(container.firstElementChild?.className).toContain('opacity-60');
     });
 
-    it('marks a composite skill so it is not mistaken for a leaf', () => {
-        setup({ metadata: { skill_type: 'composite' } });
-        expect(screen.getByText('Composite')).toBeInTheDocument();
-    });
-
-    it('shows a cost estimate when one exists and a dash when it does not', () => {
-        setup({ metadata: { cost_estimate_usd: 0.125 } });
-        expect(screen.getByText('$0.13')).toBeInTheDocument();
-
-        setup();
-        expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+    it('shows the declared price and no cost estimate column', () => {
+        setup({ gateway_config: { cost_estimate_usd: 0.125 } as never });
+        expect(screen.queryByText('$0.13')).not.toBeInTheDocument();
+        expect(screen.getByTestId('skill-price')).toBeInTheDocument();
     });
 
     it('flags a skill gated on human approval, and says "Auto" otherwise', () => {
         setup({
-            metadata: { approval_required: true },
+            gateway_config: { approval_required: true },
         });
         expect(screen.getByTitle('Requires approval')).toBeInTheDocument();
 
@@ -171,8 +165,8 @@ describe('AgentSkillListItem — action menu', () => {
     });
 
     // A designed workflow does not run in this release: the builder is not offered.
-    it('offers no Workflow shortcut, not even for a composite skill', () => {
-        setup({ metadata: { skill_type: 'composite' } });
+    it('offers no Workflow shortcut', () => {
+        setup();
         openMenu();
         expect(screen.queryByText('Workflow')).not.toBeInTheDocument();
     });

@@ -8,9 +8,9 @@
  *
  * Pinned: what login is called with (a system admin carries no tenant), the 2FA
  * branch keyed on '2FA_REQUIRED', that the code goes to /login/2fa with its
- * temp_token and a good response completes the session. Backup codes are 8 hex
- * characters ("A1B2C3D4"): a form that strips non-digits and caps at 6 would
- * lock out an admin who has lost their authenticator.
+ * temp_token and a good response completes the session. Recovery codes are
+ * three groups of four ("ABCD-EFGH-JKMN"): a form that strips non-digits and
+ * caps at 6 would lock out an admin who has lost their authenticator.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -42,8 +42,7 @@ import LoginFormAlone from '../LoginForm';
 import { BUILTIN_SLOTS } from '../../app/builtinSlots';
 import { SlotProvider } from '../../app/SlotProvider';
 import { FAKE_SIGN_IN_SLOTS } from '../../test/fakeSignIn';
-import { lockEnd } from '../../lib/accountLock';
-import { accountLocked, LOCKED_UNTIL } from '../../test/accountLocked';
+import { accountLocked, tooManySignIns } from '../../test/accountLocked';
 
 const LoginForm = () => (
     <SlotProvider slots={{ ...BUILTIN_SLOTS, ...FAKE_SIGN_IN_SLOTS }}>
@@ -58,7 +57,7 @@ const CommunityLoginForm = () => (
     </SlotProvider>
 );
 
-const twoFactorRequired = () => Object.assign(new Error('2FA_REQUIRED'), { temp_token: 'tmp-1' });
+const twoFactorRequired = () => new Error('2FA_REQUIRED');
 const set = (ph: string, value: string) => fireEvent.change(screen.getByPlaceholderText(ph), { target: { value } });
 
 beforeEach(() => {
@@ -101,6 +100,14 @@ describe('LoginForm', () => {
         expect(screen.queryByText('Invalid credentials')).toBeNull();
     });
 
+    it('too many sign-ins: how long to wait, not the bare refusal', async () => {
+        auth.login.mockRejectedValue(tooManySignIns('sign_in_backoff', 8));
+        render(<LoginForm />);
+        enterPassword();
+        signIn();
+        expect(await screen.findByText('Too many failed sign-ins for this account. Try again in 8 seconds.')).toBeInTheDocument();
+    });
+
     it('a failure with no message still says something', async () => {
         auth.login.mockRejectedValue({});
         render(<LoginForm />);
@@ -130,8 +137,8 @@ describe('LoginForm', () => {
         }
         const verify = () => screen.getByRole('button', { name: 'Verify and sign in' });
 
-        it('needs at least six characters, and posts the code with its temp token', async () => {
-            const resp = { token: 'jwt' };
+        it('needs at least six characters, and posts the code alone (the second step\'s token is a cookie)', async () => {
+            const resp = { csrf_token: 'csrf-1' };
             gatewayClient.request.mockResolvedValue(resp);
             await reachChallenge();
             expect(verify()).toBeDisabled();
@@ -143,13 +150,13 @@ describe('LoginForm', () => {
             await waitFor(() =>
                 expect(gatewayClient.request).toHaveBeenCalledWith('/v1/admin/users/login/2fa', {
                     method: 'POST',
-                    body: JSON.stringify({ temp_token: 'tmp-1', code: '123456' }),
+                    body: JSON.stringify({ code: '123456' }),
                 }),
             );
             await waitFor(() => expect(auth.complete2FALogin).toHaveBeenCalledWith(resp, 'tenant', 'acme'));
         });
 
-        it('a response with no token, or a refusal, is reported and does not sign in', async () => {
+        it('a response with no session, or a refusal, is reported and does not sign in', async () => {
             gatewayClient.request.mockResolvedValueOnce({});
             await reachChallenge();
             set('000000', '123456');
@@ -162,30 +169,38 @@ describe('LoginForm', () => {
             expect(auth.complete2FALogin).not.toHaveBeenCalled();
         });
 
-        // The second step answers 423 for an account locked or deactivated
-        // since the password verified; the body says which (`reason`).
-        it('a locked account: says until when in local time, or what an administrator must do', async () => {
+        // The second step answers 423 for an account deactivated since the
+        // password verified, and 429 when too many codes were tried; the body
+        // says which.
+        it('a deactivated account, or too many codes: says what an administrator must do, or how long to wait', async () => {
             await reachChallenge();
             set('000000', '123456');
 
-            gatewayClient.request.mockRejectedValueOnce(accountLocked('timed_lock'));
-            fireEvent.click(verify());
-            expect(
-                await screen.findByText(`This account is locked until ${lockEnd(LOCKED_UNTIL)}. An administrator can unlock it sooner.`),
-            ).toBeInTheDocument();
-
-            gatewayClient.request.mockRejectedValueOnce(accountLocked('lock_without_end', null, 'Locked.'));
-            fireEvent.click(verify());
-            expect(await screen.findByText('This account is locked. An administrator must unlock it.')).toBeInTheDocument();
-
-            gatewayClient.request.mockRejectedValueOnce(accountLocked('deactivated', null, 'Locked.'));
+            gatewayClient.request.mockRejectedValueOnce(accountLocked('deactivated', 'Locked.'));
             fireEvent.click(verify());
             expect(await screen.findByText('This account is deactivated. An administrator must reactivate it.')).toBeInTheDocument();
 
-            gatewayClient.request.mockRejectedValueOnce(accountLocked(undefined, null, 'Locked, somehow.'));
+            gatewayClient.request.mockRejectedValueOnce(accountLocked(undefined, 'Locked, somehow.'));
             fireEvent.click(verify());
             expect(await screen.findByText('Locked, somehow.')).toBeInTheDocument();
+
+            gatewayClient.request.mockRejectedValueOnce(tooManySignIns('rate_limited', 300));
+            fireEvent.click(verify());
+            expect(await screen.findByText('Too many sign-in attempts from this address. Try again in 5 minutes.')).toBeInTheDocument();
             expect(auth.complete2FALogin).not.toHaveBeenCalled();
+        });
+
+        it('takes a recovery code as it is written', async () => {
+            gatewayClient.request.mockResolvedValue({ csrf_token: 'csrf-1' });
+            await reachChallenge();
+            set('000000', 'ABCD-EFGH-JKMN');
+            fireEvent.click(verify());
+            await waitFor(() =>
+                expect(gatewayClient.request).toHaveBeenCalledWith('/v1/admin/users/login/2fa', {
+                    method: 'POST',
+                    body: JSON.stringify({ code: 'ABCD-EFGH-JKMN' }),
+                }),
+            );
         });
 
         it('Back returns to the password form', async () => {
@@ -238,10 +253,13 @@ describe('LoginForm, nothing contributed (the Community console)', () => {
         expect(document.body.textContent).not.toMatch(/Change these credentials/i);
     });
 
-    it('is headed by the product\'s name and carries it with the version at the foot', () => {
+    it('is headed by the product\'s name and carries it, without a version, at the foot', () => {
         render(<CommunityLoginForm />);
         expect(screen.getByRole('heading', { name: 'Brutor Agent Control' })).toBeInTheDocument();
-        expect(screen.getByText(/^Brutor Agent Control v/)).toBeInTheDocument();
+        // Before sign-in nothing names the build's version (it helps whoever
+        // looks for a deployment of a vulnerable release).
+        expect(screen.getAllByText(/^Brutor Agent Control$/)).toHaveLength(2);
+        expect(document.body.textContent).not.toMatch(/\bv\d+\.\d+/);
         expect(document.body.textContent).not.toMatch(/AI Control Plane|AI Gateway/);
     });
 
@@ -253,7 +271,7 @@ describe('LoginForm, nothing contributed (the Community console)', () => {
         try {
             render(<CommunityLoginForm />);
             expect(screen.getByRole('heading', { name: 'Brutor Agent Control Enterprise' })).toBeInTheDocument();
-            expect(screen.getByText(/^Brutor Agent Control Enterprise v/)).toBeInTheDocument();
+            expect(screen.getAllByText(/^Brutor Agent Control Enterprise$/)).toHaveLength(2);
         } finally {
             meta.remove();
         }
@@ -261,7 +279,7 @@ describe('LoginForm, nothing contributed (the Community console)', () => {
 
     it('the 2FA code completes the session without a tenant', async () => {
         auth.login.mockRejectedValue(twoFactorRequired());
-        const resp = { token: 'jwt' };
+        const resp = { csrf_token: 'csrf-1' };
         gatewayClient.request.mockResolvedValue(resp);
         render(<CommunityLoginForm />);
         enterPassword();

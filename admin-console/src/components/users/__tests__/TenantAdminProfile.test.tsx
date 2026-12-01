@@ -35,8 +35,7 @@ import TenantAdminProfile from '../TenantAdminProfile';
 import { auth, field, fill, request, row, submit, TENANT_ADMIN, type TestUser } from '../../../test/users/tenantAdminProfile';
 import type { PrincipalSlotItem } from '../../../app/slots';
 import { GatewayAPIError } from '../../../lib/gatewayApi/base';
-import { lockEnd } from '../../../lib/accountLock';
-import { accountLocked, LOCKED_UNTIL, SERVER_TEXT } from '../../../test/accountLocked';
+import { accountLocked } from '../../../test/accountLocked';
 
 describe('TenantAdminProfile', () => {
     beforeEach(() => {
@@ -154,13 +153,11 @@ describe('TenantAdminProfile', () => {
             expect(screen.queryByText(/Password updated/)).not.toBeInTheDocument();
         });
 
-        // The control plane locks the account after five wrong current
-        // passwords, for 15 minutes; a lock stops new sign-ins only, so the
-        // session that is changing its password goes on, and the change is
-        // answered 423 with a body that says which case it is (`reason`)
-        // and, for a timed lock, when it ends (`locked_until`, UTC). The
-        // form says the case, and the end in the reader's own time.
-        describe('a refused change, the account being locked (423)', () => {
+        // Wrong current passwords never lock the account (they are rate
+        // limited, 429). An account an administrator locked or deactivated
+        // is answered 423 with a body that says which case it is (`code`):
+        // `locked` or `deactivated`.
+        describe('a refused change, the account being deactivated (423)', () => {
             async function refusedWith(error: unknown) {
                 request.mockRejectedValue(error);
                 render(<TenantAdminProfile />);
@@ -169,29 +166,9 @@ describe('TenantAdminProfile', () => {
                 await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
             }
 
-            it('a timed lock: says until when, in local time, and that an administrator can unlock it sooner', async () => {
-                await refusedWith(accountLocked('timed_lock'));
-
-                expect(
-                    await screen.findByText(
-                        `This account is locked until ${lockEnd(LOCKED_UNTIL)}. An administrator can unlock it sooner.`,
-                    ),
-                ).toBeInTheDocument();
-                // Not the control plane's sentence, whose end is written in UTC.
-                expect(screen.queryByText(new RegExp(LOCKED_UNTIL.replace('+', '\\+')))).not.toBeInTheDocument();
-                expect(screen.queryByText(/Failed to update password/)).not.toBeInTheDocument();
-                expect(screen.queryByText(/Password updated/)).not.toBeInTheDocument();
-            });
-
-            it('a lock without an end: an administrator must unlock it', async () => {
-                await refusedWith(accountLocked('lock_without_end'));
-                expect(await screen.findByText('This account is locked. An administrator must unlock it.')).toBeInTheDocument();
-                expect(screen.queryByText(/locked until/)).not.toBeInTheDocument();
-            });
-
             it('a deactivated account: an administrator must reactivate it', async () => {
                 // The words of another reason: the text is keyed on `reason`.
-                await refusedWith(accountLocked('deactivated', null, SERVER_TEXT.lock_without_end));
+                await refusedWith(accountLocked('deactivated', 'Other words.'));
                 expect(
                     await screen.findByText('This account is deactivated. An administrator must reactivate it.'),
                 ).toBeInTheDocument();
@@ -199,7 +176,7 @@ describe('TenantAdminProfile', () => {
             });
 
             it("an unknown or missing reason: the control plane's own text", async () => {
-                await refusedWith(accountLocked('frozen', null, 'Frozen by the operator.'));
+                await refusedWith(accountLocked('frozen', 'Frozen by the operator.'));
                 expect(await screen.findByText('Frozen by the operator.')).toBeInTheDocument();
                 cleanup();
 
@@ -274,7 +251,7 @@ describe('TenantAdminProfile — signed in as a contributed principal', () => {
         landingTab: 'my-profile',
         holdsEveryPermission: () => false,
         signIn: never,
-        signInForm: { icon: Nothing, hint: '', submit: '', Note: Nothing },
+        signInForm: { address: 'system', icon: Nothing, hint: '', submit: '', Note: Nothing },
         profile: {
             scope: ' of the stand-in kind.',
             tenant: 'Stand-in (no tenant)',

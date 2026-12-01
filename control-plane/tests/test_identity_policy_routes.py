@@ -30,6 +30,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.api.v1.endpoints.admin.ai_system_contracts import create_ai_system_contracts_router
+from app.api.v1.endpoints.admin.ai_system_gate_exceptions import create_ai_system_gate_exceptions_router
 from app.api.v1.endpoints.admin.identity_policy import create_identity_policy_router
 from app.api.v1.endpoints.admin.idp_servers import create_idp_admin_router
 from app.api.v1.endpoints.admin.resource_groups import create_resource_groups_router
@@ -37,6 +39,7 @@ from app.api.v1.endpoints.admin.tenant_settings import create_tenant_settings_ro
 from app.core.admin_user.permissions import PERMISSION_READ_ONLY, Permission
 from app.core.logging_system import BrutorLogger
 from app.database.models.admin import TenantAdminAuditLog
+from app.database.models.ai_system_gate_exception import AISystemGateException
 from app.database.models.ai_system_run import AISystemRun
 from app.database.models.api_key import APIKey
 from app.database.models.end_user import EndUser
@@ -53,6 +56,8 @@ DEV_DEFAULT = {
     "allowed_issuers": None,
     "max_token_lifetime_s": 3600,
     "max_key_ttl_days": None,
+    "network_findings_include_workload": False,
+    "key_refused_network_classes": [],
 }
 
 STRICT = {
@@ -62,6 +67,8 @@ STRICT = {
     "allowed_issuers": None,
     "max_token_lifetime_s": 1800,
     "max_key_ttl_days": 30,
+    "network_findings_include_workload": False,
+    "key_refused_network_classes": [],
 }
 
 
@@ -74,6 +81,8 @@ def _harness(database_url=None):
     harness = build_admin_harness(
         [
             create_identity_policy_router(log),
+            create_ai_system_gate_exceptions_router(log),
+            create_ai_system_contracts_router(log),
             create_resource_groups_router(UsageLimitEnforcer(logger=log), log),
             create_tenant_settings_router(log),
             create_idp_admin_router(log),
@@ -85,12 +94,18 @@ def _harness(database_url=None):
     def fn(s):
         s.add(EndUser(id=901, tenant_id="t1", username="alice", email="alice@t1.example",
                       password_hash="x", is_active=True))
-        s.add(IdPServer(id="idp-a", tenant_id="t1", name="A", issuer="https://a.example",
+        s.add(IdPServer(id="idp-a", tenant_id="t1", name="A", issuer="https://a.example", jwks_uri="https://a.example/keys",
+                        type="manual", protocol="oidc", workload_kind="generic_oidc", workload_audiences=["brutor"]))
+        s.add(IdPServer(id="idp-b", tenant_id="t1", name="B", issuer="https://b.example", jwks_uri="https://b.example/keys",
+                        type="manual", protocol="oidc", workload_kind="kubernetes", workload_audiences=["brutor"]))
+        s.add(IdPServer(id="idp-other", tenant_id="t2", name="O", issuer="https://o.example", jwks_uri="https://o.example/keys",
+                        type="manual", protocol="oidc", workload_kind="generic_oidc", workload_audiences=["brutor"]))
+        # Not a workload issuer (an MCP OAuth provider): never an allowed issuer.
+        s.add(IdPServer(id="idp-login", tenant_id="t1", name="L", issuer="https://login.example",
                         type="manual", protocol="oidc"))
-        s.add(IdPServer(id="idp-b", tenant_id="t1", name="B", issuer="https://b.example",
-                        type="manual", protocol="oidc"))
-        s.add(IdPServer(id="idp-other", tenant_id="t2", name="O", issuer="https://o.example",
-                        type="manual", protocol="oidc"))
+        s.add(IdPServer(id="idp-aws", tenant_id="t1", name="AWS", issuer="urn:brutor:aws-iam:brutor:t1:0a1b2c3d",
+                        type="manual", protocol="aws_iam", workload_kind="aws_iam",
+                        aws_server_id="brutor:t1:0a1b2c3d"))
 
     harness.seed(fn)
     return harness
@@ -103,25 +118,32 @@ def h():
     harness.close()
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def hs(request):
-    """The harness on SQLite and, with BRUTOR_PG_TESTS=1, on a throwaway
-    Postgres database: the aggregations read the database clock there."""
-    if request.param == "sqlite":
+def harness_on(database: str, prefix: str):
+    """Fixture body: the harness on SQLite, or (with BRUTOR_PG_TESTS=1) on a
+    throwaway Postgres database, where the CHECK constraints and the
+    database clock are real."""
+    if database == "sqlite":
         harness = _harness()
         yield harness
         harness.close()
         return
     if os.environ.get("BRUTOR_PG_TESTS") != "1":
         pytest.skip("needs Postgres; set BRUTOR_PG_TESTS=1 (and BRUTOR_PG_TEST_URL for a non-default server)")
-    database = throwaway_pg_database("r32_identity")
-    url = next(database)
+    databases = throwaway_pg_database(prefix)
+    url = next(databases)
     harness = _harness(url)
     try:
         yield harness
     finally:
         harness.close()
-        next(database, None)
+        next(databases, None)
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def hs(request):
+    """The harness on both databases: the aggregations read the database
+    clock on Postgres."""
+    yield from harness_on(request.param, "p2_s5_identity")
 
 
 def _group(h, gid, *, tenant="t1", parent=None, ai_system=False, stage=None, tier=None, policy=None):
@@ -146,6 +168,42 @@ def _group(h, gid, *, tenant="t1", parent=None, ai_system=False, stage=None, tie
 
     h.seed(fn)
     return gid
+
+
+def _profile(h, sid, frameworks, *, tenant="t1"):
+    """The AI System's compliance profile, written directly."""
+    from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
+
+    h.seed(lambda s: s.add(AISystemComplianceProfile(ai_system_id=sid, tenant_id=tenant, frameworks=frameworks)))
+    return sid
+
+
+def _exception(h, sid, *, xid=None, days=30, revoked=False, tenant="t1"):
+    """An active (or revoked) gate exception on `sid`, written directly."""
+    xid = xid or f"gex-{uuid.uuid4().hex[:8]}"
+
+    def fn(s):
+        s.add(AISystemGateException(
+            id=xid, tenant_id=tenant, ai_system_id=sid, requirement="workload_identity_enforced",
+            granted_level="bound_key", justification="A partner network without workload identity yet",
+            granted_by="admin_t1", granted_at=_now() - timedelta(days=max(1, 1 - days)),
+            expires_at=_now() + timedelta(days=days),
+            revoked_at=_now() if revoked else None, revoked_by="admin_t1" if revoked else None,
+        ))
+
+    h.seed(fn)
+    return xid
+
+
+def _network_bound(h, value=None, headers=None):
+    """Switch the tenant setting on (`value`: the request body's object)."""
+    r = h.client.patch(
+        "/v1/admin/tenants/current",
+        json={"network_bound_keys_in_production": {} if value is None else value},
+        headers=headers or h.headers(),
+    )
+    assert r.status_code == 200, r.text
+    return r
 
 
 def _get(h, gid, headers=None):
@@ -235,6 +293,27 @@ class TestGet:
             "kind": "lifecycle", "group_id": sid, "group_name": "name-sys-live", "stage": "active",
         }
 
+    def test_a_korean_high_impact_system_is_held_by_the_high_risk_floors(self, h):
+        sid = _profile(h, _group(h, "sys-kr", ai_system=True, stage="active", tier="limited"),
+                       {"korea": {"classification": "high_impact"}})
+        gid = _group(h, "rg-kr-child", parent=sid)
+        for target in (sid, gid):
+            body = _get(h, target).json()
+            assert body["effective"]["min_assurance"] == "workload_pop", target
+            assert body["sources"]["min_assurance"] == {
+                "kind": "risk_floor", "group_id": sid, "group_name": "name-sys-kr", "risk_tier": "high_impact",
+            }, target
+        # The console reads the classification beside the EU tier (a high-risk system is offered no exception).
+        assert _get(h, sid).json()["compliance_frameworks"] == {"korea": {"classification": "high_impact"}}
+        assert _get(h, gid).json()["compliance_frameworks"] == {}
+
+    def test_a_korean_system_that_is_not_high_impact_is_not(self, h):
+        sid = _profile(h, _group(h, "sys-kr-no", ai_system=True, stage="active", tier="limited"),
+                       {"korea": {"classification": "not_high_impact"}})
+        body = _get(h, sid).json()
+        assert body["effective"]["min_assurance"] == "workload"
+        assert body["sources"]["min_assurance"]["kind"] == "lifecycle"
+
     def test_a_sub_group_inherits_and_is_attributed(self, h):
         sid = _group(h, "sys-p", ai_system=True, stage="active")
         gid = _group(h, "rg-c", parent=sid)
@@ -296,13 +375,19 @@ class TestPut:
         r = h.client.put(f"/v1/admin/resource-groups/{gid}/identity-policy", json={}, headers=h.headers())
         assert r.status_code == 422
 
-    def test_an_issuer_must_be_an_oidc_idp_of_the_tenant(self, h):
+    def test_an_issuer_must_be_a_workload_issuer_of_the_tenant(self, h):
         gid = _group(h, "rg-i")
-        r = _put(h, gid, dict(STRICT, allowed_issuers=["idp-a", "idp-other", "idp-none"]))
+        r = _put(h, gid, dict(STRICT, allowed_issuers=["idp-a", "idp-other", "idp-none", "idp-login"]))
         assert r.status_code == 422, r.text
         detail = r.json()["detail"]
         assert detail["code"] == "identity_policy_unknown_issuer"
-        assert detail["issuers"] == ["idp-none", "idp-other"]
+        assert detail["issuers"] == ["idp-login", "idp-none", "idp-other"]
+
+    def test_an_aws_iam_issuer_may_be_allowed(self, h):
+        gid = _group(h, "rg-aws")
+        r = _put(h, gid, dict(STRICT, allowed_issuers=["idp-aws", "idp-a"]))
+        assert r.status_code == 200, r.text
+        assert r.json()["policy"]["allowed_issuers"] == ["idp-a", "idp-aws"]
 
     def test_a_child_cannot_relax_its_parent(self, h):
         parent = _group(h, "sys-par", ai_system=True, stage="approved",
@@ -318,6 +403,34 @@ class TestPut:
         assert first["requested"] == "key" and first["floor"] == "workload"
         assert first["source"] == {"kind": "explicit", "group_id": parent, "group_name": "name-sys-par"}
         assert _audit_rows(h, "resource_group.identity_policy.update") == []
+
+    def test_the_refused_network_classes_are_stored_sorted_and_resolved_by_union(self, h):
+        parent = _group(h, "rg-net", policy=dict(DEV_DEFAULT, key_refused_network_classes=["cloud"]))
+        child = _group(h, "rg-net-kid", parent=parent)
+        r = _put(h, child, dict(DEV_DEFAULT, key_refused_network_classes=["other", "cloud"]))
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["policy"]["key_refused_network_classes"] == ["cloud", "other"]
+        assert body["effective"]["key_refused_network_classes"] == ["cloud", "other"]
+        assert body["sources"]["key_refused_network_classes"]["kind"] == "union"
+
+    def test_a_child_cannot_drop_an_inherited_refused_class_or_the_workload_flag(self, h):
+        parent = _group(h, "rg-net2", policy=dict(DEV_DEFAULT, key_refused_network_classes=["cloud"],
+                                                   network_findings_include_workload=True))
+        child = _group(h, "rg-net2-kid", parent=parent)
+        r = _put(h, child, dict(DEV_DEFAULT, key_refused_network_classes=["other"]))
+        assert r.status_code == 422, r.text
+        fields = [p["field"] for p in r.json()["detail"]["problems"]]
+        assert fields == ["network_findings_include_workload", "key_refused_network_classes"]
+        assert _audit_rows(h, "resource_group.identity_policy.update") == []
+
+    def test_pydantic_refuses_a_malformed_refused_class_list(self, h):
+        gid = _group(h, "rg-net3")
+        for bad in (None, "cloud", ["datacenter"], ["cloud", "cloud"], [1], ["CLOUD"]):
+            assert _put(h, gid, dict(STRICT, key_refused_network_classes=bad)).status_code == 422, bad
+        missing = {k: v for k, v in STRICT.items() if k != "key_refused_network_classes"}
+        assert _put(h, gid, missing).status_code == 422
+        assert _put(h, gid, dict(STRICT, network_findings_include_workload="true")).status_code == 422
 
     def test_an_explicit_policy_cannot_relax_the_production_floor(self, h):
         sid = _group(h, "sys-act", ai_system=True, stage="active")
@@ -584,6 +697,383 @@ class TestSummary:
         assert hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=nobody).status_code == 403
         reader = hs.limited_headers("t1", [Permission.IDENTITY_POLICY_READ])
         assert hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=reader).status_code == 200
+
+
+def _exchange(tenant, group, *, issued=True, endpoint="/v1/auth/token", days_ago=0.5):
+    """The audit row the core writes for one token exchange
+    (`POST /v1/auth/token`, grant `token_exchange`): type `oauth`, subtype
+    `token_exchange`, an authentication event. An issued token names the
+    parent workload credential; a refused exchange carries no verified
+    subject, so its credential is `anonymous`."""
+    return ProxyLog(
+        id=str(uuid.uuid4()),
+        tenant_id=tenant,
+        timestamp=_now() - timedelta(days=days_ago),
+        proxy_type="oauth",
+        proxy_subtype="token_exchange",
+        request_id=str(uuid.uuid4()),
+        end_user_session_id="",
+        http_method="POST",
+        endpoint=endpoint,
+        http_status_code=200 if issued else 401,
+        success=issued,
+        error_message=None if issued else "the subject token's signature does not verify",
+        is_auth_event=True,
+        agent_authz_decision="allow" if issued else "deny",
+        resource_group_id=group,
+        credential_kind="workload_token" if issued else "anonymous",
+        credential_assurance="workload" if issued else None,
+        credential_ref="token:idp-a:spiffe://x/agent" if issued else None,
+        actor_agent_id="agent-1" if issued else None,
+    )
+
+
+class TestCredentialExchangesAreNotCalls:
+    """A token exchange mints a credential; it is no call of the AI System.
+    The summary, the credentials list and the assurance report count the
+    calls made with the credential, never the exchange that issued it, by
+    the row's type and subtype (never by its path)."""
+
+    def _seed(self, h):
+        sid = _group(h, "sys-x", ai_system=True, stage="approved")
+        _group(h, "rg-x-child", parent=sid)
+
+        def fn(s):
+            s.add_all([
+                # The real calls: one with the workload credential, two with a key.
+                _row("t1", "rg-x-child", kind="workload_token", level="workload",
+                     ref="token:idp-a:spiffe://x/agent", outcome="met", agent="agent-1"),
+                _row("t1", sid, kind="api_key", level="key", ref="api_key:k1", outcome="met",
+                     api_key_id="k1", name="k1"),
+                _row("t1", sid, kind="api_key", level="key", ref="api_key:k1", outcome="below_policy",
+                     api_key_id="k1", name="k1"),
+                # Exchanges: issued, refused (an error, an anonymous credential),
+                # and two on other spellings of the path.
+                _exchange("t1", "rg-x-child"),
+                _exchange("t1", sid),
+                _exchange("t1", sid, issued=False),
+                _exchange("t1", sid, endpoint="/v1/auth/token/"),
+                _exchange("t1", sid, endpoint="/V1/Auth/Token?grant_type=token_exchange"),
+            ])
+            # Real calls whose paths only look like the exchange's.
+            lookalike = _row("t1", sid, kind="api_key", level="key", ref="api_key:k2", outcome="met",
+                             api_key_id="k2", name="k2")
+            lookalike.endpoint = "/v1/auth/token"
+            tool = _row("t1", sid, kind="api_key", level="key", ref="api_key:k2", outcome="met",
+                        api_key_id="k2", name="k2")
+            tool.proxy_type = "mcp"
+            tool.endpoint = "/v1/mcp/idp-tools/auth/token"
+            s.add_all([lookalike, tool])
+
+        h.seed(fn)
+        return sid
+
+    def test_the_summary_counts_only_the_real_calls(self, hs):
+        sid = self._seed(hs)
+        r = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers())
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["calls_by_level"] == {"key": 4, "bound_key": 0, "workload": 1, "workload_pop": 0,
+                                          "outside_ladder": 0}
+        assert body["outcomes"] == {"met": 4, "below_policy": 1, "refused": 0, "exempt": 0}
+        assert body["credentials"] == 3  # the workload credential, k1, k2
+        assert body["network_attributed_share"] == 0.0
+
+    def test_a_system_with_only_exchanges_has_no_calls(self, hs):
+        sid = _group(hs, "sys-only-exchanges", ai_system=True, stage="approved")
+        hs.seed(lambda s: s.add_all([_exchange("t1", sid), _exchange("t1", sid, issued=False)]))
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers()).json()
+        assert sum(body["calls_by_level"].values()) == 0
+        assert sum(body["outcomes"].values()) == 0
+        assert body["credentials"] == 0
+        assert body["network_attributed_share"] is None
+        listed = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        assert listed["total"] == 0 and listed["items"] == []
+
+    def test_the_credentials_list_counts_only_the_real_calls(self, hs):
+        sid = self._seed(hs)
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        by_ref = {i["credential_ref"]: i for i in body["items"]}
+        assert body["total"] == 3 and set(by_ref) == {"token:idp-a:spiffe://x/agent", "api_key:k1", "api_key:k2"}
+        assert by_ref["token:idp-a:spiffe://x/agent"]["calls"] == 1
+        assert by_ref["api_key:k1"]["calls"] == 2
+        assert by_ref["api_key:k2"]["calls"] == 2
+
+    def test_the_assurance_report_counts_only_the_real_calls(self, hs):
+        from app.services import ai_system_assurance as assurance
+
+        sid = self._seed(hs)
+
+        def check(s):
+            system = s.query(ResourceGroup).filter_by(id=sid).one()
+            section = assurance.identity_assurance_section(s, system, since=_now() - timedelta(days=7))
+            assert section["calls_by_level"]["workload"] == 1
+            assert section["calls_by_level"]["key"] == 4
+            assert section["calls_by_level"]["outside_ladder"] == 0
+
+        hs.seed(check)
+
+
+def _grant(tenant, group, grant, *, issued=True, days_ago=0.5):
+    """The audit row the core writes for one grant of the MCP OAuth proxy:
+    type `oauth`, subtype = the grant (`authorization_code` and
+    `refresh_token` on `POST /v1/proxy/oauth/{server}/{idp}/token`,
+    `client_credentials` for the service token the gateway acquires for a
+    caller's MCP call), with `oauth_flow_type` the same grant. The core
+    writes the endpoint relative to the proxy's mount. An issued grant
+    carries the caller's credential (the agent's key); a refused one too,
+    so only the subtype can tell it from a call."""
+    return ProxyLog(
+        id=str(uuid.uuid4()),
+        tenant_id=tenant,
+        timestamp=_now() - timedelta(days=days_ago),
+        proxy_type="oauth",
+        proxy_subtype=grant,
+        oauth_flow_type=grant,
+        idp_server_id="idp-login",
+        server_id="srv-oauth",
+        request_id=str(uuid.uuid4()),
+        end_user_session_id="",
+        http_method="POST",
+        endpoint="/srv-oauth/idp-login/client_credentials" if grant == "client_credentials"
+        else "/srv-oauth/idp-login/token",
+        http_status_code=200 if issued else 502,
+        success=issued,
+        error_message=None if issued else "the IdP refused the grant",
+        is_auth_event=True,
+        resource_group_id=group,
+        credential_kind="api_key",
+        credential_assurance="key",
+        credential_ref="api_key:k1",
+        credential_policy_outcome="met",
+        api_key_id="k1",
+        api_key_name="k1",
+    )
+
+
+class TestEveryCredentialExchangeIsNotACall:
+    """The summary, the credentials list and the
+    assurance report leave out EVERY credential exchange, not only the token
+    exchange: the MCP OAuth proxy's authorization-code and refresh grants and
+    the gateway's client-credentials grant, issued or refused. Told by the
+    row's type and subtype, one predicate for all three views; the calls made
+    through the proxy, an `oauth`-typed refusal of a call and the token
+    exchange's own case keep their counts."""
+
+    GRANTS = ("authorization_code", "refresh_token", "client_credentials")
+
+    def _seed(self, h):
+        sid = _group(h, "sys-g", ai_system=True, stage="approved")
+        _group(h, "rg-g-child", parent=sid)
+
+        def fn(s):
+            rows = [
+                # The real calls: one LLM call with k1, one MCP call through
+                # the proxy with k1 (stamped with the service token's flow,
+                # as the core stamps it), one MCP call with the workload token.
+                _row("t1", sid, kind="api_key", level="key", ref="api_key:k1", outcome="met",
+                     api_key_id="k1", name="k1"),
+                _row("t1", "rg-g-child", kind="workload_token", level="workload",
+                     ref="token:idp-a:spiffe://x/agent", outcome="met", agent="agent-1"),
+            ]
+            mcp = _row("t1", sid, kind="api_key", level="key", ref="api_key:k1", outcome="below_policy",
+                       api_key_id="k1", name="k1")
+            mcp.proxy_type = "mcp"
+            mcp.endpoint = "/v1/proxy/mcp/srv-oauth"
+            mcp.oauth_flow_type = "client_credentials"
+            mcp.idp_server_id = "idp-login"
+            # An MCP call whose subtype happens to spell a grant: not an
+            # `oauth` row, so a call.
+            odd = _row("t1", sid, kind="api_key", level="key", ref="api_key:k2", outcome="met",
+                       api_key_id="k2", name="k2")
+            odd.proxy_type = "mcp"
+            odd.proxy_subtype = "refresh_token"
+            odd.endpoint = "/v1/proxy/mcp/srv-oauth"
+            # An `oauth`-typed refusal of a call (the credential refusal's
+            # fallback surface) on the very token path: no grant subtype,
+            # so a call, whatever its path.
+            refusal = _row("t1", sid, kind="api_key", level="key", ref="api_key:k2", outcome="refused",
+                           api_key_id="k2", name="k2")
+            refusal.proxy_type = "oauth"
+            refusal.endpoint = "/v1/proxy/oauth/srv-oauth/idp-login/token"
+            refusal.success = False
+            rows += [mcp, odd, refusal]
+            # Every grant, issued and refused, and one token exchange.
+            for grant in self.GRANTS:
+                rows += [_grant("t1", sid, grant), _grant("t1", "rg-g-child", grant, issued=False)]
+            rows.append(_exchange("t1", sid))
+            s.add_all(rows)
+
+        h.seed(fn)
+        return sid
+
+    def test_the_summary_counts_only_the_real_calls(self, hs):
+        sid = self._seed(hs)
+        r = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers())
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["calls_by_level"] == {"key": 4, "bound_key": 0, "workload": 1, "workload_pop": 0,
+                                          "outside_ladder": 0}
+        assert body["outcomes"] == {"met": 3, "below_policy": 1, "refused": 1, "exempt": 0}
+        assert body["credentials"] == 3  # the workload credential, k1, k2
+
+    def test_the_credentials_list_counts_only_the_real_calls(self, hs):
+        sid = self._seed(hs)
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        by_ref = {i["credential_ref"]: i["calls"] for i in body["items"]}
+        assert by_ref == {"token:idp-a:spiffe://x/agent": 1, "api_key:k1": 2, "api_key:k2": 2}
+
+    def test_the_assurance_report_counts_only_the_real_calls(self, hs):
+        from app.services import ai_system_assurance as assurance
+
+        sid = self._seed(hs)
+
+        def check(s):
+            system = s.query(ResourceGroup).filter_by(id=sid).one()
+            section = assurance.identity_assurance_section(s, system, since=_now() - timedelta(days=7))
+            assert section["calls_by_level"]["key"] == 4
+            assert section["calls_by_level"]["workload"] == 1
+            assert section["calls_by_level"]["outside_ladder"] == 0
+
+        hs.seed(check)
+
+    @pytest.mark.parametrize("grant", GRANTS)
+    def test_a_system_with_only_grants_has_no_calls(self, hs, grant):
+        sid = _group(hs, f"sys-only-{grant}", ai_system=True, stage="approved")
+        hs.seed(lambda s: s.add_all([_grant("t1", sid, grant), _grant("t1", sid, grant, issued=False)]))
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers()).json()
+        assert sum(body["calls_by_level"].values()) == 0
+        assert sum(body["outcomes"].values()) == 0
+        assert body["credentials"] == 0
+        listed = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        assert listed["total"] == 0 and listed["items"] == []
+
+    def test_one_predicate_names_every_credential_exchange(self):
+        """The summary, the credentials list and the report share one
+        predicate, and it names each exchange subtype the core writes."""
+        from app.constants.proxy import CREDENTIAL_EXCHANGE_SUBTYPES, ProxySubtype
+        from app.services.governed_calls import not_a_credential_exchange_sql
+
+        assert CREDENTIAL_EXCHANGE_SUBTYPES == (
+            ProxySubtype.TOKEN_EXCHANGE,
+            ProxySubtype.AUTHORIZATION_CODE,
+            ProxySubtype.REFRESH_TOKEN,
+            ProxySubtype.CLIENT_CREDENTIALS,
+            ProxySubtype.TOKEN_REQUEST,
+        )
+        sql = not_a_credential_exchange_sql("pl")
+        for subtype in CREDENTIAL_EXCHANGE_SUBTYPES:
+            assert f"'{subtype.value}'" in sql
+        assert "endpoint" not in sql
+
+
+def _interrupted(tenant, group, subtype, *, proxy_type="oauth", endpoint=None, days_ago=0.5):
+    """The row the core writes for a request interrupted mid-exchange: the
+    client disconnected or the handler was dropped (the exchange's own guard,
+    `proxy_logger::ExchangeInFlight`), or the gateway stopped (the next
+    process, from the call's intent). Outcome `interrupted`, no answer
+    (status 0), not a success; typed by the classification the request had
+    when it stopped (`token_request` on the MCP OAuth proxy's token endpoint
+    before its grant was read). It carries the caller's key, as an
+    interrupted call does, so only its type and subtype tell it from one."""
+    return ProxyLog(
+        id=f"intr-{uuid.uuid4()}",
+        tenant_id=tenant,
+        timestamp=_now() - timedelta(days=days_ago),
+        proxy_type=proxy_type,
+        proxy_subtype=subtype,
+        oauth_flow_type=subtype if subtype in ("authorization_code", "refresh_token",
+                                               "client_credentials") else None,
+        request_id=str(uuid.uuid4()),
+        end_user_session_id="",
+        http_method="POST",
+        endpoint=endpoint or ("/v1/auth/token" if subtype == "token_exchange"
+                              else "/v1/proxy/oauth/srv-oauth/idp-login/token"),
+        http_status_code=0,
+        success=False,
+        error_type="interrupted",
+        error_message="The gateway stopped while this call was in flight",
+        custom_metadata={"interrupted": True},
+        is_auth_event=proxy_type == "oauth",
+        resource_group_id=group,
+        credential_kind="api_key",
+        credential_assurance="key",
+        credential_ref="api_key:k1",
+        credential_policy_outcome="met",
+        api_key_id="k1",
+        api_key_name="k1",
+    )
+
+
+class TestAnInterruptedExchangeIsNotACall:
+    """An exchange's subtype is set when its
+    route is classified, not when it completes, so the row of a request
+    interrupted mid-exchange (client disconnect, dropped handler, gateway
+    stop) carries it and the one predicate leaves it out of the summary, the
+    credentials list and the assurance report, on SQLite and Postgres. An
+    interrupted call that is not an exchange still counts."""
+
+    SUBTYPES = ("token_exchange", "authorization_code", "refresh_token", "client_credentials",
+                "token_request")
+
+    def _seed(self, h):
+        sid = _group(h, "sys-intr", ai_system=True, stage="approved")
+        _group(h, "rg-intr-child", parent=sid)
+
+        def fn(s):
+            rows = [
+                # One real call, and one MCP call interrupted mid-flight: a call.
+                _row("t1", sid, kind="api_key", level="key", ref="api_key:k1", outcome="met",
+                     api_key_id="k1", name="k1"),
+                _interrupted("t1", sid, None, proxy_type="mcp", endpoint="/v1/proxy/mcp/srv-oauth"),
+                # An `oauth` row interrupted with no exchange subtype (a
+                # refusal surface, not an exchange): a call, whatever its path.
+                _interrupted("t1", sid, None),
+            ]
+            for subtype in self.SUBTYPES:
+                rows += [_interrupted("t1", sid, subtype), _interrupted("t1", "rg-intr-child", subtype)]
+            s.add_all(rows)
+
+        h.seed(fn)
+        return sid
+
+    def test_the_summary_leaves_out_every_interrupted_exchange(self, hs):
+        sid = self._seed(hs)
+        r = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers())
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["calls_by_level"]["key"] == 3
+        assert sum(body["calls_by_level"].values()) == 3
+        assert body["outcomes"]["met"] == 3
+        assert body["credentials"] == 1
+
+    def test_the_credentials_list_leaves_out_every_interrupted_exchange(self, hs):
+        sid = self._seed(hs)
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        assert {i["credential_ref"]: i["calls"] for i in body["items"]} == {"api_key:k1": 3}
+
+    def test_the_assurance_report_leaves_out_every_interrupted_exchange(self, hs):
+        from app.services import ai_system_assurance as assurance
+
+        sid = self._seed(hs)
+
+        def check(s):
+            system = s.query(ResourceGroup).filter_by(id=sid).one()
+            section = assurance.identity_assurance_section(s, system, since=_now() - timedelta(days=7))
+            assert section["calls_by_level"]["key"] == 3
+
+        hs.seed(check)
+
+    @pytest.mark.parametrize("subtype", SUBTYPES)
+    def test_a_system_with_only_interrupted_exchanges_has_no_calls(self, hs, subtype):
+        sid = _group(hs, f"sys-intr-{subtype}", ai_system=True, stage="approved")
+        hs.seed(lambda s: s.add_all([_interrupted("t1", sid, subtype), _interrupted("t1", sid, subtype)]))
+        body = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/summary", headers=hs.headers()).json()
+        assert sum(body["calls_by_level"].values()) == 0
+        assert sum(body["outcomes"].values()) == 0
+        assert body["credentials"] == 0
+        listed = hs.client.get(f"/v1/admin/ai-systems/{sid}/identity/credentials", headers=hs.headers()).json()
+        assert listed["total"] == 0 and listed["items"] == []
 
 
 # ---------------------------------------------------------------------------

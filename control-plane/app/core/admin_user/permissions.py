@@ -87,6 +87,11 @@ class Permission(enum.Enum):
     ADMIN_USER_UPDATE = "admin:user:update"
     ADMIN_USER_DELETE = "admin:user:delete"
     ADMIN_AUDIT_READ = "admin:audit:read"
+    ADMIN_MFA_RESET = "admin:mfa:reset"
+
+    # Service accounts (automation's own principal for the admin API)
+    SERVICE_ACCOUNT_READ = "service_account:read"
+    SERVICE_ACCOUNT_MANAGE = "service_account:manage"
 
     # End User Management
     END_USER_READ = "enduser:read"
@@ -119,6 +124,10 @@ class Permission(enum.Enum):
     # be able to pull the handle without also being able to reconfigure the
     # groups they are watching.
     RUN_ABORT = "run:abort"
+    # Decoding a run handle: the principal and the AI System it holds are
+    # what the gateway keeps opaque. Not read-only, so the read-only roles
+    # never hold it; every use is audited.
+    RUN_INSPECT_HANDLE = "run:inspect_handle"
 
     # Role Management (Database-Driven)
     ROLES_CREATE = "roles:create"
@@ -133,11 +142,27 @@ class Permission(enum.Enum):
     GATEWAY_CONFIG_UPDATE = "gateway:config:update"
     GATEWAY_STATUS_READ = "gateway:status:read"
 
+    # Exchange rates for declared prices: a price table may be declared in
+    # any ISO 4217 currency, and the tenant's rates convert it to US dollars.
+    # Setting a rate converts again every price table declared in that
+    # currency, so it is its own grant, not an MCP server, skill or card edit.
+    CURRENCY_RATE_READ = "currency_rate:read"
+    CURRENCY_RATE_MANAGE = "currency_rate:manage"
+
     # Agent Skill Management
     AGENT_SKILL_READ = "agent_skill:read"
     AGENT_SKILL_CREATE  = "agent_skill:create"
     AGENT_SKILL_UPDATE  = "agent_skill:update"
     AGENT_SKILL_DELETE  = "agent_skill:delete"
+    # Publication is review, not authoring: a version is published by a
+    # holder of this permission, and passes admission (the tenant's
+    # admission policy may require a publisher who is not one of the
+    # version's authors). `agent_skill:update` never publishes.
+    AGENT_SKILL_PUBLISH = "agent_skill:publish"
+    # The admission policy (required scanners, severity threshold,
+    # freshness, trusted origins, separation of duties) and its exceptions:
+    # what may be published at all, so not an author's or a publisher's.
+    AGENT_SKILL_ADMISSION_MANAGE = "agent_skill:admission:manage"
 
     # LLM/AI Model Management
     AI_MODEL_CREATE = "ai:model:create"
@@ -162,6 +187,8 @@ class Permission(enum.Enum):
     A2A_CARD_REVOKE = "a2a:card:revoke"
     A2A_CARD_IMPORT = "a2a:card:import"
     A2A_TENANT_KEY_READ = "a2a:tenant_key:read"
+    A2A_TENANT_KEY_ROTATE = "a2a:tenant_key:rotate"
+    A2A_SETTINGS_UPDATE = "a2a:settings:update"
     # Delegation-graph (Mission Control) observability.
     A2A_DELEGATION_READ = "a2a:delegation:read"
     # Stateful task registry (read-only; proxy writes rows).
@@ -174,11 +201,21 @@ class Permission(enum.Enum):
     # Agent Identity — agents as governable principals + per-agent grants.
     AGENT_IDENTITY_READ = "agent_identity:read"
     AGENT_IDENTITY_WRITE = "agent_identity:write"
+    AGENT_IDENTITY_DELETE = "agent_identity:delete"
 
     # Identity policy — what credentials a group's traffic must present
     # (per group, and the tenant's identity default).
     IDENTITY_POLICY_READ = "identity_policy:read"
     IDENTITY_POLICY_MANAGE = "identity_policy:manage"
+
+    # Partner integrations — integration sources (their trust policy) and
+    # the credentials partners post findings with.
+    INTEGRATION_CREDENTIALS_READ = "integration_credentials:read"
+    INTEGRATION_CREDENTIALS_MANAGE = "integration_credentials:manage"
+    # Run policies — rules over what happened earlier in a run, the fact
+    # extractors they read, and which fact sources are trusted.
+    RUN_POLICY_READ = "run_policy:read"
+    RUN_POLICY_MANAGE = "run_policy:manage"
 
     # Semantic Governance Policy — NL/LLM-judged policy.
     SEMANTIC_POLICY_READ = "semantic_policy:read"
@@ -210,6 +247,13 @@ class Permission(enum.Enum):
     EVIDENCE_MANAGE = "evidence:manage"
     COMPLIANCE_READ = "compliance:read"
     COMPLIANCE_MANAGE = "compliance:manage"
+
+    # The installation keyring: its versions and the re-encryption job's
+    # report (read), and the rotation (stage, activate, retire). What every
+    # tenant shares: the endpoints also require the installation's operator
+    # (`require_installation_operator`).
+    KEYRING_READ = "keyring:read"
+    KEYRING_MANAGE = "keyring:manage"
 
     # System Administration
     SYSTEM_ADMIN = "system:admin"
@@ -312,6 +356,15 @@ PERMISSION_DESCRIPTIONS = {
     Permission.ADMIN_USER_UPDATE: "Modify admin user accounts and settings",
     Permission.ADMIN_USER_DELETE: "Delete or deactivate admin user accounts",
     Permission.ADMIN_AUDIT_READ: "Access audit logs and compliance data",
+    Permission.ADMIN_MFA_RESET: (
+        "Request or approve the reset of another administrator's two-factor authentication "
+        "(a tenant administrator's reset needs a second administrator's approval)"
+    ),
+    Permission.SERVICE_ACCOUNT_READ: "View service accounts and their tokens (never a token's secret)",
+    Permission.SERVICE_ACCOUNT_MANAGE: (
+        "Create, change and delete service accounts, and issue and revoke their admin API tokens "
+        "(never with a permission the administrator does not hold)"
+    ),
 
     # End Users
     Permission.END_USER_READ: "View end user accounts and profiles",
@@ -335,6 +388,7 @@ PERMISSION_DESCRIPTIONS = {
     Permission.RESOURCE_GROUP_MEMBERS_ADD: "Add users to resource groups",
     Permission.RESOURCE_GROUP_MEMBERS_REMOVE: "Remove users from resource groups",
     Permission.RUN_ABORT: "Stop an in-flight run",
+    Permission.RUN_INSPECT_HANDLE: "Decode a run handle: the run, principal and AI System it holds (audited)",
 
     # Role Management
     Permission.ROLES_CREATE: "Create new custom roles",
@@ -348,6 +402,19 @@ PERMISSION_DESCRIPTIONS = {
     Permission.GATEWAY_CONFIG_READ: "View gateway configuration settings",
     Permission.GATEWAY_CONFIG_UPDATE: "Modify gateway configuration",
     Permission.GATEWAY_STATUS_READ: "Access gateway system status and health",
+    Permission.CURRENCY_RATE_READ: "View the exchange rates declared prices are converted at, and their history",
+    Permission.CURRENCY_RATE_MANAGE: (
+        "Set an exchange rate for declared prices (converts again every price table declared "
+        "in that currency)"
+    ),
+    Permission.AGENT_SKILL_PUBLISH: (
+        "Publish an Agent Skill version (it passes the tenant's admission policy: scans, "
+        "trusted origins, a publisher who is not one of its authors), and choose which "
+        "published version a name reaches: select the active version, pin a group"
+    ),
+    Permission.AGENT_SKILL_ADMISSION_MANAGE: (
+        "Change the Agent Skill admission policy and grant or revoke its exceptions"
+    ),
 
     # AI/LLM Models
     Permission.AI_MODEL_CREATE: "Register new AI/LLM models",
@@ -368,10 +435,12 @@ PERMISSION_DESCRIPTIONS = {
     Permission.A2A_CARD_CREATE: "Create new A2A agent card entries",
     Permission.A2A_CARD_UPDATE: "Update A2A agent card metadata or body",
     Permission.A2A_CARD_DELETE: "Delete A2A agent card entries (hard delete)",
-    Permission.A2A_CARD_SIGN: "Sign A2A agent cards with the tenant's Ed25519 key",
+    Permission.A2A_CARD_SIGN: "Sign A2A agent cards with the tenant's card signing keys",
     Permission.A2A_CARD_REVOKE: "Revoke A2A agent cards (terminal)",
     Permission.A2A_CARD_IMPORT: "Import A2A agent cards from external .well-known URLs",
-    Permission.A2A_TENANT_KEY_READ: "View the tenant's A2A public signing key",
+    Permission.A2A_TENANT_KEY_READ: "View the tenant's A2A card signing keys and JWK Set",
+    Permission.A2A_TENANT_KEY_ROTATE: "Rotate and retire the tenant's A2A card signing keys",
+    Permission.A2A_SETTINGS_UPDATE: "Change the tenant's A2A card trust settings (require signed cards)",
     Permission.A2A_DELEGATION_READ: "View A2A delegation graphs in Mission Control",
     Permission.A2A_TASK_READ: "View A2A v1.0 stateful tasks",
 
@@ -386,6 +455,9 @@ PERMISSION_DESCRIPTIONS = {
     Permission.AGENT_IDENTITY_WRITE: (
         "Create/update/revoke agent identities, grants, and resource-group memberships"
     ),
+    Permission.AGENT_IDENTITY_DELETE: (
+        "Delete agent identities (kept as tombstones; their grants and memberships removed, their keys revoked)"
+    ),
 
     # Identity policy
     Permission.IDENTITY_POLICY_READ: (
@@ -394,6 +466,25 @@ PERMISSION_DESCRIPTIONS = {
     ),
     Permission.IDENTITY_POLICY_MANAGE: (
         "Set a group's identity policy and the tenant's identity default"
+    ),
+
+    # Partner integrations
+    Permission.INTEGRATION_CREDENTIALS_READ: (
+        "View integration sources, their trust policy, and the credentials partners post findings with "
+        "(never a secret)"
+    ),
+    Permission.INTEGRATION_CREDENTIALS_MANAGE: (
+        "Create, rotate, renew, suspend, reinstate and revoke integration credentials, and change a source's trust policy"
+    ),
+    # Run policies
+    Permission.RUN_POLICY_READ: (
+        "View an AI System's run policies, fact extractors, their recent decisions and backtest results, "
+        "and test an extractor against a result"
+    ),
+    Permission.RUN_POLICY_MANAGE: (
+        "Create, change and delete run policies and fact extractors, start and cancel backtests, have "
+        "policies proposed, and (with the source's update permission) mark MCP servers, tools, skills "
+        "and agent cards as trusted fact sources"
     ),
 
     # Semantic Governance Policy
@@ -441,6 +532,11 @@ PERMISSION_DESCRIPTIONS = {
     ),
 
     # System
+    Permission.KEYRING_READ: "View the installation keyring: key versions, their states and what is left to re-encrypt",
+    Permission.KEYRING_MANAGE: (
+        "Rotate the installation keyring: stage, activate and retire key versions, and run the "
+        "re-encryption job (the installation's operator only)"
+    ),
     Permission.SYSTEM_ADMIN: "Complete system administration access (super admin only)",
     Permission.PLATFORM_CATALOG_MANAGE: "Manage the installation's global model and MCP catalogs (single-tenant installations)",
 
@@ -522,6 +618,9 @@ PERMISSION_READ_ONLY = {
     Permission.ADMIN_USER_UPDATE: False,
     Permission.ADMIN_USER_DELETE: False,
     Permission.ADMIN_AUDIT_READ: True,
+    Permission.ADMIN_MFA_RESET: False,
+    Permission.SERVICE_ACCOUNT_READ: True,
+    Permission.SERVICE_ACCOUNT_MANAGE: False,
     Permission.END_USER_READ: True,
     Permission.END_USER_UPDATE: False,
     Permission.END_USER_DELETE: False,
@@ -539,6 +638,7 @@ PERMISSION_READ_ONLY = {
     Permission.RESOURCE_GROUP_MEMBERS_ADD: False,
     Permission.RESOURCE_GROUP_MEMBERS_REMOVE: False,
     Permission.RUN_ABORT: False,
+    Permission.RUN_INSPECT_HANDLE: False,
     Permission.ROLES_CREATE: False,
     Permission.ROLES_READ: True,
     Permission.ROLES_UPDATE: False,
@@ -548,10 +648,14 @@ PERMISSION_READ_ONLY = {
     Permission.GATEWAY_CONFIG_READ: True,
     Permission.GATEWAY_CONFIG_UPDATE: False,
     Permission.GATEWAY_STATUS_READ: True,
+    Permission.CURRENCY_RATE_READ: True,
+    Permission.CURRENCY_RATE_MANAGE: False,
     Permission.AGENT_SKILL_READ: True,
     Permission.AGENT_SKILL_CREATE: False,
     Permission.AGENT_SKILL_UPDATE: False,
     Permission.AGENT_SKILL_DELETE: False,
+    Permission.AGENT_SKILL_PUBLISH: False,
+    Permission.AGENT_SKILL_ADMISSION_MANAGE: False,
     Permission.AI_MODEL_CREATE: False,
     Permission.AI_MODEL_READ: True,
     Permission.AI_MODEL_UPDATE: False,
@@ -570,14 +674,21 @@ PERMISSION_READ_ONLY = {
     Permission.A2A_CARD_REVOKE: False,
     Permission.A2A_CARD_IMPORT: False,
     Permission.A2A_TENANT_KEY_READ: True,
+    Permission.A2A_TENANT_KEY_ROTATE: False,
+    Permission.A2A_SETTINGS_UPDATE: False,
     Permission.A2A_DELEGATION_READ: True,
     Permission.A2A_TASK_READ: True,
     Permission.AI_ASSET_READ: True,
     Permission.AI_ASSET_WRITE: False,
     Permission.AGENT_IDENTITY_READ: True,
     Permission.AGENT_IDENTITY_WRITE: False,
+    Permission.AGENT_IDENTITY_DELETE: False,
     Permission.IDENTITY_POLICY_READ: True,
     Permission.IDENTITY_POLICY_MANAGE: False,
+    Permission.INTEGRATION_CREDENTIALS_READ: True,
+    Permission.INTEGRATION_CREDENTIALS_MANAGE: False,
+    Permission.RUN_POLICY_READ: True,
+    Permission.RUN_POLICY_MANAGE: False,
     Permission.SEMANTIC_POLICY_READ: True,
     Permission.SEMANTIC_POLICY_WRITE: False,
     Permission.ASSURANCE_INBOX_READ: True,
@@ -592,6 +703,8 @@ PERMISSION_READ_ONLY = {
     Permission.EVIDENCE_MANAGE: False,
     Permission.COMPLIANCE_READ: True,
     Permission.COMPLIANCE_MANAGE: False,
+    Permission.KEYRING_READ: True,
+    Permission.KEYRING_MANAGE: False,
     Permission.SYSTEM_ADMIN: False,
     Permission.PLATFORM_CATALOG_MANAGE: False,
     Permission.SYSTEM_READ: True,

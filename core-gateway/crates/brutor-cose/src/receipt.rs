@@ -22,9 +22,9 @@
 
 use crate::CoseError;
 use crate::cbor::{self, Value, as_bytes, as_i64, as_u64, bytes, int};
+use crate::key::{LocalKey, PublicKey};
 use crate::merkle::{self, Hash};
-use crate::sign1::{self, CoseSign1, alg, cwt, label};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use crate::sign1::{self, CoseSign1, cwt, label};
 
 pub const VDS_RFC9162_SHA256: i64 = 1;
 pub const VDS_CCF_LEDGER_SHA256: i64 = 2;
@@ -84,13 +84,13 @@ pub fn decode_inclusion_proof(raw: &[u8]) -> Result<InclusionProof, CoseError> {
     })
 }
 
-/// Build a receipt over `root` for `proof`, signed with Ed25519. This is
+/// Build a receipt over `root` for `proof`, signed with a local key. This is
 /// what a transparency service does; we use it for `brutor-witness`
 /// parity tests and for self-issued receipts in the trial bundle.
 pub fn build_receipt(
     proof: &InclusionProof,
     root: &Hash,
-    key: &SigningKey,
+    key: &LocalKey,
     iat: Option<i64>,
 ) -> Result<Vec<u8>, CoseError> {
     let mut protected = vec![(int(label::VDS), int(VDS_RFC9162_SHA256))];
@@ -107,7 +107,7 @@ pub fn build_receipt(
             Value::Array(vec![bytes(&encode_inclusion_proof(proof)?)]),
         )])?,
     )];
-    let mut s = sign1::sign_ed25519(protected, unprotected, Some(root), key)?;
+    let mut s = sign1::sign_local(protected, unprotected, Some(root), key)?;
     s.payload = None; // detached
     s.encode()
 }
@@ -119,14 +119,15 @@ pub struct ReceiptResult {
     pub tree_size: Option<u64>,
     pub leaf_index: Option<u64>,
     pub iat: Option<i64>,
-    /// Protected labels outside {1, 2, 15, 395}: vendor-private, surfaced, untrusted.
+    /// Protected labels outside {1, 2, 4, 15, 395}: vendor-private, surfaced, untrusted.
     pub vendor_ext: Vec<(i64, Value)>,
     pub errors: Vec<String>,
 }
 
 /// Verify a receipt for `leaf` (already hashed per RFC 6962) under a key
-/// the caller already trusts. Never panics; returns a structured result.
-pub fn verify_receipt(raw: &[u8], leaf: &Hash, key: &VerifyingKey) -> ReceiptResult {
+/// the caller already trusts (EdDSA or ES256; the receipt must declare the
+/// key's algorithm). Never panics; returns a structured result.
+pub fn verify_receipt(raw: &[u8], leaf: &Hash, key: &PublicKey) -> ReceiptResult {
     let mut r = ReceiptResult::default();
     let s = match CoseSign1::decode(raw) {
         Ok(s) => s,
@@ -139,7 +140,7 @@ pub fn verify_receipt(raw: &[u8], leaf: &Hash, key: &VerifyingKey) -> ReceiptRes
         r.errors.push("MISSING_ALG".into());
         return r;
     };
-    if a != alg::EDDSA {
+    if a != key.alg() {
         r.errors.push(format!("UNSUPPORTED_ALG:{a}"));
         return r;
     }
@@ -149,7 +150,14 @@ pub fn verify_receipt(raw: &[u8], leaf: &Hash, key: &VerifyingKey) -> ReceiptRes
     if let Value::Map(entries) = &s.protected {
         for (k, v) in entries {
             if let Some(l) = as_i64(k)
-                && ![label::ALG, label::CRIT, label::CWT_CLAIMS, label::VDS].contains(&l)
+                && ![
+                    label::ALG,
+                    label::CRIT,
+                    label::KID,
+                    label::CWT_CLAIMS,
+                    label::VDS,
+                ]
+                .contains(&l)
             {
                 r.vendor_ext.push((l, v.clone()));
             }
@@ -201,7 +209,7 @@ pub fn verify_receipt(raw: &[u8], leaf: &Hash, key: &VerifyingKey) -> ReceiptRes
             }
         };
     r.root = Some(root);
-    match s.verify_ed25519(key, Some(&root)) {
+    match s.verify(key, Some(&root)) {
         Ok(()) => r.ok = true,
         Err(_) => r.errors.push("BAD_RECEIPT_SIGNATURE".into()),
     }
@@ -215,7 +223,7 @@ mod tests {
 
     #[test]
     fn build_and_verify_receipt() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = LocalKey::ed25519(&[3u8; 32]);
         let leaves: Vec<Hash> = (0..8u8).map(|i| leaf_hash(&[i])).collect();
         let root = tree_hash(&leaves);
         let proof = InclusionProof {
@@ -224,24 +232,42 @@ mod tests {
             path: inclusion_path(2, &leaves),
         };
         let raw = build_receipt(&proof, &root, &key, Some(1_760_000_000)).unwrap();
-        let res = verify_receipt(&raw, &leaves[2], &key.verifying_key());
+        let res = verify_receipt(&raw, &leaves[2], key.public_key());
         assert!(res.ok, "{:?}", res.errors);
         assert_eq!(res.root, Some(root));
         assert_eq!(res.iat, Some(1_760_000_000));
         assert!(res.vendor_ext.is_empty());
 
         // wrong leaf ⇒ root mismatch surfaces as a signature failure over a different root
-        let bad = verify_receipt(&raw, &leaves[3], &key.verifying_key());
+        let bad = verify_receipt(&raw, &leaves[3], key.public_key());
         assert!(!bad.ok);
         // wrong key
-        let other = SigningKey::from_bytes(&[4u8; 32]);
-        let bad = verify_receipt(&raw, &leaves[2], &other.verifying_key());
+        let other = LocalKey::ed25519(&[4u8; 32]);
+        let bad = verify_receipt(&raw, &leaves[2], other.public_key());
         assert_eq!(bad.errors, vec!["BAD_RECEIPT_SIGNATURE".to_string()]);
     }
 
     #[test]
+    fn es256_receipts_verify_under_a_pinned_p256_key_only() {
+        let key = LocalKey::p256(&[5u8; 32]).unwrap();
+        let leaves: Vec<Hash> = (0..4u8).map(|i| leaf_hash(&[i])).collect();
+        let proof = InclusionProof {
+            tree_size: 4,
+            leaf_index: 1,
+            path: inclusion_path(1, &leaves),
+        };
+        let raw = build_receipt(&proof, &tree_hash(&leaves), &key, None).unwrap();
+        let res = verify_receipt(&raw, &leaves[1], key.public_key());
+        assert!(res.ok, "{:?}", res.errors);
+        // An Ed25519 pin never verifies an ES256 receipt.
+        let ed = LocalKey::ed25519(&[3u8; 32]);
+        let res = verify_receipt(&raw, &leaves[1], ed.public_key());
+        assert_eq!(res.errors, vec!["UNSUPPORTED_ALG:-7".to_string()]);
+    }
+
+    #[test]
     fn tampered_path_is_named() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = LocalKey::ed25519(&[3u8; 32]);
         let leaves: Vec<Hash> = (0..5u8).map(|i| leaf_hash(&[i])).collect();
         let mut proof = InclusionProof {
             tree_size: 5,
@@ -250,14 +276,14 @@ mod tests {
         };
         proof.path.pop();
         let raw = build_receipt(&proof, &tree_hash(&leaves), &key, None).unwrap();
-        let res = verify_receipt(&raw, &leaves[4], &key.verifying_key());
+        let res = verify_receipt(&raw, &leaves[4], key.public_key());
         assert!(!res.ok);
         assert!(res.errors[0].starts_with("TAMPERED_INCLUSION_PATH"));
     }
 
     #[test]
     fn vds_read_from_protected_only() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = LocalKey::ed25519(&[3u8; 32]);
         let leaves: Vec<Hash> = (0..2u8).map(|i| leaf_hash(&[i])).collect();
         let proof = InclusionProof {
             tree_size: 2,
@@ -278,9 +304,9 @@ mod tests {
             ),
         ];
         let mut s =
-            sign1::sign_ed25519(protected, unprotected, Some(&tree_hash(&leaves)), &key).unwrap();
+            sign1::sign_local(protected, unprotected, Some(&tree_hash(&leaves)), &key).unwrap();
         s.payload = None;
-        let res = verify_receipt(&s.encode().unwrap(), &leaves[0], &key.verifying_key());
+        let res = verify_receipt(&s.encode().unwrap(), &leaves[0], key.public_key());
         assert_eq!(res.errors, vec!["UNSUPPORTED_VDS".to_string()]);
     }
 }

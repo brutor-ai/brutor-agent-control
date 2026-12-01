@@ -1,0 +1,37 @@
+The spire profile of Brutor Agent Control Community Edition
+Copyright 2026 Brutor AI Ltd.
+
+Licensed under the Apache License, Version 2.0 (see ../LICENSE).
+
+The profile starts these images and builds the sample agent from this
+directory. Each is under its own license:
+
+  SPIRE Server, SPIRE Agent and the OIDC Discovery Provider
+  (images ghcr.io/spiffe/spire-server, ghcr.io/spiffe/spire-agent,
+  ghcr.io/spiffe/oidc-discovery-provider)
+    Copyright The SPIFFE Authors. Apache License, Version 2.0.
+    https://github.com/spiffe/spire
+
+  spiffe-helper (image ghcr.io/spiffe/spiffe-helper; its binary is copied
+  into spire-tls-helper's image, built from tls-helper/ on the same Python
+  image as the sample agent, for the mTLS override)
+    Copyright The SPIFFE Authors. Apache License, Version 2.0.
+    https://github.com/spiffe/spiffe-helper
+
+  The sample agent's image is built on the Python image (python), under the
+  Python Software Foundation License and the licenses of its Debian base.
+  It installs from PyPI, at the versions and hashes sample-agent/sdk.txt and
+  sample-agent/requirements.txt pin (the SDK may come from a wheel built here,
+  the same file):
+    brutor-agent-auth   Apache-2.0 (Brutor AI Ltd.)
+    spiffe (py-spiffe)  Apache-2.0
+    grpcio              Apache-2.0
+    protobuf            BSD-3-Clause
+    cryptography        Apache-2.0 OR BSD-3-Clause
+    cffi                MIT-0
+    pycparser           BSD-3-Clause
+    PyJWT               MIT
+    pem                 MIT
+    pyasn1              BSD-2-Clause
+    pyasn1-modules      BSD-2-Clause
+    typing-extensions   PSF-2.0

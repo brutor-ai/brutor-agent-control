@@ -2,64 +2,66 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-# RFC 7591 inbound Dynamic Client Registration
+# Dynamic Client Registration (RFC 7591) and its management (RFC 7592)
 
-Public, unauthenticated `POST /v1/auth/dcr/{tenant_id}/
-{idp_id}/register` endpoint that creates a Brutor-issued OAuth
-client_id + client_secret for an MCP / OAuth client that wants to
-self-register against this gateway. Conforms to RFC 7591 §2 (request)
-and RFC 7591 §3 (response) on the wire.
+    POST   /v1/auth/dcr/{tenant_id}/{idp_id}/register               register a client
+    GET    /v1/auth/dcr/{tenant_id}/{idp_id}/register/{client_id}   read the registration
+    PUT    /v1/auth/dcr/{tenant_id}/{idp_id}/register/{client_id}   update it
+    DELETE /v1/auth/dcr/{tenant_id}/{idp_id}/register/{client_id}   delete it
 
-# Why a NEW endpoint, not the existing /register proxy
+A registration creates a Brutor-side `oauth_app_clients` row
+(`auto_registered`) with a Brutor-issued client id and secret, which the
+client then uses in Brutor's OAuth flow; Brutor mediates with the upstream
+identity provider and the client only ever sees broker tokens.
 
-The existing `/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/register`
-in the Rust proxy is a TRANSPARENT FORWARDER to the upstream IdP's
-own registration endpoint. That's wrong for inbound DCR because:
+# Who may register
 
-  1. It requires `x-tenant-id` header — not RFC 7591 compliant.
-     A self-registering client has no way to know what header to
-     send.
-  2. It bypasses Brutor's broker-token model — the client ends up
-     with raw upstream OAuth credentials, defeating the governance
-     value Brutor brings.
+The identity provider decides (`IdPServer.dcr_mode`,
+`app/database/models/dcr.py`), and nobody may until an administrator says so:
 
-This endpoint INSTEAD creates a Brutor-side oauth_app_clients
-row with auto_registered=true. The client then uses these credentials
-in Brutor's normal OAuth flow, where Brutor mediates with the
-upstream IdP and the client only sees broker tokens.
+* `disabled` (the default): the endpoint answers as for a provider that does
+  not exist (404), so it says nothing about the provider.
+* `initial_access_token`: the request must carry `Authorization: Bearer
+  <initial access token>` (RFC 7591 §3.1), one an administrator issued for
+  this provider (`dcr_admin.py`), unexpired, unrevoked and with a use left.
+  Without one: 401 `invalid_token` (RFC 6750).
+* `open`: anyone, as MCP clients expect of a public server.
 
-# Security posture
+# What protects it
 
-The endpoint is PUBLIC (no auth, no tenant header). To defend
-against drive-by registrations from a random internet attacker,
-we apply:
+* Rate limits per address and per tenant (`dcr_register`, `dcr_manage`:
+  `app/middleware/rate_limit.py`); 429 with `Retry-After`.
+* The tenant's quota of `MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT` registered
+  clients.
+* The metadata is checked before anything is stored
+  (`app/api/v1/models/auth/dcr.py`): `http` redirect URIs only for a
+  loopback host (RFC 8252), no fragment, no user information, only the
+  authorization code grant.
+* Every registration, update and deletion, and every refused registration,
+  is in the audit trail with the caller's address; secrets and tokens never
+  are.
+* A registration is managed only with its registration access token, held
+  as a SHA-256 and compared in constant time.
 
-  - Per-tenant quota: `MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT`. Hard
-    cap so a single bot can't fill a tenant's client list.
-  - Audit log entry on every registration with the source IP.
-  - Validation: redirect_uris must be http(s), no fragments, max 20.
-  - The tenant_id + idp_id in the URL must point to a live IdP with
-    `auto_register_enabled = true` (planned future setting; for now
-    the IdP must just exist + be enabled). This lets a tenant
-    explicitly opt-out of inbound DCR by deleting / disabling
-    the IdP row.
-
-What we explicitly do NOT defend against:
-
-  - DDoS on the endpoint itself. The audit-export scheduler runs
-    on the same process; a flood would
-    starve them. Ingress-level rate limiting (the Helm chart
-    annotates `proxy_body_size`; `nginx_limit_req` is not set yet)
-    is the right defence.
+Errors are RFC 7591 §3.2.2's `{"error", "error_description"}` bodies, which
+OAuth clients parse; the rate limit's 429 is the Control Plane's coded
+refusal.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import secrets
 import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, Path, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -67,16 +69,20 @@ from app.api.v1.models.auth.dcr import (
     DCRErrorResponse,
     DCRRegistrationRequest,
     DCRRegistrationResponse,
+    InvalidRedirectUri,
 )
+from app.core import validation_errors
+from app.composition.identity import IDENTITY_PROTOCOLS
 from app.constants.admin import AdminType
 from app.core.admin_user.dependencies import get_audit_logger
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.database import get_db
-from app.composition.identity import IDENTITY_PROTOCOLS
+from app.database.models.dcr import DCR_INITIAL_ACCESS_TOKEN, DCR_OPEN, DcrInitialAccessToken
 from app.database.models.idp_server import IdPServer
 from app.database.models.oauth_app_client import OAuthAppClient
+from app.middleware import rate_limit
 from app.middleware.trusted_proxies import client_ip
-
+from app.services.keyring.context import Row
 
 log = logging.getLogger("brutor-dcr")
 
@@ -91,6 +97,115 @@ MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT = 1000
 # easy to grep audit logs and immediately know these came from DCR.
 _CLIENT_ID_PREFIX = "app"
 _CLIENT_SECRET_BYTES = 32  # 256 bits
+_REGISTRATION_TOKEN_BYTES = 32
+
+_APP_TYPES = {"web": "webapp", "native": "desktop"}
+
+ERRORS = {
+    400: {"model": DCRErrorResponse, "description": "invalid_redirect_uri or invalid_client_metadata"},
+    401: {"model": DCRErrorResponse, "description": "invalid_token: a missing or wrong bearer token"},
+    404: {"model": DCRErrorResponse, "description": "Unknown tenant or provider, or registration is off for it"},
+    429: {"description": "The tenant's quota of registered clients, or a rate limit (with Retry-After)"},
+}
+
+
+def sha256_hex(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _error(status: int, error: str, description: str, headers: Optional[Dict[str, str]] = None) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"error": error, "error_description": description}, headers=headers)
+
+
+def _invalid_token(description: str) -> JSONResponse:
+    return _error(401, "invalid_token", description, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+
+
+def _bearer(request: Request) -> Optional[str]:
+    header = request.headers.get("authorization") or ""
+    scheme, _, value = header.partition(" ")
+    return value.strip() or None if scheme.lower() == "bearer" else None
+
+
+def _schema() -> Dict[str, Any]:
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": DCRRegistrationRequest.model_json_schema()}},
+        }
+    }
+
+
+async def _metadata(request: Request) -> "DCRRegistrationRequest | JSONResponse":
+    """The request's client metadata, checked; or the RFC 7591 refusal."""
+    try:
+        body = validation_errors.loads(await request.body())
+    except ValueError:
+        return _error(400, "invalid_client_metadata", "The body is not JSON.")
+    try:
+        metadata = DCRRegistrationRequest.model_validate(body)
+        metadata.checked_redirect_uris()
+    except InvalidRedirectUri as refused:
+        return _error(400, "invalid_redirect_uri", str(refused))
+    except ValidationError as refused:
+        # What was sent is not repeated (app/core/validation_errors.py).
+        found = validation_errors.problems(refused, body, DCRRegistrationRequest)
+        described = "; ".join(f"{validation_errors.dotted(e['loc']) or 'body'}: {e['msg']}" for e in found)
+        redirect = any((e.get("loc") or ("",))[0] == "redirect_uris" for e in found)
+        return _error(400, "invalid_redirect_uri" if redirect else "invalid_client_metadata", described)
+    return metadata
+
+
+async def _sent_client_id(request: Request) -> Optional[str]:
+    """The `client_id` an RFC 7592 update carries, or None."""
+    try:
+        body = validation_errors.loads(await request.body())
+    except ValueError:
+        return None
+    return body.get("client_id") if isinstance(body, dict) else None
+
+
+def _answer_metadata(metadata: DCRRegistrationRequest) -> Dict[str, Any]:
+    """What is stored and answered of a registration's metadata."""
+    return {
+        "redirect_uris": list(metadata.redirect_uris),
+        "client_name": metadata.client_name,
+        "client_uri": metadata.client_uri,
+        "logo_uri": metadata.logo_uri,
+        "scope": metadata.scope,
+        "grant_types": metadata.grant_types or ["authorization_code", "refresh_token"],
+        "response_types": metadata.response_types or ["code"],
+        "token_endpoint_auth_method": metadata.token_endpoint_auth_method or "client_secret_basic",
+        "application_type": metadata.application_type or "web",
+        "contacts": metadata.contacts,
+        "tos_uri": metadata.tos_uri,
+        "policy_uri": metadata.policy_uri,
+        "software_id": metadata.software_id,
+        "software_version": metadata.software_version,
+    }
+
+
+def _apply(row: OAuthAppClient, answered: Dict[str, Any]) -> None:
+    row.name = answered["client_name"] or row.name
+    row.app_type = _APP_TYPES.get(answered["application_type"], "webapp")
+    row.redirect_uri = answered["redirect_uris"][0]
+    row.scopes = (answered["scope"] or "").split()
+    row.allowed_grant_types = answered["grant_types"]
+    row.description = answered["client_uri"]
+    row.registration_metadata = answered
+
+
+def _information(row: OAuthAppClient, **extra: Any) -> Dict[str, Any]:
+    answered = dict(row.registration_metadata or {})
+    issued = row.registered_at or row.created_at
+    return {
+        "client_id": row.client_id,
+        "client_id_issued_at": int(issued.timestamp()) if issued else int(time.time()),
+        "client_secret_expires_at": 0,
+        "registration_client_uri": row.registration_client_uri,
+        **{k: v for k, v in answered.items() if v is not None},
+        **extra,
+    }
 
 
 def create_dcr_router(
@@ -100,193 +215,301 @@ def create_dcr_router(
 ) -> APIRouter:
     """Build the dynamic client registration router.
 
-    `encryption_service` is injected so the same Fernet primitive
-    that encrypts every other OAuth secret at rest is used here too.
+    `encryption_service` is injected so the client secret is sealed with the
+    installation keyring for its own row, as every other OAuth secret at rest
+    is.
     """
     router = APIRouter(prefix="/auth/dcr", tags=["oauth-dcr"])
 
-    @router.post(
-        "/{tenant_id}/{idp_id}/register",
-        response_model=DCRRegistrationResponse,
-        responses={
-            400: {"model": DCRErrorResponse, "description": "Invalid client metadata"},
-            404: {"model": DCRErrorResponse, "description": "Unknown tenant or IdP"},
-            429: {"model": DCRErrorResponse, "description": "Tenant DCR quota exceeded"},
-        },
-        summary="RFC 7591 Dynamic Client Registration",
-        description=(
-            "Self-register as an OAuth client. Returns a Brutor-issued "
-            "client_id + client_secret usable with the gateway's OAuth "
-            "proxy. Public endpoint — protected by per-tenant quota."
-        ),
-    )
-    def register_client(
-        tenant_id: str = Path(..., description="Target tenant"),
-        idp_id: str = Path(..., description="IdP the new client will authenticate against"),
-        body: DCRRegistrationRequest = ...,  # noqa: B008
-        request: Request = ...,  # noqa: B008 — FastAPI special
-        db: Session = Depends(get_db),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
-    ):
-        # 1. Tenant + IdP existence check.
-        idp = (
-            db.query(IdPServer)
-            .filter(IdPServer.id == idp_id)
-            .filter(IdPServer.tenant_id == tenant_id)
-            .first()
-        )
-        # An identity provider that is not an OAuth provider (another
-        # protocol, one that is not registered, or none) is not a provider
-        # clients register against: for this public endpoint it does not
-        # exist.
-        if idp is not None and not IDENTITY_PROTOCOLS.is_oauth(idp.protocol):
-            idp = None
-        if idp is None:
-            # RFC 7591 doesn't define a 404 error_code, but the spec
-            # explicitly allows non-2xx with a free-form error body.
-            # We use `invalid_client_metadata` (the closest defined
-            # code) so strict clients still parse the body.
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": "invalid_client_metadata",
-                    "error_description": (
-                        f"IdP '{idp_id}' not found in tenant '{tenant_id}', "
-                        "or DCR is not enabled for it."
-                    ),
-                },
-            )
-        if not idp.enabled:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": "invalid_client_metadata",
-                    "error_description": "IdP is disabled.",
-                },
-            )
-
-        # 2. Per-tenant quota.
-        existing_count = (
-            db.query(OAuthAppClient)
-            .filter(OAuthAppClient.tenant_id == tenant_id)
-            .filter(OAuthAppClient.auto_registered == True)  # noqa: E712
-            .count()
-        )
-        if existing_count >= MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT:
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": "invalid_client_metadata",
-                    "error_description": (
-                        f"Tenant '{tenant_id}' has reached the DCR quota of "
-                        f"{MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT} clients. "
-                        "Revoke unused clients in the admin console."
-                    ),
-                },
-            )
-
-        # 3. Generate Brutor-issued credentials.
-        client_id_value = f"{_CLIENT_ID_PREFIX}-{ULID()}"
-        client_secret_plaintext = secrets.token_urlsafe(_CLIENT_SECRET_BYTES)
-        encrypted_secret = encryption_service.encrypt(client_secret_plaintext)
-
-        # 4. Resolve app_type heuristic — RFC 7591 has 'web'/'native';
-        # our model uses webapp/mobile/desktop/cli. Map sensibly.
-        rfc_app_type = (body.application_type or "web").lower()
-        app_type_map = {
-            "web": "webapp",
-            "webapp": "webapp",
-            "native": "desktop",
-            "mobile": "mobile",
-            "desktop": "desktop",
-            "cli": "cli",
-            "service": "service",
-        }
-        internal_app_type = app_type_map.get(rfc_app_type, "webapp")
-
-        # 5. Persist.
-        client_row = OAuthAppClient(
-            id=f"appc-{ULID()}",
-            tenant_id=tenant_id,
-            name=body.client_name or f"DCR-registered ({client_id_value[:12]})",
-            app_type=internal_app_type,
-            idp_id=idp_id,
-            client_id=client_id_value,
-            encrypted_client_secret=encrypted_secret,
-            redirect_uri=body.redirect_uris[0],  # primary; rest live in metadata
-            scopes=(body.scope or "").split() if body.scope else [],
-            client_type="confidential",
-            supports_pkce=True,
-            allowed_grant_types=body.grant_types or ["authorization_code", "refresh_token"],
-            description=body.client_uri,
-            registered_by=None,  # no admin user — self-registered
-            auto_registered=True,
-        )
-        db.add(client_row)
-        db.commit()
-
-        # Security audit (promised in the module docstring). The actor
-        # is anonymous — DCR is a public, unauthenticated endpoint — so
-        # we synthesise `dcr:anonymous` and route through the system
-        # audit table. `details` carries non-secret client metadata
-        # ONLY; the client_secret is NEVER logged.
+    def audit_event(
+        audit: UnifiedAdminAuditLogger, db: Session, request: Request, *, action: str, success: bool,
+        tenant_id: str, resource_id: Optional[str], details: Dict[str, Any],
+    ) -> None:
+        # The actor is the anonymous (or token-holding) client: no admin.
+        # `details` carries non-secret metadata ONLY; the client secret and
+        # every token are never logged.
         audit.log(
-            action="oauth_dcr_register",
+            action=action,
             db=db,
             admin_id="dcr:anonymous",
             admin_type=AdminType.SYSTEM_ADMIN_TYPE,
-            success=True,
+            success=success,
             resource_type="oauth_app_client",
-            resource_id=client_id_value,
+            resource_id=resource_id,
             tenant_id=tenant_id,
             affected_tenant_id=tenant_id,
-            details={
-                "idp_id": idp_id,
-                "client_name": client_row.name,
-                "app_type": internal_app_type,
-                "redirect_uri_count": len(body.redirect_uris),
-                "auto_registered": True,
-            },
+            details=details,
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
             request_method=request.method,
             request_path=str(request.url.path),
         )
 
-        log.info(
-            "DCR client registered",
-            extra={
-                "tenant_id": tenant_id,
+    def provider(db: Session, tenant_id: str, idp_id: str) -> Optional[IdPServer]:
+        """The provider clients may register against, or None (unknown, not
+        an OAuth provider, disabled, or registration is off for it)."""
+        idp = db.query(IdPServer).filter(IdPServer.id == idp_id, IdPServer.tenant_id == tenant_id).first()
+        if idp is None or not IDENTITY_PROTOCOLS.is_oauth(idp.protocol) or not idp.enabled:
+            return None
+        if idp.dcr_mode not in (DCR_OPEN, DCR_INITIAL_ACCESS_TOKEN):
+            return None
+        return idp
+
+    def not_found(tenant_id: str, idp_id: str) -> JSONResponse:
+        # RFC 7591 defines no 404 code; `invalid_client_metadata` is the
+        # closest, so strict clients still parse the body.
+        return _error(
+            404, "invalid_client_metadata",
+            f"IdP '{idp_id}' not found in tenant '{tenant_id}', or dynamic client registration is off for it.",
+        )
+
+    def spend_initial_access_token(db: Session, idp: IdPServer, token: Optional[str]) -> Optional[str]:
+        """Spend one use of the initial access token `token` for `idp`, or
+        None. ONE conditional UPDATE: the last use cannot be spent twice."""
+        if not token:
+            return None
+        now = datetime.now(timezone.utc)
+        row = (
+            db.query(DcrInitialAccessToken)
+            .filter(
+                DcrInitialAccessToken.token_sha256 == sha256_hex(token),
+                DcrInitialAccessToken.tenant_id == idp.tenant_id,
+                DcrInitialAccessToken.idp_id == idp.id,
+            )
+            .first()
+        )
+        if row is None or row.state(now) != "active":
+            return None
+        spent = db.execute(
+            update(DcrInitialAccessToken)
+            .where(
+                DcrInitialAccessToken.id == row.id,
+                DcrInitialAccessToken.revoked_at.is_(None),
+                DcrInitialAccessToken.uses < DcrInitialAccessToken.max_uses,
+            )
+            .values(uses=DcrInitialAccessToken.uses + 1, last_used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        return row.id if spent.rowcount == 1 else None
+
+    @router.post(
+        "/{tenant_id}/{idp_id}/register",
+        response_model=DCRRegistrationResponse,
+        status_code=201,
+        responses=ERRORS,
+        summary="RFC 7591 Dynamic Client Registration",
+        description=(
+            "Register an OAuth client against an identity provider whose dynamic client registration "
+            "is on. With `initial_access_token`, send `Authorization: Bearer <initial access token>`. "
+            "Returns a Brutor-issued `client_id` and `client_secret`, and a `registration_access_token` "
+            "for `registration_client_uri` (RFC 7592); the secret and the token are shown this once. "
+            "Rate limited per address and per tenant."
+        ),
+        openapi_extra=_schema(),
+    )
+    def register_client(
+        request: Request,
+        tenant_id: str = Path(..., description="Target tenant"),
+        idp_id: str = Path(..., description="IdP the new client will authenticate against"),
+        metadata=Depends(_metadata),
+        db: Session = Depends(get_db),
+        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
+    ):
+        # The body is read by an async dependency (`_metadata`); the route
+        # itself runs in the thread pool, off the event loop.
+        return register_sync(request, tenant_id, idp_id, db, audit, metadata)
+
+    def register_sync(request: Request, tenant_id: str, idp_id: str, db: Session, audit, metadata):
+        rate_limit.enforce(request, "dcr_register", tenant=tenant_id)
+
+        def refused(status: int, reason: str, answer: JSONResponse) -> JSONResponse:
+            audit_event(
+                audit, db, request, action="oauth_dcr_register", success=False, tenant_id=tenant_id,
+                resource_id=None, details={"idp_id": idp_id, "reason": reason, "status": status},
+            )
+            return answer
+
+        idp = provider(db, tenant_id, idp_id)
+        if idp is None:
+            return refused(404, "registration off or provider unknown", not_found(tenant_id, idp_id))
+
+        if isinstance(metadata, JSONResponse):
+            return refused(400, "invalid metadata", metadata)
+
+        initial_token_id = None
+        if idp.dcr_mode == DCR_INITIAL_ACCESS_TOKEN:
+            initial_token_id = spend_initial_access_token(db, idp, _bearer(request))
+            if initial_token_id is None:
+                db.rollback()
+                return refused(
+                    401, "no valid initial access token",
+                    _invalid_token("This provider registers clients with an initial access token only."),
+                )
+
+        existing_count = (
+            db.query(OAuthAppClient)
+            .filter(OAuthAppClient.tenant_id == tenant_id, OAuthAppClient.auto_registered.is_(True))
+            .count()
+        )
+        if existing_count >= MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT:
+            db.rollback()
+            return refused(429, "quota", _error(
+                429, "invalid_client_metadata",
+                f"Tenant '{tenant_id}' has reached the dynamic registration quota of "
+                f"{MAX_AUTO_REGISTERED_CLIENTS_PER_TENANT} clients. Revoke unused clients in the admin console.",
+            ))
+
+        client_id_value = f"{_CLIENT_ID_PREFIX}-{ULID()}"
+        client_secret = secrets.token_urlsafe(_CLIENT_SECRET_BYTES)
+        registration_token = secrets.token_urlsafe(_REGISTRATION_TOKEN_BYTES)
+        answered = _answer_metadata(metadata)
+        app_client_id = f"appc-{ULID()}"
+        row = OAuthAppClient(
+            id=app_client_id,
+            tenant_id=tenant_id,
+            name=answered["client_name"] or f"DCR-registered ({client_id_value[:12]})",
+            idp_id=idp_id,
+            client_id=client_id_value,
+            encrypted_client_secret=encryption_service.seal_row(
+                Row("oauth_app_clients", "encrypted_client_secret", app_client_id, tenant_id), client_secret
+            ),
+            client_type="confidential",
+            supports_pkce=True,
+            registered_by=None,  # no admin user — self-registered
+            auto_registered=True,
+            registration_client_uri=str(
+                request.url_for("dcr_registration", tenant_id=tenant_id, idp_id=idp_id, client_id=client_id_value)
+            ),
+            registration_access_token_sha256=sha256_hex(registration_token),
+        )
+        _apply(row, answered)
+        db.add(row)
+        db.commit()
+
+        audit_event(
+            audit, db, request, action="oauth_dcr_register", success=True, tenant_id=tenant_id,
+            resource_id=client_id_value,
+            details={
                 "idp_id": idp_id,
-                "client_id": client_id_value,
-                "client_name": client_row.name,
-                "source_ip": client_ip(request),
-                "redirect_uri_count": len(body.redirect_uris),
+                "client_name": row.name,
+                "app_type": row.app_type,
+                "redirect_uri_count": len(answered["redirect_uris"]),
+                "mode": idp.dcr_mode,
+                "initial_access_token_id": initial_token_id,
+                "auto_registered": True,
             },
         )
-
-        # 6. RFC 7591 response. Echo back the client's request fields
-        # (RFC 7591 §3.2.1) so strict clients can verify the registration
-        # was accepted as requested.
-        issued_at = int(time.time())
-        return DCRRegistrationResponse(
-            client_id=client_id_value,
-            client_secret=client_secret_plaintext,
-            client_id_issued_at=issued_at,
-            client_secret_expires_at=0,
-            redirect_uris=body.redirect_uris,
-            client_name=body.client_name,
-            client_uri=body.client_uri,
-            logo_uri=body.logo_uri,
-            scope=body.scope,
-            grant_types=body.grant_types or ["authorization_code", "refresh_token"],
-            response_types=body.response_types or ["code"],
-            token_endpoint_auth_method=body.token_endpoint_auth_method or "client_secret_basic",
-            application_type=rfc_app_type,
-            # Per RFC 7591 §3.2.2 — informational; future sprint adds
-            # the matching GET/DELETE handler for self-service.
-            registration_client_uri=None,
+        log.info(
+            "DCR client registered",
+            extra={"tenant_id": tenant_id, "idp_id": idp_id, "client_id": client_id_value, "source_ip": client_ip(request)},
+        )
+        return JSONResponse(
+            status_code=201,
+            content=_information(row, client_secret=client_secret, registration_access_token=registration_token),
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
-    return router
+    # -- RFC 7592: the client manages its own registration --------------------
 
+    def registered(db: Session, request: Request, tenant_id: str, idp_id: str, client_id: str) -> Optional[OAuthAppClient]:
+        """The registration the bearer token is the registration access token
+        of, or None. An unknown client and a wrong token look alike."""
+        token = _bearer(request)
+        row = (
+            db.query(OAuthAppClient)
+            .filter(
+                OAuthAppClient.tenant_id == tenant_id,
+                OAuthAppClient.idp_id == idp_id,
+                OAuthAppClient.client_id == client_id,
+                OAuthAppClient.auto_registered.is_(True),
+                OAuthAppClient.is_active.is_(True),
+            )
+            .first()
+        )
+        stored = row.registration_access_token_sha256 if row is not None else None
+        given = sha256_hex(token) if token else ""
+        # Compared even when there is nothing to compare with, so the time
+        # does not tell an unknown client from a wrong token.
+        same = hmac.compare_digest(given, stored or "0" * 64)
+        return row if (row is not None and token and stored and same) else None
+
+    MANAGE_ERRORS = {k: v for k, v in ERRORS.items() if k in (400, 401, 429)}
+
+    @router.get(
+        "/{tenant_id}/{idp_id}/register/{client_id}",
+        name="dcr_registration",
+        responses=MANAGE_ERRORS,
+        summary="RFC 7592: read a client registration",
+        description="Takes `Authorization: Bearer <registration access token>`. Answers the registered metadata, without the secret.",
+    )
+    def read_registration(
+        request: Request, tenant_id: str, idp_id: str, client_id: str, db: Session = Depends(get_db)
+    ):
+        rate_limit.enforce(request, "dcr_manage")
+        row = registered(db, request, tenant_id, idp_id, client_id)
+        if row is None:
+            return _invalid_token("A registration access token for this client is required.")
+        return JSONResponse(content=_information(row), headers={"Cache-Control": "no-store"})
+
+    @router.put(
+        "/{tenant_id}/{idp_id}/register/{client_id}",
+        responses=MANAGE_ERRORS,
+        summary="RFC 7592: update a client registration",
+        description=(
+            "Takes `Authorization: Bearer <registration access token>` and the whole metadata, as at "
+            "registration, with `client_id`. Checked as a registration is."
+        ),
+        openapi_extra=_schema(),
+    )
+    def update_registration(
+        request: Request, tenant_id: str, idp_id: str, client_id: str,
+        metadata=Depends(_metadata), sent_id=Depends(_sent_client_id),
+        db: Session = Depends(get_db), audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
+    ):
+        return update_sync(request, tenant_id, idp_id, client_id, db, audit, sent_id, metadata)
+
+    def update_sync(request: Request, tenant_id: str, idp_id: str, client_id: str, db: Session, audit, sent_id, metadata):
+        rate_limit.enforce(request, "dcr_manage")
+        row = registered(db, request, tenant_id, idp_id, client_id)
+        if row is None:
+            return _invalid_token("A registration access token for this client is required.")
+        if sent_id != client_id:
+            return _error(400, "invalid_client_metadata", "The body must carry this registration's client_id.")
+        if isinstance(metadata, JSONResponse):
+            return metadata
+        _apply(row, _answer_metadata(metadata))
+        db.commit()
+        audit_event(
+            audit, db, request, action="oauth_dcr_update", success=True, tenant_id=tenant_id,
+            resource_id=client_id, details={"idp_id": idp_id, "redirect_uri_count": len(metadata.redirect_uris)},
+        )
+        return JSONResponse(content=_information(row), headers={"Cache-Control": "no-store"})
+
+    @router.delete(
+        "/{tenant_id}/{idp_id}/register/{client_id}",
+        status_code=204,
+        responses=MANAGE_ERRORS,
+        summary="RFC 7592: delete a client registration",
+        description=(
+            "Takes `Authorization: Bearer <registration access token>`. The client stops working at "
+            "once and its registration access token with it; the row stays, deactivated, for the audit trail."
+        ),
+    )
+    def delete_registration(
+        request: Request, tenant_id: str, idp_id: str, client_id: str,
+        db: Session = Depends(get_db), audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
+    ):
+        rate_limit.enforce(request, "dcr_manage")
+        row = registered(db, request, tenant_id, idp_id, client_id)
+        if row is None:
+            return _invalid_token("A registration access token for this client is required.")
+        row.is_active = False
+        row.registration_access_token_sha256 = None
+        db.commit()
+        audit_event(
+            audit, db, request, action="oauth_dcr_delete", success=True, tenant_id=tenant_id,
+            resource_id=client_id, details={"idp_id": idp_id},
+        )
+        return Response(status_code=204)
+
+    return router

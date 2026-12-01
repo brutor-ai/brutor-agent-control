@@ -394,10 +394,9 @@ async fn the_key_lookup_holds_the_rule_with_and_without_a_tenant(pool: PgPool) {
         let ctx = authenticate_request(
             &headers,
             tenant,
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             true,
         )
         .await
@@ -410,10 +409,9 @@ async fn the_key_lookup_holds_the_rule_with_and_without_a_tenant(pool: PgPool) {
         let refused = authenticate_request(
             &headers,
             tenant,
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             true,
         )
         .await;
@@ -428,10 +426,9 @@ async fn the_key_lookup_holds_the_rule_with_and_without_a_tenant(pool: PgPool) {
         let presented = authenticate_request(
             &headers,
             tenant,
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             false,
         )
         .await;
@@ -447,10 +444,9 @@ async fn the_key_lookup_holds_the_rule_with_and_without_a_tenant(pool: PgPool) {
         let anonymous = authenticate_request(
             &axum::http::HeaderMap::new(),
             tenant,
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             false,
         )
         .await

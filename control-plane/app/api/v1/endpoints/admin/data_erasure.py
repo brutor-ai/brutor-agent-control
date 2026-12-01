@@ -12,6 +12,7 @@ from typing import Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.refusal import Refusal
 from app.api.v1.models.admin.data_erasure import (
     DataErasureListResponse,
     DataErasureRequest,
@@ -31,6 +32,7 @@ from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.data_erasure import DataErasureEvent
 from app.services.data_erasure import erase
+from app.services.record_id import RecordKeyUnavailable
 
 
 # One tenant-scoping rule for every admin route — see
@@ -54,6 +56,10 @@ def create_data_erasure_router(logger: BrutorLogger) -> APIRouter:
             "Removes stored bodies, headers and direct identifiers on the subject's "
             "proxy-log rows, their feedback rows, and the end_users record. Keeps the "
             "record layer and its pseudonymous keys (the audit hash chain covers them). "
+            "`records` erases by business record: the delegation rows whose sealed outcome "
+            "basis names one of them (its keyed hash, recomputed under every retained key "
+            "version) are erased the same way, and their clear basis removed; 503 "
+            "record_key_unavailable when the tenant's record-id key cannot be read. "
             "Every request is recorded as an append-only erasure event; dry_run=true "
             "returns the counts without changing anything."
         ),
@@ -72,6 +78,15 @@ def create_data_erasure_router(logger: BrutorLogger) -> APIRouter:
         try:
             event = erase(db, resolved, body, requested_by=str(admin.id))
             db.commit()
+        except RecordKeyUnavailable as exc:
+            db.rollback()
+            logger.error("data erasure by record: no record-id key",
+                         context={"tenant_id": resolved, "reason": exc.reason})
+            raise Refusal(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                exc.code,
+                "The tenant's record-id key cannot be read; nothing was changed",
+            )
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             logger.error("data erasure failed", context={"tenant_id": resolved, "error": str(exc)})

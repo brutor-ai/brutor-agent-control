@@ -7,7 +7,7 @@ Represents OAuth client credentials for applications (webapp, mobile, desktop, e
 that connect to MCP servers through the gateway
 """
 
-from sqlalchemy import Column, String, Boolean, DateTime, Text, JSON, Index, UniqueConstraint, ForeignKey
+from sqlalchemy import CheckConstraint, Column, String, Boolean, DateTime, Text, JSON, Index, UniqueConstraint, ForeignKey
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship, validates
 from datetime import datetime, timezone
@@ -15,6 +15,7 @@ from typing import List, Dict, Any
 
 from app.constants.oauth import ClientType
 from app.database import Base
+from app.services.oauth.redirect_uris import STORED_SQL
 
 
 class OAuthAppClient(Base):
@@ -64,6 +65,16 @@ class OAuthAppClient(Base):
     # Client Capabilities
     supports_pkce = Column(Boolean, nullable=False, default=True, comment="Whether this client uses PKCE")
     allowed_grant_types = Column(JSON, nullable=False, default=list, comment="Allowed OAuth grant types")
+    # Sent by the gateway with the client credentials grant it makes for an
+    # MCP server's service token.
+    token_audience = Column(
+        Text,
+        nullable=True,
+        comment=(
+            "The resource indicator (RFC 8707 resource) the gateway sends with the client "
+            "credentials grant; NULL or empty sends none."
+        ),
+    )
 
     # Metadata
     description = Column(Text, nullable=True, comment="Optional description of this OAuth client")
@@ -79,6 +90,13 @@ class OAuthAppClient(Base):
     # Dynamic Client Registration (RFC 7591)
     auto_registered = Column(Boolean, default=False, server_default="false", nullable=False, comment="Created via RFC 7591 Dynamic Client Registration")
     registration_client_uri = Column(String(500), nullable=True, comment="URI for managing the dynamically registered client")
+    registration_access_token_sha256 = Column(
+        String(64), nullable=True,
+        comment="SHA-256 (hex) of the registration access token (RFC 7592) of a registered client; never the token",
+    )
+    registration_metadata = Column(
+        JSON, nullable=True, comment="The client metadata (RFC 7591 §2) the registration accepted, as answered",
+    )
 
     # Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -106,6 +124,10 @@ class OAuthAppClient(Base):
         # One IdP can have the same client_id across different tenants
         UniqueConstraint('tenant_id', 'idp_id', 'client_id',
                         name='uix_oauth_app_clients_tenant_idp_client'),
+
+        # An http(s) redirect URI, or a native application's private-use one
+        # (`app/services/oauth/redirect_uris.py`, which the validator uses).
+        CheckConstraint(STORED_SQL, name='ck_oauth_app_clients_redirect_uri').ddl_if(dialect='postgresql'),
 
         # Primary queries - "Get all OAuth clients for a tenant"
         Index('ix_oauth_app_clients_tenant_active', 'tenant_id', 'is_active'),
@@ -150,9 +172,14 @@ class OAuthAppClient(Base):
 
     @validates('redirect_uri')
     def validate_redirect_uri(self, key, value):
-        """Validate redirect URI format"""
-        if not value.startswith(('http://', 'https://')):
-            raise ValueError("Redirect URI must start with http:// or https://")
+        """An http(s) URI, or a native application's private-use URI
+        (`app/services/oauth/redirect_uris.py`; the database holds the same
+        rule in `ck_oauth_app_clients_redirect_uri`)."""
+        from app.services.oauth.redirect_uris import stored_problem
+
+        problem = stored_problem(value)
+        if problem:
+            raise ValueError(problem)
         return value
 
     def __repr__(self) -> str:
@@ -250,6 +277,7 @@ class OAuthAppClient(Base):
             'client_type': self.client_type,
             'supports_pkce': self.supports_pkce,
             'allowed_grant_types': self.allowed_grant_types or [],
+            'token_audience': self.token_audience or None,
             'description': self.description,
             'registered_at': self.registered_at.isoformat() if self.registered_at else None,
             'registered_by': self.registered_by,

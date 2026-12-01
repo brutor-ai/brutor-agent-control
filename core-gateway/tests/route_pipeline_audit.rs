@@ -412,22 +412,37 @@ fn proxy_logs_use_resource_group_id() {
 fn mcp_argument_policy_reads_the_caller_body_not_the_redacted_one() {
     let src = read("src/routes/mcp.rs");
 
+    // The action gate judges the arguments (`ArgumentAsk`, the MCP input
+    // surface); the first such ask is the proxied `tools/call`'s.
     let policy_at = src
-        .find("argument_policy::enforce(")
-        .expect("MCP argument-policy enforcement");
-    // The `arguments` value handed to `enforce` is built just above the call.
-    let window_start = src[..policy_at].rfind("let arguments =").expect(
-        "the `arguments` binding that feeds argument_policy::enforce — if this \
-         moved, re-read the note above before adjusting the test",
+        .find("argument_policy::policy::Surface::McpInput")
+        .expect("MCP argument-policy ask (the action gate's ArgumentAsk)");
+    // The arguments handed to the gate are bound above the gate's call.
+    let window_start = src[..policy_at].rfind("let call_arguments =").expect(
+        "the `call_arguments` binding that feeds the gate's ArgumentAsk — if \
+         this moved, re-read the note above before adjusting the test",
     );
     let window = &src[window_start..policy_at];
-
     assert!(
-        window.contains("parsed_body"),
+        window.contains("action_gate::decide(GateInput"),
+        "the arguments binding no longer feeds the action gate's ask"
+    );
+    let binding = &src[window_start..window_start + window[..].find(';').unwrap_or(0)];
+    assert!(
+        binding.contains("parsed.get(\"params\")"),
+        "MCP argument policy no longer reads the caller's parsed body: {binding}"
+    );
+    // `parsed` is the caller's body (`parsed_body`), not the redacted bytes.
+    let parsed_at = src[..window_start]
+        .rfind("if let Some(parsed) =")
+        .expect("the binding of `parsed`");
+    let parsed_binding = &src[parsed_at..parsed_at + 60];
+    assert!(
+        parsed_binding.contains("parsed_body"),
         "MCP argument policy no longer reads `parsed_body`. It must evaluate \
          what the CALLER sent, not the post-redaction body that goes upstream \
          — otherwise enabling PII redaction quietly defeats every argument \
-         policy that inspects the redacted fields."
+         policy that inspects the redacted fields: {parsed_binding}"
     );
     assert!(
         !window.contains("body_bytes"),
@@ -439,19 +454,15 @@ fn mcp_argument_policy_reads_the_caller_body_not_the_redacted_one() {
 
 #[test]
 fn the_mcp_group_resolution_happens_once() {
-    // The billing group and the capability-filter groups were
-    // resolved by two separate calls that ran the same membership query and
-    // the same per-group chain walk. They are equivalent (the billing group is
-    // the first granting group), which is pinned against a real database in
-    // tests/integration/mcp_group_resolution.rs; this keeps the route from
-    // quietly going back to two.
+    // The billing group and the capability-filter groups are one answer:
+    // `resolve_all_mcp_server_groups` returns every granting group, the
+    // billing group first. Resolving them twice ran the same membership query
+    // and chain walk twice on every tools/call.
     let src = read("src/routes/mcp.rs");
     assert!(
         !src.contains("resolve_mcp_server_access("),
-        "src/routes/mcp.rs resolves the billing group separately again. \
-         `resolve_all_mcp_server_groups` already returns it as the first \
-         element — see the equivalence suite in \
-         tests/integration/mcp_group_resolution.rs."
+        "src/routes/mcp.rs resolves the billing group separately again: \
+         `resolve_all_mcp_server_groups` already returns it first."
     );
     assert_eq!(
         src.matches("resolve_all_mcp_server_groups(").count(),

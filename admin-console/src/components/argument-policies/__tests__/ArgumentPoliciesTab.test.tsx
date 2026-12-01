@@ -59,12 +59,19 @@ async function open() {
 }
 const rowOf = (name: string) => screen.getByText(name).closest('tr') as HTMLElement;
 
+/** The severities the Control Plane answers for each surface, with the list. */
+const SEVERITIES_BY_SURFACE = {
+    llm_output_tool_calls: ['deny', 'warn'],
+    mcp_input: ['deny', 'approval_required', 'warn'],
+    skill_input: ['deny', 'approval_required', 'warn'],
+};
+
 describe('ArgumentPoliciesTab', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         vi.spyOn(console, 'error').mockImplementation(() => {});
         for (const fn of Object.values(gateway)) fn.mockReset();
-        gateway.listArgumentPolicies.mockResolvedValue({ policies: [SHELL_POLICY, URL_POLICY] });
+        gateway.listArgumentPolicies.mockResolvedValue({ policies: [SHELL_POLICY, URL_POLICY], severities_by_surface: SEVERITIES_BY_SURFACE, create_surfaces: Object.keys(SEVERITIES_BY_SURFACE) });
         gateway.deleteArgumentPolicy.mockResolvedValue(undefined);
     });
 
@@ -90,6 +97,16 @@ describe('ArgumentPoliciesTab', () => {
         }
         fireEvent.change(search, { target: { value: 'zzz' } });
         expect(screen.queryByText('no-writes')).toBeNull();
+    });
+
+    it('filters by the surfaces the Control Plane answers, in its order', async () => {
+        gateway.listArgumentPolicies.mockResolvedValue({
+            policies: [SHELL_POLICY, URL_POLICY],
+            severities_by_surface: { skill_input: ['deny', 'warn'], mcp_input: ['deny', 'warn'], extension_surface: ['deny'] },
+        });
+        await open();
+        const options = within(screen.getByTestId('argument-policies-surface-filter')).getAllByRole('option');
+        expect(options.map((o) => o.textContent)).toEqual(['All surfaces', 'Skill execution input', 'MCP inbound tool/call', 'extension_surface']);
     });
 
     it('sends the surface and analyzer filters to the server', async () => {
@@ -127,7 +144,8 @@ describe('ArgumentPoliciesTab', () => {
         fireEvent.keyDown(input, { key: 'Enter' });
         await waitFor(() => expect(gateway.deleteArgumentPolicy).toHaveBeenCalledWith('a1'));
         await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Policy Deleted', '"no-writes" has been deleted.'));
-        expect(screen.queryByText('no-writes')).toBeNull();
+        // The toast fires before the list reload lands and the confirm dialog closes; both still show the name until then.
+        await waitFor(() => expect(screen.queryByText('no-writes')).toBeNull());
         expect(screen.getByText('ssrf')).toBeInTheDocument();
     });
 

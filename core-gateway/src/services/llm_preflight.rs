@@ -20,6 +20,9 @@
 //!     .await?;
 //! ```
 
+pub mod chat_view;
+
+use crate::services::err_response::ErrResponse;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -54,6 +57,10 @@ pub struct PreflightResult {
     pub model: LlmModel,
     pub target_group: Option<ResourceGroup>,
     pub enforcement: UsageEnforcementResult,
+    /// The run the call belongs to, resolved once the caller was
+    /// authenticated and judged: every refusal row of the preflight, and
+    /// every row and response of the surface after it, carries it.
+    pub run: crate::services::run_identity::RunResolution,
     /// The call's admission hold, when there is no request scope to keep it
     /// (`None` on every HTTP request: the request middleware keeps it alive
     /// until the RESPONSE BODY is done — the whole stream — via
@@ -66,6 +73,233 @@ pub struct PreflightResult {
     /// output ceiling (`max_tokens` / `max_output_tokens` /
     /// `maxOutputTokens`), or the call could spend past what it reserved.
     pub out_ceiling: Option<i64>,
+    /// The canonical chat view the policy attachments transformed the
+    /// request's into: the route writes it back through its own writer
+    /// ([`ChatView::write`]) before its input guardrails, and forwards that.
+    /// Already checked to be expressible in the route's format.
+    pub transformed_messages: Option<serde_json::Value>,
+    /// The step the response side asks the policy attachments about; `None`
+    /// on a gateway whose seam asks nothing (or a call with no AI System).
+    pub attachments: Option<crate::services::policy_attachments::StepScope>,
+}
+
+/// The request of a model call, as the policy attachments read it (the
+/// gateway's canonical chat view, [`chat_view`]) and as a transform is
+/// written back into it.
+#[derive(Clone, Copy, Default)]
+pub enum ChatView<'a> {
+    /// A call without messages (embeddings, batch): an empty view.
+    #[default]
+    None,
+    /// A media call (image, speech, transcription, video): its request as
+    /// JSON, what of it the view exposes, and the route's own reading of a
+    /// written request (a value of the wrong type cannot be carried).
+    Media {
+        body: &'a serde_json::Value,
+        shape: chat_view::MediaShape,
+        parse: fn(&serde_json::Value) -> Result<(), chat_view::Unsupported>,
+    },
+    /// The internal (OpenAI-shaped) request's messages.
+    Messages(&'a [crate::models::proxy::ChatMessage]),
+    /// An Anthropic Messages request body.
+    Anthropic(&'a serde_json::Value),
+    /// A Gemini `generateContent` request body.
+    Gemini(&'a serde_json::Value),
+    /// A Responses API request: its `instructions` and `input`.
+    Responses {
+        instructions: Option<&'a str>,
+        input: &'a serde_json::Value,
+    },
+    /// A legacy completion's prompt.
+    Prompt(&'a serde_json::Value),
+    /// A legacy completion's prompt, as one text.
+    PromptText(&'a str),
+}
+
+impl ChatView<'_> {
+    /// The canonical view.
+    pub fn view(&self) -> serde_json::Value {
+        match self {
+            ChatView::None => chat_view::empty_view(),
+            ChatView::Media { body, shape, .. } => chat_view::view_of_media(body, *shape),
+            ChatView::Messages(m) => chat_view::view_of_chat_messages(m),
+            ChatView::Anthropic(b) => chat_view::view_of_anthropic(b),
+            ChatView::Gemini(b) => chat_view::view_of_gemini(b),
+            ChatView::Responses {
+                instructions,
+                input,
+            } => chat_view::view_of_responses(*instructions, input),
+            ChatView::Prompt(p) => chat_view::view_of_prompt(p),
+            ChatView::PromptText(p) => chat_view::view_of_prompt(&serde_json::Value::from(*p)),
+        }
+    }
+
+    /// Whether `view` can be written back into this request (a trial write
+    /// on a copy).
+    pub fn check(&self, view: &serde_json::Value) -> Result<(), chat_view::Unsupported> {
+        match self {
+            ChatView::None => chat_view::write_none(view),
+            ChatView::Media { body, shape, parse } => {
+                let mut written = (*body).clone();
+                chat_view::write_media(&mut written, *shape, view)?;
+                parse(&written)
+            }
+            ChatView::Messages(m) => chat_view::write_chat_messages(&mut m.to_vec(), view),
+            ChatView::Anthropic(b) => chat_view::write_anthropic(&mut (*b).clone(), view),
+            ChatView::Gemini(b) => chat_view::write_gemini(&mut (*b).clone(), view),
+            ChatView::Responses {
+                instructions,
+                input,
+            } => {
+                let mut extra = serde_json::Map::new();
+                if let Some(i) = instructions {
+                    extra.insert("instructions".into(), serde_json::Value::from(*i));
+                }
+                chat_view::write_responses(&mut extra, &mut (*input).clone(), view)
+            }
+            ChatView::Prompt(p) => chat_view::write_prompt(&mut (*p).clone(), view),
+            ChatView::PromptText(p) => {
+                chat_view::write_prompt(&mut serde_json::Value::from(*p), view)
+            }
+        }
+    }
+}
+
+/// The refusal of a model call whose transformed request (or response) the
+/// route's format cannot carry, answered in the route's family and recorded
+/// on its row.
+pub async fn refuse_attachment(
+    state: &SharedState,
+    scope: &RefusalScope<'_>,
+    refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    error_fn: fn(StatusCode, &str) -> Response,
+) -> Response {
+    use crate::services::policy_attachments::UNAVAILABLE_CODE;
+    let subtype = if refusal.code == UNAVAILABLE_CODE {
+        crate::constants::proxy_subtype::ENGINE_FAILURE
+    } else {
+        crate::constants::proxy_subtype::ACCESS_DENIED
+    };
+    let message = refusal.message();
+    let envelope = llm_refusal::refuse(
+        state,
+        scope,
+        Refusal::new(subtype, message.as_str()).error_type(refusal.code),
+        error_fn(refusal.status(), &message),
+    );
+    refusal.respond(envelope).await
+}
+
+/// The refusal of a model call whose transformed request or response the
+/// route's format cannot carry (reason `inexpressible`).
+pub async fn refuse_inexpressible(
+    state: &SharedState,
+    scope: &RefusalScope<'_>,
+    what: &'static str,
+    point: crate::services::policy_attachments::AttachmentPoint,
+    detail: &str,
+    error_fn: fn(StatusCode, &str) -> Response,
+) -> Response {
+    let r = crate::services::policy_attachments::inexpressible(
+        state,
+        crate::services::action_gate::GateSurface::Llm,
+        point.as_str(),
+        what,
+        detail,
+    );
+    refuse_attachment(state, scope, &r, error_fn).await
+}
+
+/// The refusal of a model response an output guardrail's redaction made
+/// that the response's format cannot carry (reason `inexpressible`).
+pub async fn refuse_inexpressible_response(
+    state: &SharedState,
+    scope: &RefusalScope<'_>,
+    what: &'static str,
+    detail: &str,
+    error_fn: fn(StatusCode, &str) -> Response,
+) -> Response {
+    use crate::services::policy_attachments::{
+        AttachmentRefusal, INEXPRESSIBLE, TRANSFORM_DOCS_PATH, TRANSFORM_UNSUPPORTED_CODE,
+    };
+    // The guardrail's own refusal, the same in every edition: the seam's
+    // wording names a policy attached to the AI System (in the Enterprise
+    // Edition an ACS policy), which did not make this change.
+    tracing::warn!(
+        surface = crate::services::action_gate::GateSurface::Llm.as_str(),
+        reason = INEXPRESSIBLE,
+        detail,
+        "an output guardrail's redaction the response cannot carry; refusing"
+    );
+    let r = AttachmentRefusal {
+        code: TRANSFORM_UNSUPPORTED_CODE,
+        sentence: format!(
+            "An output guardrail redacted the {what} into something the llm surface cannot \
+             carry ({detail})"
+        ),
+        docs_path: TRANSFORM_DOCS_PATH,
+        policy_ref: String::new(),
+        judged: Vec::new(),
+    };
+    refuse_attachment(state, scope, &r, error_fn).await
+}
+
+/// Judge a non-streamed model response before the output guardrails: each
+/// choice's canonical view is asked about, and a transform is written back
+/// into `body` in its provider format (a value the format cannot carry
+/// refuses the response). A refusal writes the response's refused row and
+/// answers in the route's family. Nothing is asked without a scope (a
+/// gateway whose seam asks nothing).
+pub async fn judge_model_response(
+    state: &SharedState,
+    scope: &RefusalScope<'_>,
+    attachments: Option<&crate::services::policy_attachments::StepScope>,
+    format: chat_view::ResponseFormat,
+    body: &mut serde_json::Value,
+    error_fn: fn(StatusCode, &str) -> Response,
+) -> Result<(), ErrResponse> {
+    use crate::services::policy_attachments::{self, ResponseJudgement, ResponsePoint};
+    if attachments.is_none() {
+        return Ok(());
+    }
+    let views = chat_view::response_views(format, body);
+    // A response with no choice is judged as one empty answer.
+    let views = if views.is_empty() {
+        vec![chat_view::CanonicalResponse::default()]
+    } else {
+        views
+    };
+    for (index, view) in views.iter().enumerate() {
+        match policy_attachments::judge_response(
+            state,
+            attachments,
+            ResponsePoint::PostModelCall,
+            &view.to_value(),
+            false,
+        )
+        .await
+        {
+            ResponseJudgement::Unchanged => {}
+            ResponseJudgement::Refused(r) => {
+                return Err(refuse_attachment(state, scope, &r, error_fn).await.into());
+            }
+            ResponseJudgement::Transformed(v) => {
+                if let Err(chat_view::Unsupported(detail)) =
+                    chat_view::write_response(format, body, index, &v)
+                {
+                    let r = policy_attachments::inexpressible(
+                        state,
+                        crate::services::action_gate::GateSurface::Llm,
+                        ResponsePoint::PostModelCall.as_str(),
+                        "response",
+                        detail,
+                    );
+                    return Err(refuse_attachment(state, scope, &r, error_fn).await.into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A call's admission hold (see [`PreflightResult::hold`]). Empty when the
@@ -126,30 +360,63 @@ impl Drop for PreflightHold {
 /// or over-budget run could keep embedding and generating images. There is
 /// no way to build options without a run now, so a new LLM surface cannot
 /// forget the run controls.
-pub struct PreflightOptions {
+pub struct PreflightOptions<'a> {
     /// Apply LLM governance (temperature limits, banned patterns, system prompt injection).
     /// Only relevant for chat completions.
     pub governance: bool,
     /// Apply input guardrails.
     pub guardrails: bool,
-    /// Where this call sits in its run: the run the step-4c controls check,
-    /// and the run every preflight refusal row lands on.
-    pub run: crate::services::llm_refusal::RunAttribution,
-    /// Whether this surface counts its usage into the run: its run
-    /// terms are then admission dimensions, settled with the call. A surface
-    /// that does not (embeddings, batch, media) has its run checked, not
-    /// charged.
-    pub run_accounted: bool,
+    /// What this surface counts into the run: those run terms are
+    /// admission dimensions, settled with the call. Embeddings and media
+    /// count their spend only; batch counts nothing (its run is checked,
+    /// not charged).
+    pub run_accounting: crate::services::run_budget::RunAccounting,
     /// Whether the call produces output tokens (not an embedding). Sizes the
     /// worst case, and decides whether an output ceiling applies.
     pub output_tokens: bool,
+    /// The request as the policy attachments read it.
+    pub chat_view: ChatView<'a>,
+    /// The request as the route forwards it, when the preflight is given
+    /// no request body (the media routes): what an approval of the call is
+    /// bound to.
+    pub request: Option<&'a serde_json::Value>,
+    /// The embeddings route: the platform's own embedding call of the
+    /// configured model needs no grant of the agent it embeds for.
+    pub embeddings: bool,
+    /// A media call's estimated cost (USD) once its model is resolved: the
+    /// flat amount its admission reserves on every cost dimension (the
+    /// group's and its ancestors' budgets, the model's, the run's spend, the
+    /// conversation's), settled to the call's actual cost.
+    /// It is given what the policy attachments transformed the call into,
+    /// when they did: the estimate is of what is forwarded.
+    pub media_cost: Option<&'a (dyn Fn(&LlmModel, Option<&serde_json::Value>) -> f64 + Sync)>,
 }
 
-impl PreflightOptions {
+impl<'a> PreflightOptions<'a> {
+    /// The request's messages, for the policy attachments.
+    pub fn chat_view(mut self, view: ChatView<'a>) -> Self {
+        self.chat_view = view;
+        self
+    }
+
+    /// The request as the route forwards it (see [`Self::request`]).
+    pub fn request(mut self, request: &'a serde_json::Value) -> Self {
+        self.request = Some(request);
+        self
+    }
+
     /// For a surface that never commits usage to the run: its run caps are
     /// checked but not reserved against (it does not consume them).
     pub fn not_run_accounted(mut self) -> Self {
-        self.run_accounted = false;
+        self.run_accounting = crate::services::run_budget::RunAccounting::None;
+        self
+    }
+
+    /// For a surface whose calls are spend of the run and not model calls of
+    /// its call and token ceilings (embeddings, media): only its cost is
+    /// admitted against, and settled into, the run.
+    pub fn run_spend_only(mut self) -> Self {
+        self.run_accounting = crate::services::run_budget::RunAccounting::Spend;
         self
     }
 
@@ -159,50 +426,57 @@ impl PreflightOptions {
         self
     }
 
-    pub fn full(run: crate::services::llm_refusal::RunAttribution) -> Self {
+    /// A media call's estimate (see [`Self::media_cost`]).
+    pub fn media_cost(
+        mut self,
+        estimate: &'a (dyn Fn(&LlmModel, Option<&serde_json::Value>) -> f64 + Sync),
+    ) -> Self {
+        self.media_cost = Some(estimate);
+        self
+    }
+
+    /// For the embeddings route (see [`Self::embeddings`]).
+    pub fn embeddings(mut self) -> Self {
+        self.embeddings = true;
+        self
+    }
+
+    pub fn full() -> Self {
         Self {
             governance: true,
             guardrails: true,
-            run,
-            run_accounted: true,
+            run_accounting: crate::services::run_budget::RunAccounting::Full,
             output_tokens: true,
+            chat_view: ChatView::None,
+            request: None,
+            embeddings: false,
+            media_cost: None,
         }
     }
 
-    pub fn with_guardrails(run: crate::services::llm_refusal::RunAttribution) -> Self {
+    pub fn with_guardrails() -> Self {
         Self {
             governance: false,
             guardrails: true,
-            run,
-            run_accounted: true,
+            run_accounting: crate::services::run_budget::RunAccounting::Full,
             output_tokens: true,
+            chat_view: ChatView::None,
+            request: None,
+            embeddings: false,
+            media_cost: None,
         }
     }
 
-    pub fn quota_only(run: crate::services::llm_refusal::RunAttribution) -> Self {
+    pub fn quota_only() -> Self {
         Self {
             governance: false,
             guardrails: false,
-            run,
-            run_accounted: true,
+            run_accounting: crate::services::run_budget::RunAccounting::Full,
             output_tokens: true,
-        }
-    }
-
-    /// `(root_task_id, delegation depth)` of the call's run.
-    pub fn run_id_and_depth(&self) -> (String, u32) {
-        use crate::services::llm_refusal::RunAttribution as R;
-        match &self.run {
-            R::Chain { chain, .. } => (chain.root_task_id.to_string(), chain.depth),
-            R::Run {
-                root_task_id,
-                depth,
-            }
-            | R::Step {
-                root_task_id,
-                depth,
-                ..
-            } => (root_task_id.clone(), depth.unwrap_or(0)),
+            chat_view: ChatView::None,
+            request: None,
+            embeddings: false,
+            media_cost: None,
         }
     }
 }
@@ -219,20 +493,8 @@ async fn platform_target_group(
     model_id: &str,
     is_health_probe: bool,
 ) -> Result<Option<crate::models::db::ResourceGroup>, sqlx::Error> {
-    if !is_health_probe {
-        let granted: Option<(String,)> = sqlx::query_as(
-            "SELECT rg.id FROM resource_groups rg \
-             JOIN resource_group_llm_models rglm ON rglm.resource_group_id = rg.id \
-             WHERE rglm.llm_model_id = $1 AND rg.tenant_id = $2 AND rg.is_active = true \
-             LIMIT 1",
-        )
-        .bind(model_id)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await?;
-        if granted.is_none() {
-            return Ok(None);
-        }
+    if !is_health_probe && !usage::platform_reaches_model(db, tenant_id, model_id).await? {
+        return Ok(None);
     }
     match usage::unbound_group(db, tenant_id).await? {
         Some(group) => Ok(Some(group)),
@@ -254,6 +516,10 @@ async fn platform_target_group(
 ///
 /// Returns `Ok(PreflightResult)` if all checks pass, or `Err(Response)` with
 /// the appropriate HTTP error.
+///
+/// Its future is large: every caller awaits it boxed (`Box::pin`), so
+/// that its state is on the heap, not inline in the surface's handler (a
+/// debug build's request overflowed a 2 MiB thread stack with it inline).
 pub async fn run_preflight(
     state: &SharedState,
     headers: &HeaderMap,
@@ -261,22 +527,22 @@ pub async fn run_preflight(
     correlation_id: &str,
     model_name: Option<&str>,
     model_id: Option<&str>,
-    _options: &PreflightOptions,
+    options: &PreflightOptions<'_>,
     error_fn: fn(StatusCode, &str) -> Response,
-    client_ip: Option<String>,
+    caller: &crate::routes::request::Caller,
     quota_response_fn: Option<fn(&UsageEnforcementResult) -> Response>,
     // The raw request body — captured on the access-denial 403 row so the audit
     // shows WHAT was attempted (this check runs before input_text is extracted).
     request_body: Option<&str>,
-) -> Result<PreflightResult, Response> {
+) -> Result<PreflightResult, ErrResponse> {
+    use crate::services::action_gate::GateEffect;
     // 1. Authenticate
     let mut auth_ctx = auth::authenticate_request(
         headers,
         tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_ip,
+        caller,
         true,
     )
     .await
@@ -287,11 +553,26 @@ pub async fn run_preflight(
             &e,
             error_fn(e.status_code(), &e.to_string()),
         )
-        .await);
+        .await
+        .into());
     }
 
+    // The run this call belongs to, resolved now that the caller is
+    // authenticated and judged: a handle issued to another caller is
+    // refused here (its row is written by the resolution).
+    let run =
+        match crate::services::run_identity::resolve(state, &auth_ctx, headers, tenant_id).await {
+            Ok(run) => run,
+            Err(refused) => {
+                return Err(refused
+                    .respond(error_fn(refused.status(), &refused.message()))
+                    .await
+                    .into());
+            }
+        };
     // Where this call sits in its run: every refusal below lands on it.
-    let run_attr: Option<&RunAttribution> = Some(&_options.run);
+    let run_attribution = run.run_attribution();
+    let run_attr: Option<&RunAttribution> = Some(&run_attribution);
 
     // 1a. The tenant's "Models" switch (`tenant_features`): off refuses
     //     every model call. Read from the tenant status the tenant layer
@@ -311,7 +592,7 @@ pub async fn run_preflight(
             started: None,
             model: None,
             group_id: None,
-            run: Some(&_options.run),
+            run: run_attr,
             request_body,
         };
         return Err(match sentence {
@@ -321,7 +602,8 @@ pub async fn run_preflight(
                 Refusal::new(crate::constants::proxy_subtype::ACCESS_DENIED, msg)
                     .error_type("feature_disabled"),
                 error_fn(StatusCode::FORBIDDEN, msg),
-            ),
+            )
+            .into(),
             None => {
                 let msg = "Refused: the tenant's features could not be read right now";
                 llm_refusal::refuse(
@@ -331,6 +613,7 @@ pub async fn run_preflight(
                         .error_type("features_unavailable"),
                     error_fn(StatusCode::SERVICE_UNAVAILABLE, msg),
                 )
+                .into()
             }
         });
     }
@@ -344,7 +627,7 @@ pub async fn run_preflight(
     crate::services::data_scope::capture(
         &state.db,
         tenant_id,
-        &_options.run.root_task_id(),
+        &run.root_task_id(),
         headers
             .get(crate::services::data_scope::SCOPE_HEADER)
             .and_then(|v| v.to_str().ok()),
@@ -375,13 +658,14 @@ pub async fn run_preflight(
                             started: None,
                             model: None,
                             group_id: None,
-                            run: Some(&_options.run),
+                            run: run_attr,
                             request_body,
                         },
                         Refusal::new(crate::constants::proxy_subtype::ENGINE_FAILURE, msg)
                             .error_type("access_unavailable"),
                         error_fn(StatusCode::SERVICE_UNAVAILABLE, msg),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -396,21 +680,20 @@ pub async fn run_preflight(
     // other strategy ignores it, and a group that has not opted in behaves
     // exactly as before — extraction is a parse of a body we already hold.
     let routing_ctx = llm_router::RoutingRequestContext::from_body(request_body);
-    let model = llm_router::ROUTING_REQUEST_CONTEXT
-        .scope(
-            routing_ctx,
-            llm_router::resolve_model(
-                &state.db,
-                tenant_id,
-                model_name,
-                model_id,
-                &state.router_state,
-                Some(&state.encryption),
-                Some(&state.model_cache),
-                Some(&state.provider_cache),
-            ),
-        )
-        .await;
+    let model = Box::pin(llm_router::ROUTING_REQUEST_CONTEXT.scope(
+        routing_ctx,
+        llm_router::resolve_model(
+            &state.db,
+            tenant_id,
+            model_name,
+            model_id,
+            &state.router_state,
+            Some(&state.encryption),
+            Some(&state.model_cache),
+            Some(&state.provider_cache),
+        ),
+    ))
+    .await;
     // A routing group with no member available now:
     // every member is cooling down or has used up its own rate. For a caller
     // whose resource group holds the routing group that is "try again
@@ -459,9 +742,9 @@ pub async fn run_preflight(
                             resp.headers_mut()
                                 .insert(axum::http::header::RETRY_AFTER, value);
                         }
-                        resp
+                        resp.into()
                     }
-                    Ok(false) => error_fn(StatusCode::NOT_FOUND, &message),
+                    Ok(false) => error_fn(StatusCode::NOT_FOUND, &message).into(),
                     // An access decision that could not be read.
                     Err(e) => {
                         tracing::error!(error = %e, "routing group access could not be checked");
@@ -469,6 +752,7 @@ pub async fn run_preflight(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "Refused: model access could not be checked right now",
                         )
+                        .into()
                     }
                 },
             );
@@ -625,7 +909,8 @@ pub async fn run_preflight(
                 Refusal::new(crate::constants::proxy_subtype::ENGINE_FAILURE, msg)
                     .error_type("access_unavailable"),
                 error_fn(StatusCode::SERVICE_UNAVAILABLE, msg),
-            ));
+            )
+            .into());
         }
     };
 
@@ -693,7 +978,8 @@ pub async fn run_preflight(
             )
             .error_type("access_denied"),
             error_fn(StatusCode::FORBIDDEN, &deny_message),
-        ));
+        )
+        .into());
     }
 
     // 4. Every limit of this call — rate, throughput, quota, budget, the
@@ -713,10 +999,12 @@ pub async fn run_preflight(
     //    The read-only verdicts run first: they need no reservation, and a
     //    call they refuse is reported in their terms (the quota snapshot's
     //    limit types, a run's depth or duration ceiling, an operator abort).
-    let (run_id, run_depth) = _options.run_id_and_depth();
     let mut enforcement = UsageEnforcementResult::allowed();
     let mut out_ceiling: Option<i64> = None;
     let mut hold: Option<crate::services::cache::usage_state::HoldGuard> = None;
+    // The admission's hold id, carried on the context once the call is
+    // through (to wherever its usage is reported).
+    let mut admission_hold: Option<String> = None;
     let group_id = target_group.as_ref().map(|g| g.id.clone());
     let refusal_scope = |endpoint: &'static str| RefusalScope {
         auth_ctx: &auth_ctx,
@@ -731,91 +1019,217 @@ pub async fn run_preflight(
     };
 
     if let Some(group) = target_group.as_ref() {
-        // 4a. The quota snapshot: the familiar refusal for a cap already
-        // reached (and the usage-warning headers below the cap).
-        enforcement = usage::enforce_llm_quota(
+        // 4a. The quota snapshot: the usage-warning headers below a cap.
+        // It refuses nothing: every quota and budget is a dimension of the
+        // call's admission (4c), which refuses the call that does not fit.
+        enforcement = usage::llm_quota_warnings(
             &state.db,
             tenant_id,
-            Some(group),
-            Some(&model.id),
-            Some(state.usage_state.as_ref()),
-            None,
+            group,
+            &model.id,
+            state.usage_state.as_ref(),
         )
         .await;
-        if enforcement.blocked {
-            tracing::warn!(
-                group_id = ?enforcement.group_id,
-                limit_type = ?enforcement.limit_type,
-                message = ?enforcement.message,
-                "Usage limit exceeded — 429 returned"
-            );
-            return Err(llm_refusal::refuse(
-                state,
-                &refusal_scope("preflight"),
-                Refusal::rate_limit(QUOTA_SCOPE, enforcement.message.clone().unwrap_or_default())
-                    .error_type(format!(
-                        "llm_quota:{}",
-                        enforcement.limit_type.as_deref().unwrap_or("unknown")
-                    )),
-                quota_response_fn.unwrap_or(usage_limit_response)(&enforcement),
-            ));
-        }
     }
 
-    // 4b. The run's read-only controls: depth and duration ceilings (no
-    // counter) and an operator's abort. Decided HERE, for
-    // every caller and every surface.
-    // A model call is no action: its counted terms, and the new run it may
-    // start, are in the admission below (4c).
-    if let Err(refusal) = crate::services::run_controls::check(
+    // 4b. The action gate (`action_gate::decide`, surface `Llm`, action
+    // `llm:<model>`), ONE decision: the policy attachments of the call's AI
+    // System on its messages (`PreModelCall`), the run's read-only controls
+    // (continuity, the run's ceilings, an operator's abort, the principal
+    // hold), the caller's grants (an agent's `llm_call` grant) or its AI
+    // System's autonomy, then the run policies over the run's history.
+    // Precedence is the gate's, as on every surface. Everything that asks
+    // for a person (an attachment, a run policy) is one hold, bound to the
+    // exact request; the approved, identical call is admitted once with its
+    // one-time `X-Approval-Token`. A model call is not admitted by the
+    // gate: the run's dimensions it returns join the call's own admission
+    // below (4c), so the call has one.
+    let run_scope = run.run_scope(None);
+    let ask = match LlmAsk::of(
         state,
-        crate::services::run_controls::Step {
-            tenant_id,
-            group_id: group_id.as_deref(),
-            run_id: &run_id,
-            depth: run_depth,
-            kind: crate::services::run_controls::StepKind::ModelCall,
-            starter: None,
-        },
+        &auth_ctx,
+        headers,
+        tenant_id,
+        &model,
+        options,
+        request_body,
     )
     .await
     {
-        return Err(run_refusal_response(
+        Ok(ask) => ask,
+        Err(AutonomyGroupsError::Unavailable(e)) => {
+            return Err(
+                groups_unavailable(state, &refusal_scope("preflight"), &e, error_fn).into(),
+            );
+        }
+        Err(AutonomyGroupsError::NotMember) => {
+            return Err(llm_refusal::refuse(
+                state,
+                &refusal_scope("preflight"),
+                Refusal::new(
+                    crate::constants::proxy_subtype::ACCESS_DENIED,
+                    RESOURCE_GROUP_NOT_MEMBER,
+                ),
+                error_fn(StatusCode::FORBIDDEN, RESOURCE_GROUP_NOT_MEMBER_MESSAGE),
+            )
+            .into());
+        }
+    };
+    let judged = match crate::services::action_gate::Judged::of(&auth_ctx) {
+        Ok(judged) => judged,
+        Err(e) => {
+            return Err(llm_refusal::refuse(
+                state,
+                &refusal_scope("preflight"),
+                Refusal::new(crate::constants::proxy_subtype::ACCESS_DENIED, e.message()),
+                error_fn(StatusCode::FORBIDDEN, e.message()),
+            )
+            .into());
+        }
+    };
+    let gate = crate::services::action_gate::decide(ask.input(LlmAt {
+        state,
+        auth: judged,
+        tenant_id,
+        run: &run_scope,
+        group_id: group_id.as_deref(),
+        groups: target_group.as_slice(),
+        correlation_id,
+        // A model call: counted by its own admission, never as an action.
+        step: crate::services::run_controls::StepKind::ModelCall,
+        // It carries its own model cost: it is not a call a declared price
+        // is for.
+        price: crate::services::tool_pricing::StepPrice::NotPriceable,
+        provenance: crate::services::run_history::Provenance::GatewayObserved,
+        effect: GateEffect::Enforce,
+    }))
+    .await;
+    let (plan, transformed, transformed_by) = match gate {
+        crate::services::action_gate::GateOutcome::Proceed(proceed) => {
+            let proceed = *proceed;
+            for w in &proceed.warnings {
+                if let crate::services::action_gate::Warning::GrantShadow(o) = w {
+                    write_grant_shadow(
+                        state,
+                        &auth_ctx,
+                        headers,
+                        correlation_id,
+                        &model,
+                        group_id.as_deref(),
+                        &run,
+                        o,
+                    );
+                }
+            }
+            (
+                proceed.plan,
+                proceed.transformed_arguments,
+                proceed.transformed_by,
+            )
+        }
+        other => {
+            return Err(gate_answer(
+                state,
+                &refusal_scope("preflight"),
+                other,
+                group_id.clone(),
+                error_fn,
+                quota_response_fn,
+            )
+            .await
+            .into());
+        }
+    };
+    let Some(plan) = plan else {
+        // A model call always leaves a plan; one that does not is a defect
+        // of the gate, refused (fail closed).
+        let msg = "Refused: the model call's run controls could not be decided";
+        return Err(llm_refusal::refuse(
             state,
             &refusal_scope("preflight"),
-            refusal,
-            group_id.clone(),
-            error_fn,
-            quota_response_fn,
-        ));
-    }
+            Refusal::new(crate::constants::proxy_subtype::ENGINE_FAILURE, msg),
+            error_fn(StatusCode::SERVICE_UNAVAILABLE, msg),
+        )
+        .into());
+    };
 
-    // 4c. The admission.
-    let mut session: Option<crate::services::session_budget::SessionAdmission> = None;
-    if let Some(group) = target_group.as_ref() {
-        // Who starts the call's run if it is new. A call that arrived on a
-        // verified chain, or is a step taken for a run whose request is gone
-        // (only the run is known), continues a run and starts none.
-        let continues = match &_options.run {
-            RunAttribution::Chain { continuity, .. } => {
-                *continuity == crate::services::a2a_delegation::TraceContinuity::Verified
+    // What the attachments let through is what the route forwards, written
+    // back in its own format: one the route cannot carry refuses the call
+    // (recorded as refused, as any step refused after the gate).
+    let forwarded = match transformed {
+        None => None,
+        Some(t) => {
+            if let Err(chat_view::Unsupported(detail)) = options.chat_view.check(&t) {
+                refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan).await;
+                let r = crate::services::policy_attachments::inexpressible(
+                    state,
+                    crate::services::action_gate::GateSurface::Llm,
+                    crate::services::policy_attachments::AttachmentPoint::PreModelCall.as_str(),
+                    "request",
+                    detail,
+                );
+                let mut scope = refusal_scope("preflight");
+                scope.request_body = request_body;
+                return Err(refuse_attachment(state, &scope, &r, error_fn).await.into());
             }
-            RunAttribution::Run { .. } | RunAttribution::Step { .. } => true,
-        };
-        let starter = crate::services::run_controls::run_starter(&auth_ctx, continues);
+            // Every model route writes it back in its own format (checked
+            // above), and forwards that.
+            crate::services::policy_attachments::name_transform(&transformed_by);
+            Some(t)
+        }
+    };
+    // The response side answers the step the gate let through, on the
+    // messages it forwards.
+    let attachments = if state.policy_attachments.asks() {
+        crate::services::policy_attachments::StepScope::of(
+            state,
+            crate::services::policy_attachments::StepAsk {
+                tenant_id,
+                group_id: group_id.as_deref(),
+                auth: &auth_ctx,
+                run: Some(&run_scope),
+                surface: crate::services::action_gate::GateSurface::Llm,
+                point: crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+                action: &ask.action,
+                arguments: None,
+                messages: Some(forwarded.as_ref().unwrap_or(&ask.view)),
+                model: Some(&model.model_name),
+                effect: GateEffect::Enforce,
+            },
+        )
+        .await
+    } else {
+        None
+    };
+    let transformed_messages = forwarded;
+
+    // 4c. The call's own dimensions: its group's limits, measured against
+    // its worst case. Read once; the plan's dimensions join them in each
+    // admission below.
+    let mut session: Option<crate::services::session_budget::SessionAdmission> = None;
+    let mut llm: Option<(
+        Vec<crate::services::limits::LimitDim>,
+        crate::services::cache::usage_state::Shape,
+    )> = None;
+    if let Some(group) = target_group.as_ref() {
+        // Who starts the call's run if it is new: the caller's principal,
+        // when this call starts a run (a minted or asserted root); a call
+        // that continues a run by its chain or its handle starts none.
         let gathered = gather_llm_dims(
             state,
             tenant_id,
             group,
             &model,
-            _options,
-            (&run_id, starter.as_deref()),
+            options,
+            (&run_scope, plan.run_caps()),
+            Vec::new(),
             crate::middleware::run_end::resolved_session().as_deref(),
         )
         .await;
         let (dims, sess) = match gathered {
             Ok(v) => v,
             Err(msg) => {
+                refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan).await;
                 tracing::error!(group_id = %group.id, error = %msg, "LLM limits unreadable; refusing (fail closed)");
                 let unavailable = crate::models::proxy::UsageEnforcementResult {
                     blocked: true,
@@ -836,29 +1250,42 @@ pub async fn run_preflight(
                     Refusal::rate_limit(QUOTA_SCOPE, "limits unavailable")
                         .error_type("llm_quota:limits_unavailable"),
                     quota_response_fn.unwrap_or(usage_limit_response)(&unavailable),
-                ));
+                )
+                .into());
             }
         };
         session = sess;
-        let mut shape = llm_shape(request_body, &model, _options.output_tokens);
+        let mut shape = llm_shape(request_body, &model, options.output_tokens);
+        // A media call's estimated cost is reserved, in this one admission,
+        // on every cost dimension (rule: never a budget charged only after
+        // the answer).
+        if let Some(estimate) = options.media_cost {
+            shape = shape.priced(
+                (estimate(&model, transformed_messages.as_ref()).max(0.0) * 1_000_000.0).ceil()
+                    as i64,
+            );
+        }
         // What the gateway adds to the prompt AFTER admission is part of the
         // worst case too: the model's own system prompt, the group's
         // mandatory governance fragments and, on chat, the RAG context.
-        match injected_prompt_bound(state, tenant_id, group, &model, _options).await {
+        match injected_prompt_bound(state, tenant_id, group, &model, options).await {
             Ok((bound, estimate)) => {
                 shape.in_tokens += bound;
                 shape.in_estimate += estimate;
             }
             Err(InjectedBoundError::Governance(e)) => {
+                refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan).await;
                 return Err(governance_unavailable(
                     state,
                     group,
                     &e,
                     error_fn,
                     &refusal_scope("preflight"),
-                ));
+                )
+                .into());
             }
             Err(InjectedBoundError::Group(e)) => {
+                refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan).await;
                 let r = crate::services::limits::config_unavailable_result(&e);
                 return Err(llm_refusal::refuse(
                     state,
@@ -866,47 +1293,174 @@ pub async fn run_preflight(
                     Refusal::rate_limit(QUOTA_SCOPE, r.message.clone().unwrap_or_default())
                         .error_type("llm_quota:limits_unavailable"),
                     quota_response_fn.unwrap_or(usage_limit_response)(&r),
-                ));
+                )
+                .into());
             }
         }
+        llm = Some((dims, shape));
+    }
+
+    // 4d. The ONE admission of the call (core rule 9): the plan's run
+    // dimensions and, for a history-keeping AI System, the call's event in
+    // its run's history, with the call's own dimensions. Then the gate
+    // records the call from the history dimension's answer. A history that
+    // moved under the judgement refused the whole admission (nothing was
+    // counted): the call is judged again and its new plan admitted again.
+    let mut plan = plan;
+    loop {
+        let mut dims = plan.dims.clone();
+        let (shape, hold_id) = match llm.as_ref() {
+            Some((own, shape)) => {
+                dims.extend(own.iter().cloned());
+                // The call's own hold: named by the gateway for this
+                // admission and carried on the authentication context to
+                // wherever the call's usage is reported. The correlation id
+                // is the caller's to choose and to repeat, so it names no
+                // hold.
+                (
+                    *shape,
+                    Some(crate::services::limits::HoldId::new(tenant_id, "llm")),
+                )
+            }
+            // No group: only the run's dimensions, final, held by nothing.
+            None => (crate::services::cache::usage_state::Shape::count(), None),
+        };
         let squeezes = dims.iter().any(|d| d.squeezes_output());
-        // The call's own hold: named by the gateway for this admission and
-        // carried on the authentication context to wherever the call's
-        // usage is reported. The correlation id is the caller's to choose
-        // and to repeat, so it names no hold.
-        let hold_id = crate::services::limits::HoldId::new(tenant_id, "llm");
-        match crate::services::limits::admit(&state.usage_state, Some(&hold_id), dims, shape).await
-        {
-            Ok(Ok(admitted)) => {
-                let out = admitted.out_tokens;
-                // What the hold was admitted for: a call that falls back to
-                // another model settles onto that model's scopes instead.
-                state.usage_state.set_hold_meta(hold_id.as_str(), &model.id);
-                hold = admitted.hold.map(|h| state.usage_state.adopt_hold(h));
-                auth_ctx.admission_hold = Some(hold_id.into_string());
-                if squeezes && _options.output_tokens {
-                    out_ceiling = Some(out);
+        let admission = if dims.is_empty() {
+            crate::services::action_gate::ModelAdmission::Admitted(Vec::new())
+        } else {
+            match crate::services::limits::admit(&state.usage_state, hold_id.as_ref(), dims, shape)
+                .await
+            {
+                Ok(Ok(admitted)) => {
+                    if let Some(hold_id) = hold_id {
+                        let out = admitted.out_tokens;
+                        // What the hold was admitted for: a call that falls
+                        // back to another model settles onto that model's
+                        // scopes instead.
+                        state.usage_state.set_hold_meta(hold_id.as_str(), &model.id);
+                        hold = admitted.hold.map(|h| state.usage_state.adopt_hold(h));
+                        admission_hold = Some(hold_id.into_string());
+                        if squeezes && options.output_tokens {
+                            out_ceiling = Some(out);
+                        }
+                    }
+                    crate::services::action_gate::ModelAdmission::Admitted(admitted.history)
+                }
+                Ok(Err(refused))
+                    if refused.refusal == crate::services::limits::DimRefusal::History =>
+                {
+                    crate::services::action_gate::ModelAdmission::HistoryRefused(refused.history)
+                }
+                Ok(Err(refused)) => {
+                    refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan)
+                        .await;
+                    return Err(admission_refusal_response(
+                        state,
+                        &refusal_scope("preflight"),
+                        refused,
+                        group_id.clone(),
+                        error_fn,
+                        quota_response_fn,
+                    )
+                    .into());
+                }
+                Err(e) => {
+                    refused_after_gate(state, tenant_id, &run.current_task_id.to_string(), plan)
+                        .await;
+                    let r = crate::services::limits::unavailable_result(&e);
+                    return Err(llm_refusal::refuse(
+                        state,
+                        &refusal_scope("preflight"),
+                        Refusal::rate_limit(QUOTA_SCOPE, r.message.clone().unwrap_or_default())
+                            .error_type("llm_quota:limits_unavailable"),
+                        quota_response_fn.unwrap_or(usage_limit_response)(&r),
+                    )
+                    .into());
                 }
             }
-            Ok(Err(refused)) => {
-                return Err(admission_refusal_response(
-                    state,
-                    &refusal_scope("preflight"),
-                    refused,
-                    group_id.clone(),
-                    error_fn,
-                    quota_response_fn,
-                ));
-            }
+        };
+        if !plan.records() {
+            // The AI System keeps no history: nothing to record.
+            break;
+        }
+        let judged = match crate::services::action_gate::Judged::of(&auth_ctx) {
+            Ok(judged) => judged,
             Err(e) => {
-                let r = crate::services::limits::unavailable_result(&e);
+                drop(hold.take());
                 return Err(llm_refusal::refuse(
                     state,
                     &refusal_scope("preflight"),
-                    Refusal::rate_limit(QUOTA_SCOPE, r.message.clone().unwrap_or_default())
-                        .error_type("llm_quota:limits_unavailable"),
-                    quota_response_fn.unwrap_or(usage_limit_response)(&r),
-                ));
+                    Refusal::new(crate::constants::proxy_subtype::ACCESS_DENIED, e.message()),
+                    error_fn(StatusCode::FORBIDDEN, e.message()),
+                )
+                .into());
+            }
+        };
+        let recorded = Box::pin(crate::services::action_gate::model_call_admitted(
+            ask.input(LlmAt {
+                state,
+                auth: judged,
+                tenant_id,
+                run: &run_scope,
+                group_id: group_id.as_deref(),
+                groups: target_group.as_slice(),
+                correlation_id,
+                step: crate::services::run_controls::StepKind::ModelCall,
+                price: crate::services::tool_pricing::StepPrice::NotPriceable,
+                provenance: crate::services::run_history::Provenance::GatewayObserved,
+                effect: GateEffect::Enforce,
+            }),
+            plan,
+            admission,
+        ))
+        .await;
+        match recorded {
+            crate::services::action_gate::GateOutcome::Proceed(proceed) => {
+                let mut proceed = *proceed;
+                if let Some(again) = proceed.plan.take() {
+                    // Judged again on the history that moved: admitted
+                    // again (the refused admission counted nothing).
+                    plan = again;
+                    continue;
+                }
+                // The call's rows find its id and decisions (and its
+                // response's tool calls their judgement) by its step.
+                let step_id = run.current_task_id.to_string();
+                crate::services::run_controls::keep_model_row(
+                    tenant_id,
+                    &step_id,
+                    &proceed.record,
+                    proceed.event.as_ref(),
+                    proceed.model_calls,
+                );
+                let step = proceed.event.and_then(|event| {
+                    crate::services::run_controls::ModelStep::new(state, event, &step_id)
+                });
+                if let Err(Some(step)) = crate::middleware::run_end::keep_model_step(
+                    step,
+                    proceed.record.warnings.clone(),
+                ) {
+                    // No request scope keeps it (a call made outside a
+                    // request): its outcome is never seen, so the event
+                    // stays pending, which never loosens a rule.
+                    tracing::warn!(tenant_id, model = %model.model_name, "a model call outside a request scope: its event stays pending");
+                    drop(step);
+                }
+                break;
+            }
+            other => {
+                drop(hold.take());
+                return Err(gate_answer(
+                    state,
+                    &refusal_scope("preflight"),
+                    other,
+                    group_id.clone(),
+                    error_fn,
+                    quota_response_fn,
+                )
+                .await
+                .into());
             }
         }
     }
@@ -940,6 +1494,9 @@ pub async fn run_preflight(
         }
     }
 
+    if admission_hold.is_some() {
+        auth_ctx.admission_hold = admission_hold;
+    }
     Ok(PreflightResult {
         auth_ctx,
         model,
@@ -947,6 +1504,9 @@ pub async fn run_preflight(
         enforcement,
         hold: crate::middleware::run_end::keep_alive_with_response(PreflightHold::new(hold)).err(),
         out_ceiling,
+        run,
+        transformed_messages,
+        attachments,
     })
 }
 
@@ -962,7 +1522,7 @@ pub async fn apply_governance(
     error_fn: fn(StatusCode, &str) -> Response,
     // Who / where, for the refusal row a governance block writes.
     audit: &RefusalScope<'_>,
-) -> Result<Option<crate::services::llm_governance::ParamCaps>, Response> {
+) -> Result<Option<crate::services::llm_governance::ParamCaps>, ErrResponse> {
     let tg = match target_group {
         Some(g) => g,
         None => return Ok(None),
@@ -971,7 +1531,7 @@ pub async fn apply_governance(
     let gov = match usage::collect_effective_llm_governance(&state.db, tg, model_id).await {
         Ok(g) => g,
         Err(e) => {
-            return Err(governance_unavailable(state, tg, &e, error_fn, audit));
+            return Err(governance_unavailable(state, tg, &e, error_fn, audit).into());
         }
     };
     let gov = gov.unwrap_or_default();
@@ -992,7 +1552,8 @@ pub async fn apply_governance(
                 msg.as_str(),
             ),
             error_fn(StatusCode::FORBIDDEN, &msg),
-        ));
+        )
+        .into());
     }
     for w in &gov_result.warnings {
         tracing::debug!(warning = %w, "LLM governance warning");
@@ -1029,18 +1590,18 @@ pub async fn apply_governance(
             &audit,
             Refusal::rate_limit(TOOL_CALLS_SCOPE, msg.as_str()),
             error_fn(StatusCode::FORBIDDEN, &msg),
-        ));
+        )
+        .into());
     }
 
     // Inject mandatory system prompt fragments (operator-configured
     // "always include this" prefix on every chat completion for
     // this group).
-    if let Some(ref sp) = gov.system_prompt {
-        if let Some(ref frags) = sp.mandatory_fragments {
-            if !frags.is_empty() {
-                inject_system_prompt_fragments(&mut request.messages, frags);
-            }
-        }
+    if let Some(ref sp) = gov.system_prompt
+        && let Some(ref frags) = sp.mandatory_fragments
+        && !frags.is_empty()
+    {
+        inject_system_prompt_fragments(&mut request.messages, frags);
     }
 
     // Return the effective output-param ceilings so the caller can
@@ -1096,8 +1657,11 @@ fn governance_unavailable(
 }
 
 /// Post-response governance: runs AFTER the LLM responds but
-/// BEFORE the response is forwarded to the client. Performs two
-/// `tool_use`-gated checks against the (already-resolved)
+/// BEFORE the response is forwarded to the client. First the AI
+/// System's own controls on the tool calls the model asks for, whatever
+/// the group's LLM governance says: the data scope, then the argument
+/// policies (every policy, every tool call; the strictest effect wins).
+/// Then two `tool_use`-gated checks against the (already-resolved)
 /// governance for the request's group:
 ///
 /// 1. `check_response_tool_arguments` — scans
@@ -1110,7 +1674,7 @@ fn governance_unavailable(
 ///    tool_calls in the response and refuses the NEXT request
 ///    if the count crossed `max_tool_calls_per_hour/day`.
 ///
-/// Returns `Ok(())` on pass / no governance / no group;
+/// Returns `Ok(())` on pass / no group;
 /// `Err(Response)` on a block (caller forwards it back to the
 /// client unchanged). Designed to be called from each LLM
 /// response handler — start with chat, then propagate to
@@ -1128,19 +1692,133 @@ pub async fn apply_response_governance(
     response_body: &serde_json::Value,
     error_fn: fn(StatusCode, &str) -> Response,
     scope: &RefusalScope<'_>,
-) -> Result<(), Response> {
-    let tg = match target_group {
-        Some(g) => g,
-        None => return Ok(()),
+) -> Result<(), ErrResponse> {
+    let tg = target_group.as_ref();
+    // Data scope first, then the run policies, and whatever the group's LLM
+    // governance says: both are the AI System's own controls and do not
+    // depend on governance being configured (the run policies not on a
+    // group either). Both judge every call before the first refusal is
+    // returned, so the evidence is whole.
+    let data_scope_refusal = match tg {
+        Some(tg) => judge_model_tool_calls(state, tg, response_body, scope).await,
+        None => None,
     };
-    // Data scope first, and whatever the group's LLM governance says: it is
-    // the AI System's own control and does not depend on governance being
-    // configured.
-    if let Some(r) = judge_model_tool_calls(state, tg, response_body, scope).await {
+
+    // The run policies on every `model:<function>` call of the response, in
+    // order, each seeing the earlier ones: one append for the response,
+    // checked against the history its judgement read (judged again if it
+    // moved). A `deny` refuses the whole response; nothing is stripped.
+    let mut run_policy_refusal: Option<crate::services::run_controls::PolicyRefusal> = None;
+    let step_id = scope.run.and_then(|r| match r {
+        RunAttribution::Chain {
+            current_task_id, ..
+        }
+        | RunAttribution::Step {
+            current_task_id, ..
+        } => Some(current_task_id.clone()),
+        RunAttribution::Run { .. } => None,
+    });
+    let tenant_id = scope.auth_ctx.tenant_id.clone();
+    let calls_ctx = step_id
+        .as_deref()
+        .and_then(|step| crate::services::run_controls::model_calls_of(&tenant_id, step));
+    if let Some(ctx) = calls_ctx {
+        use crate::services::run_controls::{self, ModelCallsRecorded};
+        use crate::services::run_policy::{self, Acting, ModelCall, Reason};
+        let calls: Vec<ModelCall> = model_tool_calls(response_body)
+            .into_iter()
+            .map(|(function, args)| ModelCall {
+                function: function.to_owned(),
+                args: Some(args),
+            })
+            .collect();
+        let mut previous = None;
+        let mut attempts = 0;
+        while !calls.is_empty() {
+            let read =
+                match run_controls::read_model_calls(state, &ctx, &calls, previous.take()).await {
+                    Ok(Some(read)) => read,
+                    Ok(None) => break,
+                    Err(refusal) => {
+                        run_policy_refusal = Some(refusal);
+                        break;
+                    }
+                };
+            let record_keys = crate::services::record_id::keys(state);
+            let verdict = run_policy::judge_model_calls(
+                &read.policies(),
+                &read.history,
+                read.state,
+                ctx.ai_system_id(),
+                &calls,
+                read.now_ms,
+                ctx.keys(),
+                run_policy::RecordKeys {
+                    keys: &record_keys,
+                    tenant_id: ctx.tenant_id(),
+                },
+                ctx.scopes(),
+                read.first_seq(),
+                ctx.log_id(),
+            );
+            // The first call an enforced policy refuses (`model:` rules
+            // deny or warn; anything else that would act refuses too).
+            let denial = verdict.calls.iter().find_map(|c| match &c.verdict.acting {
+                Acting::Deny(id) | Acting::Hold(id) => Some(read.denial(c, id)),
+                Acting::Unavailable { reason, .. } => Some(read.unavailable(*reason)),
+                Acting::Pass | Acting::Warn(_) => None,
+            });
+            match run_controls::record_model_calls(state, &ctx, read, &verdict).await {
+                ModelCallsRecorded::Stored {
+                    records,
+                    events,
+                    raise,
+                } => {
+                    // The model call's row carries its tool calls' decisions
+                    // and events.
+                    if let Some(step) = step_id.as_deref() {
+                        crate::services::run_controls::add_model_row_decisions(
+                            &tenant_id, step, &records,
+                        );
+                        crate::services::run_controls::add_model_row_events(
+                            &tenant_id, step, &events, raise,
+                        );
+                    }
+                    if denial.is_none() {
+                        crate::middleware::run_end::add_run_policy_warnings(&verdict.warnings);
+                    }
+                    run_policy_refusal = denial;
+                    break;
+                }
+                ModelCallsRecorded::Rejudge(read) => {
+                    attempts += 1;
+                    if attempts >= run_controls::JUDGE_ATTEMPTS {
+                        run_policy_refusal = Some(read.unavailable(Reason::Contended));
+                        break;
+                    }
+                    previous = Some(read);
+                }
+                ModelCallsRecorded::Refused(refusal) => {
+                    if let Some(step) = step_id.as_deref() {
+                        crate::services::run_controls::add_model_row_events(
+                            &tenant_id,
+                            step,
+                            &refusal.record.run_events,
+                            None,
+                        );
+                    }
+                    run_policy_refusal = Some(*refusal);
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(r) = data_scope_refusal {
         let subtype = r.subtype();
         let engine_failure = subtype == crate::constants::proxy_subtype::ENGINE_FAILURE;
         let scope = RefusalScope {
-            group_id: scope.group_id.clone().or_else(|| Some(tg.id.clone())),
+            group_id: scope.group_id.clone().or_else(|| tg.map(|g| g.id.clone())),
             ..scope.clone()
         };
         let body = r.body().to_string();
@@ -1149,12 +1827,14 @@ pub async fn apply_response_governance(
         let note = |log: &mut crate::models::db::ProxyLogInsert| {
             log.response_body_preview = Some(proxy_logger::body_preview(&body));
             log.response_size_bytes = Some(body.len() as i32);
+            // The refusal row is the call's row.
+            crate::services::run_controls::claim_model_row(log);
         };
         // One recorded call per status, so each response is built inside the
         // refusal that writes its audit row (tests/llm_refusal_guard.rs).
         return Err(if engine_failure {
             let response = error_fn(StatusCode::SERVICE_UNAVAILABLE, msg);
-            llm_refusal::refuse_with(state, &scope, refusal, note, response)
+            llm_refusal::refuse_with(state, &scope, refusal, note, response).into()
         } else {
             llm_refusal::refuse_with(
                 state,
@@ -1163,12 +1843,120 @@ pub async fn apply_response_governance(
                 note,
                 error_fn(StatusCode::FORBIDDEN, msg),
             )
+            .into()
         });
     }
+    if let Some(r) = run_policy_refusal {
+        let scope = RefusalScope {
+            group_id: scope.group_id.clone().or_else(|| tg.map(|g| g.id.clone())),
+            ..scope.clone()
+        };
+        let message = r.refusal.message();
+        tracing::warn!(tenant_id = %tenant_id, status = r.refusal.status, "a run policy refused a model's tool call — the response is refused");
+        let envelope = if r.refusal.status == 403 {
+            llm_refusal::refuse_with(
+                state,
+                &scope,
+                Refusal::new(
+                    crate::constants::proxy_subtype::ACCESS_DENIED,
+                    message.as_str(),
+                )
+                .error_type(r.refusal.row_error_type()),
+                |log| {
+                    r.apply_to_row(log);
+                    crate::services::run_controls::claim_model_row(log);
+                },
+                error_fn(StatusCode::FORBIDDEN, &message),
+            )
+        } else {
+            llm_refusal::refuse_with(
+                state,
+                &scope,
+                Refusal::new(
+                    crate::constants::proxy_subtype::ENGINE_FAILURE,
+                    message.as_str(),
+                )
+                .error_type(r.refusal.row_error_type()),
+                |log| {
+                    r.apply_to_row(log);
+                    crate::services::run_controls::claim_model_row(log);
+                },
+                error_fn(StatusCode::SERVICE_UNAVAILABLE, &message),
+            )
+        };
+        return Err(r
+            .refusal
+            .with_retry(crate::services::refusal_envelope::respond(&r.coded(), envelope).await)
+            .into());
+    }
+    let Some(tg) = tg else {
+        return Ok(());
+    };
+    // AST-aware argument policies on each emitted tool_call. Like the data
+    // scope, they are the AI System's own control: judged whatever the
+    // group's LLM governance says, including when it states none.
+    let crate::services::argument_policy::Effect {
+        decisive, warnings, ..
+    } = apply_argument_policies_to_tool_calls(state, tg, response_body)
+        .await
+        .into_effect();
+    // warn mode: logged, never blocking, whatever else decides.
+    for v in &warnings {
+        tracing::warn!(
+            policy = %v.policy_name,
+            tool = %v.tool,
+            rule = %v.rule,
+            "Argument policy warn on LLM tool_call (logged, not blocked)"
+        );
+    }
+    if let Some(violation) = decisive {
+        let envelope = argument_policy_violation_envelope(&violation);
+        tracing::warn!(
+            policy = %violation.policy_name,
+            tool = %violation.tool,
+            rule = %violation.rule,
+            "Argument policy violation on LLM tool_call — 403 returned"
+        );
+        // Approval is for *actions*, not raw inference. There is no
+        // human-in-the-loop affordance on the inference surface, so an
+        // `approval_required` rule that reaches here fails SAFE to the deny
+        // path rather than silently allowing the call. A policy author who
+        // wants a band on a tool call gets it on the MCP or Skill surface,
+        // where the approval queue exists. (`into_effect` never decides on
+        // a warning.)
+        //
+        // The denied call shows up in Mission Control with the policy name
+        // + rule, same as guardrail blocks; the row is flagged for SOC 2
+        // CC6.6.
+        let scope = RefusalScope {
+            group_id: scope.group_id.clone().or_else(|| Some(tg.id.clone())),
+            ..scope.clone()
+        };
+        return Err(llm_refusal::refuse_with(
+            state,
+            &scope,
+            Refusal::flagged(format!(
+                "Argument policy ({}/{}): {}",
+                violation.policy_name,
+                violation.rule,
+                llm_governance::tool_call_policy_message(violation.severity, &violation.message)
+            )),
+            |log| {
+                log.response_body_preview = Some(proxy_logger::body_preview(&envelope));
+                log.response_size_bytes = Some(envelope.len() as i32);
+                // The refusal row is the call's row.
+                crate::services::run_controls::claim_model_row(log);
+                proxy_logger::apply_policy_deny(log);
+            },
+            error_fn(StatusCode::FORBIDDEN, &envelope),
+        )
+        .into());
+    }
+
     let gov = match usage::collect_effective_llm_governance(&state.db, tg, model_id).await {
         Ok(Some(g)) => g,
         Ok(None) => return Ok(()),
-        Err(e) => return Err(governance_unavailable(state, tg, &e, error_fn, scope)),
+        Err(e) => return Err(governance_unavailable(state, tg, &e, error_fn, scope).into()),
     };
     // The block rows name the group whose governance refused.
     let scope = RefusalScope {
@@ -1178,6 +1966,8 @@ pub async fn apply_response_governance(
     let with_body = |log: &mut crate::models::db::ProxyLogInsert, body: &str| {
         log.response_body_preview = Some(proxy_logger::body_preview(body));
         log.response_size_bytes = Some(body.len() as i32);
+        // The refusal row is the call's row.
+        crate::services::run_controls::claim_model_row(log);
     };
 
     // Banned-pattern check on emitted tool-call arguments.
@@ -1199,57 +1989,8 @@ pub async fn apply_response_governance(
                 proxy_logger::apply_guardrail_block(log);
             },
             error_fn(StatusCode::FORBIDDEN, &msg),
-        ));
-    }
-
-    // POLICY-10 — AST-aware argument policies on each emitted
-    // tool_call. Runs AFTER the legacy regex check so operators
-    // can migrate one tool at a time; a regex hit still blocks
-    // even when no AST policy is bound.
-    if let Some(violation) = apply_argument_policies_to_tool_calls(state, tg, response_body).await {
-        let envelope = argument_policy_violation_envelope(&violation);
-        tracing::warn!(
-            policy = %violation.policy_name,
-            tool = %violation.tool,
-            rule = %violation.rule,
-            "Argument policy violation on LLM tool_call — 403 returned"
-        );
-        match violation.severity {
-            // Approval is for
-            // *actions*, not raw inference. There is no human-in-the-loop
-            // affordance on the inference surface, so an `approval_required`
-            // rule that reaches here fails SAFE to the deny path rather than
-            // silently allowing the call. A policy author who wants a band on
-            // a tool call gets it on the MCP or Skill surface, where the
-            // approval queue exists.
-            crate::services::argument_policy::policy::Severity::Deny
-            | crate::services::argument_policy::policy::Severity::ApprovalRequired => {
-                // The denied call shows up in Mission Control with the
-                // policy name + rule, same as guardrail blocks;
-                // the row is flagged for SOC 2 CC6.6.
-                return Err(llm_refusal::refuse_with(
-                    state,
-                    &scope,
-                    Refusal::flagged(format!(
-                        "Argument policy ({}/{}): {}",
-                        violation.policy_name,
-                        violation.rule,
-                        llm_governance::tool_call_policy_message(
-                            violation.severity,
-                            &violation.message
-                        )
-                    )),
-                    |log| {
-                        with_body(log, &envelope);
-                        proxy_logger::apply_policy_deny(log);
-                    },
-                    error_fn(StatusCode::FORBIDDEN, &envelope),
-                ));
-            }
-            crate::services::argument_policy::policy::Severity::Warn => {
-                // warn mode: log only, do not block.
-            }
-        }
+        )
+        .into());
     }
 
     // Count the tool_calls in the response and increment the
@@ -1284,7 +2025,8 @@ pub async fn apply_response_governance(
                 Refusal::rate_limit(TOOL_CALLS_SCOPE, msg.as_str()),
                 |log| with_body(log, &msg),
                 error_fn(StatusCode::FORBIDDEN, &msg),
-            ));
+            )
+            .into());
         }
     }
 
@@ -1299,9 +2041,11 @@ fn tool_use_limited(gov: &crate::models::governance::LlmGovernance) -> bool {
 }
 
 /// Walk `choices[*].message.tool_calls[*]` and apply argument
-/// policies to each one. Returns the first violation across all
-/// calls (deny wins; warn is logged inside the caller). Returns
-/// None when no tool_calls / no bound policies / nothing tripped.
+/// policies to each one: every tool call, every applicable policy. The
+/// judgement's decisive violation is the strictest across all calls, so a
+/// `warn` on one call (or a policy that sorts first) never masks a `deny`
+/// on another. Empty when no tool_calls / no bound policies / nothing
+/// tripped.
 ///
 /// Tool arguments arrive as a JSON-encoded string per the OpenAI
 /// tool-call wire shape. We parse that string into a JSON object
@@ -1311,25 +2055,25 @@ async fn apply_argument_policies_to_tool_calls(
     state: &SharedState,
     target_group: &ResourceGroup,
     response_body: &serde_json::Value,
-) -> Option<crate::services::argument_policy::evaluator::Violation> {
+) -> crate::services::argument_policy::Judgement {
     use crate::services::argument_policy::policy::Surface;
 
+    let mut judgement = crate::services::argument_policy::Judgement::default();
     for (tool_name, args_value) in model_tool_calls(response_body) {
-        let violation = crate::services::argument_policy::enforce(
-            &state.argument_policy_cache,
-            &state.db,
-            &target_group.tenant_id,
-            &target_group.id,
-            Surface::LlmOutputToolCalls,
-            tool_name,
-            &args_value,
-        )
-        .await;
-        if let Some(v) = violation {
-            return Some(v);
-        }
+        judgement.extend(
+            crate::services::argument_policy::enforce(
+                &state.argument_policy_cache,
+                &state.db,
+                &target_group.tenant_id,
+                &target_group.id,
+                Surface::LlmOutputToolCalls,
+                tool_name,
+                &args_value,
+            )
+            .await,
+        );
     }
-    None
+    judgement
 }
 
 /// `(name, arguments)` of each tool call a chat-shaped response asks for
@@ -1391,7 +2135,7 @@ async fn judge_model_tool_calls(
     for (name, args) in &calls {
         let tool = format!("{}{name}", data_scope::surface::MODEL);
         let verdict = data_scope::gate(
-            &state.db,
+            state,
             data_scope::Call {
                 tenant_id: &target_group.tenant_id,
                 ai_system_id: &target_group.id,
@@ -1531,6 +2275,15 @@ pub struct RedactionResult {
     pub pii: bool,
 }
 
+/// The text input guardrails read, and the splice that writes their
+/// redaction back into the request: `write_back(redacted)` is the inverse
+/// of how `text` was extracted, and answers `false`, writing nothing, when
+/// the redaction cannot be mapped back.
+pub struct RedactableInput<'a, W: FnOnce(&str) -> bool> {
+    pub text: &'a str,
+    pub write_back: W,
+}
+
 /// Returns:
 ///   * `Ok(None)` — content unchanged, forward as-is.
 ///   * `Ok(Some(RedactionResult { content, pii }))` — forward
@@ -1539,15 +2292,25 @@ pub struct RedactionResult {
 ///     `pii` is true the caller MUST stamp `pii_detected` on the
 ///     request's success audit row (GDPR/HIPAA compliance tagging).
 ///   * `Err(Response)` — block, return the response to the client.
-pub async fn apply_guardrails_with_redaction(
+///
+/// The redaction is written into the request here ([`RedactableInput`]),
+/// before `Ok(Some(..))` is returned, so no caller can forward the original
+/// by forgetting the splice; a splice that answers `false` (the redaction
+/// cannot be mapped back into the request) refuses the request as a block
+/// does.
+pub async fn apply_guardrails_with_redaction<W: FnOnce(&str) -> bool>(
     state: &SharedState,
     tenant_id: &str,
     scope: &RefusalScope<'_>,
-    input_text: &str,
+    input: RedactableInput<'_, W>,
     surface: &str,
     violation_response_fn: Option<fn(&guardrails::GuardrailViolation) -> Response>,
     llm_target: Option<&LlmAuditTarget>,
-) -> Result<Option<RedactionResult>, Response> {
+) -> Result<Option<RedactionResult>, ErrResponse> {
+    let RedactableInput {
+        text: input_text,
+        write_back,
+    } = input;
     let auth_ctx = scope.auth_ctx;
     let guardrail_configs = state
         .guardrails_cache
@@ -1583,7 +2346,8 @@ pub async fn apply_guardrails_with_redaction(
                 Some(input_text),
                 llm_target,
                 violation_response_fn.unwrap_or(guardrail_violation_response)(&violation),
-            ))
+            )
+            .into())
         }
         guardrails::CheckOutcome::Redacted {
             content: redacted,
@@ -1600,6 +2364,20 @@ pub async fn apply_guardrails_with_redaction(
             // on the request's SUCCESS audit row (built late by the
             // caller). Surface the flag so the caller can stamp it.
             let pii = warnings.iter().any(|w| check_is_pii(&w.check));
+            if !write_back(&redacted) {
+                let violation = guardrails::write_back::unwritable(&warnings, surface);
+                proxy_metrics::record_guardrail_block(surface, &violation.check);
+                return Err(record_guardrail_block(
+                    state,
+                    scope,
+                    GUARDRAIL_INPUT_ENDPOINT,
+                    &violation,
+                    Some(&redacted),
+                    llm_target,
+                    violation_response_fn.unwrap_or(guardrail_violation_response)(&violation),
+                )
+                .into());
+            }
             Ok(Some(RedactionResult {
                 content: redacted,
                 pii,
@@ -1743,103 +2521,56 @@ pub fn flatten_input_text(input: &serde_json::Value) -> String {
     parts.join("\n")
 }
 
-/// Inverse of [`flatten_input_text`]. Walks `input` in the SAME
-/// order as the extractor and overwrites each non-empty string
-/// leaf with the next `\n`-separated segment of `redacted`. Returns
-/// `false` (no mutation) when the split count drifts from the
-/// extracted leaf count — the caller forwards the original body
-/// rather than partial-rewrite into corruption.
-///
-/// Used by the Responses + Embeddings caller paths so a
-/// `pii_action: redact` policy actually rewrites the upstream
-/// payload instead of just logging a warning.
-/// Count the non-empty string leaves of a flattened-input Value, walking the
-/// SAME shape as [`flatten_input_text`] (String leaves, Array elements, and the
-/// `text`/`content`/`input` keys of Objects). This is the leaf set redaction
-/// overwrites; sharing it keeps the Responses/Embeddings splice
+/// The text slots of a flattened-input Value, mutably, in the SAME order
+/// and shape as [`flatten_input_text`]: non-empty String leaves, Array
+/// elements, and the `text`/`content`/`input` keys of Objects. Sharing it
+/// keeps the Responses/Embeddings splice
 /// ([`apply_redactions_to_flattened_input`]) and the chat-messages splice
 /// ([`apply_redactions_to_openai_messages`]) in lockstep with the extractor.
-fn count_text_leaves(v: &serde_json::Value) -> usize {
+fn text_leaves_mut<'v>(v: &'v mut serde_json::Value, out: &mut Vec<&'v mut String>) {
     match v {
         serde_json::Value::String(s) => {
-            if s.is_empty() {
-                0
-            } else {
-                1
+            if !s.is_empty() {
+                out.push(s);
             }
-        }
-        serde_json::Value::Array(arr) => arr.iter().map(count_text_leaves).sum(),
-        serde_json::Value::Object(obj) => {
-            let mut n = 0;
-            for key in ["text", "content", "input"] {
-                if let Some(child) = obj.get(key) {
-                    n += count_text_leaves(child);
-                }
-            }
-            n
-        }
-        _ => 0,
-    }
-}
-
-/// Overwrite each non-empty string leaf of `v` with the next `parts` segment,
-/// advancing `idx`. Inverse of the [`count_text_leaves`] walk.
-fn replace_text_leaves(v: &mut serde_json::Value, parts: &[&str], idx: &mut usize) {
-    match v {
-        serde_json::Value::String(s) => {
-            if s.is_empty() {
-                return;
-            }
-            if let Some(p) = parts.get(*idx) {
-                *s = (*p).to_string();
-            }
-            *idx += 1;
         }
         serde_json::Value::Array(arr) => {
             for item in arr.iter_mut() {
-                replace_text_leaves(item, parts, idx);
+                text_leaves_mut(item, out);
             }
         }
         serde_json::Value::Object(obj) => {
-            for key in ["text", "content", "input"] {
-                if let Some(child) = obj.get_mut(key) {
-                    replace_text_leaves(child, parts, idx);
-                }
+            // Only the keys the extractor reads, in its order: collect them
+            // one at a time (a map yields one `&mut` per key).
+            let mut keyed: Vec<(usize, &'v mut serde_json::Value)> = obj
+                .iter_mut()
+                .filter_map(|(k, child)| {
+                    ["text", "content", "input"]
+                        .iter()
+                        .position(|want| want == k)
+                        .map(|at| (at, child))
+                })
+                .collect();
+            keyed.sort_by_key(|(at, _)| *at);
+            for (_, child) in keyed {
+                text_leaves_mut(child, out);
             }
         }
         _ => {}
     }
 }
 
+/// Inverse of [`flatten_input_text`]: writes the redaction back into the
+/// same leaves ([`write_back::splice`](crate::services::guardrails::write_back::splice)).
+/// `false`, and nothing written, when it cannot be mapped back: the caller
+/// refuses the request, never forwards the original.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
 pub fn apply_redactions_to_flattened_input(input: &mut serde_json::Value, redacted: &str) -> bool {
-    let expected = count_text_leaves(input);
-    if expected == 0 {
-        return false;
-    }
-    let parts: Vec<&str> = redacted.split('\n').collect();
-    if parts.len() != expected {
-        tracing::warn!(
-            target: "guardrails",
-            surface = "llm",
-            "Redaction split-count mismatch (got {}, expected {}); forwarding original",
-            parts.len(),
-            expected,
-        );
-        return false;
-    }
-    let mut idx = 0usize;
-    replace_text_leaves(input, &parts, &mut idx);
-    true
+    let mut slots = Vec::new();
+    text_leaves_mut(input, &mut slots);
+    guardrails::write_back::splice(slots, redacted, "llm")
 }
 
-/// Splice a redacted text blob back into a list of OpenAI-shape chat
-/// messages. Walks each message's `content` with the SAME shape as the
-/// extractor ([`flatten_input_text`] applied per message): plain-string
-/// content is one leaf; the multi-part array form
-/// (`[{type:"text",text:…}, {type:"image_url",…}]`) contributes its `text`
-/// parts as leaves and leaves image parts untouched. Returns `false` (no
-/// mutation) on split-count drift, so the caller forwards the original body
-/// rather than corrupting it.
 /// Whether a chat message's content is scanned by INPUT guardrails.
 ///
 /// Only the user's own turns. Chat is stateless over HTTP, so every request
@@ -1887,43 +2618,28 @@ pub fn scan_text_from_openai_messages(messages: &[crate::models::proxy::ChatMess
         .join("\n")
 }
 
+/// Splice a redacted text blob back into a list of OpenAI-shape chat
+/// messages, the inverse of [`scan_text_from_openai_messages`]: plain-string
+/// content is one leaf; the multi-part array form contributes its `text`
+/// parts and leaves image parts untouched. `false`, and nothing written,
+/// when the redaction cannot be mapped back: the caller refuses the request.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
 pub fn apply_redactions_to_openai_messages(
     messages: &mut [crate::models::proxy::ChatMessage],
     redacted: &str,
 ) -> bool {
-    // MUST use the same role filter as the scan in routes/llm.rs — the
-    // redacted text is split by leaf count, so scanning one set of messages
-    // and splicing into another silently mismatches and drops redaction.
-    let expected: usize = messages
-        .iter()
+    // The same role filter and leaves as [`scan_text_from_openai_messages`]:
+    // scanning one set of messages and splicing into another would drop the
+    // redaction.
+    let mut slots = Vec::new();
+    for content in messages
+        .iter_mut()
         .filter(|m| is_input_scannable_role(&m.role))
-        .filter_map(|m| m.content.as_ref())
-        .map(count_text_leaves)
-        .sum();
-    if expected == 0 {
-        return false;
+        .filter_map(|m| m.content.as_mut())
+    {
+        text_leaves_mut(content, &mut slots);
     }
-    let parts: Vec<&str> = redacted.split('\n').collect();
-    if parts.len() != expected {
-        tracing::warn!(
-            target: "guardrails",
-            surface = "llm",
-            "OpenAI message redaction split-count mismatch (got {}, expected {}); forwarding original",
-            parts.len(),
-            expected,
-        );
-        return false;
-    }
-    let mut idx = 0usize;
-    for m in messages.iter_mut() {
-        if !is_input_scannable_role(&m.role) {
-            continue;
-        }
-        if let Some(content) = m.content.as_mut() {
-            replace_text_leaves(content, &parts, &mut idx);
-        }
-    }
-    true
+    guardrails::write_back::splice(slots, redacted, "llm")
 }
 
 /// Output-side counterpart to `apply_guardrails`. Scans an
@@ -1975,7 +2691,7 @@ pub async fn reasoning_must_be_withheld(
     state: &SharedState,
     tenant_id: &str,
     scope: &crate::services::llm_refusal::RefusalScope<'_>,
-) -> Result<bool, Response> {
+) -> Result<bool, ErrResponse> {
     let auth_ctx = scope.auth_ctx;
     let configs = state
         .guardrails_cache
@@ -2009,7 +2725,7 @@ pub async fn note_reasoning_to_omit(
     scope: &crate::services::llm_refusal::RefusalScope<'_>,
     model_name: &str,
     extra: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     if !crate::services::providers::is_claude_model(model_name) {
         return Ok(());
     }
@@ -2034,7 +2750,7 @@ pub async fn withhold_unscanned_reasoning(
     tenant_id: &str,
     scope: &crate::services::llm_refusal::RefusalScope<'_>,
     body: &mut serde_json::Value,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     let chat_reasoning = |body: &serde_json::Value| {
         body.get("choices")
             .and_then(|c| c.as_array())
@@ -2042,6 +2758,9 @@ pub async fn withhold_unscanned_reasoning(
                 choices.iter().any(|c| {
                     let m = c.get("message");
                     m.and_then(|m| m.get("reasoning_content")).is_some()
+                        || crate::services::stream_guard::UNSCANNED_SERVER_TOOL_FIELDS
+                            .iter()
+                            .any(|f| m.and_then(|m| m.get(*f)).is_some())
                         || m.and_then(|m| m.get("thinking_blocks")).is_some_and(
                             crate::services::stream_guard::thinking_blocks_are_readable,
                         )
@@ -2078,6 +2797,13 @@ fn strip_response_reasoning(body: &mut serde_json::Value) {
         if had_text || readable_blocks {
             message.insert("reasoning_withheld".into(), json!(true));
         }
+        let mut server_tool_output = false;
+        for field in crate::services::stream_guard::UNSCANNED_SERVER_TOOL_FIELDS {
+            server_tool_output |= message.remove(field).is_some();
+        }
+        if server_tool_output {
+            message.insert("server_tool_output_withheld".into(), json!(true));
+        }
     }
 }
 
@@ -2088,7 +2814,7 @@ pub async fn apply_output_guardrails(
     output_text: &str,
     surface: &str,
     violation_response_fn: Option<fn(&guardrails::GuardrailViolation) -> Response>,
-) -> Result<OutputCheckResult, Response> {
+) -> Result<OutputCheckResult, ErrResponse> {
     if output_text.is_empty() {
         return Ok(OutputCheckResult::Pass);
     }
@@ -2162,7 +2888,84 @@ pub async fn apply_output_guardrails(
                 None,
                 None,
                 violation_response_fn.unwrap_or(guardrail_violation_response)(&violation),
-            ))
+            )
+            .into())
+        }
+    }
+}
+
+/// Output guardrails on the tool calls of a complete (non-streamed) answer.
+///
+/// The answer text goes through [`apply_output_guardrails`]; the tool-call
+/// inputs go through this, which judges them exactly as a streamed answer's
+/// are ([`OutputChecker::guard_answer_tool_inputs`](crate::services::stream_guard::OutputChecker::guard_answer_tool_inputs),
+/// the checks a stream guard runs, with no stream around them):
+/// a redaction is put back into `body` in place, keeping JSON arguments valid
+/// JSON; a block (or a redaction no valid document can carry) refuses the
+/// answer, and the refusal row carries the violation as a streamed block's
+/// outcome row does. `Ok(true)` when a PII check redacted, so the caller
+/// stamps `pii_detected` on its success row.
+pub async fn apply_tool_argument_guardrails(
+    state: &SharedState,
+    tenant_id: &str,
+    scope: &RefusalScope<'_>,
+    body: &mut serde_json::Value,
+    surface: &'static str,
+    violation_response_fn: Option<fn(&guardrails::GuardrailViolation) -> Response>,
+) -> Result<bool, ErrResponse> {
+    let auth_ctx = scope.auth_ctx;
+    let configs = state
+        .guardrails_cache
+        .get_configs(
+            tenant_id,
+            auth_ctx.guardrail_user_id().as_deref(),
+            auth_ctx.guardrail_group_id(),
+            &state.db,
+        )
+        .await
+        .map_err(|e| {
+            crate::services::llm_refusal::guardrails_unavailable(state, scope, surface, &e)
+        })?;
+    if configs.is_empty() {
+        return Ok(false);
+    }
+    let checker = crate::services::stream_guard::OutputChecker::new(
+        configs.into_vec(),
+        state.http_client.clone(),
+    )
+    .on_surface(surface);
+    match checker.guard_answer_tool_inputs(body).await {
+        Ok(()) => Ok(checker.redacted_pii()),
+        Err(reason) => {
+            // Every refusal of the checker records its violation (a
+            // detector's, or the checker's own `tool_call_arguments`); a
+            // refusal is never recorded as anything but a block.
+            let violation = match checker.violation() {
+                Some(v) => v.clone(),
+                None => guardrails::GuardrailViolation {
+                    config_id: String::new(),
+                    config_name: String::new(),
+                    check: crate::services::stream_guard::TOOL_ARGUMENTS_CHECK.to_string(),
+                    action: "block".to_string(),
+                    message: reason,
+                    surface: surface.to_string(),
+                },
+            };
+            tracing::warn!(
+                guardrail = %violation.config_name,
+                check = %violation.check,
+                "Output guardrail violation in tool-call arguments — 403 returned"
+            );
+            Err(record_guardrail_block(
+                state,
+                scope,
+                GUARDRAIL_OUTPUT_ENDPOINT,
+                &violation,
+                None,
+                None,
+                violation_response_fn.unwrap_or(guardrail_violation_response)(&violation),
+            )
+            .into())
         }
     }
 }
@@ -2171,14 +2974,20 @@ pub async fn apply_output_guardrails(
 // Response helpers
 // ============================================================================
 
-/// 429 for an LLM rate-limit block, with `Retry-After` (RFC 6585 §4). A
-/// builder only: callers hand it to `llm_refusal::refuse`.
+/// 429 for an LLM rate-limit block, with `Retry-After` (RFC 6585 §4); 503
+/// when the limits cannot be checked. A builder only: callers hand it to
+/// `llm_refusal::refuse`.
 fn llm_rate_limit_response(block: &usage::McpRateLimitBlock) -> Response {
+    let status = crate::services::limits::refusal_status(Some(block.limit_type));
     let mut resp = (
-        StatusCode::TOO_MANY_REQUESTS,
+        status,
         axum::Json(serde_json::json!({
             "error": {
-                "type": "rate_limit_exceeded",
+                "type": if status == StatusCode::SERVICE_UNAVAILABLE {
+                    crate::services::limits::LIMITS_UNAVAILABLE
+                } else {
+                    "rate_limit_exceeded"
+                },
                 "message": block.message,
                 "scope": block.scope,
                 "limit_type": block.limit_type,
@@ -2192,7 +3001,8 @@ fn llm_rate_limit_response(block: &usage::McpRateLimitBlock) -> Response {
     resp
 }
 
-/// Standard 429 response for usage limit violations.
+/// Standard 429 response for usage limit violations; 503 when the limits
+/// cannot be checked.
 pub fn usage_limit_response(enforcement: &UsageEnforcementResult) -> Response {
     let body = json!({
         "error": enforcement.message.as_deref().unwrap_or("Usage limit exceeded"),
@@ -2208,19 +3018,21 @@ pub fn usage_limit_response(enforcement: &UsageEnforcementResult) -> Response {
         enforcement.limit_type.as_deref(),
     );
     (
-        StatusCode::TOO_MANY_REQUESTS,
+        crate::services::limits::refusal_status(enforcement.limit_type.as_deref()),
         [("Retry-After", retry_after.to_string())],
         Json(body),
     )
         .into_response()
 }
 
-/// Anthropic-format 429 response for usage limit violations.
+/// Anthropic-format 429 response for usage limit violations; 503
+/// (`api_error`) when the limits cannot be checked.
 pub fn anthropic_usage_limit_response(enforcement: &UsageEnforcementResult) -> Response {
+    let status = crate::services::limits::refusal_status(enforcement.limit_type.as_deref());
     let body = json!({
         "type": "error",
         "error": {
-            "type": "rate_limit_error",
+            "type": if status == StatusCode::SERVICE_UNAVAILABLE { "api_error" } else { "rate_limit_error" },
             "message": enforcement.message.as_deref().unwrap_or("Usage limit exceeded"),
         },
         "usage_limit": {
@@ -2235,7 +3047,7 @@ pub fn anthropic_usage_limit_response(enforcement: &UsageEnforcementResult) -> R
         enforcement.limit_type.as_deref(),
     );
     (
-        StatusCode::TOO_MANY_REQUESTS,
+        status,
         [("Retry-After", retry_after.to_string())],
         Json(body),
     )
@@ -2326,23 +3138,6 @@ fn inject_system_prompt_fragments(messages: &mut Vec<ChatMessage>, frags: &[Mand
     }
 }
 
-/// Resolve the active resource group for a portal-user request.
-///
-/// Returns `Some(group_id)` when a preference exists (explicit header
-/// override or the user's `primary_group_id`), `None` otherwise.
-///
-/// Order:
-///   1. `X-Resource-Group` HTTP header — the explicit per-request
-///      override used by the portal group switcher.
-///   2. `end_user.primary_group_id` — the user's default active scope
-///      set by admins or by the user via the switcher.
-///
-/// This function never validates membership; the caller
-/// (`resolve_model_access_with_preferred`) enforces the membership +
-/// access checks against the returned ID.
-///
-/// A database error is returned: read as "no preference", the call
-/// would run in, and be billed to, a group the user did not choose.
 /// Whether the caller may use the routing group `group_id`: whether its
 /// virtual model (the `mode = 'routing'` row a resource group is granted) is
 /// reachable under the access rule every call is checked with
@@ -2387,7 +3182,158 @@ async fn caller_holds_routing_group(
     Ok(false)
 }
 
-async fn resolve_preferred_group(
+/// The models of `candidates` this caller may call, in their order: what the
+/// model list (`GET /v1/proxy/llm/models`) and a model's retrieval answer
+/// with. The rules are the call path's own, asked through the same functions
+/// [`run_preflight`] and [`enforce_actor_planes`] ask, so the list can name
+/// neither fewer models than a call is served for nor one more:
+///
+/// 1. the tenant's "Models" switch (off refuses, as every call is refused);
+/// 2. model access ([`usage::reachable_models`], the reading
+///    [`usage::resolve_model_access_with_preferred`] makes for one model,
+///    with the same preferred group), or, for the platform service key with
+///    no group, what an active group holds ([`usage::platform_reaches_model`]);
+/// 3. an agent's own plane: its grants and autonomy, decided per model as a
+///    call naming it is (a dry-run agent's would-blocks are served, so
+///    listed), admitting no rate;
+/// 4. any other caller's AI System autonomy (a suspended system's caller may
+///    call no model, so it is listed none).
+///
+/// What the list does not weigh is what changes from one call to the next
+/// (quotas, rates, a routing group that is busy) and a row the gateway
+/// cannot dispatch (answered 501, an operator's misconfiguration, not an
+/// access decision).
+///
+/// The caller has authenticated and passed the identity judge.
+pub async fn callable_models(
+    state: &SharedState,
+    headers: &HeaderMap,
+    auth_ctx: &AuthContext,
+    tenant_id: &str,
+    candidates: Vec<LlmModel>,
+    error_fn: fn(StatusCode, &str) -> Response,
+) -> Result<Vec<LlmModel>, ErrResponse> {
+    use crate::services::agent_authz::{Decision, GrantRequirement, decide_for_agent_targets};
+
+    // 1. The tenant's "Models" switch.
+    if let Err(sentence) = crate::services::tenant_features::require(
+        state,
+        tenant_id,
+        crate::services::tenant_features::Feature::Models,
+    )
+    .await
+    {
+        return Err(match sentence {
+            Some(msg) => error_fn(StatusCode::FORBIDDEN, msg).into(),
+            None => error_fn(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Refused: the tenant's features could not be read right now",
+            )
+            .into(),
+        });
+    }
+
+    // 2. Model access.
+    let reachable = if auth_ctx.api_key_is_platform && auth_ctx.api_key_group_id.is_none() {
+        usage::platform_reachable_models(&state.db, tenant_id).await
+    } else {
+        match resolve_preferred_group(&state.db, headers, auth_ctx).await {
+            Ok(preferred) => {
+                usage::reachable_models(&state.db, auth_ctx, tenant_id, preferred.as_deref()).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+    .map_err(|e| crate::services::db_errors::unavailable("model access", &e))?;
+    let reached: Vec<LlmModel> = candidates
+        .into_iter()
+        .filter(|m| reachable.contains(&m.id))
+        .collect();
+    if reached.is_empty() {
+        return Ok(reached);
+    }
+
+    // 3. An agent's own plane.
+    if let Some(agent_id) = auth_ctx.actor_agent_id.as_deref() {
+        // A listing admits no call: the depth it previews the agent's grants
+        // at is the one the agent's context presents, never shallower than its delegated floor.
+        let depth =
+            crate::services::run_identity::listing_depth(state, auth_ctx, headers, tenant_id).await;
+        let names: Vec<&str> = reached.iter().map(|m| m.model_name.as_str()).collect();
+        let outcomes = decide_for_agent_targets(
+            &state.db,
+            tenant_id,
+            agent_id,
+            "llm_call",
+            &names,
+            None,
+            depth,
+            // Listing a model admits no call: nothing of a grant's rate.
+            crate::services::agent_authz::Counters::Preview,
+            // A model is not a tool: deny_tool_risk is mcp_tool only.
+            &crate::services::agent_authz::ToolRisk::NotATool,
+            GrantRequirement::Required,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, agent = %agent_id, "agent authz lookup failed; failing closed");
+            error_fn(StatusCode::FORBIDDEN, "agent_authz_unavailable")
+        })?;
+        return Ok(reached
+            .into_iter()
+            .zip(outcomes)
+            .filter(|(_, o)| o.decision == Decision::Allow || o.dry_run)
+            .map(|(m, _)| m)
+            .collect());
+    }
+
+    // 4. Any other caller's AI System autonomy.
+    let groups = match non_agent_autonomy_groups(state, auth_ctx, tenant_id).await {
+        Ok(groups) => groups,
+        Err(AutonomyGroupsError::Unavailable(e)) => {
+            return Err(crate::services::db_errors::unavailable(
+                "your resource-group memberships",
+                &e,
+            )
+            .into());
+        }
+        Err(AutonomyGroupsError::NotMember) => {
+            return Err(error_fn(StatusCode::FORBIDDEN, RESOURCE_GROUP_NOT_MEMBER_MESSAGE).into());
+        }
+    };
+    if let Some((crate::services::autonomy::Verdict::Deny(_), _)) =
+        crate::services::autonomy::enforce_for_groups(
+            &state.db,
+            tenant_id,
+            &groups,
+            "llm_call",
+            &[],
+        )
+        .await
+    {
+        return Ok(Vec::new());
+    }
+    Ok(reached)
+}
+
+/// Resolve the active resource group for a portal-user request.
+///
+/// Returns `Some(group_id)` when a preference exists (explicit header
+/// override or the user's `primary_group_id`), `None` otherwise.
+///
+/// Order:
+///   1. `X-Resource-Group` HTTP header — the explicit per-request
+///      override used by the portal group switcher.
+///   2. `end_user.primary_group_id` — the user's default active scope
+///      set by admins or by the user via the switcher.
+///
+/// This function never validates membership; the caller
+/// (`resolve_model_access_with_preferred`) enforces the membership +
+/// access checks against the returned ID.
+///
+/// A database error is returned: read as "no preference", the call
+/// would run in, and be billed to, a group the user did not choose.
+pub async fn resolve_preferred_group(
     db: &sqlx::PgPool,
     headers: &HeaderMap,
     auth: &crate::models::auth::AuthContext,
@@ -2540,12 +3486,10 @@ pub async fn enforce_residency(
     headers: &HeaderMap,
     correlation_id: &str,
     start: std::time::Instant,
-    chain: &crate::services::a2a_delegation::CallChain,
-    current_task_id: &str,
-    trace_continuity: crate::services::a2a_delegation::TraceContinuity,
+    run: &crate::services::run_identity::RunResolution,
     trace_root_kind: Option<&str>,
     err: fn(StatusCode, &str) -> Response,
-) -> Result<ResidencyOutcome, Response> {
+) -> Result<ResidencyOutcome, ErrResponse> {
     use crate::services::proxy_logger;
 
     // The PROVIDER's region decides, not the model's: a model row is a
@@ -2578,7 +3522,7 @@ pub async fn enforce_residency(
     );
 
     let _ = trace_root_kind; // derived from the caller by the refusal writer
-    let run_attr = RunAttribution::chain(chain, current_task_id, trace_continuity);
+    let run_attr = run.run_attribution();
     Err(llm_refusal::refuse_with(
         state,
         &RefusalScope {
@@ -2605,7 +3549,8 @@ pub async fn enforce_residency(
             StatusCode::FORBIDDEN,
             &format!("region_not_allowed: {reason}"),
         ),
-    ))
+    )
+    .into())
 }
 
 /// The endpoint label of the embeddings surface in [`enforce_actor_planes`].
@@ -2616,7 +3561,7 @@ pub const EMBEDDINGS_ACTOR_ENDPOINT: &str = "/v1/embeddings";
 /// model configured for it. All three must hold, and any doubt requires the
 /// grant:
 ///
-/// * the surface is the embeddings route;
+/// * the surface is the embeddings route ([`PreflightOptions::embeddings`]);
 /// * the request carries this process's assertion
 ///   (`internal_call::internal_embedding`), which no caller can write;
 /// * the model is the tenant's embedding model
@@ -2628,13 +3573,11 @@ async fn internal_embedding_grant(
     state: &SharedState,
     tenant_id: &str,
     model: &crate::models::db::LlmModel,
-    endpoint: &str,
+    embeddings: bool,
     headers: &HeaderMap,
 ) -> crate::services::agent_authz::GrantRequirement {
     use crate::services::agent_authz::GrantRequirement;
-    if endpoint != EMBEDDINGS_ACTOR_ENDPOINT
-        || crate::services::internal_call::internal_embedding(headers).is_none()
-    {
+    if !embeddings || crate::services::internal_call::internal_embedding(headers).is_none() {
         return GrantRequirement::Required;
     }
     let configured: Result<Option<Option<String>>, sqlx::Error> =
@@ -2662,6 +3605,86 @@ async fn internal_embedding_grant(
     }
 }
 
+/// The code of a refusal of an `X-Resource-Group` naming a group the
+/// caller is not a member of, and its message.
+const RESOURCE_GROUP_NOT_MEMBER: &str = "resource_group_not_member";
+const RESOURCE_GROUP_NOT_MEMBER_MESSAGE: &str = "resource_group_not_member: X-Resource-Group names a resource group the caller does not belong to";
+
+/// Why [`non_agent_autonomy_groups`] names no groups.
+enum AutonomyGroupsError {
+    /// A person named, in `X-Resource-Group`, a group they are not a member
+    /// of: there is no honest reading of that header.
+    NotMember,
+    /// Their memberships could not be read: never decided on an empty list.
+    Unavailable(sqlx::Error),
+}
+
+/// The groups whose AI System's autonomy judges a caller that is not an
+/// agent (an agent's autonomy is its own grant decision's last gate):
+/// the model call path and the model list both ask this.
+///
+/// SECURITY: `resolved_group_id` is the raw `X-Resource-Group` header.
+/// Model access validates it against membership (and falls back to the
+/// caller's real groups), but this check used to trust it verbatim — a
+/// member of a paused group could name any permissive group in the tenant
+/// and have the kill switch judged there instead. An end user (integer id)
+/// who names a group they are not a member of is refused outright.
+/// Group-scoped keys carry their group; service principals get theirs from
+/// the database, not the header, and pass through unchanged. Callers with
+/// no group at all used to skip the check entirely, so an end user in a
+/// suspended system could keep calling models by leaving the header off.
+/// Now every membership is evaluated and the strictest verdict wins.
+async fn non_agent_autonomy_groups(
+    state: &SharedState,
+    auth_ctx: &AuthContext,
+    tenant_id: &str,
+) -> Result<Vec<String>, AutonomyGroupsError> {
+    let end_user_id = match auth_ctx.auth_type {
+        crate::models::auth::AuthType::GatewayJwt => auth_ctx.gateway_user_id.clone(),
+        crate::models::auth::AuthType::ApiKey => auth_ctx.api_key_user_id.map(|u| u.to_string()),
+        _ => None,
+    }
+    .filter(|uid| uid.parse::<i32>().is_ok());
+    match (
+        auth_ctx.api_key_group_id.as_deref(),
+        auth_ctx.resolved_group_id.as_deref(),
+    ) {
+        (Some(bound), _) => Ok(vec![bound.to_string()]),
+        (None, Some(requested)) => match end_user_id.as_deref() {
+            Some(uid) => {
+                let member_of = state
+                    .group_cache
+                    .get_user_group_ids(tenant_id, uid)
+                    .await
+                    .map_err(AutonomyGroupsError::Unavailable)?;
+                if member_of.iter().any(|g| g == requested) {
+                    Ok(vec![requested.to_string()])
+                } else {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        user_id = %uid,
+                        requested_group = %requested,
+                        "X-Resource-Group names a group the caller is not a member of — refusing 403",
+                    );
+                    Err(AutonomyGroupsError::NotMember)
+                }
+            }
+            None => Ok(vec![requested.to_string()]),
+        },
+        // An unreadable membership is not "no group": that would skip the
+        // autonomy gate, so a suspended system's users kept calling models
+        // whenever the lookup failed.
+        (None, None) => match end_user_id.as_deref() {
+            Some(uid) => state
+                .group_cache
+                .get_user_group_ids(tenant_id, uid)
+                .await
+                .map_err(AutonomyGroupsError::Unavailable),
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
 pub async fn enforce_actor_planes(
     state: &SharedState,
     auth_ctx: &AuthContext,
@@ -2677,12 +3700,10 @@ pub async fn enforce_actor_planes(
     headers: &HeaderMap,
     correlation_id: &str,
     start: std::time::Instant,
-    chain: &crate::services::a2a_delegation::CallChain,
-    current_task_id: &str,
-    trace_continuity: crate::services::a2a_delegation::TraceContinuity,
+    run: &crate::services::run_identity::RunResolution,
     trace_root_kind: Option<&str>,
     err: fn(StatusCode, &str) -> Response,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     use crate::services::proxy_logger;
 
     // Build a block row for this surface, pre-populated with the model facts
@@ -2710,7 +3731,7 @@ pub async fn enforce_actor_planes(
         log
     };
     // The refusal rows of every plane: one writer, landing on this run.
-    let run_attr = RunAttribution::chain(chain, current_task_id, trace_continuity);
+    let run_attr = run.run_attribution();
     let _ = trace_root_kind; // derived from the caller by the refusal writer
     let scope = RefusalScope {
         auth_ctx,
@@ -2752,192 +3773,36 @@ pub async fn enforce_actor_planes(
             )
             .error_type(refusal.error_type),
             err(StatusCode::NOT_IMPLEMENTED, &refusal.reason),
-        ));
+        )
+        .into());
+    }
+    // The row's credential, ready before anything is sent: a Microsoft
+    // Entra ID row signs in here (or reuses its cached token). A sign-in
+    // Entra refuses or does not answer is a failure of the provider's side
+    // (502); a configuration it cannot use was refused above.
+    if let Err(refusal) = crate::services::providers::authorize(&state.http_client, model).await {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            model = %model.model_name,
+            error_type = refusal.error_type,
+            "model's sign-in failed: nothing is sent",
+        );
+        return Err(llm_refusal::refuse(
+            state,
+            &scope,
+            Refusal::new(
+                crate::constants::proxy_subtype::ENGINE_FAILURE,
+                refusal.reason.as_str(),
+            )
+            .error_type(refusal.error_type),
+            err(StatusCode::BAD_GATEWAY, &refusal.reason),
+        )
+        .into());
     }
 
-    // ── Plane 1: per-agent runtime authorization ────────────────────────
-    // "Actions, not access": combined strictest-wins with the resource-group
-    // access preflight already enforced. Fails closed — an autonomous
-    // principal must not act on an unverified authorization.
-    if let Some(agent_id) = auth_ctx.actor_agent_id.clone() {
-        use crate::services::agent_authz::{Decision, decide_for_agent_with};
-        // The platform's own embedding call for this agent needs no grant of
-        // the agent's; every other call does.
-        let grant = internal_embedding_grant(state, tenant_id, model, endpoint, headers).await;
-        match decide_for_agent_with(
-            &state.db,
-            tenant_id,
-            &agent_id,
-            "llm_call",
-            &model.model_name,
-            None,
-            None, // no delegation depth on the LLM surface
-            Some(&state.usage_state),
-            &[], // no tool-risk metadata on the LLM surface
-            grant,
-        )
-        .await
-        {
-            Ok(outcome) if outcome.decision != Decision::Allow => {
-                tracing::warn!(
-                    tenant_id = %tenant_id,
-                    agent = %agent_id,
-                    model = %model.model_name,
-                    decision = %outcome.decision.as_str(),
-                    grant = ?outcome.matched_grant_id,
-                    "agent authz block — refusing 403",
-                );
-                // enforce → block. A revoked agent always enforces.
-                if !outcome.dry_run {
-                    return Err(llm_refusal::refuse_with(
-                        state,
-                        &scope,
-                        Refusal::new(
-                            crate::constants::proxy_subtype::AGENT_AUTHZ_BLOCK,
-                            outcome.reason.as_str(),
-                        ),
-                        |log| proxy_logger::apply_agent_authz_decision(log, &outcome, true),
-                        err(
-                            StatusCode::FORBIDDEN,
-                            &format!("agent_not_authorized: {}", outcome.reason),
-                        ),
-                    ));
-                }
-                // dry_run → record a would-block (shadow) and proceed.
-                let mut log = block_log(403, Some(&outcome.reason));
-                proxy_logger::apply_agent_authz_decision(&mut log, &outcome, false);
-                log.proxy_subtype =
-                    Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
-                proxy_logger::apply_call_chain(
-                    &mut log,
-                    chain,
-                    current_task_id,
-                    trace_continuity,
-                    trace_root_kind,
-                );
-                state
-                    .background_writer
-                    .write_proxy_log(state.db.clone(), log);
-            }
-            Ok(_) => {} // Allow → proceed.
-            Err(e) => {
-                tracing::error!(error = %e, agent = %agent_id, "agent authz lookup failed; failing closed");
-                // A gate that could not decide: `engine_failure`, not a
-                // policy denial the policy never made.
-                return Err(llm_refusal::refuse(
-                    state,
-                    &scope,
-                    Refusal::new(
-                        crate::constants::proxy_subtype::ENGINE_FAILURE,
-                        "agent_authz_unavailable",
-                    ),
-                    err(StatusCode::FORBIDDEN, "agent_authz_unavailable"),
-                ));
-            }
-        }
-    } else {
-        // ── Plane 2: autonomy, for non-agent callers ────────────────────
-        // Suspension is a property of the AI System, not of how the caller
-        // authenticated, so a plain API key pointed at a suspended system
-        // must be refused too. A completion classifies read-only, so in
-        // practice only `suspended` stops this surface.
-        //
-        // SECURITY: `resolved_group_id` is the raw `X-Resource-Group`
-        // header. Model access validates it against membership (and falls
-        // back to the caller's real groups), but this check used to trust
-        // it verbatim — a member of a paused group could name any
-        // permissive group in the tenant and have the kill switch judged
-        // there instead. An end user (integer id) who names a group they
-        // are not a member of is refused outright; there is no honest
-        // reading of that header. Group-scoped keys carry their group;
-        // agents and service principals get theirs from the database, not
-        // the header, and pass through unchanged.
-        // Callers with no group at all used to skip the check entirely, so
-        // an end user in a suspended system could keep calling models by
-        // leaving the header off. Now every membership is evaluated and the
-        // strictest verdict wins.
-        let end_user_id = match auth_ctx.auth_type {
-            crate::models::auth::AuthType::GatewayJwt => auth_ctx.gateway_user_id.clone(),
-            crate::models::auth::AuthType::ApiKey => {
-                auth_ctx.api_key_user_id.map(|u| u.to_string())
-            }
-            _ => None,
-        }
-        .filter(|uid| uid.parse::<i32>().is_ok());
-        let autonomy_groups: Vec<String> = match (
-            auth_ctx.api_key_group_id.as_deref(),
-            auth_ctx.resolved_group_id.as_deref(),
-        ) {
-            (Some(bound), _) => vec![bound.to_string()],
-            (None, Some(requested)) => match end_user_id.as_deref() {
-                Some(uid) => {
-                    let member_of = match state.group_cache.get_user_group_ids(tenant_id, uid).await
-                    {
-                        Ok(g) => g,
-                        Err(e) => return Err(groups_unavailable(state, &scope, &e, err)),
-                    };
-                    if member_of.iter().any(|g| g == requested) {
-                        vec![requested.to_string()]
-                    } else {
-                        tracing::warn!(
-                            tenant_id = %tenant_id,
-                            user_id = %uid,
-                            requested_group = %requested,
-                            "X-Resource-Group names a group the caller is not a member of — refusing 403",
-                        );
-                        return Err(llm_refusal::refuse(
-                            state,
-                            &scope,
-                            Refusal::new(
-                                crate::constants::proxy_subtype::ACCESS_DENIED,
-                                "resource_group_not_member",
-                            ),
-                            err(
-                                StatusCode::FORBIDDEN,
-                                "resource_group_not_member: X-Resource-Group names a resource group the caller does not belong to",
-                            ),
-                        ));
-                    }
-                }
-                None => vec![requested.to_string()],
-            },
-            (None, None) => match end_user_id.as_deref() {
-                // An unreadable membership is not "no group": that
-                // would skip the autonomy gate, so a suspended system's users
-                // kept calling models whenever the lookup failed.
-                Some(uid) => match state.group_cache.get_user_group_ids(tenant_id, uid).await {
-                    Ok(g) => g,
-                    Err(e) => return Err(groups_unavailable(state, &scope, &e, err)),
-                },
-                None => Vec::new(),
-            },
-        };
-        if let Some((crate::services::autonomy::Verdict::Deny(reason), resolution)) =
-            crate::services::autonomy::enforce_for_groups(
-                &state.db,
-                tenant_id,
-                &autonomy_groups,
-                "llm_call",
-                &[],
-            )
-            .await
-        {
-            tracing::warn!(
-                tenant_id = %tenant_id,
-                groups = ?autonomy_groups,
-                level = %resolution.level.as_str(),
-                provenance = %resolution.provenance.as_str(),
-                "autonomy block on a non-agent caller — refusing 403",
-            );
-            return Err(llm_refusal::refuse_with(
-                state,
-                &scope,
-                Refusal::new(crate::constants::proxy_subtype::AUTONOMY_BLOCK, reason),
-                |log| proxy_logger::apply_autonomy(log, &resolution, true),
-                err(StatusCode::FORBIDDEN, &format!("autonomy_denied: {reason}")),
-            ));
-        }
-    }
+    // The caller's own planes (an agent's `llm_call` grant, the autonomy
+    // of a caller that is not an agent) are the action gate's, decided in
+    // the preflight (`run_preflight`, step 4b).
 
     // ── Plane 3: Semantic Governance Policy on the input ────────────────
     // Skip our own judge self-call to avoid infinite recursion. Verified via
@@ -2986,22 +3851,10 @@ pub async fn enforce_actor_planes(
         subject: auth_ctx.gateway_user_id.clone(),
     };
     // The judge's self-call is a step of THIS call's run:
-    // the caller's credential and a signed child of this step's
-    // chain. A step id that is not a ULID has nothing to fork from; the
-    // judge's call then carries the credential alone.
-    let auth_headers = match ulid::Ulid::from_string(current_task_id) {
-        Ok(step) => crate::routes::llm_helpers::judge_self_call_headers(
-            headers,
-            chain,
-            step,
-            &crate::services::a2a_delegation::derive_tenant_key(
-                state.config.encryption_key.as_bytes(),
-                tenant_id,
-            ),
-        ),
-        Err(_) => crate::routes::llm_helpers::extract_cache_auth_headers(headers),
-    };
+    // the caller's credential and a signed child of this step's chain.
+    let auth_headers = crate::routes::llm_helpers::judge_self_call_headers(state, headers, run);
     let outcome = semantic_policy::evaluate(
+        &state.semantic_policy_cache,
         &state.db,
         tenant_id,
         &policies,
@@ -3016,13 +3869,9 @@ pub async fn enforce_actor_planes(
     let write_sgp_log = |policy_id: &str, blocked: bool, reason: Option<&str>| {
         let mut log = block_log(200, reason);
         proxy_logger::apply_semantic_policy_decision(&mut log, policy_id, blocked);
-        proxy_logger::apply_call_chain(
-            &mut log,
-            chain,
-            current_task_id,
-            trace_continuity,
-            trace_root_kind,
-        );
+        run.apply_to_row(&mut log, trace_root_kind);
+        // Beside the call: the call's own row keeps its id.
+        crate::services::run_controls::model_row_aside(&mut log);
         state
             .background_writer
             .write_proxy_log(state.db.clone(), log);
@@ -3045,9 +3894,436 @@ pub async fn enforce_actor_planes(
                 StatusCode::FORBIDDEN,
                 &format!("semantic_policy_blocked: {reason}"),
             ),
-        ));
+        )
+        .into());
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The action gate's question for a model call, and its answers
+// ---------------------------------------------------------------------------
+
+/// Where a model call asks the gate: its caller, run and group, and what
+/// the step is to its run (stated at the call, as every surface states it).
+struct LlmAt<'a> {
+    state: &'a SharedState,
+    auth: crate::services::action_gate::Judged<'a>,
+    tenant_id: &'a str,
+    run: &'a crate::services::run_controls::RunScope,
+    group_id: Option<&'a str>,
+    groups: &'a [ResourceGroup],
+    correlation_id: &'a str,
+    step: crate::services::run_controls::StepKind,
+    price: crate::services::tool_pricing::StepPrice<'a>,
+    provenance: crate::services::run_history::Provenance,
+    effect: crate::services::action_gate::GateEffect,
+}
+
+/// What a model call asks the action gate (`action_gate::decide`), owned
+/// for the two times the preflight asks it: the decision, and the record
+/// once the call's admission holds.
+struct LlmAsk {
+    /// `llm:<model>`: the model name the call's access matched.
+    action: String,
+    model_id: String,
+    model_name: String,
+    grant: crate::services::agent_authz::GrantRequirement,
+    autonomy_groups: Vec<String>,
+    approvals: crate::services::agent_approval::RequestApprovals,
+    /// The request's messages in the gateway's canonical chat view: what
+    /// the policy attachments judge and what a person who answers its hold
+    /// is shown.
+    view: serde_json::Value,
+    /// What an approval of the call is bound to ([`approval_binding`]).
+    binding: crate::services::agent_approval::ContentBinding,
+    /// The skill activation the call presents (the header).
+    activation: crate::services::skill_activation::Presented,
+}
+
+impl LlmAsk {
+    /// The question for `model`. The groups that judge a caller that is
+    /// not an agent are read here: a person who names, in
+    /// `X-Resource-Group`, a group they are not a member of is refused
+    /// (`NotMember`), and memberships that cannot be read refuse (fail
+    /// closed), never judged on no group.
+    async fn of(
+        state: &SharedState,
+        auth_ctx: &AuthContext,
+        headers: &HeaderMap,
+        tenant_id: &str,
+        model: &LlmModel,
+        options: &PreflightOptions<'_>,
+        request_body: Option<&str>,
+    ) -> Result<Self, AutonomyGroupsError> {
+        let autonomy_groups = if auth_ctx.actor_agent_id.is_none() {
+            non_agent_autonomy_groups(state, auth_ctx, tenant_id).await?
+        } else {
+            Vec::new()
+        };
+        let grant = if auth_ctx.actor_agent_id.is_some() {
+            internal_embedding_grant(state, tenant_id, model, options.embeddings, headers).await
+        } else {
+            crate::services::agent_authz::GrantRequirement::Required
+        };
+        Ok(Self {
+            action: format!("llm:{}", model.model_name),
+            model_id: model.id.clone(),
+            model_name: model.model_name.clone(),
+            grant,
+            autonomy_groups,
+            approvals: crate::services::agent_approval::RequestApprovals::from_headers(headers),
+            view: options.chat_view.view(),
+            binding: approval_binding(state, options, request_body),
+            activation: crate::services::skill_activation::presented(None, None, Some(headers)),
+        })
+    }
+
+    fn input<'a>(&'a self, at: LlmAt<'a>) -> crate::services::action_gate::GateInput<'a> {
+        use crate::services::action_gate::{
+            Access, GateInput, GateSurface, GrantAsk, HoldSpec, Pass,
+        };
+        let LlmAt {
+            state,
+            auth,
+            tenant_id,
+            run,
+            group_id,
+            groups,
+            correlation_id,
+            step,
+            price,
+            provenance,
+            effect,
+        } = at;
+        GateInput {
+            state,
+            auth,
+            activation: &self.activation,
+            run: Some(run),
+            step: Some(step),
+            tenant_id,
+            group_id,
+            surface: GateSurface::Llm,
+            price,
+            action: &self.action,
+            action_name: &self.action,
+            // A model call's request is no tool call a data scope protects,
+            // and no argument policy reads it.
+            data_scope_name: None,
+            policy_args: None,
+            // A model call delegates to no agent card.
+            delegates: false,
+            call_kind: crate::services::autonomy::classify("llm_call", &[]),
+            grant: Some(GrantAsk {
+                action_type: "llm_call",
+                target: &self.model_name,
+                server_id: None,
+                // A model is not a tool: deny_tool_risk is mcp_tool only.
+                tool_risk: &crate::services::agent_authz::ToolRisk::NotATool,
+                autonomy_group: None,
+            }),
+            access: Access::Model {
+                grant: self.grant,
+                autonomy_groups: &self.autonomy_groups,
+            },
+            // Its attachments, on its canonical chat view: a transform is
+            // handed back (`Proceed::transformed_arguments`) and written back
+            // by the route in its own format.
+            attachment: Some(crate::services::policy_attachments::AttachmentAsk {
+                point: crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+                arguments: None,
+                messages: Some(&self.view),
+                model: Some(&self.model_name),
+                can_transform: true,
+            }),
+            argument: None,
+            scope: None,
+            approvals: &self.approvals,
+            hold: HoldSpec {
+                scope_ref: &self.model_id,
+                capability_type: "llm_call",
+                capability_name: &self.model_name,
+                groups,
+                // The person is shown the messages (as the attachments
+                // passed them on); the token is bound to the exact request.
+                call_arguments: Some(&self.view),
+                binding: Some(&self.binding),
+                subject: None,
+                run: run.clone(),
+                downstream: None,
+            },
+            extension_hold: None,
+            extension_refusal: None,
+            pass: Pass::Execute,
+            correlation_id,
+            provenance,
+            effect,
+        }
+    }
+}
+
+/// What an approval of a model call is bound to: a keyed digest of the
+/// request as the route received it (`agent_approval::content_binding`):
+/// its body, or what a media route forwards ([`PreflightOptions::request`]).
+/// Every parameter is in it, so the one-time token admits the identical call
+/// and no other (other messages, another temperature, other tools). A caller
+/// that hands the preflight no request at all is bound to a value no retry
+/// can repeat: a hold of its call is never redeemed (fail closed).
+fn approval_binding(
+    state: &SharedState,
+    options: &PreflightOptions<'_>,
+    request_body: Option<&str>,
+) -> crate::services::agent_approval::ContentBinding {
+    let parsed;
+    let request = match options.request {
+        Some(r) => Some(r),
+        None => {
+            parsed = request_body.and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+            parsed.as_ref()
+        }
+    };
+    match request {
+        Some(r) => {
+            crate::services::agent_approval::keyring_content_binding(&state.encryption, Some(r))
+        }
+        None => crate::services::agent_approval::unmatched_binding("unbound"),
+    }
+}
+
+/// The would-block of an agent whose grants only observe it (dry run):
+/// recorded beside the call, which proceeds.
+#[allow(clippy::too_many_arguments)]
+fn write_grant_shadow(
+    state: &SharedState,
+    auth_ctx: &AuthContext,
+    headers: &HeaderMap,
+    correlation_id: &str,
+    model: &LlmModel,
+    group_id: Option<&str>,
+    run: &crate::services::run_identity::RunResolution,
+    outcome: &crate::services::agent_authz::Outcome,
+) {
+    let mut log = proxy_logger::build_proxy_log(
+        crate::constants::proxy::LLM,
+        auth_ctx,
+        "POST",
+        "preflight",
+        None,
+        None,
+        403,
+        0.0,
+        false,
+        Some(&outcome.reason),
+        correlation_id,
+    );
+    log.user_agent = proxy_logger::extract_user_agent(headers);
+    log.llm_model_requested = Some(model.model_name.clone());
+    log.llm_model_used = Some(model.model_name.clone());
+    log.llm_provider = Some(model.provider.clone());
+    log.resource_group_id = group_id.map(str::to_owned);
+    proxy_logger::apply_agent_authz_decision(&mut log, outcome, false);
+    log.proxy_subtype = Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
+    run.apply_to_row(&mut log, None);
+    state
+        .background_writer
+        .write_proxy_log(state.db.clone(), log);
+}
+
+/// A model call its own admission refused after the gate let it through:
+/// recorded in its run's history as refused, its decisions on the refusal
+/// row (the row reserved for the call).
+async fn refused_after_gate(
+    state: &SharedState,
+    tenant_id: &str,
+    step_id: &str,
+    plan: crate::services::action_gate::AdmitPlan,
+) {
+    // On the heap: the preflight awaits this at six places, each of which
+    // held the refusal's whole state inline.
+    let record = Box::pin(crate::services::action_gate::model_call_refused(
+        state, plan,
+    ))
+    .await;
+    crate::services::run_controls::keep_model_row(tenant_id, step_id, &record, None, None);
+}
+
+/// The answer to a model call the action gate refused or held, in the
+/// surface's own envelope (`error_fn`), with its row.
+async fn gate_answer(
+    state: &SharedState,
+    scope: &RefusalScope<'_>,
+    outcome: crate::services::action_gate::GateOutcome,
+    group_id: Option<String>,
+    error_fn: fn(StatusCode, &str) -> Response,
+    quota_response_fn: Option<fn(&UsageEnforcementResult) -> Response>,
+) -> Response {
+    use crate::services::action_gate::{ApprovalRefusal, GateOutcome, GateRefusal, GrantRefusal};
+    let record = outcome.record().cloned().unwrap_or_default();
+    let with_record = |log: &mut crate::models::db::ProxyLogInsert| record.apply_to_row(log);
+    let generic = |message: String| {
+        llm_refusal::refuse_with(
+            state,
+            scope,
+            Refusal::new(
+                crate::constants::proxy_subtype::ACCESS_DENIED,
+                message.as_str(),
+            ),
+            with_record,
+            error_fn(StatusCode::FORBIDDEN, &message),
+        )
+    };
+    match outcome {
+        GateOutcome::Refused { refusal, .. } => match refusal {
+            GateRefusal::Identity(e) => generic(e.message().to_owned()),
+            GateRefusal::PolicyAttachment(r) => {
+                let subtype = if r.code == crate::services::policy_attachments::UNAVAILABLE_CODE {
+                    crate::constants::proxy_subtype::ENGINE_FAILURE
+                } else {
+                    crate::constants::proxy_subtype::ACCESS_DENIED
+                };
+                let message = r.message();
+                let envelope = llm_refusal::refuse_with(
+                    state,
+                    scope,
+                    Refusal::new(subtype, message.as_str()).error_type(r.code),
+                    with_record,
+                    error_fn(r.status(), &message),
+                );
+                r.respond(envelope).await
+            }
+            GateRefusal::Run(refusal) => {
+                let response = run_refusal_response(
+                    state,
+                    scope,
+                    refusal.clone(),
+                    group_id,
+                    error_fn,
+                    quota_response_fn,
+                );
+                refusal.respond(response).await
+            }
+            GateRefusal::Grants(GrantRefusal::Denied(o)) => {
+                tracing::warn!(
+                    decision = %o.decision.as_str(),
+                    grant = ?o.matched_grant_id,
+                    "agent authz block on a model call — refusing 403",
+                );
+                llm_refusal::refuse_with(
+                    state,
+                    scope,
+                    Refusal::new(
+                        crate::constants::proxy_subtype::AGENT_AUTHZ_BLOCK,
+                        o.reason.as_str(),
+                    ),
+                    |log| {
+                        proxy_logger::apply_agent_authz_decision(log, &o, true);
+                        record.apply_to_row(log);
+                    },
+                    error_fn(
+                        StatusCode::FORBIDDEN,
+                        &format!("agent_not_authorized: {}", o.reason),
+                    ),
+                )
+            }
+            // A gate that could not decide: `engine_failure`, not a policy
+            // denial the policy never made.
+            GateRefusal::Grants(GrantRefusal::Unavailable) => llm_refusal::refuse_with(
+                state,
+                scope,
+                Refusal::new(
+                    crate::constants::proxy_subtype::ENGINE_FAILURE,
+                    "agent_authz_unavailable",
+                ),
+                with_record,
+                error_fn(StatusCode::FORBIDDEN, "agent_authz_unavailable"),
+            ),
+            GateRefusal::Grants(GrantRefusal::Autonomy { reason, resolution }) => {
+                llm_refusal::refuse_with(
+                    state,
+                    scope,
+                    Refusal::new(
+                        crate::constants::proxy_subtype::AUTONOMY_BLOCK,
+                        reason.as_str(),
+                    ),
+                    |log| {
+                        proxy_logger::apply_autonomy(log, &resolution, true);
+                        record.apply_to_row(log);
+                    },
+                    error_fn(StatusCode::FORBIDDEN, &format!("autonomy_denied: {reason}")),
+                )
+            }
+            // No access plane, argument policy or data scope is asked on
+            // this surface; were one to refuse, its refusal is the answer.
+            GateRefusal::Grants(GrantRefusal::CapabilityDisabled { message })
+            | GateRefusal::Grants(GrantRefusal::A2aPolicy(message)) => generic(message),
+            GateRefusal::ArgumentPolicy(v) => generic(v.message.clone()),
+            GateRefusal::DataScope(r) => generic(r.message.clone()),
+            GateRefusal::RunPolicy(r) => {
+                let message = r.refusal.message();
+                let envelope = if r.refusal.status == 403 {
+                    llm_refusal::refuse_with(
+                        state,
+                        scope,
+                        Refusal::new(
+                            crate::constants::proxy_subtype::ACCESS_DENIED,
+                            message.as_str(),
+                        )
+                        .error_type(r.refusal.row_error_type()),
+                        |log| r.apply_to_row(log),
+                        error_fn(StatusCode::FORBIDDEN, &message),
+                    )
+                } else {
+                    llm_refusal::refuse_with(
+                        state,
+                        scope,
+                        Refusal::new(
+                            crate::constants::proxy_subtype::ENGINE_FAILURE,
+                            message.as_str(),
+                        )
+                        .error_type(r.refusal.row_error_type()),
+                        |log| r.apply_to_row(log),
+                        error_fn(StatusCode::SERVICE_UNAVAILABLE, &message),
+                    )
+                };
+                r.refusal.with_retry(
+                    crate::services::refusal_envelope::respond(&r.coded(), envelope).await,
+                )
+            }
+            GateRefusal::Approval(ApprovalRefusal::TokenRefused(reason)) => generic(reason),
+            GateRefusal::Approval(ApprovalRefusal::HoldFailed { reason, .. }) => {
+                let msg = "Refused: the approval request could not be made right now";
+                tracing::error!(error = %reason, "a model call's approval could not be requested");
+                llm_refusal::refuse_with(
+                    state,
+                    scope,
+                    Refusal::new(crate::constants::proxy_subtype::ENGINE_FAILURE, msg)
+                        .error_type("approval_unavailable"),
+                    with_record,
+                    error_fn(StatusCode::SERVICE_UNAVAILABLE, msg),
+                )
+            }
+            GateRefusal::Approval(ApprovalRefusal::RefusedLater(r)) => generic(r.message.clone()),
+        },
+        // Something asked for a person (a policy attachment, a run policy):
+        // the approval envelope is the answer, its row the held call's.
+        GateOutcome::Held { hold, .. } => {
+            let response = (hold.status, Json(hold.envelope)).into_response();
+            llm_refusal::refuse_with(
+                state,
+                scope,
+                Refusal::new(
+                    crate::constants::proxy_subtype::APPROVAL_REQUIRED,
+                    "approval required",
+                ),
+                with_record,
+                response,
+            )
+        }
+        GateOutcome::Proceed(_) | GateOutcome::WouldHold(_) | GateOutcome::Evaluated(_) => {
+            unreachable!("a refused or held model call")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3055,20 +4331,28 @@ pub async fn enforce_actor_planes(
 // ---------------------------------------------------------------------------
 
 /// Every limit dimension of one LLM call, in refusal order (a call a coarser
-/// control refuses is attributed to that control): the new run it may be
-/// for its credential, rate and throughput, cumulative quotas and budgets,
-/// control limits, the run's counted terms, the conversation's ceiling.
+/// control refuses is attributed to that control): the run's dimensions of
+/// the gate's plan (the new run it may be for its credential, its open
+/// run), rate and throughput, cumulative quotas and budgets, control
+/// limits, the run's counted terms, the conversation's ceiling.
 /// `Err` (fail closed) when any of them cannot be read.
 ///
-/// `run` is the call's run and who starts it if it is new
-/// (`run_controls::run_starter`).
+/// `run` is the call's run, who starts it if it is new
+/// (the run identity's `principal_ref`), and the caps the run controls judged the
+/// step against (the group's, with the run's strictest cost ceiling).
 async fn gather_llm_dims(
     state: &SharedState,
     tenant_id: &str,
     group: &ResourceGroup,
     model: &LlmModel,
-    options: &PreflightOptions,
-    run: (&str, Option<&str>),
+    options: &PreflightOptions<'_>,
+    run: (
+        &crate::services::run_controls::RunScope,
+        &crate::services::run_budget::RunCaps,
+    ),
+    // The run's dimensions the action gate's plan names (the principal's
+    // new and open runs), first.
+    run_dims: Vec<crate::services::limits::LimitDim>,
     session_id: Option<&str>,
 ) -> Result<
     (
@@ -3077,16 +4361,11 @@ async fn gather_llm_dims(
     ),
     String,
 > {
-    let (run_id, starter) = run;
-    let mut dims = Vec::new();
-    if let Some(starter) = starter {
-        let caps = crate::services::run_budget::caps_for_group(&state.db, tenant_id, &group.id)
-            .await
-            .map_err(|e| format!("run caps: {e}"))?;
-        dims.extend(crate::services::run_budget::new_runs_dim_for(
-            &caps, tenant_id, starter, run_id,
-        ));
-    }
+    let (scope, caps) = run;
+    let run_id = scope.run_id.as_str();
+    // The principal's new and open runs first: a call refused as one run
+    // too many is attributed to that, whatever else it would have hit.
+    let mut dims = run_dims;
     dims.extend(
         usage::llm_rate_dims(&state.db, group, &model.id)
             .await
@@ -3097,13 +4376,12 @@ async fn gather_llm_dims(
             .await
             .map_err(|e| format!("quota limits: {e}"))?,
     );
-    if options.run_accounted {
-        dims.extend(
-            crate::services::run_budget::run_dims(&state.db, tenant_id, &group.id, run_id)
-                .await
-                .map_err(|e| format!("run caps: {e}"))?,
-        );
-    }
+    dims.extend(crate::services::run_budget::run_dims_for(
+        caps,
+        tenant_id,
+        run_id,
+        options.run_accounting,
+    ));
     let session = match session_id {
         Some(sid) => crate::services::session_budget::admission(
             &state.db,
@@ -3144,7 +4422,7 @@ async fn injected_prompt_bound(
     tenant_id: &str,
     group: &ResourceGroup,
     model: &LlmModel,
-    options: &PreflightOptions,
+    options: &PreflightOptions<'_>,
 ) -> Result<(i64, i64), InjectedBoundError> {
     let mut bytes = model.system_prompt.as_deref().map_or(0, str::len);
     if options.governance {
@@ -3298,7 +4576,31 @@ pub(crate) fn llm_shape(
         // token: the unit the cost counters hold.
         in_micros_per_token: model.cost_per_input_token.unwrap_or(0.0).max(0.0),
         out_micros_per_token: model.cost_per_output_token.unwrap_or(0.0).max(0.0),
+        flat_micros: 0,
     }
+}
+
+/// The most one request of a batch can cost, micro-USD: its input upper
+/// bound and the most output it may produce (its own ceiling, else the
+/// model's default, else [`DEFAULT_OUTPUT_CEILING`], times its choices), at
+/// `in_micros_per_token` / `out_micros_per_token` (the model's batch
+/// prices, USD per million tokens). The same estimator a model call is
+/// admitted against: what a batch reserves at submission.
+pub fn batch_request_max_micros(
+    model: &LlmModel,
+    body: &serde_json::Value,
+    in_micros_per_token: f64,
+    out_micros_per_token: f64,
+) -> i64 {
+    let text = body.to_string();
+    let (in_bound, _) = input_token_bounds(Some(&text));
+    let out = requested_max_tokens(Some(&text))
+        .or(model.default_max_tokens.map(i64::from).filter(|n| *n > 0))
+        .unwrap_or(DEFAULT_OUTPUT_CEILING);
+    let n = requested_choices(Some(&text)).max(1);
+    let micros = in_bound as f64 * in_micros_per_token.max(0.0)
+        + (n * out) as f64 * out_micros_per_token.max(0.0);
+    micros.ceil().min(i64::MAX as f64) as i64
 }
 
 /// The completion ceiling the caller asked for, if any.
@@ -3360,12 +4662,18 @@ fn admission_refusal_response(
                 llm_rate_limit_response(&block),
             )
         }
-        DimRefusal::Run { term, limit, .. } => run_refusal_response(
+        DimRefusal::Run { .. } => run_refusal_response(
             state,
             scope,
-            crate::services::run_controls::RunRefusal::CapReached(
-                crate::services::run_budget::refusal_block(term, *limit, refused.current),
-            ),
+            crate::services::run_controls::refusal_of(&refused).unwrap_or_else(|| {
+                crate::services::run_controls::RunRefusal::cap_reached(
+                    crate::services::run_budget::refusal_block(
+                        crate::services::run_budget::TERM_RUN_USAGE_UNAVAILABLE,
+                        0,
+                        refused.current,
+                    ),
+                )
+            }),
             group_id,
             error_fn,
             quota_response_fn,
@@ -3409,9 +4717,13 @@ fn run_refusal_response(
     error_fn: fn(StatusCode, &str) -> Response,
     quota_response_fn: Option<fn(&UsageEnforcementResult) -> Response>,
 ) -> Response {
-    let row = Refusal::new(refusal.subtype(), refusal.message());
+    let mut row = Refusal::new(refusal.subtype(), refusal.message());
+    if let Some(error_type) = refusal.error_type() {
+        row = row.error_type(error_type);
+    }
     match refusal {
-        crate::services::run_controls::RunRefusal::CapReached(block) => {
+        crate::services::run_controls::RunRefusal::CapReached(block)
+        | crate::services::run_controls::RunRefusal::TooManyOpenRuns(block) => {
             let run_enforcement = UsageEnforcementResult {
                 blocked: true,
                 group_id,
@@ -3429,6 +4741,26 @@ fn run_refusal_response(
                 quota_response_fn.unwrap_or(usage_limit_response)(&run_enforcement),
             )
         }
+        // A priced step's spend limit (never a model call's: its budgets are
+        // dimensions of its own admission), in the usage-limit body.
+        crate::services::run_controls::RunRefusal::SpendLimit(block) => {
+            let enforcement = UsageEnforcementResult {
+                blocked: true,
+                group_id,
+                group_name: Some(block.owner_name.clone()).filter(|n| !n.is_empty()),
+                message: Some(block.message()),
+                limit_type: Some(block.limit_type.clone()),
+                current_usage: None,
+                max_limit: None,
+                warning_headers: Vec::new(),
+            };
+            llm_refusal::refuse(
+                state,
+                scope,
+                row,
+                quota_response_fn.unwrap_or(usage_limit_response)(&enforcement),
+            )
+        }
         crate::services::run_controls::RunRefusal::Aborted(reason) => {
             llm_refusal::refuse(state, scope, row, error_fn(StatusCode::FORBIDDEN, reason))
         }
@@ -3436,6 +4768,20 @@ fn run_refusal_response(
         // answers the same way (`admission_refusal_response`).
         crate::services::run_controls::RunRefusal::TooManyNewRuns(block) => {
             llm_refusal::refuse(state, scope, row, llm_rate_limit_response(&block))
+        }
+        // The surface's envelope; its caller states the code and member
+        // (`RunRefusal::respond`).
+        ref refusal @ (crate::services::run_controls::RunRefusal::Context(_)
+        | crate::services::run_controls::RunRefusal::SkillActivation(_)
+        | crate::services::run_controls::RunRefusal::PrincipalHeld
+        | crate::services::run_controls::RunRefusal::ToolPriceRequired(_)
+        | crate::services::run_controls::RunRefusal::ToolPriceAboveLimit(_)) => {
+            llm_refusal::refuse(
+                state,
+                scope,
+                row,
+                error_fn(refusal.status(), &refusal.message()),
+            )
         }
     }
 }
@@ -3462,6 +4808,25 @@ mod reasoning_tests {
                 .get("reasoning_withheld")
                 .is_none()
         );
+    }
+
+    /// The provider's own tools' output (search results, code output) and
+    /// the citations over it are read by no output check: withheld with the
+    /// reasoning, and the response says so.
+    #[test]
+    fn server_tool_output_is_withheld_and_the_response_says_so() {
+        let mut body = json!({"choices": [
+            {"message": {"content": "answer",
+                         "server_tool_blocks": [{"type": "web_search_tool_result", "content": []}],
+                         "annotations": [{"type": "url_citation"}]}}
+        ]});
+        strip_response_reasoning(&mut body);
+        let message = &body["choices"][0]["message"];
+        assert_eq!(message["content"], "answer");
+        assert!(message.get("server_tool_blocks").is_none());
+        assert!(message.get("annotations").is_none());
+        assert_eq!(message["server_tool_output_withheld"], true);
+        assert!(message.get("reasoning_withheld").is_none());
     }
 
     /// `display: "omitted"` blocks carry only the signature. Stripping or
@@ -3772,6 +5137,49 @@ mod tests {
     }
 
     // ── apply_redactions_to_openai_messages ────────────────────────
+
+    /// A user message spanning several lines is redacted in place: the
+    /// splice wanted one line per leaf, so a multi-line prompt never matched
+    /// and went upstream as it came.
+    #[test]
+    fn a_multi_line_message_is_redacted_in_place() {
+        let user = |content: serde_json::Value| crate::models::proxy::ChatMessage {
+            role: "user".into(),
+            content: Some(content),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let mut messages = vec![
+            user(serde_json::json!("hello")),
+            user(serde_json::json!([{"type": "text", "text": "line one\nmail a@b.io"}])),
+        ];
+        let redacted = scan_text_from_openai_messages(&messages).replace("a@b.io", "[R]");
+        assert!(apply_redactions_to_openai_messages(
+            &mut messages,
+            &redacted
+        ));
+        assert_eq!(messages[0].content, Some(serde_json::json!("hello")));
+        assert_eq!(
+            messages[1].content,
+            Some(serde_json::json!([{"type": "text", "text": "line one\nmail [R]"}]))
+        );
+        // A redaction that does not line up writes nothing.
+        let contents = |m: &[crate::models::proxy::ChatMessage]| -> Vec<_> {
+            m.iter().map(|m| m.content.clone()).collect()
+        };
+        let before = contents(&messages);
+        assert!(!apply_redactions_to_openai_messages(&mut messages, "[R]"));
+        assert_eq!(contents(&messages), before);
+
+        let mut input = serde_json::json!([{"role": "user", "content": "a\nb a@b.io"}, "c"]);
+        let redacted = flatten_input_text(&input).replace("a@b.io", "[R]");
+        assert!(apply_redactions_to_flattened_input(&mut input, &redacted));
+        assert_eq!(
+            input,
+            serde_json::json!([{"role": "user", "content": "a\nb [R]"}, "c"])
+        );
+    }
 
     #[test]
     fn openai_messages_redact_overwrites_string_content() {

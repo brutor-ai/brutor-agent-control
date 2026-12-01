@@ -63,10 +63,7 @@ impl ClaudeCodeClient {
             for msg in messages.iter_mut() {
                 if let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
                     content.retain(|block| {
-                        block
-                            .get("type")
-                            .and_then(|t| t.as_str())
-                            .map_or(true, |t| t != "tool_reference")
+                        block.get("type").and_then(|t| t.as_str()) != Some("tool_reference")
                     });
                 }
             }

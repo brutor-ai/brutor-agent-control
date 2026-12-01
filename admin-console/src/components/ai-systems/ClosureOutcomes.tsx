@@ -9,7 +9,7 @@
  * outcomes against once this version is active.
  */
 
-import { expectSummary, readCatalogue } from '../../lib/runOutcomes';
+import { basisSpecSummary, expectSummary, readBasisSpecs, readCatalogue } from '../../lib/runOutcomes';
 import { BaselineMarker } from './RunOutcomeBadges';
 
 export function ClosureOutcomes({ outcomes }: { outcomes: unknown }) {
@@ -17,6 +17,7 @@ export function ClosureOutcomes({ outcomes }: { outcomes: unknown }) {
     // without declared outcomes has no such section.
     const catalogue = readCatalogue(outcomes);
     if (catalogue.length === 0) return null;
+    const bases = readBasisSpecs(outcomes);
     return (
         <div data-testid="closure-outcomes">
             <p className="text-xs font-medium text-default">How its runs may end</p>
@@ -39,6 +40,11 @@ export function ClosureOutcomes({ outcomes }: { outcomes: unknown }) {
                                     <span className="text-muted">expects {expectSummary(o.expect)}</span>
                                 )}
                             </div>
+                            {bases[o.id] && (
+                                <p className="mt-1 text-muted" data-testid="closure-outcome-basis">
+                                    {basisSpecSummary(bases[o.id])}
+                                </p>
+                            )}
                             {(o.variants ?? []).length > 0 && (
                                 <ul className="mt-1 ml-3 space-y-0.5">
                                     {(o.variants ?? []).map((v) => (

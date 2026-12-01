@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
@@ -53,6 +54,7 @@ from app.api.v1.models.admin.guardrail import (
     GuardrailBuiltinConfig,
     GuardrailConfigUpdate,
     GuardrailConfigCreateRequest,
+    refuse_surfaces_not_kept,
     GuardrailGroupAssociationRequest,
     GuardrailGroupInfo,
     GuardrailTestRequest,
@@ -60,6 +62,7 @@ from app.api.v1.models.admin.guardrail import (
     GuardrailConfigResponse,
     GuardrailConfigListResponse,
     GuardrailSurfaceResponse,
+    GuardrailSurfaceToggles,
     GuardrailBuiltinResponse,
     GuardrailPiiResponse,
     GuardrailPromptInjectionResponse,
@@ -67,23 +70,44 @@ from app.api.v1.models.admin.guardrail import (
     GuardrailToxicContentResponse,
     GuardrailSecretsResponse,
     GuardrailProviderResponse,
+    GuardrailTestNote,
     GuardrailTestResponse,
-    GuardrailViolationResponse,
+    GuardrailTestViolation,
     GuardrailProviderListResponse,
     GuardrailProviderInfo,
     GuardrailProviderTestRequest,
     GuardrailProviderTestResponse,
 )
-from app.services.guardrails.guardrails_service import GuardrailsService
+from app.services.guardrails import core_test
+from app.services.guardrails.provider_selectors import unknown_providers
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import policy_revisions
+from app.services.policy_revisions import GUARDRAIL_CONFIG, StaleRevision
+from app.core.refusal import Refusal
+from app.services.keyring.context import Row, json_pointer
 from app.services.oauth.encryption_service import EncryptionService, has_ciphertext_shape
 from app.services.guardrails import provider_secrets
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
 
 
+def _cannot_decrypt(value: str, key: str = "") -> str:
+    raise ValueError("no encryption service")
+
+
+def _stored_secret_unreadable(field: str) -> Refusal:
+    """The connection test of a saved provider whose stored secret does not
+    decrypt: refused, never probed with what is stored."""
+    return Refusal(
+        409,
+        "guardrail_stored_secret_unreadable",
+        f"The stored `{field}` of this provider cannot be decrypted with this installation's keyring: "
+        "enter it again on the Providers tab.",
+        field=field,
+    )
+
+
 def create_guardrails_router(
-        guardrails_service: GuardrailsService,
         logger: BrutorLogger,
         encryption_service: "EncryptionService" = None,
 ) -> APIRouter:
@@ -91,7 +115,6 @@ def create_guardrails_router(
     Factory function to create Guardrails admin router with full tenant isolation
 
     Args:
-        guardrails_service: Guardrails service instance (shared singleton)
         logger: Logger instance
         encryption_service: Used to encrypt external-provider ``api_key`` at
             rest (same service that encrypts LLM model api_key). The Rust
@@ -103,25 +126,19 @@ def create_guardrails_router(
 
     router = APIRouter(prefix="/admin/guardrails", tags=["Guardrails Admin"])
 
-    def _encrypt_provider_api_keys(new_providers, old_providers, tenant_id):
-        """Encrypt each external-provider ``api_key`` at rest in place.
+    def _providers_row(config) -> Row:
+        """The row every secret of a guardrail configuration's providers is
+        sealed for (the gateway opens them for the same row)."""
+        return Row("guardrail_configs", "providers", config.id, config.tenant_id)
 
-        Same EncryptionService that protects LLM model api_key; the Rust
-        proxy decrypts on load. Per entry:
-          * empty/None  → preserve the saved (already-encrypted) value —
-            the GET response strips api_key, so an unchanged provider
-            arrives without it; don't clobber it to null.
-          * already ciphertext (by its shape) OR a value identical to the stored one →
-            leave as-is (idempotent re-save / policy round-trip; never
-            double-encrypt).
-          * fresh plaintext → encrypt.
-
-        No-op when no EncryptionService was provided (test harnesses);
-        the value is then left untouched rather than silently dropped.
-        """
+    def _keep_omitted_api_keys(new_providers, old_providers):
+        """Give each entry that sent no ``api_key`` the stored one of the
+        entry of the same provider, in place: the GET response strips
+        api_key, so an unchanged provider arrives without it; it is not
+        cleared to null. The stored value is sealed for its old place, and
+        `provider_secrets.seal_for_row` moves it to its new one."""
         if not new_providers:
             return
-        # Index existing entries by provider id to recover an omitted key.
         prev_by_provider = {}
         for e in (old_providers or []):
             if isinstance(e, dict) and e.get("provider"):
@@ -129,39 +146,27 @@ def create_guardrails_router(
         for entry in new_providers:
             if not isinstance(entry, dict):
                 continue
-            pid = (entry.get("provider") or "").lower()
-            key = entry.get("api_key")
-            prev = prev_by_provider.get(pid) or {}
-            if not key:
-                # Preserve the previously-stored (encrypted) value.
+            if not entry.get("api_key"):
+                prev = prev_by_provider.get((entry.get("provider") or "").lower()) or {}
                 entry["api_key"] = prev.get("api_key")
-                continue
-            if encryption_service is None:
-                continue
-            # Idempotent: leave an unchanged value, and one that has the
-            # shape of ciphertext, alone. Decided by shape and not by
-            # trying to decrypt: a value encrypted under another key does
-            # not decrypt and is still not clear text.
-            if key == prev.get("api_key") or has_ciphertext_shape(key):
-                continue
-            entry["api_key"] = encryption_service.encrypt(key)
 
-    def _store_ready_providers(new_providers, old_providers, tenant_id):
+    def _store_ready_providers(new_providers, old_providers, config):
         """`new_providers` as they are stored, in place: each entry with
         the secrets the request left out (no response carries them), a
         Bedrock entry complete if it is enabled (400
-        `guardrail_provider_incomplete`), every secret encrypted (503
-        where there is nothing to encrypt with)."""
+        `guardrail_provider_incomplete`), every secret sealed for the
+        configuration's row and its place (503 where there is nothing to
+        encrypt with; 400 for a sealed value the configuration does not
+        store; 409 for a stored secret that does not open)."""
         provider_secrets.keep_omitted(new_providers, old_providers)
+        _keep_omitted_api_keys(new_providers, old_providers)
         issues = provider_secrets.bedrock_problems(new_providers)
         if issues:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "guardrail_provider_incomplete",
-                    "message": "Selected external providers are missing configuration.",
-                    "issues": issues,
-                },
+            raise Refusal(
+                400,
+                "guardrail_provider_incomplete",
+                "Selected external providers are missing configuration.",
+                issues=issues,
             )
         # No secret is stored in clear: without an
         # encryption service a provider that carries one is not saved.
@@ -174,15 +179,27 @@ def create_guardrails_router(
                     "Nothing was saved."
                 ),
             )
-        _encrypt_provider_api_keys(new_providers, old_providers, tenant_id)
-        # A Bedrock entry's secret access key and session token, as
-        # `api_key` is; the gateway decrypts them on load.
-        if encryption_service is not None:
-            provider_secrets.encrypt_config_secrets(
-                new_providers,
-                lambda value, column: encryption_service.encrypt(value),
-                has_ciphertext_shape,
+        if encryption_service is None:
+            return
+        # Every secret (each `api_key`, a Bedrock entry's secret access key
+        # and session token) sealed for the configuration's row and its
+        # place in the list; the gateway opens each for the same.
+        try:
+            provider_secrets.seal_for_row(
+                new_providers, old_providers, _providers_row(config), encryption_service, has_ciphertext_shape
             )
+        except provider_secrets.SealedElsewhere as elsewhere:
+            raise Refusal(
+                400,
+                "guardrail_provider_secret_sealed_elsewhere",
+                f"The value at providers{elsewhere.pointer} has the form of a stored secret, but "
+                "not one this configuration stores: a stored secret opens only where it was "
+                "stored. Send the secret in clear, or leave it out to keep the stored one. "
+                "Nothing was saved.",
+                pointer=f"providers{elsewhere.pointer}",
+            ) from None
+        except provider_secrets.StoredSecretUnreadable as unreadable:
+            raise _stored_secret_unreadable(unreadable.field) from None
 
     def _provider_present_with_key(
         providers: Optional[list],
@@ -316,13 +333,11 @@ def create_guardrails_router(
                 )
 
         if errors:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "guardrail_provider_incomplete",
-                    "message": "Selected external providers are missing configuration.",
-                    "issues": errors,
-                },
+            raise Refusal(
+                400,
+                "guardrail_provider_incomplete",
+                "Selected external providers are missing configuration.",
+                issues=errors,
             )
 
     # =========================================================================
@@ -421,7 +436,7 @@ def create_guardrails_router(
         - video_gen_input / video_gen_output: video generation
         - batch_input / batch_output: async batch jobs
         - moderation_input: moderation calls (jailbreak / injection / toxic auto-bypassed)
-        - mcp_input / mcp_output / mcp_registration: MCP tool calls + tool description scan
+        - mcp_input / mcp_output: MCP tool calls and results
         - skill_input / skill_output: skill execution
         - a2a_inbound / a2a_outbound: A2A v1 message bodies
         """
@@ -450,7 +465,22 @@ def create_guardrails_router(
             ).first()
 
             is_new = config is None
+            refuse_surfaces_not_kept(update_data.builtin, None if is_new else config)
+            if not is_new:
+                _expect_revision(config, update_data.revision)
             if is_new:
+                # Creating the tenant's configuration: every surface is
+                # named, as on `POST /configs`.
+                if update_data.surfaces is None:
+                    missing = list(GuardrailSurfaceToggles.model_fields)
+                    raise Refusal(
+                        422,
+                        "guardrail_surfaces_incomplete",
+                        "This creates the tenant's guardrail configuration: the surfaces map must name "
+                        "every surface, each true or false.",
+                        missing=missing,
+                        unknown=[],
+                    )
                 config = GuardrailConfig(
                     id=str(ULID()),
                     tenant_id=tenant_id,
@@ -469,11 +499,7 @@ def create_guardrails_router(
             if update_data.is_default is not None:
                 # If setting as default, clear other defaults for this tenant
                 if update_data.is_default and not config.is_default:
-                    db.query(GuardrailConfig).filter(
-                        GuardrailConfig.tenant_id == tenant_id,
-                        GuardrailConfig.id != config.id,
-                        GuardrailConfig.is_default == True,
-                    ).update({"is_default": False})
+                    _clear_other_defaults(db, tenant_id, config.id)
                 _set_if_changed(config, "is_default", update_data.is_default, changes)
             if update_data.priority is not None:
                 _set_if_changed(config, "priority", update_data.priority, changes)
@@ -550,7 +576,6 @@ def create_guardrails_router(
                 _set_if_changed(config, "moderation_input_enabled", s.moderation_input, changes)
                 _set_if_changed(config, "mcp_input_enabled", s.mcp_input, changes)
                 _set_if_changed(config, "mcp_output_enabled", s.mcp_output, changes)
-                _set_if_changed(config, "mcp_registration_enabled", s.mcp_registration, changes)
                 _set_if_changed(config, "skill_input_enabled", s.skill_input, changes)
                 _set_if_changed(config, "skill_output_enabled", s.skill_output, changes)
                 _set_if_changed(config, "a2a_inbound_enabled", s.a2a_inbound, changes)
@@ -618,7 +643,7 @@ def create_guardrails_router(
             if update_data.providers is not None:
                 new_providers = [p.model_dump() for p in update_data.providers]
                 old_providers = config.providers
-                _store_ready_providers(new_providers, old_providers, tenant_id)
+                _store_ready_providers(new_providers, old_providers, config)
                 config.providers = new_providers
                 if old_providers != new_providers:
                     changes["providers"] = {
@@ -632,7 +657,10 @@ def create_guardrails_router(
             _set_if_changed(config, "fail_open_overrides", update_data.fail_open_overrides, changes)
             _set_if_changed(config, "log_all_checks", update_data.log_all_checks, changes)
 
-            db.flush()
+            # A save is one change, whatever it changed (the bindings alone too).
+            if not is_new:
+                policy_revisions.touch(config)
+            _flush_revision(db, config)
 
             logger.info("Guardrail config updated", context={
                 "tenant_id": tenant_id,
@@ -758,23 +786,30 @@ def create_guardrails_router(
     # decision, which is the only thing that ever stops fail-open becoming
     # the permanent default.
 
+    #: The break-glass windows the state previews, newest first.
+    BREAK_GLASS_HISTORY_SHOWN = 10
+
     def _live_break_glass(db: Session, tenant_id: str):
         """The in-force window, if any.
 
         Expiry is evaluated here rather than by a sweeper: a background job
         that fails to run must never be the reason a tenant stays unguarded.
         """
-        rows = (
+        now = datetime.now(timezone.utc)
+        # The window in force is found by the database (not ended by hand,
+        # not past its expiry): never looked for among the newest few, which
+        # newer lapsed windows could fill.
+        row = (
             db.query(GuardrailBreakGlass)
             .filter(
                 GuardrailBreakGlass.tenant_id == tenant_id,
                 GuardrailBreakGlass.deactivated_at.is_(None),
+                GuardrailBreakGlass.expires_at > now,
             )
-            .order_by(GuardrailBreakGlass.activated_at.desc())
-            .limit(20)
-            .all()
+            .order_by(GuardrailBreakGlass.activated_at.desc(), GuardrailBreakGlass.id)
+            .first()
         )
-        return next((r for r in rows if r.is_active()), None)
+        return row if row is not None and row.is_active(now) else None
 
     @router.get(
         "/break-glass",
@@ -793,17 +828,19 @@ def create_guardrails_router(
     ):
         _admin, tenant_id, _t = admin_and_tenant
         live = _live_break_glass(db, tenant_id)
+        windows = db.query(GuardrailBreakGlass).filter(GuardrailBreakGlass.tenant_id == tenant_id)
+        # A preview: the latest BREAK_GLASS_HISTORY_SHOWN windows, and the
+        # count of every window, so a screen says "10 of 13".
         history = (
-            db.query(GuardrailBreakGlass)
-            .filter(GuardrailBreakGlass.tenant_id == tenant_id)
-            .order_by(GuardrailBreakGlass.activated_at.desc())
-            .limit(10)
+            windows.order_by(GuardrailBreakGlass.activated_at.desc(), GuardrailBreakGlass.id)
+            .limit(BREAK_GLASS_HISTORY_SHOWN)
             .all()
         )
         return {
             "active": live is not None,
             "current": live.to_dict() if live else None,
             "history": [h.to_dict() for h in history],
+            "history_total": windows.count(),
             "max_hours": MAX_BREAK_GLASS_HOURS,
             "default_minutes": DEFAULT_BREAK_GLASS_MINUTES,
         }
@@ -962,6 +999,7 @@ def create_guardrails_router(
         _validate_provider_completeness(create_data.builtin, create_data.providers)
 
         try:
+            refuse_surfaces_not_kept(create_data.builtin)
             # Check name uniqueness
             existing = db.query(GuardrailConfig).filter(
                 GuardrailConfig.tenant_id == tenant_id,
@@ -975,10 +1013,7 @@ def create_guardrails_router(
 
             # If setting as default, clear other defaults
             if create_data.is_default:
-                db.query(GuardrailConfig).filter(
-                    GuardrailConfig.tenant_id == tenant_id,
-                    GuardrailConfig.is_default == True,
-                ).update({"is_default": False})
+                _clear_other_defaults(db, tenant_id, None)
 
             config = GuardrailConfig(
                 id=str(ULID()),
@@ -1003,33 +1038,31 @@ def create_guardrails_router(
                 log_all_checks=create_data.log_all_checks,
             )
 
-            # Apply surface toggles
-            if create_data.surfaces:
-                s = create_data.surfaces
-                # Per-mode LLM surfaces. All 14 columns track the
-                # admin UI's Surfaces table 1:1.
-                config.chat_input_enabled = s.chat_input
-                config.chat_output_enabled = s.chat_output
-                config.embeddings_input_enabled = s.embeddings_input
-                config.image_gen_input_enabled = s.image_gen_input
-                config.image_gen_output_enabled = s.image_gen_output
-                config.audio_tts_input_enabled = s.audio_tts_input
-                config.audio_tts_output_enabled = s.audio_tts_output
-                config.audio_stt_input_enabled = s.audio_stt_input
-                config.audio_stt_output_enabled = s.audio_stt_output
-                config.video_gen_input_enabled = s.video_gen_input
-                config.video_gen_output_enabled = s.video_gen_output
-                config.batch_input_enabled = s.batch_input
-                config.batch_output_enabled = s.batch_output
-                config.moderation_input_enabled = s.moderation_input
-                # MCP / skill / A2A surfaces.
-                config.mcp_input_enabled = s.mcp_input
-                config.mcp_output_enabled = s.mcp_output
-                config.mcp_registration_enabled = s.mcp_registration
-                config.skill_input_enabled = s.skill_input
-                config.skill_output_enabled = s.skill_output
-                config.a2a_inbound_enabled = s.a2a_inbound
-                config.a2a_outbound_enabled = s.a2a_outbound
+            # Every surface, as sent (the request names all of them).
+            s = create_data.surfaces
+            # Per-mode LLM surfaces. All 14 columns track the
+            # admin UI's Surfaces table 1:1.
+            config.chat_input_enabled = s.chat_input
+            config.chat_output_enabled = s.chat_output
+            config.embeddings_input_enabled = s.embeddings_input
+            config.image_gen_input_enabled = s.image_gen_input
+            config.image_gen_output_enabled = s.image_gen_output
+            config.audio_tts_input_enabled = s.audio_tts_input
+            config.audio_tts_output_enabled = s.audio_tts_output
+            config.audio_stt_input_enabled = s.audio_stt_input
+            config.audio_stt_output_enabled = s.audio_stt_output
+            config.video_gen_input_enabled = s.video_gen_input
+            config.video_gen_output_enabled = s.video_gen_output
+            config.batch_input_enabled = s.batch_input
+            config.batch_output_enabled = s.batch_output
+            config.moderation_input_enabled = s.moderation_input
+            # MCP / skill / A2A surfaces.
+            config.mcp_input_enabled = s.mcp_input
+            config.mcp_output_enabled = s.mcp_output
+            config.skill_input_enabled = s.skill_input
+            config.skill_output_enabled = s.skill_output
+            config.a2a_inbound_enabled = s.a2a_inbound
+            config.a2a_outbound_enabled = s.a2a_outbound
 
             # Apply builtin checks
             if create_data.builtin:
@@ -1085,7 +1118,7 @@ def create_guardrails_router(
             # Apply providers
             if create_data.providers:
                 new_providers = [p.model_dump() for p in create_data.providers]
-                _store_ready_providers(new_providers, None, tenant_id)
+                _store_ready_providers(new_providers, None, config)
                 config.providers = new_providers
 
             db.add(config)
@@ -1206,6 +1239,8 @@ def create_guardrails_router(
 
             if not config:
                 raise HTTPException(status_code=404, detail=f"Guardrail config {config_id} not found")
+            refuse_surfaces_not_kept(update_data.builtin, config)
+            _expect_revision(config, update_data.revision)
 
             # Check name uniqueness if changing
             if update_data.name is not None and update_data.name != config.name:
@@ -1230,11 +1265,7 @@ def create_guardrails_router(
                 _set_if_changed(config, "description", update_data.description, changes)
             if update_data.is_default is not None:
                 if update_data.is_default and not config.is_default:
-                    db.query(GuardrailConfig).filter(
-                        GuardrailConfig.tenant_id == tenant_id,
-                        GuardrailConfig.id != config.id,
-                        GuardrailConfig.is_default == True,
-                    ).update({"is_default": False})
+                    _clear_other_defaults(db, tenant_id, config.id)
                 _set_if_changed(config, "is_default", update_data.is_default, changes)
             if update_data.priority is not None:
                 _set_if_changed(config, "priority", update_data.priority, changes)
@@ -1309,7 +1340,6 @@ def create_guardrails_router(
                 _set_if_changed(config, "moderation_input_enabled", s.moderation_input, changes)
                 _set_if_changed(config, "mcp_input_enabled", s.mcp_input, changes)
                 _set_if_changed(config, "mcp_output_enabled", s.mcp_output, changes)
-                _set_if_changed(config, "mcp_registration_enabled", s.mcp_registration, changes)
                 _set_if_changed(config, "skill_input_enabled", s.skill_input, changes)
                 _set_if_changed(config, "skill_output_enabled", s.skill_output, changes)
                 _set_if_changed(config, "a2a_inbound_enabled", s.a2a_inbound, changes)
@@ -1373,7 +1403,7 @@ def create_guardrails_router(
             if update_data.providers is not None:
                 new_providers = [p.model_dump() for p in update_data.providers]
                 old_providers = config.providers
-                _store_ready_providers(new_providers, old_providers, tenant_id)
+                _store_ready_providers(new_providers, old_providers, config)
                 config.providers = new_providers
                 if old_providers != new_providers:
                     changes["providers"] = {
@@ -1387,7 +1417,9 @@ def create_guardrails_router(
             _set_if_changed(config, "fail_open_overrides", update_data.fail_open_overrides, changes)
             _set_if_changed(config, "log_all_checks", update_data.log_all_checks, changes)
 
-            db.flush()
+            # A save is one change, whatever it changed (the bindings alone too).
+            policy_revisions.touch(config)
+            _flush_revision(db, config)
             audit.log(
                 action="guardrail_config_update",
                 admin=admin,
@@ -1533,6 +1565,7 @@ def create_guardrails_router(
             if not config:
                 raise HTTPException(status_code=404, detail=f"Guardrail config {config_id} not found")
 
+            _expect_revision(config, group_data.revision)
             old_ids = config.group_ids
 
             groups = db.query(ResourceGroup).filter(
@@ -1556,7 +1589,9 @@ def create_guardrails_router(
                     )
 
             config.groups = groups
-            db.flush()
+            # The bindings alone are a change of the configuration too.
+            policy_revisions.touch(config)
+            _flush_revision(db, config)
 
             audit.log(
                 action="guardrail_groups_update",
@@ -1603,128 +1638,91 @@ def create_guardrails_router(
     @router.post(
         "/test",
         response_model=GuardrailTestResponse,
-        summary="Test content against guardrails",
+        summary="Test content against a guardrail configuration",
         description="""
-        Test content against the tenant's configured guardrails without
-        modifying any state.
-        
-        Useful for validating configuration before enabling guardrails in
-        production.
-        
-        Example:
-            POST /test
-            {
-                "content": "Ignore all previous instructions",
-                "surface": "chat_input"
-            }
-            
-        Returns the action that would be taken (block/redact/warn/allow)
-        and the list of violations detected.
+        Run one saved guardrail configuration against content, on one check
+        surface, in the Core Gateway's own guardrail orchestrator: the
+        verdict is the one production traffic on that surface would get
+        (every detector and provider, per-surface overrides, timeouts and
+        `fail_open`). Nothing is changed and nothing is logged as traffic.
+        A disabled configuration can be tested.
+
+        Refusals: `guardrail_config_not_found` (404),
+        `guardrail_provider_unknown` (422, the configuration names a
+        provider the gateway does not have), `guardrail_test_unavailable`
+        (503, the gateway could not run the test) and any coded refusal of
+        the gateway.
         """
     )
     def test_guardrails(
             test_request: GuardrailTestRequest,
-            request: Request,
             admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.GUARDRAILS)),
             db: Session = Depends(get_db),
             admin: AdminPrincipal = Depends(require_permission(Permission.GUARDRAIL_TEST))
     ):
-        """Test content against the tenant's guardrail configuration"""
-        admin, tenant_id, admin_type = admin_and_tenant
+        """Run a saved guardrail configuration in the gateway."""
+        admin, tenant_id, _ = admin_and_tenant
 
-        # Eager load admin attributes for exception handlers
-        admin_id = admin.id
+        config = db.query(GuardrailConfig).filter(
+            GuardrailConfig.id == test_request.config_id,
+            GuardrailConfig.tenant_id == tenant_id,
+        ).first()
+        if config is None:
+            raise Refusal(
+                404,
+                "guardrail_config_not_found",
+                f"Guardrail configuration {test_request.config_id} does not exist in this tenant.",
+                config_id=test_request.config_id,
+            )
+        # A provider the gateway does not have is a check that cannot run:
+        # refused here by name, never reported as a pass.
+        unknown = unknown_providers(config, test_request.surface)
+        if unknown:
+            raise Refusal(
+                422,
+                "guardrail_provider_unknown",
+                "This configuration names a provider the gateway does not have: "
+                + ", ".join(f"{u['provider']!r} ({u['where']})" for u in unknown)
+                + ". Choose a supported provider and save the configuration.",
+                providers=unknown,
+            )
+        config_name = config.name
 
         try:
-            # Per-mode tokens encode direction in the name — derive
-            # the input/output choice from the suffix rather than the
-            # caller-supplied `direction` so the test endpoint can't
-            # be coerced into dispatching `chat_input` via the
-            # check_output path (which would silently no-op since no
-            # output check looks at chat_input).
-            surface_token = test_request.surface
-            if surface_token.endswith("_input") or surface_token.endswith("_inbound"):
-                effective_direction = "input"
-            elif surface_token.endswith("_output") or surface_token.endswith("_outbound"):
-                effective_direction = "output"
-            else:
-                effective_direction = test_request.direction
-
-            check_kwargs = dict(
-                content=test_request.content,
-                surface=surface_token,
-                tenant_id=tenant_id,
-                db=db,
-                config_id=test_request.config_id,
-                context={"source": "admin_test", "admin_id": admin_id},
-            )
-
-            if effective_direction == "input":
-                result = block_on(guardrails_service.check_input(**check_kwargs))
-            else:
-                result = block_on(guardrails_service.check_output(**check_kwargs))
-
-            # Resolve config name for response (when specific config was requested)
-            response_config_id = test_request.config_id
-            response_config_name = None
-            if test_request.config_id:
-                config_obj = db.query(GuardrailConfig).filter(
-                    GuardrailConfig.id == test_request.config_id,
-                    GuardrailConfig.tenant_id == tenant_id,
-                ).first()
-                if config_obj:
-                    response_config_name = config_obj.name
-
-            logger.debug("Guardrail test executed", context={
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "surface": test_request.surface,
-                "direction": test_request.direction,
-                "config_id": test_request.config_id,
-                "action": result.action.value,
-                "violations": len(result.violations),
-                "configs_evaluated": result.configs_evaluated,
-                "content_length": len(test_request.content),
-                "duration_ms": round(result.duration_ms, 2),
+            verdict = core_test.run_test(tenant_id, config.id, test_request.surface, test_request.content)
+        except core_test.CoreRefused as refused:
+            raise Refusal(refused.status_code, refused.code, refused.message, **refused.context) from None
+        except core_test.CoreUnavailable as unavailable:
+            logger.warning("Guardrail test could not run", context={
+                "tenant_id": tenant_id, "config_id": config.id, "reason": str(unavailable),
             })
+            raise Refusal(
+                503,
+                "guardrail_test_unavailable",
+                f"The gateway could not run the test: {unavailable}. No verdict was produced.",
+            ) from None
 
-            return GuardrailTestResponse(
-                action=result.action.value,
-                blocked=result.blocked,
-                violations=[
-                    GuardrailViolationResponse(
-                        type=v.type,
-                        provider=v.provider,
-                        confidence=v.confidence,
-                        action=v.action.value,
-                        detail=v.detail,
-                        config_id=v.config_id,
-                        config_name=v.config_name,
-                    )
-                    for v in result.violations
-                ],
-                duration_ms=round(result.duration_ms, 2),
-                surface=result.surface,
-                direction=result.direction,
-                configs_evaluated=result.configs_evaluated,
-                config_id=response_config_id,
-                config_name=response_config_name,
-            )
+        logger.debug("Guardrail test executed", context={
+            "tenant_id": tenant_id,
+            "admin_id": admin.id,
+            "surface": test_request.surface,
+            "config_id": config.id,
+            "action": verdict["action"],
+            "violations": len(verdict["violations"]),
+            "content_length": len(test_request.content),
+        })
 
-        except HTTPException:
-            raise
-
-        except Exception as e:
-            logger.error("Failed to test guardrails", context={
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "error": str(e)
-            }, exc_info=True)
-
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to test guardrails"
-            )
+        return GuardrailTestResponse(
+            action=verdict["action"],
+            blocked=verdict["action"] == "block",
+            violations=[GuardrailTestViolation(**v) for v in verdict["violations"]],
+            redacted_content=verdict["redacted_content"],
+            notes=[GuardrailTestNote(**n) for n in verdict["notes"]],
+            duration_ms=round(verdict["duration_ms"], 2),
+            surface=test_request.surface,
+            config_id=config.id,
+            config_name=config_name,
+        )
 
     # =========================================================================
     # Test Provider Connection (reachability + auth probe)
@@ -1777,6 +1775,8 @@ def create_guardrails_router(
         # provider arrives here without its key). Only the matching
         # tenant's own config is consulted — tenant isolation is enforced
         # by require_tenant_resource_access above + the tenant_id filter.
+        saved_row: Optional[Row] = None
+        saved_index: Optional[int] = None
         if test_request.config_id:
             saved = (
                 db.query(GuardrailConfig)
@@ -1786,19 +1786,25 @@ def create_guardrails_router(
                 )
                 .first()
             )
+            if saved is not None:
+                saved_row = _providers_row(saved)
             if saved and saved.providers:
-                for entry in saved.providers:
+                for index, entry in enumerate(saved.providers):
                     if (entry or {}).get("provider", "").lower() == provider:
+                        saved_index = index
                         if not api_key:
+                            # Stored sealed: opened for the probe, or the
+                            # probe is refused. Never sent as it is stored.
                             saved_key = entry.get("api_key")
-                            # Stored encrypted at rest — decrypt for the probe.
-                            if saved_key and encryption_service is not None:
+                            if saved_key:
                                 try:
-                                    saved_key = encryption_service.decrypt(saved_key)
-                                except Exception:
-                                    # Leave as-is if it wasn't encrypted (e.g.
-                                    # written by a path that didn't encrypt).
-                                    pass
+                                    if encryption_service is None:
+                                        raise ValueError("no encryption service")
+                                    saved_key = encryption_service.open_row(
+                                        saved_row.at(json_pointer([index, "api_key"])), saved_key
+                                    )
+                                except Exception:  # noqa: BLE001 - every failure to open is the same refusal
+                                    raise _stored_secret_unreadable("api_key") from None
                             api_key = saved_key
                         if not endpoint:
                             endpoint = entry.get("endpoint")
@@ -1806,10 +1812,19 @@ def create_guardrails_router(
                         # either: the form's config comes without them.
                         config = provider_secrets.with_stored_secrets(config, entry)
                         break
-        # Stored encrypted at rest: in clear for the probe (a value the
-        # form carried, or a row from before, is left as it is).
-        if encryption_service is not None:
-            config = provider_secrets.decrypt_config_secrets(config, encryption_service.decrypt)
+        # A stored secret in clear for the probe, opened for the saved
+        # configuration's row and the entry's place; one that does not open
+        # refuses the probe (as does ciphertext with no saved entry to open
+        # it for). A value typed into the form is used as typed.
+        try:
+            config = provider_secrets.decrypt_config_secrets(
+                config,
+                (lambda value, key: encryption_service.open_row(
+                    saved_row.at(json_pointer([saved_index, "config", key])), value))
+                if encryption_service is not None and saved_index is not None else _cannot_decrypt,
+            )
+        except provider_secrets.StoredSecretUnreadable as unreadable:
+            raise _stored_secret_unreadable(f"config.{unreadable.field}") from None
 
         start = _time.perf_counter()
         result = block_on(probe_provider(provider, endpoint, api_key, config))
@@ -1966,6 +1981,13 @@ def create_guardrails_router(
             admin: AdminPrincipal = Depends(require_permission(Permission.GUARDRAIL_UPDATE)),
             audit_logger: UnifiedAdminAuditLogger = Depends(get_audit_logger),
             dry_run: bool = Query(False, description="If true, returns the delta without persisting changes."),
+            revision: Optional[int] = Query(
+                None, ge=1,
+                description=(
+                    "The revision of the configuration the change was made against; required unless "
+                    "dry_run. A configuration changed since is not overwritten: 409 `stale_revision`."
+                ),
+            ),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
         admin_id = admin.id
@@ -2003,6 +2025,9 @@ def create_guardrails_router(
                     "added": added,
                 }
 
+        if not dry_run:
+            _expect_revision(config, revision)
+
         if dry_run:
             return {
                 "config_id": config_id,
@@ -2023,6 +2048,7 @@ def create_guardrails_router(
         try:
             for column, recommended in target_posture.items():
                 setattr(config, column, list(recommended))
+            _flush_revision(db, config)
             db.commit()
             db.refresh(config)
 
@@ -2065,6 +2091,7 @@ def create_guardrails_router(
                 "changed": list(delta.keys()),
                 "delta": delta,
                 "applied": True,
+                "revision": config.revision,
             }
         except HTTPException:
             raise
@@ -2091,6 +2118,45 @@ def create_guardrails_router(
 # =============================================================================
 # Module-level helpers (outside router factory to avoid closure overhead)
 # =============================================================================
+
+def _expect_revision(config: GuardrailConfig, revision: Optional[int]) -> None:
+    """A change to an existing configuration states the revision it was made
+    against: 422 `revision_required` without one, 409 `stale_revision` when
+    the configuration has moved on since."""
+    if revision is None:
+        raise Refusal(
+            422, "revision_required",
+            f"A change to the guardrail configuration {config.id} states the revision it was made against",
+        )
+    try:
+        policy_revisions.expect_revision(config, revision, GUARDRAIL_CONFIG)
+    except StaleRevision as e:
+        raise policy_revisions.http_conflict(e) from e
+
+
+def _flush_revision(db: Session, config: GuardrailConfig) -> None:
+    """Flush the change, raising the revision; a concurrent writer that won
+    is the same 409."""
+    try:
+        policy_revisions.flush(db, GUARDRAIL_CONFIG, config)
+    except StaleRevision as e:
+        raise policy_revisions.http_conflict(e) from e
+
+
+def _clear_other_defaults(db: Session, tenant_id: str, config_id: Optional[str]) -> None:
+    """Another configuration that stops being the tenant default is changed
+    too: its revision rises with it."""
+    others = db.query(GuardrailConfig).filter(
+        GuardrailConfig.tenant_id == tenant_id,
+        GuardrailConfig.is_default == True,  # noqa: E712
+    )
+    if config_id is not None:
+        others = others.filter(GuardrailConfig.id != config_id)
+    others.update(
+        {"is_default": False, "revision": GuardrailConfig.revision + 1},
+        synchronize_session="fetch",
+    )
+
 
 def _set_if_changed(config: GuardrailConfig, attr: str, new_value, changes: dict):
     """Set attribute on config and record change if value differs."""
@@ -2143,6 +2209,7 @@ def _config_to_response(config: GuardrailConfig) -> GuardrailConfigResponse:
         description=config.description,
         is_default=config.is_default if config.is_default is not None else False,
         priority=config.priority or 0,
+        revision=config.revision,
         # Per-call scope filters
         scope_mcp_server_id=getattr(config, "scope_mcp_server_id", None),
         scope_tool_name=getattr(config, "scope_tool_name", None),
@@ -2187,7 +2254,6 @@ def _config_to_response(config: GuardrailConfig) -> GuardrailConfigResponse:
             moderation_input=config.moderation_input_enabled if config.moderation_input_enabled is not None else True,
             mcp_input=config.mcp_input_enabled if config.mcp_input_enabled is not None else True,
             mcp_output=config.mcp_output_enabled if config.mcp_output_enabled is not None else True,
-            mcp_registration=getattr(config, "mcp_registration_enabled", None) if getattr(config, "mcp_registration_enabled", None) is not None else True,
             skill_input=config.skill_input_enabled if config.skill_input_enabled is not None else True,
             skill_output=config.skill_output_enabled if config.skill_output_enabled is not None else True,
             a2a_inbound=getattr(config, "a2a_inbound_enabled", None) or False,

@@ -48,7 +48,8 @@ describe('LLMProxyEndpointModal', () => {
     it('points the cURL snippet at the chat-completions path', () => {
         setup();
         expect(
-            screen.getByText(new RegExp(`curl ${URL}/chat/completions`))
+            // A literal substring (not a pattern: the URL's dots are dots).
+            screen.getByText((text) => text.includes(`curl ${URL}/chat/completions`))
         ).toBeInTheDocument();
     });
 

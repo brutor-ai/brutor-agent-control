@@ -4,11 +4,12 @@
 
 """The licence header of every source file: checked, or swapped to an edition's header.
 
-    licence_headers.py check <tree> --edition community|enterprise
-    licence_headers.py apply <tree> --edition community|enterprise [--dry-run]
+    licence_headers.py check <tree> --edition <edition>
+    licence_headers.py apply <tree> --edition <edition> [--dry-run]
 
-The header wording, the file types, the comment style per type and the exclusion rules are
-data: `headers.json` beside this file.
+The header wording, the editions, the file types, the comment style per type and the exclusion
+rules are data: `headers.json` beside this file. A file's edition is the first of the
+configuration's `edition_by_path_glob` rules its path matches, else the edition named for the tree.
 
 `check` exits 1 when a source file lacks its edition's header, carries the other edition's,
 names another copyright holder, or holds wording this tool does not recognise.
@@ -60,6 +61,11 @@ class Config:
         self.raw = raw
         self.path = path
         self.editions = raw["editions"]
+        # path rules decide a file's edition before the tree's edition does
+        self.path_rules = [(r["glob"], r["edition"]) for r in raw.get("edition_by_path_glob", [])]
+        for _glob_, ed in self.path_rules:
+            if ed not in self.editions:
+                raise ValueError("edition_by_path_glob names an unknown edition: %s" % ed)
         # holders the owner has assigned to the company are rewritten like the company's own
         self.assigned = {h.rstrip(".").lower() for h in raw.get("assigned_holders", [])}
         names = raw["company_holders"] + raw.get("assigned_holders", [])
@@ -85,6 +91,13 @@ class Config:
         if "close" in style:
             out.append(style["close"])
         return [l + eol for l in out]
+
+    def edition_for(self, rel, tree_edition):
+        """The edition of the file at `rel` (relative to the tree) in a tree of `tree_edition`."""
+        for pattern, edition in self.path_rules:
+            if _glob(rel, pattern):
+                return edition
+        return tree_edition
 
     def spdx_of(self, edition):
         for t in self.editions[edition]["lines"]:
@@ -429,6 +442,12 @@ def analyse(text, syntax, edition, cfg):
         style = cfg.raw["styles"][syntax]
         first = pos + (1 if "open" in style else 0)
         if s == first and e == first + len(cfg.editions[edition]["lines"]) - 1:
+            # a header already right is still refused when a second SPDX line follows it (an
+            # identifier mentioned in prose is documentation; a second identifier line is not)
+            left = _wording_left(lines, pos, len(canonical), edition, cfg, phrases=False)
+            if left:
+                r.status, r.reason = "refused", left
+                return r
             r.status = "ok"
             r.first_code = _first_code(lines, pos + len(canonical))
             return r
@@ -519,14 +538,9 @@ def analyse(text, syntax, edition, cfg):
 
     # nothing of the old wording may be left where a reader looks for a header
     after = LINE_RE.findall(new_text)[:SCAN_LINES + len(canonical) + 1]
-    body = "".join(after[:pos] + after[pos + len(canonical):])
-    for phrase in cfg.editions[edition]["forbidden_in_leading_region"]:
-        if phrase in body:
-            r.status, r.reason = "refused", "wording left after the swap: %r" % phrase
-            return r
-    # (an identifier inside a string literal, after an escape sequence or a quote, is data)
-    if re.search(r"(?<!\\n)(?<![\"'`])SPDX-License-Identifier:", body):
-        r.status, r.reason = "refused", "a second SPDX line in the first %d lines" % SCAN_LINES
+    left = _wording_left(after, pos, len(canonical), edition, cfg)
+    if left:
+        r.status, r.reason = "refused", left.replace("next to the header", "after the swap")
         return r
 
     r.new_text = new_text
@@ -545,6 +559,21 @@ def analyse(text, syntax, edition, cfg):
         r.variant = "(no header)"
         r.reason = "no header"
     return r
+
+
+def _wording_left(lines, pos, n_header, edition, cfg, phrases=True):
+    """Why the leading region around the edition's header at `pos` is not clean, or None: another
+    edition's wording (when `phrases`) or a second SPDX line within the lines a reader looks for a
+    header in."""
+    after = lines[:SCAN_LINES + n_header + 1]
+    body = "".join(after[:pos] + after[pos + n_header:])
+    for phrase in cfg.editions[edition]["forbidden_in_leading_region"] if phrases else []:
+        if phrase in body:
+            return "wording left next to the header: %r" % phrase
+    # (an identifier inside a string literal, after an escape sequence or a quote, is data)
+    if re.search(r"(?<!\\n)(?<![\"'`])SPDX-License-Identifier:", body):
+        return "a second SPDX line in the first %d lines" % SCAN_LINES
+    return None
 
 
 def _first_code(lines, start):
@@ -598,7 +627,8 @@ def run(tree, edition, cfg, write=False):
     """Analyse every file. Returns a report dict; with write=True also rewrites the files."""
     rep = {"edition": edition, "tree": os.path.abspath(tree), "source": 0, "ok": [], "add": [], "replace": [],
            "refused": [], "excluded": {}, "non_source": {}, "unclassified": [], "symlinks": [], "variants": {},
-           "preamble": [], "first_code": [], "docstrings": [], "excluded_with_wording": [], "written": 0}
+           "preamble": [], "first_code": [], "docstrings": [], "excluded_with_wording": [], "written": 0,
+           "by_path_rule": {}}
     for rel in walk(tree):
         path = os.path.join(tree, rel)
         if os.path.islink(path):
@@ -607,11 +637,12 @@ def run(tree, edition, cfg, write=False):
         with open(path, "rb") as fh:
             data = fh.read()
         kind, what = classify(rel, cfg, read_head=lambda: data[:4096])
+        file_edition = cfg.edition_for(rel, edition)
         if kind == "excluded":
             rep["excluded"].setdefault(what, []).append(rel)
             if cfg.raw["syntax_by_extension"].get(os.path.splitext(rel)[1].lower()):
                 head = b"\n".join(data.splitlines()[:SCAN_LINES]).decode("utf-8", "replace")
-                hit = [p for p in cfg.editions[edition]["forbidden_in_leading_region"] if p in head]
+                hit = [p for p in cfg.editions[file_edition]["forbidden_in_leading_region"] if p in head]
                 if hit:
                     rep["excluded_with_wording"].append((rel, what, hit[0]))
             continue
@@ -627,7 +658,9 @@ def run(tree, edition, cfg, write=False):
         except UnicodeDecodeError:
             rep["refused"].append((rel, "not UTF-8", None))
             continue
-        r = analyse(text, what, edition, cfg)
+        r = analyse(text, what, file_edition, cfg)
+        if file_edition != edition:
+            rep["by_path_rule"].setdefault(file_edition, []).append(rel)
         if r.preamble and r.status != "refused":
             rep["preamble"].append((rel, r.preamble))
         if r.first_code and r.status != "refused":
@@ -648,6 +681,17 @@ def run(tree, edition, cfg, write=False):
     return rep
 
 
+def failures(rep):
+    """What `check` fails on, as `file: reason` lines: a file without a header, with the other
+    edition's or a misplaced one, one the tool does not recognise or will not rewrite, and a file of
+    no known type. The one definition: every check of a tree by edition counts these."""
+    out = ["%s: no header" % r[0] for r in rep["add"]]
+    out += ["%s: %s" % (r[0], r[2]) for r in rep["replace"]]
+    out += ["%s: %s" % (r[0], r[1]) for r in rep["refused"]]
+    out += ["%s: of no known type (headers.json)" % r for r in rep["unclassified"]]
+    return sorted(out)
+
+
 def _print_list(title, rows, limit):
     if not rows:
         return
@@ -662,7 +706,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["check", "apply"])
     ap.add_argument("tree")
-    ap.add_argument("--edition", required=True, choices=["community", "enterprise"])
+    ap.add_argument("--edition", required=True, help="an edition of the configuration (headers.json)")
     ap.add_argument("--dry-run", action="store_true", help="apply: report what would change, write nothing")
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--json", help="also write the full report to this file")
@@ -672,6 +716,9 @@ def main(argv=None):
         print("not a directory: %s" % a.tree, file=sys.stderr)
         return 2
     cfg = Config(a.config)
+    if a.edition not in cfg.editions:
+        ap.error("--edition: not an edition of %s: %s (known: %s)" % (
+            os.path.basename(cfg.path), a.edition, ", ".join(sorted(cfg.editions))))
     limit = 10 ** 9 if a.list_all else 25
     rep = run(a.tree, a.edition, cfg, write=(a.mode == "apply" and not a.dry_run))
     if a.json:
@@ -684,6 +731,8 @@ def main(argv=None):
         len(rep["unclassified"]), len(rep["symlinks"])))
     for rule, files in sorted(rep["excluded"].items()):
         print("  excluded by %-20s %d" % (rule, len(files)))
+    for ed, files in sorted(rep["by_path_rule"].items()):
+        print("  edition %s by path rule: %d source files" % (ed, len(files)))
     if a.mode == "check":
         no_header = [x for x in rep["add"]]
         other = [x for x in rep["replace"] if x[2].startswith(("carries the other", "carries a proprietary"))]
@@ -702,7 +751,7 @@ def main(argv=None):
         _print_list("note  header stands after something the language wants first", rep["preamble"], limit)
         _print_list("note  header stands above a crate attribute or a 'use …' directive (comments may precede both)",
                     rep["first_code"], limit)
-        failed = bool(no_header or other or misplaced or individual or unknown or rep["unclassified"])
+        failed = bool(failures(rep))
         print("\nRESULT: %s" % ("FAIL" if failed else "PASS"))
         return 1 if failed else 0
     verb = "would change" if a.dry_run else "changed"

@@ -62,6 +62,8 @@ import { errorKind, enumValue, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runUserAction } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
+import RunTimeoutsSection from './RunTimeoutsSection';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 interface Props {
     group: ResourceGroup;
@@ -732,6 +734,17 @@ const GroupGeneralTab: React.FC<Props> = ({ group, onUpdate, onDelete, initialSu
                     )}
                 </div>
             </div>
+            {group.group_type === GroupType.AI_SYSTEM && (
+                <div className="rounded-lg border border-default p-6">
+                    <RunTimeoutsSection
+                        key={`${group.run_idle_timeout_seconds ?? 'default'}-${group.a2a_pending_timeout_seconds ?? 'default'}`}
+                        groupId={group.id}
+                        idleSeconds={group.run_idle_timeout_seconds ?? null}
+                        a2aPendingSeconds={group.a2a_pending_timeout_seconds ?? null}
+                        onSaved={onUpdate}
+                    />
+                </div>
+            )}
         </div>
     );
 
@@ -1103,7 +1116,7 @@ function IntendedClientSystemsField({
         let cancelled = false;
         void (async () => {
             try {
-                const res = await fetchAISystems({ limit: 500 });
+                const res = await fetchEveryAISystem(fetchAISystems);
                 if (!cancelled) {
                     setSystems(
                         res.systems

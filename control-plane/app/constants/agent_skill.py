@@ -14,18 +14,33 @@ class SkillStatus(str, Enum):
     """
     Skill publishing lifecycle
 
-    Flow: DRAFT → VALIDATED → PUBLISHED → DEPRECATED
+    Flow: DRAFT → VALIDATED → PUBLISHED → DEPRECATED → ARCHIVED, and
+    PUBLISHED / DEPRECATED / ARCHIVED → REVOKED.
     - DRAFT: Initial state, editable, not discoverable
     - VALIDATED: Passed all validation checks, awaiting approval
     - PUBLISHED: Live, discoverable, immutable (new version for changes)
-    - DEPRECATED: Still functional but hidden from catalog, scheduled for removal
+    - DEPRECATED: Not resolvable by name any more (no catalog, no load by
+      name); a caller whose group is assigned this version may still run it
+      by id, answered with a `Deprecation` header
     - ARCHIVED: Fully disabled, retained for audit history
+    - REVOKED: Withdrawn for a stated reason: refused everywhere (catalog,
+      load, read, render, run, execution by id, export, the runner
+      dispatch), its running executions cancelled and its held approvals
+      void. Terminal; the row (and its reason, who and when) is retained
+      and cannot be deleted.
     """
     DRAFT = "draft"
     VALIDATED = "validated"
     PUBLISHED = "published"
     DEPRECATED = "deprecated"
     ARCHIVED = "archived"
+    REVOKED = "revoked"
+
+
+#: The statuses a version can be revoked from: those it was served in.
+REVOCABLE_STATUSES = (SkillStatus.PUBLISHED, SkillStatus.DEPRECATED, SkillStatus.ARCHIVED)
+#: The longest revocation reason (a sentence or a short paragraph).
+REVOCATION_REASON_MAX_LENGTH = 2000
 
 
 class ExecutionStatus(str, Enum):
@@ -188,11 +203,24 @@ class SkillHookType(str, Enum):
 # --- size ---------------------------------------------------------------------------------------
 
 #: The most bytes one skill may hold, uncompressed (the sum of its files):
-#: 30 MB, Anthropic Agent Skills' limit. Defined here only; every check reads
-#: it from this module, and the list of skills states it (`limits`). The Core
-#: Gateway and the Skill Runner derive their request limit from it: a request
-#: carries the skill's files base64-encoded in JSON, about 4/3 of this plus
-#: the call's input and framing (about 41 MB).
+#: 30 MB. Defined here only; every check reads it from this module, and the
+#: list of skills states it (`limits`). The Core Gateway and the Skill Runner
+#: derive their request limit from it: a request carries the skill's files
+#: base64-encoded in JSON, about 4/3 of this plus the call's input and
+#: framing (41,048,576 bytes).
+#:
+#: Why 30 MB (measured; the docs give the same reasons
+#: under "Limits" in agent-skills/import-export):
+#: * It is the limit of Anthropic's Agent Skills API ("Total upload size must
+#:   be under 30 MB (uncompressed)"), so a skill Claude accepts imports here
+#:   and a skill exported from here installs there. A lower limit refuses
+#:   skills Claude runs; a higher one admits skills that cannot be exported.
+#: * Real skills are far smaller: the 19 skills of github.com/anthropics/skills
+#:   have a median of 60 KB and a largest of 5.6 MB (fonts), so 30 MB is more
+#:   than five times the largest.
+#: * What carries it: Postgres stores each file as text (a value may be up to
+#:   1 GB, compressed out of line); the runner holds one request of at most
+#:   41 MB and the decoded files within its 1 GiB memory limit (compose and Helm).
 SKILL_MAX_BYTES = 30_000_000
 
 #: One zip may hold several skills (one per top-level folder with a
@@ -201,6 +229,23 @@ ARCHIVE_MAX_SKILLS = 50
 #: ... and at most this many bytes uncompressed. Both are read from the
 #: zip's directory before anything is decompressed.
 ARCHIVE_MAX_BYTES = 300_000_000
+
+#: The most files one skill may hold, its SKILL.md among them: 512, the
+#: limit of the MCP Skills extension (ext-skills: "512 resources per skill"),
+#: so a skill held here can be served there. A zip import refuses a skill
+#: with more, before anything of it is decompressed.
+SKILL_MAX_FILES = 512
+#: The most entries one zip may hold (files, folders and archiver metadata
+#: alike), read from its directory before anything is decompressed: ten
+#: skills of the most files each. A zip of many empty entries passes every
+#: byte limit, so the entries have a limit of their own.
+ARCHIVE_MAX_ENTRIES = 5_120
+#: The most bytes one file of a skill may hold, uncompressed: 10 MB, the
+#: limit a skill-source sync already applied to a file it downloads.
+FILE_MAX_BYTES = 10_000_000
+#: The most segments (folders and the file's own name) a file's path inside
+#: its skill may have: `scripts/office/schemas/x.xsd` has four.
+PATH_MAX_SEGMENTS = 12
 
 
 def _megabytes(value: int) -> str:
@@ -213,4 +258,6 @@ def __getattr__(name: str):
         return _megabytes(SKILL_MAX_BYTES)
     if name == "ARCHIVE_MAX_TEXT":
         return _megabytes(ARCHIVE_MAX_BYTES)
+    if name == "FILE_MAX_TEXT":
+        return _megabytes(FILE_MAX_BYTES)
     raise AttributeError(name)

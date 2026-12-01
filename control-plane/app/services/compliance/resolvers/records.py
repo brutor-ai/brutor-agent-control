@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 
+from app.constants.risk_tier import is_high_risk_tier
 from app.database.models.evidence_log import (
     GRADE_PLURAL,
     GRADE_SELF_WITNESSED,
@@ -65,12 +66,20 @@ DENY_SUBTYPES = (
     "residency_violation",
     "run_aborted",
     "run_cap_reached",
+    # The run requires a declared price for the call's kind and it had none.
+    "tool_price_required",
+    # The call's declared price is above the tenant's maximum price per call.
+    "tool_price_above_limit",
     "access_denied",
     "skill_quota_exceeded",
     "skill_concurrency_limit",
     "approval_token_invalid",
     # Accepted-caller enforcement refused the A2A call.
     "unaccepted_caller",
+    # The contract does not declare the resolved skill version and refuses it.
+    "skill_contract_undeclared",
+    # The skill version is revoked.
+    "skill_revoked",
     # An LLM-surface governance policy refused the call before the provider.
     "llm_governance_block",
 )
@@ -104,13 +113,15 @@ _REFUSAL_SQL = (
 
 
 def _is_high_risk(ctx: ResolverContext) -> bool:
-    if (getattr(ctx.system, "eu_ai_act_risk_tier", None) or "").lower() == "high":
-        return True
+    """High risk in any framework: the EU column, any profile block's
+    `risk_tier` (any case), or another framework's high-risk classification
+    (Korea's `high_impact`)."""
     frameworks = dict(getattr(ctx.profile, "frameworks", None) or {})
-    return any(
-        isinstance(b, dict) and str(b.get("risk_tier") or "").lower() == "high"
-        for b in frameworks.values()
-    )
+    declared = [
+        getattr(ctx.system, "eu_ai_act_risk_tier", None),
+        *(b.get("risk_tier") for b in frameworks.values() if isinstance(b, dict)),
+    ]
+    return any(is_high_risk_tier(str(t or "").lower(), frameworks) for t in declared)
 
 
 def inference_records_on(ctx: ResolverContext) -> bool:

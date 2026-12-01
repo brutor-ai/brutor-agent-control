@@ -107,7 +107,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
     type SavedCapability = { server_id: string; capability_name: string; exposed_name?: string; description_override?: string };
     type Saved = Omit<VirtualServerConfig, 'created_at' | 'capabilities'> & {
         capabilities: {
-            tool_name_prefix?: string;
+            name_prefix?: string;
             tools?: SavedCapability[];
             resources?: SavedCapability[];
             prompts?: SavedCapability[];
@@ -119,7 +119,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         onSave = vi.fn<OnSave>().mockResolvedValue(undefined);
     });
 
-    it('emits tool_name_prefix on the capabilities payload when set', async () => {
+    it('emits name_prefix on the capabilities payload when set', async () => {
         const availableServers = [makeAvailableServer('srv-a', ['search'])];
         render(
             <VirtualServerForm
@@ -137,7 +137,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         selectServer('srv-a');
         addCapability('search');
 
-        fireEvent.change(screen.getByPlaceholderText(/applied to every tool without an explicit rename/i), {
+        fireEvent.change(screen.getByPlaceholderText(/applied to every tool and prompt without an explicit rename/i), {
             target: { value: 'acme_' },
         });
 
@@ -145,7 +145,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         await vi.waitFor(() => expect(onSave).toHaveBeenCalled());
 
         const payload = onSave.mock.calls[0][0];
-        expect(payload.capabilities.tool_name_prefix).toBe('acme_');
+        expect(payload.capabilities.name_prefix).toBe('acme_');
         expect(payload.capabilities.tools).toHaveLength(1);
         expect(payload.capabilities.tools?.[0].exposed_name).toBeUndefined();
     });
@@ -216,8 +216,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         expect(collisions.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('does NOT attach rename fields to resource entries', async () => {
-        // Resources are not part of the tool rename mechanic.
+    it('renames a resource to an exposed URI with its own description, unprefixed', async () => {
         const availableServers = [
             makeAvailableServer('srv-a', [], {
                 resources: [{ uri: 'res://doc1' }],
@@ -235,9 +234,10 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         fireEvent.change(screen.getByPlaceholderText(/e\.g\., Productivity Assistant/i), {
             target: { value: 'Test VMCP' },
         });
+        fireEvent.change(screen.getByPlaceholderText(/applied to every tool and prompt without an explicit rename/i), {
+            target: { value: 'acme_' },
+        });
 
-        // The Capability Type tabs are buttons with capitalised
-        // labels. Find by visible text inside the button.
         const resourcesTabBtn = screen.getAllByText('resources').find(
             el => el.closest('button') !== null,
         );
@@ -247,14 +247,49 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         selectServer('srv-a');
         addCapability('res://doc1');
 
+        fireEvent.click(screen.getByRole('button', { name: /Customise/i }));
+        expect(screen.getByText('Exposed URI (override)')).toBeTruthy();
+        // The prefix names tools and prompts, never a URI.
+        fireEvent.change(screen.getByPlaceholderText('Default: res://doc1'), { target: { value: 'res://vmcp/doc1' } });
+        fireEvent.change(screen.getByPlaceholderText(/Leave empty to keep the upstream/i), {
+            target: { value: 'The first document.' },
+        });
+
         fireEvent.click(screen.getByRole('button', { name: /Create Virtual Server/i }));
         await vi.waitFor(() => expect(onSave).toHaveBeenCalled());
 
-        const resource = onSave.mock.calls[0][0].capabilities.resources?.[0];
-        expect(resource).toEqual({ server_id: 'srv-a', capability_name: 'res://doc1' });
-        // Critically — no rename fields on resources.
-        expect(resource).not.toHaveProperty('exposed_name');
-        expect(resource).not.toHaveProperty('description_override');
+        expect(onSave.mock.calls[0][0].capabilities.resources?.[0]).toEqual({
+            server_id: 'srv-a',
+            capability_name: 'res://doc1',
+            exposed_name: 'res://vmcp/doc1',
+            description_override: 'The first document.',
+        });
+    });
+
+    it('flags a collision of one kind only, never across kinds', async () => {
+        const server = {
+            ...makeAvailableServer('srv-a', ['search']),
+            capabilities: {
+                tools: [{ name: 'search', description: 'd' }],
+                resources: [],
+                prompts: [{ name: 'search', description: 'd' }],
+            },
+        };
+        render(
+            <VirtualServerForm
+                virtualServer={null}
+                availableServers={[server] as any}
+                onSave={onSave}
+                onCancel={() => {}}
+            />,
+        );
+        selectServer('srv-a');
+        addCapability('search');
+        const promptsTabBtn = screen.getAllByText('prompts').find(el => el.closest('button') !== null);
+        fireEvent.click(promptsTabBtn!.closest('button')!);
+        selectServer('srv-a');
+        addCapability('search');
+        expect(screen.queryAllByText(/^collision$/i)).toHaveLength(0);
     });
 
     it('preloads existing exposed_name + description_override + prefix when editing', () => {
@@ -265,7 +300,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
             owner: 'admin-1',
             enabled: true,
             capabilities: {
-                tool_name_prefix: 'acme_',
+                name_prefix: 'acme_',
                 tools: [
                     {
                         server_id: 'srv-a',
@@ -276,8 +311,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
                 ],
                 resources: [],
                 prompts: [],
-                source_mapping: { 'company_search': 'srv-a' },
-                reverse_name_mapping: { 'company_search': 'search' },
+                mappings: { tools: { company_search: { server_id: 'srv-a', capability_name: 'search' } }, resources: {}, prompts: {} },
             },
         };
         render(
@@ -290,7 +324,7 @@ describe('VirtualServerForm — tool renaming/subsetting', () => {
         );
 
         // Prefix loaded into the form.
-        const prefixInput = screen.getByPlaceholderText<HTMLInputElement>(/applied to every tool without an explicit rename/i);
+        const prefixInput = screen.getByPlaceholderText<HTMLInputElement>(/applied to every tool and prompt without an explicit rename/i);
         expect(prefixInput.value).toBe('acme_');
 
         // Effective exposed name visible inline on the row.

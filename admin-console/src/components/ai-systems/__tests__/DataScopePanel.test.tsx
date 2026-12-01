@@ -8,6 +8,9 @@
  *
  * Pinned:
  *   - the stored config renders (mode, keys, rules, unscoped tools);
+ *   - an MCP rule names one server's tool: picked server, then tool, with no
+ *     "any server" and no pattern; a stored name without its server says the
+ *     gateway refuses that tool on every server;
  *   - save PUTs the edited config and shows the API's warnings verbatim;
  *   - a 422 shows the control plane's `detail`, not a generic failure;
  *   - the activity table highlights verdicts `enforce` would refuse;
@@ -50,14 +53,40 @@ function config(overrides: Partial<DataScopeConfig> = {}): DataScopeConfig {
         mode: 'audit',
         on_unbound: 'deny',
         keys: [{ key: 'customer_id', source: 'declared' }],
-        rules: [{ tool: 'get_customer', argument: 'id', key: 'customer_id' }],
-        unscoped_tools: ['search_docs'],
+        rules: [{ tool: 'mcp-crm/get_customer', argument: 'id', key: 'customer_id' }],
+        unscoped_tools: ['mcp-crm/search_docs'],
+        mcp_tool_servers: [
+            {
+                server_id: 'mcp-billing',
+                server_name: 'billing',
+                system: false,
+                tools: [{ name: 'get_customer', description: 'A billing customer' }],
+            },
+            {
+                server_id: 'mcp-crm',
+                server_name: 'crm',
+                system: false,
+                tools: [
+                    { name: 'get_customer', description: 'A CRM customer' },
+                    { name: 'search_docs', description: '' },
+                ],
+            },
+        ],
         version: 3,
         updated_at: '2026-11-07T10:00:00Z',
         updated_by: 'admin',
         warnings: [],
         ...overrides,
     };
+}
+
+/**
+ * Wait for the stored config to arrive. The status line exists while the
+ * request is in flight too ("Loading the data scope…"), so waiting for it
+ * races the load; the mode select renders only once the config is known.
+ */
+function loaded(): Promise<HTMLElement> {
+    return screen.findByTestId('data-scope-mode');
 }
 
 function rule(overrides: Partial<ReachRule> = {}): ReachRule {
@@ -82,9 +111,9 @@ describe('DataScopePanel', () => {
             ai_system_id: 'sys-1',
             days: 7,
             rows: [
-                { tool: 'get_customer', verdict: 'in_scope', count: 120 },
-                { tool: 'get_customer', verdict: 'out_of_scope', count: 4 },
-                { tool: 'search_docs', verdict: 'unscoped_tool', count: 30 },
+                { tool: 'mcp-crm/get_customer', verdict: 'in_scope', count: 120 },
+                { tool: 'mcp-crm/get_customer', verdict: 'out_of_scope', count: 4 },
+                { tool: 'mcp-crm/search_docs', verdict: 'unscoped_tool', count: 30 },
             ],
         });
         mockRules.mockResolvedValue({ rules: [] });
@@ -92,14 +121,19 @@ describe('DataScopePanel', () => {
 
     it('renders the stored config', async () => {
         render(<DataScopePanel aiSystemId="sys-1" />);
-        expect(await screen.findByTestId('data-scope-status')).toHaveTextContent('Version 3');
-        expect(screen.getByTestId('data-scope-mode')).toHaveValue('audit');
+        expect(await loaded()).toHaveValue('audit');
+        expect(screen.getByTestId('data-scope-status')).toHaveTextContent('Version 3');
         expect(screen.getByTestId('data-scope-on-unbound')).toHaveValue('deny');
         expect(screen.getByTestId('data-scope-key-name')).toHaveValue('customer_id');
         expect(screen.getByTestId('data-scope-key-source')).toHaveValue('declared');
         expect(screen.getAllByTestId('data-scope-rule-row')).toHaveLength(1);
-        expect(screen.getByLabelText('Rule 1 tool')).toHaveValue('get_customer');
-        expect(screen.getByTestId('data-scope-unscoped')).toHaveValue('search_docs');
+        expect(screen.getByLabelText('Rule 1 kind')).toHaveValue('mcp');
+        expect(screen.getByLabelText('Rule 1 MCP server')).toHaveValue('mcp-crm');
+        expect(screen.getByLabelText('Rule 1 Tool')).toHaveValue('get_customer');
+        expect(screen.getAllByTestId('data-scope-unscoped-row')).toHaveLength(1);
+        expect(screen.getByLabelText('Unscoped tool 1 MCP server')).toHaveValue('mcp-crm');
+        expect(screen.getByLabelText('Unscoped tool 1 Tool')).toHaveValue('search_docs');
+        expect(screen.queryByTestId('data-scope-unqualified')).toBeNull();
         expect(mockActivity).toHaveBeenCalledWith('sys-1', 7);
     });
 
@@ -108,16 +142,17 @@ describe('DataScopePanel', () => {
             config({ configured: false, mode: 'off', keys: [], rules: [], unscoped_tools: [], version: 0 }),
         );
         render(<DataScopePanel aiSystemId="sys-1" />);
-        expect(await screen.findByTestId('data-scope-status')).toHaveTextContent('Not configured');
+        await loaded();
+        expect(screen.getByTestId('data-scope-status')).toHaveTextContent('Not configured');
         // A reach limit counts a key, so none can be added before one exists.
         expect(screen.getByTestId('reach-add')).toBeDisabled();
     });
 
     it('highlights the calls enforce would refuse', async () => {
         render(<DataScopePanel aiSystemId="sys-1" />);
-        const row = await screen.findByTestId('data-scope-activity-get_customer');
+        const row = await screen.findByTestId('data-scope-activity-mcp-crm/get_customer');
         expect(within(row).getByTestId('data-scope-violation')).toHaveTextContent('4');
-        expect(within(screen.getByTestId('data-scope-activity-search_docs')).queryByTestId('data-scope-violation')).toBeNull();
+        expect(within(screen.getByTestId('data-scope-activity-mcp-crm/search_docs')).queryByTestId('data-scope-violation')).toBeNull();
     });
 
     it('saves the edited config and shows the warnings verbatim', async () => {
@@ -125,12 +160,23 @@ describe('DataScopePanel', () => {
             config({ mode: 'enforce', version: 4, warnings: ['1 reach rule(s) count a key this config no longer has.'] }),
         );
         render(<DataScopePanel aiSystemId="sys-1" />);
-        await screen.findByTestId('data-scope-status');
+        await loaded();
         fireEvent.change(screen.getByTestId('data-scope-mode'), { target: { value: 'enforce' } });
+        // The same tool name on another server is another rule.
         fireEvent.click(screen.getByTestId('data-scope-add-rule'));
-        fireEvent.change(screen.getByLabelText('Rule 2 tool'), { target: { value: 'update_customer' } });
+        fireEvent.change(screen.getByLabelText('Rule 2 MCP server'), { target: { value: 'mcp-billing' } });
+        fireEvent.change(screen.getByLabelText('Rule 2 Tool'), { target: { value: 'get_customer' } });
         fireEvent.change(screen.getByLabelText('Rule 2 argument'), { target: { value: 'customer' } });
-        fireEvent.change(screen.getByTestId('data-scope-unscoped'), { target: { value: 'search_docs, get_weather' } });
+        // A skill is named by prefix.
+        fireEvent.click(screen.getByTestId('data-scope-add-rule'));
+        fireEvent.change(screen.getByLabelText('Rule 3 kind'), { target: { value: 'skill' } });
+        fireEvent.change(screen.getByLabelText('Rule 3 name'), { target: { value: 'report' } });
+        fireEvent.change(screen.getByLabelText('Rule 3 argument'), { target: { value: 'customer_id' } });
+        // A tool the server does not report yet, by its exact name.
+        fireEvent.click(screen.getByTestId('data-scope-add-unscoped'));
+        fireEvent.change(screen.getByLabelText('Unscoped tool 2 MCP server'), { target: { value: 'mcp-crm' } });
+        fireEvent.change(screen.getByLabelText('Unscoped tool 2 Tool'), { target: { value: '__pattern__' } });
+        fireEvent.change(screen.getByLabelText('Unscoped tool 2 Tool name'), { target: { value: ' get_weather ' } });
         fireEvent.click(screen.getByTestId('data-scope-save'));
 
         await waitFor(() =>
@@ -139,10 +185,11 @@ describe('DataScopePanel', () => {
                 on_unbound: 'deny',
                 keys: [{ key: 'customer_id', source: 'declared' }],
                 rules: [
-                    { tool: 'get_customer', argument: 'id', key: 'customer_id' },
-                    { tool: 'update_customer', argument: 'customer', key: 'customer_id' },
+                    { tool: 'mcp-crm/get_customer', argument: 'id', key: 'customer_id' },
+                    { tool: 'mcp-billing/get_customer', argument: 'customer', key: 'customer_id' },
+                    { tool: 'skill:report', argument: 'customer_id', key: 'customer_id' },
                 ],
-                unscoped_tools: ['search_docs', 'get_weather'],
+                unscoped_tools: ['mcp-crm/search_docs', 'mcp-crm/get_weather'],
             }),
         );
         expect(await screen.findByTestId('data-scope-warning')).toHaveTextContent(
@@ -151,12 +198,48 @@ describe('DataScopePanel', () => {
         expect(screen.getByTestId('data-scope-status')).toHaveTextContent('Version 4');
     });
 
+    it('names one server and one tool: no any-server, no every-tool, no pattern', async () => {
+        render(<DataScopePanel aiSystemId="sys-1" />);
+        await loaded();
+        const servers = within(screen.getByLabelText('Rule 1 MCP server')).getAllByRole('option');
+        expect(servers.map((o) => o.getAttribute('value'))).toEqual(['', 'mcp-billing', 'mcp-crm']);
+        const tools = within(screen.getByLabelText('Rule 1 Tool')).getAllByRole('option');
+        expect(tools.map((o) => o.getAttribute('value'))).toEqual(['', 'get_customer', 'search_docs', '__pattern__']);
+        expect(screen.queryByText(/Any server/)).toBeNull();
+        expect(screen.queryByText(/Every tool/)).toBeNull();
+        // A server picked without its tool is no name yet.
+        fireEvent.click(screen.getByTestId('data-scope-add-rule'));
+        fireEvent.change(screen.getByLabelText('Rule 2 MCP server'), { target: { value: 'mcp-billing' } });
+        fireEvent.click(screen.getByTestId('data-scope-save'));
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+        const sent = mockUpdate.mock.calls[0][1] as { rules: { tool: string }[] };
+        expect(sent.rules[1].tool).toBe('');
+    });
+
+    it('says what the gateway does with a stored name without its server', async () => {
+        const warning =
+            'Rule 1 names no MCP server: the gateway refuses every call of that tool, on every server, until the rule names its server.';
+        mockFetch.mockResolvedValue(
+            config({ rules: [{ tool: 'get_customer', argument: 'id', key: 'customer_id' }], warnings: [warning] }),
+        );
+        render(<DataScopePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('data-scope-unqualified')).toHaveTextContent(
+            'refuses every call of this tool, on every server',
+        );
+        expect(screen.getByLabelText('Rule 1 MCP server')).toHaveValue('');
+        expect(screen.getByTestId('data-scope-warning')).toHaveTextContent(warning);
+        // Picking the server and the tool names it.
+        fireEvent.change(screen.getByLabelText('Rule 1 MCP server'), { target: { value: 'mcp-crm' } });
+        fireEvent.change(screen.getByLabelText('Rule 1 Tool'), { target: { value: 'get_customer' } });
+        expect(screen.queryByTestId('data-scope-unqualified')).toBeNull();
+    });
+
     it("shows the control plane's 422 detail on an invalid config", async () => {
         mockUpdate.mockRejectedValue(
             Object.assign(new Error("rule 1: key 'account_id' is not a configured key"), { status: 422 }),
         );
         render(<DataScopePanel aiSystemId="sys-1" />);
-        await screen.findByTestId('data-scope-status');
+        await loaded();
         fireEvent.click(screen.getByTestId('data-scope-save'));
         expect(await screen.findByTestId('data-scope-save-error')).toHaveTextContent(
             "rule 1: key 'account_id' is not a configured key",
@@ -231,7 +314,10 @@ describe('DataScopePanel', () => {
         const row = await screen.findByTestId('reach-rule-rrl-1');
         fireEvent.click(within(row).getByTestId('reach-rule-enabled'));
         await waitFor(() => expect(mockUpdateRule).toHaveBeenCalledWith('sys-1', 'rrl-1', { enabled: false }));
-        fireEvent.click(within(await screen.findByTestId('reach-rule-rrl-1')).getByTestId('reach-rule-delete'));
+        // The row's buttons stay disabled until the change has landed; a
+        // click before that is dropped.
+        await waitFor(() => expect(within(screen.getByTestId('reach-rule-rrl-1')).getByTestId('reach-rule-delete')).toBeEnabled());
+        fireEvent.click(within(screen.getByTestId('reach-rule-rrl-1')).getByTestId('reach-rule-delete'));
         await waitFor(() => expect(mockDeleteRule).toHaveBeenCalledWith('sys-1', 'rrl-1'));
     });
 
@@ -239,5 +325,34 @@ describe('DataScopePanel', () => {
         mockFetch.mockRejectedValue(new Error('control plane unreachable'));
         render(<DataScopePanel aiSystemId="sys-1" />);
         expect(await screen.findByTestId('data-scope-error')).toHaveTextContent('control plane unreachable');
+        // A failed load knows nothing: it never says "Not configured", and
+        // offers no form to save over a config it could not read.
+        const status = screen.getByTestId('data-scope-status');
+        expect(status).toHaveTextContent('Unknown — the data scope could not be loaded.');
+        expect(status).not.toHaveTextContent('Not configured');
+        expect(screen.queryByTestId('data-scope-mode')).toBeNull();
+        expect(screen.queryByTestId('data-scope-save')).toBeNull();
+        expect(screen.queryByTestId('reach-add')).toBeNull();
+        expect(screen.queryByTestId('reach-empty')).toBeNull();
+    });
+
+    it('says it is loading while the data scope is in flight, never "Not configured"', async () => {
+        let answer: (c: DataScopeConfig) => void = () => {};
+        mockFetch.mockReturnValue(new Promise<DataScopeConfig>((resolve) => (answer = resolve)));
+        render(<DataScopePanel aiSystemId="sys-1" />);
+        const status = screen.getByTestId('data-scope-status');
+        expect(status).toHaveTextContent('Loading the data scope…');
+        expect(status).not.toHaveTextContent('Not configured');
+        // Nothing to edit or save before the stored config is known: a save
+        // now would write an empty config over the stored one.
+        expect(screen.queryByTestId('data-scope-mode')).toBeNull();
+        expect(screen.queryByTestId('data-scope-save')).toBeNull();
+        // Nor a reach-limit claim ("No reach limit") before the rules arrive.
+        expect(screen.queryByTestId('reach-empty')).toBeNull();
+        expect(screen.queryByTestId('reach-add')).toBeNull();
+
+        answer(config());
+        expect(await screen.findByTestId('data-scope-mode')).toHaveValue('audit');
+        expect(screen.getByTestId('data-scope-status')).toHaveTextContent('Version 3');
     });
 });

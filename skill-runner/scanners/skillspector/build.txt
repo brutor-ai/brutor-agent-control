@@ -1,0 +1,7 @@
+# The build backend of sdist.txt (yara-python's setup.py), installed with
+# --no-deps --require-hashes --only-binary=:all: from build.hashes.txt
+# (python3 scripts/hash_pins.py write skill-runner/scanners/skillspector/build.txt)
+# into the build stage's own environment: the wheel is built without build
+# isolation, so pip fetches nothing the lock does not hash. The same pin as the
+# Control Plane's (control-plane/constraints.txt).
+setuptools==84.2.1

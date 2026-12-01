@@ -14,7 +14,11 @@
 //!   record — can chain `supersedes` to it;
 //! * the proxy-log **id reserved at dispatch** for a two-phase action, so
 //!   the `planned` record sealed before the upstream call and the outcome
-//!   record sealed after it share one `action_id`.
+//!   record sealed after it share one `action_id`;
+//! * the **virtual MCP server** that carried a member call's DPoP
+//!   possession (`services::carried_possession`), named by the record the
+//!   member verified: `custom_metadata.virtual_server_id`, so the row says
+//!   which virtual server's call it was.
 //!
 //! Same mechanism and rationale as the task-locals in
 //! `middleware::run_end`: recorded at the source, read by
@@ -37,7 +41,20 @@ pub struct RequestEvidence {
     /// sent and then timed out or failed in a way that does not say whether
     /// the side effect ran or the generation was billed.
     ambiguous_upstream: Vec<String>,
+    /// The skill this request resolved for use, with its version, content
+    /// hash, delivery, event and contract verdict (`skill_contract::admit`).
+    skill: Option<crate::services::skill_evidence::SkillFacts>,
+    /// The skill activation the request acts under: `(skill_id,
+    /// activation_id)` (`skill_activation`). It fills the skill facts'
+    /// `activation_id` when they name the same skill row.
+    activation: Option<(String, String)>,
+    /// The virtual MCP server whose verified carried possession this
+    /// member call was accepted with.
+    virtual_server: Option<String>,
 }
+
+/// The `custom_metadata` key of [`record_virtual_server`].
+pub const VIRTUAL_SERVER_KEY: &str = "virtual_server_id";
 
 /// At most this many ambiguous attempts are listed on one row.
 const MAX_AMBIGUOUS: usize = 8;
@@ -108,6 +125,46 @@ pub fn record_ambiguous_upstream(what: &str) {
     });
 }
 
+/// Record the skill this request resolved for use. The latest wins: a
+/// request that resolves another skill (a nested execution) describes that
+/// one from then on, and a row only ever carries the facts of its OWN
+/// `skill_id` (`skill_evidence::of_row`).
+pub fn record_skill(mut facts: crate::services::skill_evidence::SkillFacts) {
+    let _ = CTX.try_with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((skill_id, id)) = &c.activation
+            && *skill_id == facts.skill_id
+        {
+            facts.activation_id = Some(id.clone());
+        }
+        c.skill = Some(facts);
+    });
+}
+
+/// Record the skill activation this request acts under (a verified handle,
+/// or one a load issued). The skill facts of the same row name it.
+pub fn record_activation(skill_id: &str, activation_id: &str) {
+    let _ = CTX.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.activation = Some((skill_id.to_owned(), activation_id.to_owned()));
+        if let Some(s) = c.skill.as_mut()
+            && s.skill_id == skill_id
+        {
+            s.activation_id = Some(activation_id.to_owned());
+        }
+    });
+}
+
+/// Record the virtual MCP server whose carried possession this request was
+/// accepted with: only once the record verified, for this member, and was a
+/// first use (`PopServices::verify_carried_possession`). Never from a header
+/// alone.
+pub fn record_virtual_server(virtual_server_id: &str) {
+    let _ = CTX.try_with(|c| {
+        c.borrow_mut().virtual_server = Some(virtual_server_id.to_owned());
+    });
+}
+
 pub fn ambiguous_upstream() -> Vec<String> {
     CTX.try_with(|c| c.borrow().ambiguous_upstream.clone())
         .unwrap_or_default()
@@ -153,15 +210,19 @@ pub fn take_reserved_log_id(proxy_type: &str) -> Option<String> {
 }
 
 /// The `custom_metadata` a row built in this request starts with. Only
-/// clear-safe facts: an opaque conversation handle and an approval id.
+/// clear-safe facts: an opaque conversation handle, an approval id, the
+/// skill's identity (ids, version, digest and verdicts; never its content)
+/// and the virtual server that carried the call.
 pub fn row_metadata() -> Option<Value> {
-    let (handle, approval, ambiguous) = CTX
+    let (handle, approval, ambiguous, skill, virtual_server) = CTX
         .try_with(|c| {
             let c = c.borrow();
             (
                 c.conversation_handle.clone(),
                 c.enqueued_approval.clone(),
                 c.ambiguous_upstream.clone(),
+                c.skill.clone(),
+                c.virtual_server.clone(),
             )
         })
         .ok()?;
@@ -174,6 +235,12 @@ pub fn row_metadata() -> Option<Value> {
     }
     if !ambiguous.is_empty() {
         m.insert("ambiguous_upstream".into(), json!(ambiguous));
+    }
+    if let Some(s) = skill {
+        m.insert(crate::services::skill_evidence::KEY.into(), s.to_row());
+    }
+    if let Some(vs) = virtual_server {
+        m.insert(VIRTUAL_SERVER_KEY.into(), json!(vs));
     }
     (!m.is_empty()).then_some(Value::Object(m))
 }
@@ -208,6 +275,7 @@ mod tests {
     #[test]
     fn outside_a_scope_everything_is_a_no_op() {
         record_enqueued_approval("apr-1");
+        record_virtual_server("vs-1");
         assert_eq!(enqueued_approval(), None);
         assert_eq!(conversation_handle(), None);
         assert_eq!(reserve_log_id("mcp"), None);
@@ -231,6 +299,15 @@ mod tests {
             assert_eq!(
                 row_metadata(),
                 Some(json!({"conversation_handle": handle, "approval_request_id": "apr-1"}))
+            );
+            record_virtual_server("vs-1");
+            assert_eq!(
+                row_metadata(),
+                Some(json!({
+                    "conversation_handle": handle,
+                    "approval_request_id": "apr-1",
+                    "virtual_server_id": "vs-1",
+                }))
             );
         })
         .await;

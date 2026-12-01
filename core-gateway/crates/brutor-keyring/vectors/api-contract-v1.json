@@ -1,0 +1,214 @@
+{
+  "format": "brutor-keyring-api-contract/1",
+  "source": "The shapes of the Cloud KMS v1 REST API (cloudkms.googleapis.com, the reference of cryptoKeys.encrypt, cryptoKeys.decrypt, cryptoKeys.get, cryptoKeyVersions.asymmetricSign, cryptoKeyVersions.getPublicKey), Google's OAuth 2.0 token endpoint (JWT bearer, refresh token), Security Token Service v1 token exchange, IAM Credentials generateAccessToken, the Entra ID v2.0 token endpoint (client credentials with a secret, a certificate assertion or a federated assertion) and the Key Vault 7.4 REST API (keys get, wrapKey, unwrapKey, the 401 challenge). The live-cloud scenario kms-backends records the real answers; once promoted (tests/live/fixtures), they are compared with these shapes.",
+  "gcp_kms": {
+    "key": "projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring",
+    "requests": {
+      "encrypt": {
+        "method": "POST",
+        "path": "/v1/projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring:encrypt",
+        "required": [
+          "plaintext",
+          "additionalAuthenticatedData",
+          "plaintextCrc32c",
+          "additionalAuthenticatedDataCrc32c"
+        ],
+        "crc": {
+          "plaintextCrc32c": "plaintext",
+          "additionalAuthenticatedDataCrc32c": "additionalAuthenticatedData"
+        }
+      },
+      "decrypt": {
+        "method": "POST",
+        "path": "/v1/projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring:decrypt",
+        "required": [
+          "ciphertext",
+          "additionalAuthenticatedData",
+          "ciphertextCrc32c",
+          "additionalAuthenticatedDataCrc32c"
+        ],
+        "crc": {
+          "ciphertextCrc32c": "ciphertext",
+          "additionalAuthenticatedDataCrc32c": "additionalAuthenticatedData"
+        }
+      },
+      "get": {
+        "method": "GET",
+        "path": "/v1/projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring"
+      }
+    },
+    "responses": {
+      "encrypt": {
+        "name": "projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring/cryptoKeyVersions/3",
+        "ciphertext": "<dynamic>",
+        "ciphertextCrc32c": "<dynamic>",
+        "verifiedPlaintextCrc32c": true,
+        "verifiedAdditionalAuthenticatedDataCrc32c": true,
+        "protectionLevel": "HSM"
+      },
+      "decrypt": {
+        "plaintext": "<dynamic>",
+        "plaintextCrc32c": "<dynamic>",
+        "usedPrimary": true,
+        "protectionLevel": "HSM"
+      },
+      "get": {
+        "name": "projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring",
+        "primary": {
+          "name": "projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring/cryptoKeyVersions/3",
+          "state": "ENABLED",
+          "createTime": "2026-10-01T09:00:00.000000Z",
+          "protectionLevel": "HSM",
+          "algorithm": "GOOGLE_SYMMETRIC_ENCRYPTION",
+          "generateTime": "2026-10-01T09:00:00.000000Z"
+        },
+        "purpose": "ENCRYPT_DECRYPT",
+        "createTime": "2025-04-02T10:11:12.000000Z",
+        "nextRotationTime": "2027-01-01T00:00:00Z",
+        "rotationPeriod": "7776000s",
+        "versionTemplate": {
+          "protectionLevel": "HSM",
+          "algorithm": "GOOGLE_SYMMETRIC_ENCRYPTION"
+        },
+        "destroyScheduledDuration": "2592000s"
+      },
+      "decrypt_failed": {
+        "error": {
+          "code": 400,
+          "message": "Decryption failed: verify that 'name' refers to the correct CryptoKey.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "permission_denied": {
+        "error": {
+          "code": 403,
+          "message": "Permission 'cloudkms.cryptoKeyVersions.useToEncrypt' denied on resource 'projects/brl-contract/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring' (or it may not exist).",
+          "status": "PERMISSION_DENIED"
+        }
+      },
+      "quota": {
+        "error": {
+          "code": 429,
+          "message": "Quota exceeded for quota metric 'Cryptographic requests' and limit 'Cryptographic requests per minute'.",
+          "status": "RESOURCE_EXHAUSTED"
+        }
+      }
+    }
+  },
+  "google_oauth": {
+    "jwt_bearer": {
+      "path": "/token",
+      "form": {
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer"
+      },
+      "assertion_claims": [
+        "iss",
+        "scope",
+        "aud",
+        "iat",
+        "exp"
+      ],
+      "scope": "https://www.googleapis.com/auth/cloudkms",
+      "response": {
+        "access_token": "<dynamic>",
+        "expires_in": 3599,
+        "token_type": "Bearer"
+      }
+    },
+    "sts": {
+      "path": "/v1/token",
+      "form": {
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt"
+      },
+      "response": {
+        "access_token": "<dynamic>",
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "token_type": "Bearer",
+        "expires_in": 3599
+      }
+    },
+    "generate_access_token": {
+      "path": "/v1/projects/-/serviceAccounts/brl-keyring@brl-contract.iam.gserviceaccount.com:generateAccessToken",
+      "response": {
+        "accessToken": "<dynamic>",
+        "expireTime": "2026-11-22T12:00:00Z"
+      }
+    }
+  },
+  "entra": {
+    "token_path": "/{tenant}/oauth2/v2.0/token",
+    "client_secret_form": {
+      "grant_type": "client_credentials"
+    },
+    "assertion_form": {
+      "grant_type": "client_credentials",
+      "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    },
+    "assertion_claims": [
+      "aud",
+      "iss",
+      "sub",
+      "jti",
+      "nbf",
+      "iat",
+      "exp"
+    ],
+    "response": {
+      "token_type": "Bearer",
+      "expires_in": 3599,
+      "ext_expires_in": 3599,
+      "access_token": "<dynamic>"
+    },
+    "invalid_client": {
+      "error": "invalid_client",
+      "error_description": "AADSTS7000215: Invalid client secret provided. Ensure the secret being sent in the request is the client secret value, not the client secret ID.",
+      "error_codes": [
+        7000215
+      ]
+    }
+  },
+  "key_vault": {
+    "api_version": "7.4",
+    "challenge": "Bearer authorization=\"https://login.microsoftonline.com/{tenant}\", resource=\"https://vault.azure.net\"",
+    "key": {
+      "key": {
+        "kid": "<dynamic>",
+        "kty": "RSA-HSM",
+        "key_ops": [
+          "wrapKey",
+          "unwrapKey"
+        ],
+        "n": "<modulus>",
+        "e": "AQAB"
+      },
+      "attributes": {
+        "enabled": true,
+        "created": 1759309200,
+        "updated": 1759309200,
+        "recoveryLevel": "Recoverable+Purgeable",
+        "recoverableDays": 90,
+        "exportable": false
+      },
+      "release_policy": null
+    },
+    "wrap": {
+      "kid": "<dynamic>",
+      "value": "<dynamic>"
+    },
+    "unwrap": {
+      "kid": "<dynamic>",
+      "value": "<dynamic>"
+    },
+    "forbidden": {
+      "error": {
+        "code": "Forbidden",
+        "message": "Caller is not authorized to perform action on resource.",
+        "innererror": {
+          "code": "ForbiddenByRbac"
+        }
+      }
+    }
+  }
+}

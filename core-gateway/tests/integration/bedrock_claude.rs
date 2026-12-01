@@ -34,7 +34,7 @@ use brutor_gateway_core::services::anthropic_adapter::backend::{
 };
 
 use super::bedrock_runtime::{
-    Egress, KEY_ID, MODEL, REGION, SECRET, T, assert_signed, body_bytes, encrypted, es_event,
+    Egress, KEY_ID, MODEL, REGION, SECRET, T, assert_signed, body_bytes, encrypted_for, es_event,
     es_exception, es_frame, log_row, post, received, seed_row, sse_data, topology,
 };
 use crate::common;
@@ -64,9 +64,14 @@ pub(crate) async fn invoke_mock() -> MockServer {
 }
 
 pub(crate) async fn set_config(pool: &PgPool, id: &str, config: Option<Value>) {
+    set_config_for(pool, id, T, config).await
+}
+
+/// `set_config` for a row of `tenant`: the config is sealed for its own row.
+pub(crate) async fn set_config_for(pool: &PgPool, id: &str, tenant: &str, config: Option<Value>) {
     sqlx::query("UPDATE llm_model SET provider_config = $2 WHERE id = $1")
         .bind(id)
-        .bind(config.map(|c| encrypted(&c.to_string())))
+        .bind(config.map(|c| encrypted_for(id, tenant, &c.to_string())))
         .execute(pool)
         .await
         .expect("set provider_config");
@@ -344,7 +349,7 @@ async fn a_vertex_row_is_called_with_its_own_service_account(pool: PgPool) {
     )
     .await;
     common::bind_llm_model_to_rg(&pool, "m-f802-b", "rg-f802-b").await;
-    for (id, account) in [("m-f802-a", &account_a), ("m-f802-b", &account_b)] {
+    for (id, tenant, account) in [("m-f802-a", T, &account_a), ("m-f802-b", T2, &account_b)] {
         sqlx::query(
             "UPDATE llm_model SET api_key = NULL, auth_type = 'gcp_service_account' WHERE id = $1",
         )
@@ -352,9 +357,10 @@ async fn a_vertex_row_is_called_with_its_own_service_account(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-        set_config(
+        set_config_for(
             &pool,
             id,
+            tenant,
             Some(json!({"gcp_project_id": "p", "gcp_location": "global",
                         "gcp_credentials_json": account.to_string()})),
         )
@@ -419,8 +425,9 @@ const GCP_KEY: &str = "f603MadeUpServiceAccountKey77a2";
 /// generic forwarder copied the row's AWS secret access key, Azure client
 /// secret or Google service-account key into `x-brutor-*` headers of the
 /// request, and the upstream received them. Now such a row is refused 501
-/// `provider_auth_unsupported` and nothing is sent; an Azure AD row that
-/// also has an API key is sent with that key and nothing else.
+/// `provider_auth_unsupported` and nothing is sent, an `azure_ad` row with an
+/// API key beside it too: Microsoft Entra ID sign-in is the Azure providers'
+/// (`services::azure_entra`), and the key of an `azure_ad` row is never sent.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_cloud_credential_of_a_row_is_never_sent_to_its_upstream(pool: PgPool) {
     let upstream = MockServer::start().await;
@@ -523,28 +530,14 @@ async fn a_cloud_credential_of_a_row_is_never_sent_to_its_upstream(pool: PgPool)
             }
         }
     }
-    for (id, has_key, status, answer) in answers {
-        if has_key {
-            assert!(status.is_success(), "{id}: {status} {answer}");
-        } else {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{id}: {answer}");
-            assert!(
-                answer.contains("provider_auth_unsupported"),
-                "{id}: {answer}"
-            );
-        }
+    for (id, _has_key, status, answer) in answers {
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{id}: {answer}");
+        assert!(
+            answer.contains("provider_auth_unsupported"),
+            "{id}: {answer}"
+        );
     }
-    // Only the row with an API key was sent, with that key.
-    assert_eq!(sent.len(), 2, "two requests of the Azure row with a key");
-    for req in &sent {
-        let auth: Vec<&str> = req
-            .headers
-            .iter()
-            .filter_map(|(_, v)| v.to_str().ok())
-            .filter(|v| v.contains("f603-resource-api-key"))
-            .collect();
-        assert_eq!(auth.len(), 1, "sent with the row's API key");
-    }
+    assert!(sent.is_empty(), "nothing was sent: {}", sent.len());
 }
 
 // ---------------------------------------------------------------------------

@@ -35,10 +35,23 @@
 //! are silently skipped (rejected at the admin API validator on
 //! save). Empty list = nothing enabled.
 //!
-//! ## Redaction
+//! ## Redaction: keyed placeholders
 //!
-//! Each match returns a [`Span`] with `redaction = Some("[REDACTED-{CAT}]")`
-//! so the orchestrator can rewrite the content for `redact` actions.
+//! Each match returns a [`Span`] whose `redaction` is a keyed placeholder,
+//! `[REDACTED-{CAT}:{kid}:{20 hex}]` ([`placeholder`]): the first 10 bytes of
+//! HMAC-SHA256 under the tenant's `pii-placeholder` keyring key (purpose 21,
+//! context the tenant id) of `brutor-pii-placeholder/v1 || 0 || category ||
+//! 0 || canonical value`. The same value gives the same placeholder within
+//! a tenant and key version, so a model and an investigator can tell two
+//! addresses apart and follow one; without the key nobody can test a guess,
+//! and two tenants' placeholders of one value differ. The `kid` names the
+//! key version: a record that keeps a placeholder cites it, and the version
+//! is not retired while one does (`proxy_logs.pii_placeholder_kids`).
+//!
+//! A detector built without the tenant's key ([`PiiDetector::with_key`])
+//! still finds PII but offers no replacement, so a `redact` action blocks
+//! (the orchestrator's rule for a redaction it cannot make): a value is
+//! never replaced by an unkeyed or constant tag.
 //! The orchestrator walks spans in **reverse byte-offset order** and
 //! substitutes each in place — that keeps later span offsets valid as
 //! we mutate from the right.
@@ -57,8 +70,11 @@
 //! tighter requirements should pair this with a per-tenant
 //! `enabled_categories` opt-out.
 
-use regex_lite::Regex;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
+
+use hmac::{Hmac, Mac};
+use regex::{Regex, RegexBuilder};
+use sha2::Sha256;
 
 use super::detector::{Detection, Detector, DetectorError, Span};
 
@@ -71,48 +87,35 @@ use super::detector::{Detection, Detector, DetectorError, Span};
 struct PiiPattern {
     /// Stable category name surfaced on the violation. Snake-case.
     category: &'static str,
-    /// Regex compiled once at first use.
-    regex: &'static OnceLock<Regex>,
-    /// Source pattern (used to lazy-compile `regex` on first call).
+    /// Source pattern, compiled once per process into [`COMPILED`].
+    /// Unicode classes are off: `\d`, `\b` and the word set are the
+    /// ASCII ones (`[0-9]`, `[0-9A-Za-z_]`).
     source: &'static str,
     /// Optional plausibility filter. Receives the matched substring;
     /// returns `true` to keep, `false` to reject as a false positive.
     filter: Option<fn(&str) -> bool>,
 }
 
-impl PiiPattern {
-    /// Get the compiled regex, compiling on first access. Panics on
-    /// invalid source — the source strings are unit-tested below so a
-    /// regression here is caught at `cargo test`.
-    fn re(&self) -> &Regex {
-        self.regex.get_or_init(|| {
-            Regex::new(self.source).unwrap_or_else(|e| {
-                panic!("PII pattern `{}` failed to compile: {e}", self.category)
-            })
-        })
-    }
-}
+/// Every pattern of [`PATTERNS`], compiled once on first use and shared by
+/// every scan (index for index). Panics on an invalid source — the sources
+/// are unit-tested below so a regression is caught at `cargo test`.
+static COMPILED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    PATTERNS
+        .iter()
+        .map(
+            |p| match RegexBuilder::new(p.source).unicode(false).build() {
+                Ok(re) => re,
+                Err(e) => panic!("PII pattern `{}` failed to compile: {e}", p.category),
+            },
+        )
+        .collect()
+});
 
-// OnceLock storage for each pattern's compiled regex.
-static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
-static PHONE_RE: OnceLock<Regex> = OnceLock::new();
-static SSN_RE: OnceLock<Regex> = OnceLock::new();
-static CC_RE: OnceLock<Regex> = OnceLock::new();
-static IBAN_RE: OnceLock<Regex> = OnceLock::new();
-static IPV4_RE: OnceLock<Regex> = OnceLock::new();
-static IPV6_RE: OnceLock<Regex> = OnceLock::new();
-static OPENAI_RE: OnceLock<Regex> = OnceLock::new();
-static ANTHROPIC_RE: OnceLock<Regex> = OnceLock::new();
-static AWS_RE: OnceLock<Regex> = OnceLock::new();
-static JWT_RE: OnceLock<Regex> = OnceLock::new();
-static PRIVKEY_RE: OnceLock<Regex> = OnceLock::new();
-
-// The pattern table. Order matters for performance only — the most
-// common categories first means fewer regex passes for typical input.
+// The pattern table. The order is the order of a scan's spans (all of one
+// category, in offset order, then the next category).
 static PATTERNS: &[PiiPattern] = &[
     PiiPattern {
         category: "email",
-        regex: &EMAIL_RE,
         // Tight RFC 5322 subset: local part allows alnum and the
         // common punctuation class (`._%+-`); domain requires at
         // least one dot + a 2+-letter TLD. Avoids the false-positive
@@ -122,7 +125,6 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "openai_api_key",
-        regex: &OPENAI_RE,
         // Modern OpenAI keys are `sk-` (legacy) or `sk-proj-…`.
         // Length lower bound 32 chars to skip the literal `sk-` in
         // documentation prose.
@@ -131,13 +133,11 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "anthropic_api_key",
-        regex: &ANTHROPIC_RE,
         source: r"sk-ant-(?:api03-|admin01-)?[A-Za-z0-9_\-]{32,}",
         filter: None,
     },
     PiiPattern {
         category: "aws_access_key",
-        regex: &AWS_RE,
         // AKIA = long-term IAM user key; ASIA = STS short-term;
         // AGPA / AROA / AIDA = other principal types. All 16 base32
         // chars after the prefix.
@@ -146,7 +146,6 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "jwt",
-        regex: &JWT_RE,
         // Three base64url segments. The length floor (8/8/8) trims
         // accidental matches on `aaa.bbb.ccc`-style placeholders.
         source: r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b",
@@ -154,7 +153,6 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "private_key",
-        regex: &PRIVKEY_RE,
         // PEM header. Matches the BEGIN line (and intentionally not
         // the body) — a single match is enough to flag the secret.
         source: r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----",
@@ -162,7 +160,6 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "credit_card",
-        regex: &CC_RE,
         // 13–19 digit run with optional spaces / hyphens in 4-digit
         // groups. Filter applies Luhn — without it the FP rate is
         // unacceptable (any long digit run hits).
@@ -171,13 +168,11 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "ssn",
-        regex: &SSN_RE,
         source: r"\b\d{3}-\d{2}-\d{4}\b",
         filter: Some(ssn_plausible),
     },
     PiiPattern {
         category: "iban",
-        regex: &IBAN_RE,
         // 2 letters country + 2 check digits + 11–30 BBAN chars.
         // Filter applies mod-97 to reject random alnum runs.
         source: r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
@@ -185,7 +180,6 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "phone",
-        regex: &PHONE_RE,
         // E.164 (+CC followed by 7–14 digits) plus US national
         // (XXX-XXX-XXXX, (XXX) XXX-XXXX, XXX.XXX.XXXX). Caveat:
         // matches phone-shaped 11-digit runs so the filter rejects
@@ -195,13 +189,11 @@ static PATTERNS: &[PiiPattern] = &[
     },
     PiiPattern {
         category: "ipv4",
-        regex: &IPV4_RE,
         source: r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
         filter: Some(ipv4_routable),
     },
     PiiPattern {
         category: "ipv6",
-        regex: &IPV6_RE,
         // Permissive — IPv6 grammar is hard in flat regex; covers
         // the common forms (full, `::`-shorthand) and falls back to
         // a structural check.
@@ -218,16 +210,17 @@ static PATTERNS: &[PiiPattern] = &[
 /// the full match (which may include separators); we strip non-digits
 /// before computing.
 fn luhn_valid(matched: &str) -> bool {
-    let digits: Vec<u32> = matched
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .filter_map(|c| c.to_digit(10))
-        .collect();
-    if !(13..=19).contains(&digits.len()) {
+    let digits = || {
+        matched
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| u32::from(b - b'0'))
+    };
+    if !(13..=19).contains(&digits().count()) {
         return false;
     }
     let mut sum = 0u32;
-    for (i, &d) in digits.iter().rev().enumerate() {
+    for (i, d) in digits().rev().enumerate() {
         let v = if i % 2 == 1 {
             let doubled = d * 2;
             if doubled > 9 { doubled - 9 } else { doubled }
@@ -257,28 +250,27 @@ fn ssn_plausible(matched: &str) -> bool {
 
 /// IBAN mod-97 verification per ISO 13616.
 fn iban_mod97_ok(matched: &str) -> bool {
-    let s = matched.replace(' ', "").to_ascii_uppercase();
-    if s.len() < 15 || s.len() > 34 {
+    // The characters of the IBAN: spaces dropped, letters upper-cased.
+    let chars = || {
+        matched
+            .bytes()
+            .filter(|&b| b != b' ')
+            .map(|b| b.to_ascii_uppercase())
+    };
+    let len = chars().count();
+    if !(15..=34).contains(&len) {
         return false;
     }
-    // Move first 4 characters to the end, then convert letters to
-    // numbers (A=10, B=11, …, Z=35) and compute mod 97.
-    let rotated: String = s[4..].chars().chain(s[..4].chars()).collect();
-    let mut numeric = String::with_capacity(rotated.len() * 2);
-    for c in rotated.chars() {
-        if c.is_ascii_digit() {
-            numeric.push(c);
-        } else if c.is_ascii_uppercase() {
-            numeric.push_str(&((c as u32) - ('A' as u32) + 10).to_string());
-        } else {
-            return false;
-        }
-    }
-    // Mod 97 on a long numeric string — chunk-and-reduce to avoid
-    // u128 overflow.
-    let mut rem: u64 = 0;
-    for c in numeric.chars() {
-        rem = (rem * 10 + (c as u64 - '0' as u64)) % 97;
+    // Move the first 4 characters to the end, read each letter as its
+    // two-digit number (A=10, B=11, …, Z=35) and reduce mod 97 as the
+    // digits stream past (no intermediate string, no overflow).
+    let mut rem: u32 = 0;
+    for b in chars().skip(4).chain(chars().take(4)) {
+        rem = match b {
+            b'0'..=b'9' => (rem * 10 + u32::from(b - b'0')) % 97,
+            b'A'..=b'Z' => (rem * 100 + u32::from(b - b'A') + 10) % 97,
+            _ => return false,
+        };
     }
     rem == 1
 }
@@ -288,7 +280,7 @@ fn iban_mod97_ok(matched: &str) -> bool {
 /// only matches that look phone-flavoured (have either a `+` prefix,
 /// parentheses, or no more than 13 digits after stripping).
 fn phone_plausible(matched: &str) -> bool {
-    let digit_count = matched.chars().filter(|c| c.is_ascii_digit()).count();
+    let digit_count = matched.bytes().filter(u8::is_ascii_digit).count();
     if !(7..=15).contains(&digit_count) {
         return false;
     }
@@ -306,17 +298,15 @@ fn phone_plausible(matched: &str) -> bool {
 /// Keeps 10.x / 172.16-31.x / 192.168.x — those are arguably PII for
 /// internal-network leak detection.
 fn ipv4_routable(matched: &str) -> bool {
-    let parts: Vec<u8> = matched.split('.').filter_map(|s| s.parse().ok()).collect();
-    if parts.len() != 4 {
+    // Four dot-separated parts, each an octet.
+    let mut octets = matched.split('.').filter_map(|s| s.parse::<u8>().ok());
+    let first = octets.next();
+    if octets.count() != 3 {
         return false;
     }
-    let a = parts[0];
     // Skip 0.0.0.0/8 (this network) and 127.0.0.0/8 (loopback) which
     // are diagnostic noise, not PII.
-    if a == 0 || a == 127 {
-        return false;
-    }
-    true
+    !matches!(first, Some(0 | 127))
 }
 
 /// Best-effort IPv6 plausibility — at least one colon and not just
@@ -341,12 +331,101 @@ pub struct PiiDetector {
     /// (not a `HashSet`) because the cardinality is tiny (≤12) and
     /// linear scan is faster + lighter than hashing.
     enabled: Option<Vec<String>>,
+    /// The tenant's placeholder key. `None`: matches carry no replacement.
+    key: Option<PlaceholderKey>,
+}
+
+/// The key a tenant's placeholders are made with: its `pii-placeholder`
+/// keyring key and the version's id.
+pub type PlaceholderKey = Arc<brutor_keyring::DerivedKey>;
+
+/// The domain label every placeholder MAC starts with.
+pub const PLACEHOLDER_LABEL: &[u8] = b"brutor-pii-placeholder/v1";
+
+/// How many bytes of the MAC a placeholder carries (80 bits).
+pub const PLACEHOLDER_MAC_BYTES: usize = 10;
+
+/// What a value of `category` is compared as: an email address trimmed of
+/// ASCII white space and with A-Z lowered (ASCII only), a phone number as
+/// its digits and `+`, any other value as matched.
+pub fn canonical_value(category: &str, value: &str) -> String {
+    match category {
+        "email" => value
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .to_ascii_lowercase(),
+        "phone" => value
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '+')
+            .collect(),
+        _ => value.to_string(),
+    }
+}
+
+/// The keyed placeholder of `value`, a match of `category`.
+pub fn placeholder(key: &brutor_keyring::DerivedKey, category: &str, value: &str) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.key.expose())
+        .expect("HMAC takes a key of any length");
+    mac.update(PLACEHOLDER_LABEL);
+    mac.update(&[0]);
+    mac.update(category.as_bytes());
+    mac.update(&[0]);
+    mac.update(canonical_value(category, value).as_bytes());
+    let digest = mac.finalize().into_bytes();
+    format!(
+        "[REDACTED-{}:{}:{}]",
+        category.to_ascii_uppercase(),
+        key.kid,
+        hex::encode(&digest[..PLACEHOLDER_MAC_BYTES])
+    )
+}
+
+/// A keyed placeholder ([`placeholder`]); the key id is its first group.
+static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[REDACTED-[A-Z0-9_]+:([a-z0-9-]{1,48}):[0-9a-f]{20}\]")
+        .expect("the placeholder pattern compiles")
+});
+
+/// The key ids the placeholders in `text` name, each once, in order of
+/// first appearance: what a stored record that keeps `text` cites.
+pub fn placeholder_kids(text: &str) -> Vec<String> {
+    let mut kids: Vec<String> = Vec::new();
+    for c in PLACEHOLDER_RE.captures_iter(text) {
+        let kid = &c[1];
+        if !kids.iter().any(|k| k == kid) {
+            kids.push(kid.to_string());
+        }
+    }
+    kids
+}
+
+/// A placeholder key with fixed bytes, for tests: the keyring vectors'
+/// `pii-placeholder` key of `tenant-a` under `kr-0123456789ab`.
+#[cfg(any(test, feature = "db-tests"))]
+pub fn test_placeholder_key() -> PlaceholderKey {
+    let bytes: [u8; 32] =
+        hex::decode("372748629862fe81989c83124af6f05fbb9b633be0201658d2c3ee9b0e3781e7")
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+    Arc::new(brutor_keyring::DerivedKey {
+        kid: "kr-0123456789ab".into(),
+        key: brutor_keyring::SecretKey::from_bytes(bytes),
+    })
 }
 
 impl PiiDetector {
     /// Build a detector that runs every pattern.
     pub fn all() -> Self {
-        Self { enabled: None }
+        Self {
+            enabled: None,
+            key: None,
+        }
+    }
+
+    /// The same detector, making placeholders with `key`.
+    pub fn with_key(mut self, key: Option<PlaceholderKey>) -> Self {
+        self.key = key;
+        self
     }
 
     /// Build a detector that runs only the supplied categories.
@@ -360,6 +439,7 @@ impl PiiDetector {
     {
         Self {
             enabled: Some(categories.into_iter().map(Into::into).collect()),
+            key: None,
         }
     }
 
@@ -395,29 +475,38 @@ impl PiiDetector {
     /// the orchestrator can group by category for the violation
     /// payload while still walking the full set in reverse offset
     /// order for redaction.
-    fn scan(&self, content: &str) -> Vec<(&'static str, Span)> {
+    pub(super) fn scan(&self, content: &str) -> Vec<(&'static str, Span)> {
         let mut hits: Vec<(&'static str, Span)> = Vec::new();
-        for pattern in PATTERNS {
+        // A placeholder already in the text is never PII again: its key id
+        // can hold a run of digits, and a second scan (a re-check, a stored
+        // row read back) must leave redacted text as it is.
+        let placed: Vec<(usize, usize)> = PLACEHOLDER_RE
+            .find_iter(content)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        for (pattern, re) in PATTERNS.iter().zip(COMPILED.iter()) {
             if !self.is_enabled(pattern.category) {
                 continue;
             }
-            let re = pattern.re();
             for m in re.find_iter(content) {
+                if placed.iter().any(|&(s, e)| m.start() < e && s < m.end()) {
+                    continue;
+                }
                 let matched = m.as_str();
-                if let Some(filter) = pattern.filter {
-                    if !filter(matched) {
-                        continue;
-                    }
+                if let Some(filter) = pattern.filter
+                    && !filter(matched)
+                {
+                    continue;
                 }
                 hits.push((
                     pattern.category,
                     Span {
                         start: m.start(),
                         end: m.end(),
-                        redaction: Some(format!(
-                            "[REDACTED-{}]",
-                            pattern.category.to_ascii_uppercase()
-                        )),
+                        redaction: self
+                            .key
+                            .as_deref()
+                            .map(|key| placeholder(key, pattern.category, matched)),
                     },
                 ));
             }
@@ -439,7 +528,7 @@ impl Detector for PiiDetector {
         }
         // Surface a single Hit with `category = "pii"` for the audit
         // feed; the per-category breakdown is encoded in the spans'
-        // `redaction` strings (`[REDACTED-EMAIL]` etc.).
+        // `redaction` strings (`[REDACTED-EMAIL:<kid>:<mac>]` etc.).
         Ok(Detection::Hit {
             category: "pii".into(),
             matches: hits.into_iter().map(|(_, span)| span).collect(),
@@ -448,24 +537,26 @@ impl Detector for PiiDetector {
     }
 }
 
-/// Redact every PII category the local detector knows, synchronously.
+/// Redact every PII category the local detector knows, synchronously, with
+/// the tenant's placeholder key.
 ///
 /// Used by the audit writer for `store_bodies = redacted`: what lands
 /// in `proxy_logs` has been through this regardless of whether a PII
 /// guardrail was configured for the request. Returns the rewritten text and
 /// the number of spans replaced, so a caller can say "redacted N" rather
-/// than only "redacted".
-pub fn redact_all_pii(content: &str) -> (String, usize) {
-    let spans: Vec<Span> = PiiDetector::all()
-        .scan(content)
-        .into_iter()
-        .map(|(_, span)| span)
-        .collect();
-    if spans.is_empty() {
-        return (content.to_string(), 0);
+/// than only "redacted". `None` when the text holds PII and there is no
+/// key to make its placeholders with: the caller must not store the text.
+pub fn redact_all_pii(content: &str, key: Option<&PlaceholderKey>) -> Option<(String, usize)> {
+    let hits = PiiDetector::all().with_key(key.cloned()).scan(content);
+    if hits.is_empty() {
+        return Some((content.to_string(), 0));
+    }
+    let spans: Vec<Span> = hits.into_iter().map(|(_, span)| span).collect();
+    if spans.iter().any(|s| s.redaction.is_none()) {
+        return None;
     }
     let n = spans.len();
-    (apply_redactions(content, &spans), n)
+    Some((apply_redactions(content, &spans), n))
 }
 
 /// Apply a list of redaction spans to the original content, returning
@@ -528,7 +619,174 @@ mod tests {
     use super::*;
 
     fn detector() -> PiiDetector {
-        PiiDetector::all()
+        PiiDetector::all().with_key(Some(test_placeholder_key()))
+    }
+
+    // ----- keyed placeholders ------------------------------------------------
+
+    /// A placeholder is never detected again: its key id may hold a run of
+    /// digits (`kr-0123456789ab` reads as a phone number), and a second scan
+    /// of redacted text (a re-check, a stored row read back) must leave it
+    /// as it is.
+    #[test]
+    fn a_placeholder_is_never_detected_again() {
+        let key = test_placeholder_key();
+        assert_eq!(key.kid, "kr-0123456789ab");
+        let (once, n) =
+            redact_all_pii("call hank@example.com or 555-123-4567", Some(&key)).unwrap();
+        assert_eq!(n, 2, "{once}");
+        let (twice, m) = redact_all_pii(&once, Some(&key)).unwrap();
+        assert_eq!((twice.as_str(), m), (once.as_str(), 0));
+        // A value beside a placeholder is still found.
+        let (beside, k) =
+            redact_all_pii(&format!("{once} mail ann@example.com"), Some(&key)).unwrap();
+        assert_eq!(k, 1, "{beside}");
+        assert!(beside.starts_with(&once), "{beside}");
+    }
+
+    #[test]
+    fn placeholders_reproduce_the_vectors() {
+        let k = test_placeholder_key();
+        for (category, value, expected) in [
+            (
+                "email",
+                "Jane.Doe@Example.com",
+                "[REDACTED-EMAIL:kr-0123456789ab:d97e2d504532514e9366]",
+            ),
+            (
+                "email",
+                " jane.doe@example.com ",
+                "[REDACTED-EMAIL:kr-0123456789ab:d97e2d504532514e9366]",
+            ),
+            (
+                "phone",
+                "+1 (415) 555-0100",
+                "[REDACTED-PHONE:kr-0123456789ab:51d00219f86941cbd759]",
+            ),
+            (
+                "ssn",
+                "123-45-6789",
+                "[REDACTED-SSN:kr-0123456789ab:efa40b7b29dfda38199f]",
+            ),
+        ] {
+            assert_eq!(
+                placeholder(&k, category, value),
+                expected,
+                "{category} {value:?}"
+            );
+        }
+    }
+
+    /// The keyring's published vectors (`keyring-v2.json`): the test key is
+    /// the published `pii-placeholder` key of `tenant-a`, and every published
+    /// placeholder is reproduced, so another implementation held to the same
+    /// file makes the same placeholders.
+    #[test]
+    fn placeholders_reproduce_the_published_keyring_vectors() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/brutor-keyring/vectors/keyring-v2.json"
+        );
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("the vectors file"))
+                .expect("JSON");
+        let k = test_placeholder_key();
+        let published_key = vectors["derived"]
+            .as_array()
+            .expect("derived")
+            .iter()
+            .find(|d| d["purpose"] == "pii-placeholder" && d["context"] == "tenant-a")
+            .expect("the tenant-a pii-placeholder key");
+        assert_eq!(published_key["kid"].as_str(), Some(k.kid.as_str()));
+        assert_eq!(
+            published_key["derived_hex"].as_str(),
+            Some(hex::encode(k.key.expose()).as_str())
+        );
+        let cases = vectors["pii_placeholders"]
+            .as_array()
+            .expect("pii_placeholders");
+        assert!(cases.len() >= 4, "every category kind is published");
+        for case in cases {
+            let category = case["category"].as_str().expect("category");
+            let value = case["value"].as_str().expect("value");
+            assert_eq!(case["context"], "tenant-a");
+            assert_eq!(
+                case["canonical"].as_str(),
+                Some(canonical_value(category, value).as_str())
+            );
+            assert_eq!(
+                Some(placeholder(&k, category, value).as_str()),
+                case["placeholder"].as_str(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placeholder_depends_on_the_key_the_category_and_the_value() {
+        let k = test_placeholder_key();
+        let other = Arc::new(brutor_keyring::DerivedKey {
+            kid: "kr-0123456789ab".into(),
+            key: brutor_keyring::SecretKey::from_bytes([7u8; 32]),
+        });
+        let a = placeholder(&k, "email", "a@example.com");
+        assert_ne!(
+            a,
+            placeholder(&other, "email", "a@example.com"),
+            "another tenant's key"
+        );
+        assert_ne!(a, placeholder(&k, "email", "b@example.com"));
+        assert_ne!(
+            placeholder(&k, "ssn", "123-45-6789"),
+            placeholder(&k, "phone", "123-45-6789"),
+            "the category is bound"
+        );
+        assert!(!a.contains("a@example"));
+    }
+
+    #[test]
+    fn the_kids_a_text_cites_are_found_once_each() {
+        let k = test_placeholder_key();
+        let text = format!(
+            "{} and {} and [REDACTED-EMAIL:boot-4f112d0d1e50a8b2:{}] and [REDACTED-SECRET] and [REDACTED-EMAIL:kr-x:zz]",
+            placeholder(&k, "email", "a@x.io"),
+            placeholder(&k, "phone", "+44 20 7946 0000"),
+            "0".repeat(20)
+        );
+        assert_eq!(
+            placeholder_kids(&text),
+            vec![
+                "kr-0123456789ab".to_string(),
+                "boot-4f112d0d1e50a8b2".to_string()
+            ]
+        );
+        assert!(placeholder_kids("[REDACTED-AWS_ACCESS_KEY] plain").is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_key_pii_is_found_but_never_replaced() {
+        let d = PiiDetector::all();
+        match d.detect("mail a@example.com").await.unwrap() {
+            Detection::Hit { matches, .. } => {
+                assert!(matches.iter().all(|s| s.redaction.is_none()))
+            }
+            Detection::Pass => panic!("the email is found"),
+        }
+        assert_eq!(
+            redact_all_pii("mail a@example.com", None),
+            None,
+            "not stored"
+        );
+        assert_eq!(
+            redact_all_pii("nothing personal", None),
+            Some(("nothing personal".to_string(), 0))
+        );
+        let (out, n) = redact_all_pii("mail a@example.com", Some(&test_placeholder_key())).unwrap();
+        assert_eq!(n, 1);
+        assert!(
+            out.starts_with("mail [REDACTED-EMAIL:kr-0123456789ab:"),
+            "{out}"
+        );
     }
 
     /// Helper: run the detector against `input`, panic on
@@ -551,7 +809,9 @@ mod tests {
                         .as_deref()
                         .unwrap_or("")
                         .trim_start_matches("[REDACTED-")
-                        .trim_end_matches(']')
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
                     {
                         "EMAIL" => "email",
                         "PHONE" => "phone",
@@ -577,10 +837,8 @@ mod tests {
 
     #[test]
     fn every_pattern_compiles() {
-        for p in PATTERNS {
-            // Force compile via `re()`. Panics on regression.
-            let _ = p.re();
-        }
+        // Force the compile. Panics on regression.
+        assert_eq!(COMPILED.len(), PATTERNS.len());
     }
 
     // ----- email -----------------------------------------------------------
@@ -778,7 +1036,8 @@ mod tests {
         let hits = scan(&d, input).await;
         let spans: Vec<Span> = hits.into_iter().map(|(_, s)| s).collect();
         let out = apply_redactions(input, &spans);
-        assert!(out.contains("[REDACTED-EMAIL]"));
+        assert!(out.contains("[REDACTED-EMAIL:kr-0123456789ab:"));
+        assert_eq!(placeholder_kids(&out), vec!["kr-0123456789ab".to_string()]);
         assert!(!out.contains("alice@"));
         assert!(!out.contains("bob@"));
     }
@@ -851,7 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_categories_runs_only_listed() {
-        let d = PiiDetector::with_categories(["email"]);
+        let d = PiiDetector::with_categories(["email"]).with_key(Some(test_placeholder_key()));
         let input = "alice@example.com 123-45-6789";
         let hits = scan(&d, input).await;
         assert_eq!(hits.len(), 1);
@@ -868,7 +1127,8 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_category_silently_skipped() {
-        let d = PiiDetector::with_categories(["email", "no_such_category"]);
+        let d = PiiDetector::with_categories(["email", "no_such_category"])
+            .with_key(Some(test_placeholder_key()));
         let input = "alice@example.com 123-45-6789";
         let hits = scan(&d, input).await;
         assert_eq!(hits.len(), 1); // only email; ssn skipped

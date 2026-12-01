@@ -257,6 +257,8 @@ async fn mounted_routes_of_the_community_assembly_are_as_recorded() {
 /// it (`/v1/approvals`, `/v1/runs`).
 pub(crate) const ENTERPRISE_ROUTE_PREFIXES: &[&str] = &[
     "/v1/proxy/batch",
+    "/v1/runtime-hooks",
+    "/v1/internal/runtime-hooks",
     "/v1/public/tenants",
     "/v1/portal",
     "/v1/portal/auth",
@@ -266,6 +268,7 @@ pub(crate) const ENTERPRISE_ROUTE_PREFIXES: &[&str] = &[
     "/v1/portal/skills",
     "/v1/portal/servers",
     "/v1/portal/mcp-apps",
+    "/v1/public/mcp-app-views",
     "/v1/portal/notifications",
     "/v1/portal/settings",
     "/v1/portal/knowledgebases",
@@ -273,6 +276,12 @@ pub(crate) const ENTERPRISE_ROUTE_PREFIXES: &[&str] = &[
     // The knowledge base's connector icons: an Enterprise prefix under the
     // Community one (`/v1/assets`), mounted by the knowledge-base extension.
     "/v1/assets/connector-icons",
+    // The control plane's check of prompt-cache volatile patterns, mounted by
+    // the prompt-cache extension.
+    "/v1/internal/prompt-cache",
+    // The Control Plane's retrieval preview, mounted by the knowledge-base
+    // extension under the Community `/v1/internal`.
+    "/v1/internal/kb",
 ];
 
 /// Is the row (`METHOD /path`) a route under `prefix`: the prefix itself or

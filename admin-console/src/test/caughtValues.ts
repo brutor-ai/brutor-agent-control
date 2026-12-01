@@ -38,7 +38,7 @@ export interface DroppedCatch {
     guards: string;
 }
 
-const NOT_PRODUCTION = new Set([...NOT_SOURCE_DIRS, '__tests__', 'generated', 'ui-style', 'test']);
+const NOT_PRODUCTION = new Set([...NOT_SOURCE_DIRS, '__tests__', 'generated', 'test']);
 
 /** The production source files under `root`: no test, no test helper, no generated or vendored file. */
 export function productionSources(root: string, out: string[] = []): string[] {

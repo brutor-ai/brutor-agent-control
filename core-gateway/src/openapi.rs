@@ -17,7 +17,9 @@ use utoipa::{Modify, OpenApi};
     paths(
         // Gateway
         crate::routes::gateway::version,
+        crate::routes::gateway::auth_info,
         crate::routes::gateway::health,
+        crate::routes::gateway::ready,
         // Anthropic Messages API
         crate::routes::anthropic::messages,
         crate::routes::anthropic::count_tokens,
@@ -37,14 +39,21 @@ use utoipa::{Modify, OpenApi};
         // MCP
         crate::routes::mcp::proxy_with_path,
         crate::routes::mcp::proxy_root,
+        crate::routes::mcp::root_protected_resource,
         // Virtual MCP
         crate::routes::vmcp::proxy,
+        crate::routes::vmcp::protected_resource,
+        crate::routes::mcp::root_vmcp_protected_resource,
         // OAuth
         crate::routes::oauth::oauth_protected_resource,
         crate::routes::oauth::openid_configuration,
         crate::routes::oauth::token_exchange,
         crate::routes::oauth::revoke_token,
         crate::routes::oauth::list_tokens,
+        // Token exchange
+        crate::routes::auth_token::token,
+        crate::services::token_service::jwks::jwks,
+        crate::routes::identity_internal::session_keys,
         // Skills
         crate::routes::skills::execute_skill,
         crate::routes::skills::get_execution,
@@ -56,8 +65,10 @@ use utoipa::{Modify, OpenApi};
         crate::routes::a2a::discover_card,
         crate::routes::a2a::discover_jwks,
         // Runs
+        crate::routes::runs::open_run,
         crate::routes::runs::end_run,
         crate::routes::runs::get_run,
+        crate::routes::runs::get_run_events,
         // OTel inlet
         crate::routes::otel_ingest::export_traces,
         // Media
@@ -86,6 +97,12 @@ use utoipa::{Modify, OpenApi};
         crate::routes::llm::RecordProbeResultBody,
         crate::routes::runs::EndRunRequest,
         crate::routes::runs::RunResponse,
+        crate::routes::runs::OpenRunRequest,
+        crate::routes::runs::OpenRunResponse,
+        crate::routes::auth_token::TokenExchangeForm,
+        crate::routes::auth_token::TokenExchangeResponse,
+        crate::routes::auth_token::TokenExchangeError,
+        crate::services::token_service::jwks::JwkSet,
     )),
     modifiers(&SecurityAddon),
     tags(
@@ -144,10 +161,21 @@ pub fn document() -> anyhow::Result<serde_json::Value> {
         .map_err(|e| anyhow::anyhow!("OpenAPI document does not serialize: {e}"))
 }
 
-pub fn docs_router<S>(document: serde_json::Value) -> axum::Router<S>
+///
+/// Served without a credential, the document names the API's `MAJOR.MINOR`
+/// as its version, never the build's patch release
+/// (`routes::gateway::compatibility`): an exact version on a public route
+/// helps whoever looks for a deployment of a vulnerable release.
+pub fn docs_router<S>(mut document: serde_json::Value) -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    if let Some(info) = document.get_mut("info").and_then(|i| i.as_object_mut()) {
+        info.insert(
+            "version".to_string(),
+            serde_json::Value::String(crate::routes::gateway::compatibility()),
+        );
+    }
     utoipa_swagger_ui::SwaggerUi::new(SWAGGER_UI_PATH)
         .external_url_unchecked(OPENAPI_JSON_PATH, document)
         .into()

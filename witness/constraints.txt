@@ -8,6 +8,9 @@
 # first, and it ships in the image with the rest (THIRD_PARTY_LICENSES lists
 # exactly this file and capsule-anchor; `third_party_licenses.py` fails the
 # build otherwise).
+# The image installs the hashed lock written from this file (from the repository root):
+#   python3 scripts/hash_pins.py write witness/constraints.txt
+# Write it again after every change here.
 agent-action-capsule==0.4.0
 annotated-doc==0.0.5
 annotated-types==0.8.0

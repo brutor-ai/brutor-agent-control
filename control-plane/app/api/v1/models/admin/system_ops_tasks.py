@@ -27,7 +27,8 @@ Status semantics:
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # Derived status triple — kept Python-side as a Literal so the OpenAPI
@@ -37,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 SchedulerState = Literal["running", "paused", "unknown"]
 
 
-class SchedulerStatus(BaseModel):
+class SchedulerStatus(BrutorModel):
     """One row in the Background Tasks page table.
 
     `paused_*` and `resumed_*` fields come straight off
@@ -116,7 +117,7 @@ class SchedulerStatus(BaseModel):
     )
 
 
-class SchedulerListResponse(BaseModel):
+class SchedulerListResponse(BrutorModel):
     """GET /v1/admin/system/tasks body.
 
     Returned as a `items: [...]` envelope (not a bare list) so a

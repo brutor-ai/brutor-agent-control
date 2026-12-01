@@ -55,7 +55,8 @@ import {
     PREDICATES_REQUIRING_FIELD,
     PREDICATES_REQUIRING_NUMERIC_VALUE,
     SEVERITY_LABEL,
-    SURFACE_LABEL,
+    isConsoleSurface,
+    surfaceOptions,
     severitiesOn,
 } from '../../lib/argumentPolicyTypes';
 import {
@@ -79,7 +80,8 @@ import {
     type ListOperandKind,
     type OperandKind,
 } from '../../lib/argumentPolicyOperands';
-import { errorMessage, isRecord } from '../../lib/narrow';
+import { errorMessage, getNumber, isRecord } from '../../lib/narrow';
+import { mcpToolTarget, mcpToolTargetParts } from '../../lib/grantConstraints';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
@@ -128,11 +130,61 @@ function withoutLimits(config: Record<string, unknown> | null | undefined): Reco
 // Props
 // ============================================================================
 
+/**
+ * A stored policy as the form edits it. Its surface may be one the console
+ * offers no choice of: a page that owns a surface of its own edits its
+ * policies here with `fixedSurface`.
+ */
+export type EditableArgumentPolicy = Omit<ArgumentPolicy, 'surface'> & { surface: string };
+
+/** What the form saves: the fields of the policy, without its groups. */
+export type ArgumentPolicyWriteBody = Omit<ArgumentPolicy, 'id' | 'tenant_id' | 'surface' | 'group_ids' | 'groups' | 'created_at' | 'updated_at' | 'description' | 'revision'> & {
+    surface: string;
+    description: string | null;
+};
+
+/** What an edit saves: the fields, and the revision the edit was made against. */
+export type ArgumentPolicyEditBody = ArgumentPolicyWriteBody & { revision: number };
+
+/**
+ * The routes a page saves its policies through. Without it, the form saves
+ * through the console's own: create with the groups, then for an edit the
+ * update and the groups' own route.
+ */
+export interface ArgumentPolicySave {
+    /** Creates the policy bound to `groupIds`. */
+    create: (body: ArgumentPolicyWriteBody, groupIds: string[]) => Promise<unknown>;
+    /** Updates the policy, as a change made against `body.revision` (a policy
+     *  changed since is not overwritten: 409 stale_revision). Without
+     *  `setGroups`, it replaces the groups too, with `groupIds`. Answers the
+     *  policy as stored. */
+    update: (policyId: string, body: ArgumentPolicyEditBody, groupIds: string[]) => Promise<unknown>;
+    /** Replaces the groups of the policy, after the update, as a change made
+     *  against the revision the update answered. */
+    setGroups?: (policyId: string, groupIds: string[], revision: number) => Promise<unknown>;
+}
+
+/** A surface the form offers no choice of, in the words of the page that owns it. */
+export interface FixedSurface {
+    value: string;
+    label: string;
+    /** Where the check runs, in one sentence. */
+    help: string;
+}
+
 interface Props {
-    policy: ArgumentPolicy | null;
+    policy: EditableArgumentPolicy | null;
     onClose: (saved: boolean) => void;
     /** The severities each surface takes, from the list's answer. */
     severitiesBySurface: SeveritiesBySurface;
+    /** The surfaces a new policy may be put on, from the list's answer. */
+    createSurfaces: readonly string[];
+    /** Every policy of this form is on this surface: no surface is offered to choose. */
+    fixedSurface?: FixedSurface;
+    /** The routes to save through; the console's own without it. */
+    save?: ArgumentPolicySave;
+    /** The groups a new policy is bound to before any is picked. */
+    defaultGroupIds?: readonly string[];
 }
 
 
@@ -266,12 +318,17 @@ const ComboField: React.FC<{
 // Form
 // ============================================================================
 
-const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurface }) => {
+const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurface, createSurfaces, fixedSurface, save, defaultGroupIds }) => {
     const gateway = useGateway() as any;
+    // The console's own routes, as the form calls them.
     const {
         createArgumentPolicy,
         updateArgumentPolicy,
         setArgumentPolicyGroups,
+    }: {
+        createArgumentPolicy: (body: ArgumentPolicyWriteBody & { group_ids: string[] }) => Promise<unknown>;
+        updateArgumentPolicy: (policyId: string, body: ArgumentPolicyEditBody) => Promise<unknown>;
+        setArgumentPolicyGroups: (policyId: string, groupIds: string[], revision: number) => Promise<unknown>;
     } = gateway;
     const toast = useToast();
 
@@ -284,8 +341,14 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
     // ── General state ────────────────────────────────────────────────
     const [name, setName] = useState(policy?.name ?? '');
     const [description, setDescription] = useState(policy?.description ?? '');
-    const [surface, setSurface] = useState<Surface>(policy?.surface ?? 'llm_output_tool_calls');
-    const [target, setTarget] = useState(policy?.target ?? '*');
+    const [surface, setSurface] = useState<string>(fixedSurface?.value ?? policy?.surface ?? createSurfaces.find(isConsoleSurface) ?? 'llm_output_tool_calls');
+    // On mcp_input a policy names the server and the tool
+    // (`<server id>/<tool>`): the server is `selectedServerId` below, the
+    // tool part is held here. Elsewhere this is the whole target.
+    const storedMcp = (policy?.surface ?? fixedSurface?.value) === 'mcp_input'
+        ? mcpToolTargetParts(policy?.target ?? '')
+        : null;
+    const [target, setTarget] = useState(storedMcp?.tool ?? policy?.target ?? '*');
     // No default — the argument key is target-specific (sql for query_sales_db,
     // url for fetch_url, …). A literal default like 'query' here would leak
     // into saves when the operator picks a tool whose inputSchema doesn't have
@@ -308,22 +371,24 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
         setRules((current) => current.map((rule) => (rule.severity === 'approval_required' ? { ...rule, severity: 'deny' } : rule)));
     };
 
-    // ── Discovery pickers (UI-only — narrow the tool/skill list) ─────
-    // The policy data model keys on tool/skill *name* only; the server
-    // chosen here is never persisted, it just scopes the dropdown.
+    // ── Discovery pickers ────────────────────────────────────────────
+    // On mcp_input the server is part of the policy's target: a policy on
+    // one server's tool judges that server's calls only, never a tool of the
+    // same name on another server. `*` is every server.
     const [mcpServers, setMcpServers] = useState<MCPServerConfig[]>([]);
     const [agentSkills, setAgentSkills] = useState<AgentSkillConfig[]>([]);
-    const [selectedServerId, setSelectedServerId] = useState('');
+    const [selectedServerId, setSelectedServerId] = useState(storedMcp?.server ?? '');
 
     // ── Rules state ──────────────────────────────────────────────────
     const [rules, setRules] = useState<FormRule[]>(
         policy?.rules?.length ? policy.rules.map(asFormRule) : [blankRule],
     );
-    // Ordering IS the band, and nothing errors when it is
-    // wrong: a looser rule above a tighter one simply makes the tighter one
-    // unreachable. Surfaced per rule and summarised under the list so an
-    // operator can read the band back rather than simulating the evaluator.
-    const shadowWarnings = shadowedRules(rules);
+    // The strictest rule that matches decides, so the order of the rules does
+    // not make the band; but a rule another one always beats never decides,
+    // and nothing errors when that happens. Surfaced per rule and summarised
+    // under the list so an operator can read the band back rather than
+    // simulating the evaluator.
+    const shadowWarnings = shadowedRules(rules, severity);
     // A policy stored with an approval on a surface that has none (the
     // Control Plane refuses it on save) is shown as it is stored: what must
     // be changed is said, and Save stays off until it is.
@@ -344,7 +409,7 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
 
     // ── Access Control state (mirrors GuardrailForm pattern) ────────
     const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>(
-        policy?.group_ids ?? [],
+        policy?.group_ids ?? [...(defaultGroupIds ?? [])],
     );
     const [groupTree, setGroupTree] = useState<GroupHierarchyTree[]>([]);
     const [groupsLoading, setGroupsLoading] = useState(false);
@@ -415,21 +480,6 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
     }, [discoveryAsked]);
 
     // ====================================================================
-    // On edit-load, best-effort match the stored tool name back to the
-    // server that exposes it, so the tool dropdown is pre-scoped.
-    // ====================================================================
-
-    useEffect(() => {
-        if (isCreate || surface !== 'mcp_input') return;
-        if (selectedServerId || !target || target === '*' || mcpServers.length === 0) return;
-        const match = mcpServers.find((s) =>
-            (s.capabilities?.tools ?? []).some((t: any) => t?.name === target),
-        );
-        if (match) setSelectedServerId(match.id);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [mcpServers]);
-
-    // ====================================================================
     // Reset rules when analyzer changes (keeps predicates valid)
     // ====================================================================
 
@@ -466,6 +516,18 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
         if (!argumentKey.trim()) {
             setActiveTab('general');
             toast.error('Validation', 'Argument key is required');
+            return;
+        }
+        // An MCP tool's policy names its server: a bare tool name would
+        // judge every server's tool of that name, and is refused.
+        if (surface === 'mcp_input' && !selectedServerId) {
+            setActiveTab('general');
+            toast.error('Validation', 'Choose the MCP server whose tool the policy judges (or any server)');
+            return;
+        }
+        if (surface === 'mcp_input' && /[*?]/.test(target.trim()) && target.trim() !== '*') {
+            setActiveTab('general');
+            toast.error('Validation', 'On an MCP tool, name one tool or * for every tool of the server');
             return;
         }
         if (rules.length === 0) {
@@ -615,11 +677,13 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
             });
         }
 
-        const body = {
+        const body: ArgumentPolicyWriteBody = {
             name: name.trim(),
             description: description.trim() || null,
             surface,
-            target: target.trim() || '*',
+            target: surface === 'mcp_input'
+                ? mcpToolTarget(selectedServerId, target.trim() || '*')
+                : target.trim() || '*',
             argument_key: argumentKey.trim(),
             analyzer,
             analyzer_config: analyzerConfig,
@@ -628,16 +692,32 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
             severity,
         };
 
+        // The console's own routes, unless the page gave its own. Group
+        // assignment there is a separate endpoint, so that tenant-mismatch /
+        // missing-group errors surface clearly.
+        const routes: ArgumentPolicySave = save ?? {
+            create: (sent, groupIds) => createArgumentPolicy({ ...sent, group_ids: groupIds }),
+            update: (policyId, sent) => updateArgumentPolicy(policyId, sent),
+            setGroups: (policyId, groupIds, revision) => setArgumentPolicyGroups(policyId, groupIds, revision),
+        };
+
         setSaving(true);
         try {
             if (isCreate) {
-                await createArgumentPolicy({ ...body, group_ids: selectedGroupIds });
+                await routes.create(body, selectedGroupIds);
                 toast.success('Policy Created', `"${name.trim()}" has been created.`);
             } else {
-                await updateArgumentPolicy(policy.id, body);
-                // Group assignment is a separate endpoint so we can surface
-                // tenant-mismatch / missing-group errors clearly.
-                await setArgumentPolicyGroups(policy.id, selectedGroupIds);
+                // Each change states the revision it was made against: a policy
+                // someone else changed since it was opened is not overwritten
+                // (409 stale_revision, shown below).
+                const updated = await routes.update(policy.id, { ...body, revision: policy.revision }, selectedGroupIds);
+                if (routes.setGroups) {
+                    // The groups' change is made against the revision the
+                    // update left; an answer without one is not saved over.
+                    const revision = getNumber(updated, 'revision');
+                    if (revision === undefined) throw new Error('The saved policy did not state its revision');
+                    await routes.setGroups(policy.id, selectedGroupIds, revision);
+                }
                 toast.success('Policy Updated', `"${name.trim()}" has been saved.`);
             }
             onClose(true);
@@ -818,25 +898,39 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                     </div>
 
                                     {/* Surface */}
-                                    <div>
-                                        <label className="block text-sm font-medium text-secondary mb-1">
-                                            Surface
-                                        </label>
-                                        <select
-                                            value={surface}
-                                            onChange={(e) => chooseSurface(e.target.value as Surface)}
-                                            className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
-                                        >
-                                            {(Object.keys(SURFACE_LABEL) as Surface[]).map((s) => (
-                                                <option key={s} value={s}>{SURFACE_LABEL[s]}</option>
-                                            ))}
-                                        </select>
-                                        <p className="mt-1 text-xs text-muted">
-                                            Where the check runs. LLM tool_calls fires on model output; MCP inbound
-                                            fires on incoming <span className="font-mono">tools/call</span>; Skill input
-                                            fires before skill execution.
-                                        </p>
-                                    </div>
+                                    {fixedSurface ? (
+                                        <div data-testid="argument-policy-fixed-surface">
+                                            <span className="block text-sm font-medium text-secondary mb-1">Surface</span>
+                                            <p className="text-sm text-default">{fixedSurface.label}</p>
+                                            <p className="mt-1 text-xs text-muted">{fixedSurface.help}</p>
+                                        </div>
+                                    ) : (
+                                        <div>
+                                            <label className="block text-sm font-medium text-secondary mb-1">
+                                                Surface
+                                            </label>
+                                            {/* The surfaces the Control Plane answers with the list. */}
+                                            <select
+                                                value={surface}
+                                                onChange={(e) => {
+                                                    if (isConsoleSurface(e.target.value)) chooseSurface(e.target.value);
+                                                }}
+                                                className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
+                                                data-testid="argument-policy-surface"
+                                            >
+                                                {surfaceOptions(severitiesBySurface, createSurfaces, policy?.surface).map((option) => (
+                                                    <option key={option.value} value={option.value} disabled={!option.offered}>
+                                                        {option.offered ? option.label : `${option.label} (configured where it was added)`}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                            <p className="mt-1 text-xs text-muted">
+                                                Where the check runs. LLM tool_calls fires on model output; MCP inbound
+                                                fires on incoming <span className="font-mono">tools/call</span>; Skill input
+                                                fires before skill execution.
+                                            </p>
+                                        </div>
+                                    )}
 
                                     {/* MCP Server picker — narrows the tool list below.
                                         UI-only: the policy matches by tool name, the
@@ -857,15 +951,16 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                                 onChange={(e) => setSelectedServerId(e.target.value)}
                                                 className="w-full px-3 py-2 text-sm border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary-500 bg-surface"
                                             >
-                                                <option value="">— Select a server to list its tools —</option>
+                                                <option value="">— Choose the server whose tool the policy judges —</option>
                                                 {mcpServers.map((s) => (
                                                     <option key={s.id} value={s.id}>{s.name}</option>
                                                 ))}
+                                                <option value="*">Any server (every server&apos;s tool of that name)</option>
                                             </select>
-                                            <p className="mt-1 text-xs text-muted">
+                                            <p className="mt-1 text-xs text-muted" data-testid="policy-mcp-server-note">
                                                 {selectedServer && toolOptions.length === 0
                                                     ? 'No tools discovered for this server yet — enter the tool name manually below.'
-                                                    : 'Scopes the tool list below. Not saved on the policy.'}
+                                                    : 'Saved with the policy: it judges this server\'s tool only, not a tool of the same name on another server.'}
                                             </p>
                                         </div>
                                     )}
@@ -888,7 +983,10 @@ const ArgumentPolicyForm: React.FC<Props> = ({ policy, onClose, severitiesBySurf
                                             <p className="mt-1 text-xs text-muted">
                                                 Use <span className="font-mono">*</span> to match any.
                                                 {surface === 'mcp_input' && !selectedServerId &&
-                                                    ' Select a server above to pick from its tools.'}
+                                                    ' Choose the server above first.'}
+                                                {surface === 'mcp_input' && selectedServerId && (
+                                                    <> Saved as <span className="font-mono" data-testid="policy-mcp-target">{mcpToolTarget(selectedServerId, target.trim() || '*')}</span>.</>
+                                                )}
                                             </p>
                                         </div>
                                         <div>

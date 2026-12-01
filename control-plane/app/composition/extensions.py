@@ -17,7 +17,7 @@ each `create_app` call is its own application. What runs inside a request or
 at install — tenant provisioning, the install seed, the permissions a role may
 hold, the principals a token may stand for — is read by code that has no
 application in hand, so those registries are process-wide (`SEEDING`,
-`PROVISIONING`, `PERMISSIONS`, `PRINCIPALS`, `HOOKS`, `IDENTITY_PROTOCOLS`)
+`PROVISIONING`, `PERMISSIONS`, `PRINCIPALS`, `HOOKS`, `IDENTITY_PROTOCOLS`, `INBOX_CATEGORY_REGISTRY`)
 and an extension
 is registered into them once; registering the same extension again is a
 no-op, and a different item under a name already taken is refused.
@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Generic, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 from app.composition.hooks import HOOKS, HookRegistry, HookSpec
+from app.composition.inbox import INBOX_CATEGORY_REGISTRY, InboxCategoryRegistry, InboxCategorySpec
 from app.composition.identity import (
     IDENTITY_PROTOCOLS,
     IdentityProtocolRegistry,
@@ -73,6 +74,9 @@ class Extension:
     principals: Sequence[PrincipalSpec] = ()
     hooks: Sequence[HookSpec] = ()
     identity_protocols: Sequence[IdentityProtocolSpec] = ()
+    # The Inbox categories the extension raises findings under
+    # (`composition/inbox.py`).
+    inbox_categories: Sequence[InboxCategorySpec] = ()
     # The environment variables only this extension reads
     # (`app/env_registry.py`). They join the registry the process reads its
     # environment through.
@@ -191,6 +195,20 @@ def _new_identity_protocols(specs: Sequence[IdentityProtocolSpec]) -> List[Ident
     return new
 
 
+def _new_inbox_categories(specs: Sequence[InboxCategorySpec]) -> List[InboxCategorySpec]:
+    """The Inbox categories of `specs` that are new; an identical one is
+    skipped. A different category under a name already taken is refused."""
+    new = []
+    for spec in specs:
+        name = getattr(spec, "name", None)
+        present = INBOX_CATEGORY_REGISTRY.get(name) if isinstance(name, str) else None
+        if present is None:
+            new.append(spec)
+        elif present != spec:
+            raise ValueError(f"inbox categories: a different category is already registered as {name}")
+    return new
+
+
 def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     """Compose the built-in registries with `extensions`.
 
@@ -240,6 +258,9 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     identity_protocols = _new_identity_protocols(
         [spec for ext in extensions for spec in ext.identity_protocols]
     )
+    inbox_categories = _new_inbox_categories(
+        [spec for ext in extensions for spec in ext.inbox_categories]
+    )
     # The process-wide registries check their own names; each is tried on a
     # copy first, so that a refusal in one leaves the others untouched.
     StepRegistry("install seed", SEEDING.steps()).register(seed_steps)
@@ -248,6 +269,7 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     PrincipalRegistry(PRINCIPALS.specs()).register(principals)
     HookRegistry(HOOKS.specs()).register(hooks)
     IdentityProtocolRegistry(IDENTITY_PROTOCOLS.specs()).register(identity_protocols)
+    InboxCategoryRegistry(INBOX_CATEGORY_REGISTRY.specs()).register(inbox_categories)
 
     # The last check: a variable under a name another definition holds.
     ENV_REGISTRY.register([var for ext in extensions for var in ext.env_vars])
@@ -258,6 +280,7 @@ def compose(extensions: Optional[Sequence[Extension]] = None) -> Composition:
     PRINCIPALS.register(principals)
     HOOKS.register(hooks)
     IDENTITY_PROTOCOLS.register(identity_protocols)
+    INBOX_CATEGORY_REGISTRY.register(inbox_categories)
 
     return Composition(
         routers=tuple(routers),

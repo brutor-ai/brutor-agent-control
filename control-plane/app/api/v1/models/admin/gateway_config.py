@@ -8,7 +8,8 @@ API request/response models for health check configuration endpoints.
 These models define the structure for API communication about health check settings.
 """
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
+from app.core.model_base import BrutorModel
 from typing import Optional
 
 from app.services import release_scope
@@ -36,7 +37,7 @@ def _refuse_unread(settings, section, unread):
 # Settings Models - One for each context
 # =============================================================================
 
-class DashboardHealthCheckSettings(BaseModel):
+class DashboardHealthCheckSettings(BrutorModel):
     """
     Dashboard health check settings
 
@@ -76,7 +77,7 @@ class DashboardHealthCheckSettings(BaseModel):
         }
 
 
-class MCPHealthCheckSettings(BaseModel):
+class MCPHealthCheckSettings(BrutorModel):
     """
     MCP Server health check settings
 
@@ -126,7 +127,7 @@ class MCPHealthCheckSettings(BaseModel):
         }
 
 
-class AIHealthCheckSettings(BaseModel):
+class AIHealthCheckSettings(BrutorModel):
     """
     AI Model health check settings
 
@@ -191,7 +192,7 @@ class AIHealthCheckSettings(BaseModel):
 # API Request/Response Models
 # =============================================================================
 
-class HealthCheckConfigResponse(BaseModel):
+class HealthCheckConfigResponse(BrutorModel):
     """
     Complete health check configuration response
 
@@ -267,7 +268,7 @@ class HealthCheckConfigResponse(BaseModel):
         }
 
 
-class UpdateHealthCheckConfigRequest(BaseModel):
+class UpdateHealthCheckConfigRequest(BrutorModel):
     """
     Request to update health check configuration
 

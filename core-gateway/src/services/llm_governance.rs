@@ -197,12 +197,11 @@ fn lower_output_limits(obj: &mut serde_json::Map<String, serde_json::Value>, cap
     if let Some(gc) = obj
         .get_mut("generationConfig")
         .and_then(|g| g.as_object_mut())
+        && let Some(v) = gc.get("maxOutputTokens").and_then(|v| v.as_i64())
     {
-        if let Some(v) = gc.get("maxOutputTokens").and_then(|v| v.as_i64()) {
-            seen = true;
-            if v > cap {
-                gc.insert("maxOutputTokens".into(), serde_json::json!(cap));
-            }
+        seen = true;
+        if v > cap {
+            gc.insert("maxOutputTokens".into(), serde_json::json!(cap));
         }
     }
     seen
@@ -224,12 +223,12 @@ pub fn apply_output_ceiling_to_chat(
         .extra
         .get("max_completion_tokens")
         .and_then(|v| v.as_i64());
-    if let Some(v) = mct {
-        if v > ceiling {
-            request
-                .extra
-                .insert("max_completion_tokens".into(), serde_json::json!(ceiling));
-        }
+    if let Some(v) = mct
+        && v > ceiling
+    {
+        request
+            .extra
+            .insert("max_completion_tokens".into(), serde_json::json!(ceiling));
     }
     match request.max_tokens {
         Some(m) => request.max_tokens = Some(m.min(c32)),
@@ -317,10 +316,10 @@ pub fn apply_output_ceiling_as(body: &mut serde_json::Value, ceiling: i64, inser
     {
         if max_tokens <= 1024 {
             obj.remove("thinking");
-        } else if budget >= max_tokens {
-            if let Some(t) = obj.get_mut("thinking").and_then(|t| t.as_object_mut()) {
-                t.insert("budget_tokens".into(), serde_json::json!(max_tokens - 1));
-            }
+        } else if budget >= max_tokens
+            && let Some(t) = obj.get_mut("thinking").and_then(|t| t.as_object_mut())
+        {
+            t.insert("budget_tokens".into(), serde_json::json!(max_tokens - 1));
         }
     }
 }
@@ -365,17 +364,16 @@ pub fn clamp_injected_params(body: &mut serde_json::Value, caps: &ParamCaps, ins
         // model default past the group's cap.
         lower_output_limits(obj, max_out);
     }
-    if let Some(max_temp) = caps.max_temperature {
-        if let Some(t) = obj.get("temperature").and_then(|v| v.as_f64()) {
-            if t > max_temp {
-                tracing::debug!(
-                    from = t,
-                    to = max_temp,
-                    "Clamping model-injected temperature default to governance ceiling"
-                );
-                obj.insert("temperature".into(), serde_json::json!(max_temp));
-            }
-        }
+    if let Some(max_temp) = caps.max_temperature
+        && let Some(t) = obj.get("temperature").and_then(|v| v.as_f64())
+        && t > max_temp
+    {
+        tracing::debug!(
+            from = t,
+            to = max_temp,
+            "Clamping model-injected temperature default to governance ceiling"
+        );
+        obj.insert("temperature".into(), serde_json::json!(max_temp));
     }
 }
 
@@ -410,21 +408,21 @@ pub fn build_governance_envelope(
     // A cap is only reported when the applied value is STRICTLY below what the
     // caller asked for — i.e. a clamp actually took effect. Equal values (no
     // clamp) or a caller who omitted the param are silent.
-    if let (Some(req), Some(app)) = (requested_max_tokens, applied_max_tokens) {
-        if app < req {
-            obj.insert(
-                "max_tokens".into(),
-                serde_json::json!({"requested": req, "applied": app, "reason": "capped"}),
-            );
-        }
+    if let (Some(req), Some(app)) = (requested_max_tokens, applied_max_tokens)
+        && app < req
+    {
+        obj.insert(
+            "max_tokens".into(),
+            serde_json::json!({"requested": req, "applied": app, "reason": "capped"}),
+        );
     }
-    if let (Some(req), Some(app)) = (requested_temperature, applied_temperature) {
-        if app < req {
-            obj.insert(
-                "temperature".into(),
-                serde_json::json!({"requested": req, "applied": app, "reason": "capped"}),
-            );
-        }
+    if let (Some(req), Some(app)) = (requested_temperature, applied_temperature)
+        && app < req
+    {
+        obj.insert(
+            "temperature".into(),
+            serde_json::json!({"requested": req, "applied": app, "reason": "capped"}),
+        );
     }
     if fragment_applied {
         obj.insert(
@@ -601,67 +599,64 @@ pub fn enforce_request_governance(
     let mut warnings = Vec::new();
 
     // 1. Temperature
-    if let Some(ref temp) = governance.temperature {
-        if let Some(max_temp) = temp.max {
-            if let Some(req_temp) = request.temperature {
-                if req_temp > max_temp {
-                    if let Some(enforce) = rejects(temp.enforce.as_deref()) {
-                        return GovernanceResult::blocked(format!(
-                            "Temperature {} exceeds maximum {} (enforce={enforce})",
-                            req_temp, max_temp
-                        ));
-                    }
-                    warnings.push(format!(
-                        "Temperature clamped from {} to {}",
-                        req_temp, max_temp
-                    ));
-                    request.temperature = Some(max_temp);
-                }
-            }
+    if let Some(ref temp) = governance.temperature
+        && let Some(max_temp) = temp.max
+        && let Some(req_temp) = request.temperature
+        && req_temp > max_temp
+    {
+        if let Some(enforce) = rejects(temp.enforce.as_deref()) {
+            return GovernanceResult::blocked(format!(
+                "Temperature {} exceeds maximum {} (enforce={enforce})",
+                req_temp, max_temp
+            ));
         }
+        warnings.push(format!(
+            "Temperature clamped from {} to {}",
+            req_temp, max_temp
+        ));
+        request.temperature = Some(max_temp);
     }
 
     // 3. Context window — max_output_tokens
     if let Some(ref ctx) = governance.context_window {
         if let Some(max_output) = ctx.max_output_tokens {
             let max_out_i32 = max_output as i32;
-            if let Some(req_val) = request.max_tokens {
-                if req_val > max_out_i32 {
-                    if let Some(enforce) = rejects(ctx.enforce.as_deref()) {
-                        return GovernanceResult::blocked(format!(
-                            "max_tokens {} exceeds maximum {} (enforce={enforce})",
-                            req_val, max_output
-                        ));
-                    }
-                    warnings.push(format!(
-                        "max_tokens clamped from {} to {}",
+            if let Some(req_val) = request.max_tokens
+                && req_val > max_out_i32
+            {
+                if let Some(enforce) = rejects(ctx.enforce.as_deref()) {
+                    return GovernanceResult::blocked(format!(
+                        "max_tokens {} exceeds maximum {} (enforce={enforce})",
                         req_val, max_output
                     ));
-                    request.max_tokens = Some(max_out_i32);
                 }
+                warnings.push(format!(
+                    "max_tokens clamped from {} to {}",
+                    req_val, max_output
+                ));
+                request.max_tokens = Some(max_out_i32);
             }
             // Also check max_completion_tokens in extra map
             if let Some(val) = request
                 .extra
                 .get("max_completion_tokens")
                 .and_then(|v| v.as_i64())
+                && val > max_output
             {
-                if val > max_output {
-                    if let Some(enforce) = rejects(ctx.enforce.as_deref()) {
-                        return GovernanceResult::blocked(format!(
-                            "max_completion_tokens {} exceeds maximum {} (enforce={enforce})",
-                            val, max_output
-                        ));
-                    }
-                    warnings.push(format!(
-                        "max_completion_tokens clamped from {} to {}",
+                if let Some(enforce) = rejects(ctx.enforce.as_deref()) {
+                    return GovernanceResult::blocked(format!(
+                        "max_completion_tokens {} exceeds maximum {} (enforce={enforce})",
                         val, max_output
                     ));
-                    request.extra.insert(
-                        "max_completion_tokens".to_string(),
-                        serde_json::json!(max_output),
-                    );
                 }
+                warnings.push(format!(
+                    "max_completion_tokens clamped from {} to {}",
+                    val, max_output
+                ));
+                request.extra.insert(
+                    "max_completion_tokens".to_string(),
+                    serde_json::json!(max_output),
+                );
             }
         }
 
@@ -726,119 +721,113 @@ pub fn enforce_request_governance(
                      (tool_use.access={access}); a request that carries tools is refused"
                 ));
             }
-        } else if let Some(ref mut tools_val) = request.tools {
-            if let Some(tools_arr) = tools_val.as_array_mut() {
-                let original_count = tools_arr.len();
+        } else if let Some(ref mut tools_val) = request.tools
+            && let Some(tools_arr) = tools_val.as_array_mut()
+        {
+            let original_count = tools_arr.len();
 
-                tools_arr.retain(|tool| {
-                    let tool_name = tool
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("");
+            tools_arr.retain(|tool| {
+                let tool_name = tool
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
 
-                    if let Some(ref blocked) = tu.blocked_tools {
-                        if blocked.iter().any(|b| b == tool_name) {
-                            return false;
-                        }
-                    }
-                    if let Some(ref allowed) = tu.allowed_tools {
-                        if !allowed.is_empty() && !allowed.iter().any(|a| a == tool_name) {
-                            return false;
-                        }
-                    }
-                    true
-                });
-
-                let removed = original_count - tools_arr.len();
-                if removed > 0 {
-                    warnings.push(format!("{} tool(s) filtered by governance policy", removed));
+                if let Some(ref blocked) = tu.blocked_tools
+                    && blocked.iter().any(|b| b == tool_name)
+                {
+                    return false;
                 }
-
-                if tools_arr.is_empty() {
-                    request.tools = None;
-                    request.tool_choice = None;
+                if let Some(ref allowed) = tu.allowed_tools
+                    && !allowed.is_empty()
+                    && !allowed.iter().any(|a| a == tool_name)
+                {
+                    return false;
                 }
+                true
+            });
+
+            let removed = original_count - tools_arr.len();
+            if removed > 0 {
+                warnings.push(format!("{} tool(s) filtered by governance policy", removed));
+            }
+
+            if tools_arr.is_empty() {
+                request.tools = None;
+                request.tool_choice = None;
             }
         }
     }
 
     // 5. Tool call rate limit per request
-    if let Some(ref tu) = governance.tool_use {
-        if let Some(max_per_request) = tu.max_tool_calls_per_request {
-            if let Some(ref tools_val) = request.tools {
-                if let Some(tools_arr) = tools_val.as_array() {
-                    if tools_arr.len() as i32 > max_per_request {
-                        return GovernanceResult::blocked(format!(
-                            "Request includes {} tools but governance limits to {} per request",
-                            tools_arr.len(),
-                            max_per_request
-                        ));
-                    }
-                }
-            }
-        }
+    if let Some(ref tu) = governance.tool_use
+        && let Some(max_per_request) = tu.max_tool_calls_per_request
+        && let Some(ref tools_val) = request.tools
+        && let Some(tools_arr) = tools_val.as_array()
+        && tools_arr.len() as i32 > max_per_request
+    {
+        return GovernanceResult::blocked(format!(
+            "Request includes {} tools but governance limits to {} per request",
+            tools_arr.len(),
+            max_per_request
+        ));
     }
 
     // 6. Banned argument patterns — check tool definitions for suspicious default args
-    if let Some(ref tu) = governance.tool_use {
-        if let Some(ref patterns) = tu.banned_argument_patterns {
-            if !patterns.is_empty() {
-                if let Some(ref tools_val) = request.tools {
-                    if let Some(tools_arr) = tools_val.as_array() {
-                        // Compiled through the process-wide cache — see
-                        // `compile_banned_patterns`.
-                        let compiled = compile_banned_patterns(patterns);
+    if let Some(ref tu) = governance.tool_use
+        && let Some(ref patterns) = tu.banned_argument_patterns
+        && !patterns.is_empty()
+        && let Some(ref tools_val) = request.tools
+        && let Some(tools_arr) = tools_val.as_array()
+    {
+        // Compiled through the process-wide cache — see
+        // `compile_banned_patterns`.
+        let compiled = compile_banned_patterns(patterns);
 
-                        for tool in tools_arr {
-                            // Check tool parameters/arguments schema for banned patterns
-                            let params_str = tool
-                                .get("function")
-                                .and_then(|f| f.get("parameters"))
-                                .map(|p| p.to_string())
-                                .unwrap_or_default();
+        for tool in tools_arr {
+            // Check tool parameters/arguments schema for banned patterns
+            let params_str = tool
+                .get("function")
+                .and_then(|f| f.get("parameters"))
+                .map(|p| p.to_string())
+                .unwrap_or_default();
 
-                            for re in &compiled {
-                                if re.is_match(&params_str) {
-                                    let tool_name = tool
-                                        .get("function")
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(|n| n.as_str())
-                                        .unwrap_or("unknown");
-                                    return GovernanceResult::blocked(format!(
-                                        "Tool '{}' parameters match banned argument pattern: '{}'",
-                                        tool_name,
-                                        re.as_str()
-                                    ));
-                                }
-                            }
-                        }
-                    }
+            for re in &compiled {
+                if re.is_match(&params_str) {
+                    let tool_name = tool
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("unknown");
+                    return GovernanceResult::blocked(format!(
+                        "Tool '{}' parameters match banned argument pattern: '{}'",
+                        tool_name,
+                        re.as_str()
+                    ));
                 }
             }
         }
     }
 
     // 7. Banned patterns in user messages
-    if let Some(ref sp) = governance.system_prompt {
-        if let Some(ref patterns) = sp.banned_patterns {
-            if !patterns.is_empty() {
-                for msg in &request.messages {
-                    if msg.role != "user" {
-                        continue;
-                    }
-                    if let Some(ref content) = msg.content {
-                        if let Some(text) = content.as_str() {
-                            let text_lower = text.to_lowercase();
-                            for pattern in patterns {
-                                if text_lower.contains(&pattern.to_lowercase()) {
-                                    return GovernanceResult::blocked(format!(
-                                        "User message contains banned pattern: '{}'",
-                                        pattern
-                                    ));
-                                }
-                            }
-                        }
+    if let Some(ref sp) = governance.system_prompt
+        && let Some(ref patterns) = sp.banned_patterns
+        && !patterns.is_empty()
+    {
+        for msg in &request.messages {
+            if msg.role != "user" {
+                continue;
+            }
+            if let Some(ref content) = msg.content
+                && let Some(text) = content.as_str()
+            {
+                let text_lower = text.to_lowercase();
+                for pattern in patterns {
+                    if text_lower.contains(&pattern.to_lowercase()) {
+                        return GovernanceResult::blocked(format!(
+                            "User message contains banned pattern: '{}'",
+                            pattern
+                        ));
                     }
                 }
             }
@@ -929,22 +918,22 @@ pub fn enforce_tool_call_rate(
         None => return GovernanceResult::allowed(),
     };
 
-    if let Some(max_hour) = tu.max_tool_calls_per_hour {
-        if hourly > max_hour as i64 {
-            return GovernanceResult::blocked(format!(
-                "Tool call rate limit exceeded: {} calls this hour (limit: {})",
-                hourly, max_hour
-            ));
-        }
+    if let Some(max_hour) = tu.max_tool_calls_per_hour
+        && hourly > max_hour as i64
+    {
+        return GovernanceResult::blocked(format!(
+            "Tool call rate limit exceeded: {} calls this hour (limit: {})",
+            hourly, max_hour
+        ));
     }
 
-    if let Some(max_day) = tu.max_tool_calls_per_day {
-        if daily > max_day as i64 {
-            return GovernanceResult::blocked(format!(
-                "Tool call rate limit exceeded: {} calls today (limit: {})",
-                daily, max_day
-            ));
-        }
+    if let Some(max_day) = tu.max_tool_calls_per_day
+        && daily > max_day as i64
+    {
+        return GovernanceResult::blocked(format!(
+            "Tool call rate limit exceeded: {} calls today (limit: {})",
+            daily, max_day
+        ));
     }
 
     GovernanceResult::allowed()
@@ -964,22 +953,22 @@ pub fn check_tool_call_rate(
         None => return GovernanceResult::allowed(),
     };
 
-    if let Some(max_hour) = tu.max_tool_calls_per_hour {
-        if hourly >= max_hour as i64 {
-            return GovernanceResult::blocked(format!(
-                "Tool call hourly rate limit reached: {} / {} calls this hour",
-                hourly, max_hour
-            ));
-        }
+    if let Some(max_hour) = tu.max_tool_calls_per_hour
+        && hourly >= max_hour as i64
+    {
+        return GovernanceResult::blocked(format!(
+            "Tool call hourly rate limit reached: {} / {} calls this hour",
+            hourly, max_hour
+        ));
     }
 
-    if let Some(max_day) = tu.max_tool_calls_per_day {
-        if daily >= max_day as i64 {
-            return GovernanceResult::blocked(format!(
-                "Tool call daily rate limit reached: {} / {} calls today",
-                daily, max_day
-            ));
-        }
+    if let Some(max_day) = tu.max_tool_calls_per_day
+        && daily >= max_day as i64
+    {
+        return GovernanceResult::blocked(format!(
+            "Tool call daily rate limit reached: {} / {} calls today",
+            daily, max_day
+        ));
     }
 
     GovernanceResult::allowed()
@@ -1054,8 +1043,8 @@ pub fn check_response_tool_arguments(
 /// One text for the group's `tool_use.access` and for an argument policy on
 /// the tool calls a model emits.
 pub const TOOL_CALL_APPROVAL_UNAVAILABLE: &str = "Approvals are not available for model tool \
-    calls: a model call is answered at once and cannot be held for a person. Send the request \
-    without tools, or put the approval on the action itself: an MCP tool, a skill or an A2A \
+    calls: a tool call is part of the model's answer, already generated when it is proposed, and \
+    cannot be held for a person. Send the request without tools, or put the approval on the action itself: an MCP tool, a skill or an A2A \
     agent set to approval_required is held in the approval queue when it is called.";
 
 /// The refusal text of an argument policy that stops a tool call a model

@@ -267,10 +267,10 @@ pub fn decide(level: Autonomy, kind: CallKind) -> Verdict {
 /// `LastKnownGood` keeps the configured message — that level *was* real.
 pub fn decide_resolved(resolution: &Resolution, kind: CallKind) -> Verdict {
     let verdict = decide(resolution.level, kind);
-    if resolution.provenance == Provenance::Floor {
-        if let Verdict::Deny(_) = verdict {
-            return Verdict::Deny(UNVERIFIED_MESSAGE);
-        }
+    if resolution.provenance == Provenance::Floor
+        && let Verdict::Deny(_) = verdict
+    {
+        return Verdict::Deny(UNVERIFIED_MESSAGE);
     }
     verdict
 }
@@ -416,8 +416,8 @@ fn fallback_floor() -> Autonomy {
 /// Resolve the level applying to an agent: its own, min-wins against every
 /// group it belongs to and those groups' inherited ancestors.
 ///
-/// The ancestry walk is gated by `inherit_from_parent` and bounded, matching
-/// `resolve_effective_groups` in `routes/portal_common.rs`.
+/// The ancestry walk is gated by `inherit_from_parent` and bounded at ten
+/// levels, as every group chain is (`usage::ancestor_chain_ids`).
 ///
 /// On a database error this does **not** return [`DEFAULT_LEVEL`]. Falling
 /// back to `autonomous` would mean a suspended agent resumes acting the moment
@@ -553,11 +553,18 @@ pub async fn enforce_for_group(
 ) -> Option<(Verdict, Resolution)> {
     let group_id = group_id?;
     let resolution = resolve_for_group(pool, tenant_id, group_id).await;
-    let verdict = match decide_resolved(&resolution, classify(action_type, tool_risk)) {
+    let verdict = group_verdict(&resolution, action_type, tool_risk);
+    Some((verdict, resolution))
+}
+
+/// The verdict of a group's resolved autonomy on a caller that is not an
+/// agent ([`enforce_for_group`], which says why `approval_required` does not
+/// apply to it): only `Deny` stops it.
+pub fn group_verdict(resolution: &Resolution, action_type: &str, tool_risk: &[String]) -> Verdict {
+    match decide_resolved(resolution, classify(action_type, tool_risk)) {
         Verdict::RequireApproval => Verdict::Allow,
         other => other,
-    };
-    Some((verdict, resolution))
+    }
 }
 
 /// [`enforce_for_group`] over every group a caller belongs to, strictest

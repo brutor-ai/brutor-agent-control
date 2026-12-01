@@ -34,6 +34,7 @@ def test_metadata_and_link_local_are_always_refused(monkeypatch):
     assert op.check_url("http://169.254.169.254/latest/meta-data/")
     assert op.check_url("http://[fe80::1]/")
     assert op.check_url("http://[fd00:ec2::254]/")
+    assert op.check_url("http://[64:ff9b:1::a9fe:a9fe]/")
     assert op.check_url("http://0.0.0.0/")
     assert op.check_url("http://0.1.2.3/")
     assert op.check_url("ftp://example.com/")
@@ -129,3 +130,126 @@ def test_the_retired_switch_is_gone():
     from app import env_vars
 
     assert not hasattr(env_vars, "BRUTOR_OUTBOUND_DENY_PRIVATE_ENABLED")
+
+
+# The platform endpoints every cloud VM reaches besides 169.254.169.254, and
+# the local-use NAT64 prefix. The same table is in the Core
+# Gateway's, KB Connector Sync's and the MCP Registry's tests.
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "168.63.129.16",  # Azure WireServer
+        "100.100.100.200",  # Alibaba Cloud metadata
+        "fd00:ec2::254",
+        "fd00:ec2::23",
+        "fd00:ec2::123",
+        "::ffff:168.63.129.16",
+        "64:ff9b::6464:64c8",
+        "64:ff9b:1::6464:64c8",
+        "64:ff9b:1::a83f:8110",
+    ],
+)
+def test_platform_metadata_addresses_are_never_allowed(monkeypatch, ip):
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "0.0.0.0/0,::/0,100.64.0.0/10,168.63.129.16")
+    assert op.check_ip(ipaddress.ip_address(ip)) == op.REASON_METADATA
+
+
+def test_local_use_nat64_is_judged_as_the_address_it_carries(monkeypatch):
+    for ip in ("64:ff9b:1::a00:5", "64:ff9b:1::7f00:1", "64:ff9b:1:ab::1"):
+        assert op.check_ip(ipaddress.ip_address(ip)), ip
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "10.0.0.0/8")
+    assert op.check_ip(ipaddress.ip_address("64:ff9b:1::a00:5")) is None
+    assert op.check_ip(ipaddress.ip_address("64:ff9b:1:ab::1")) == op.REASON_LOCAL_NAT64
+    for ip in ("168.63.129.17", "100.100.100.201"):
+        assert op.check_ip(ipaddress.ip_address(ip)) != op.REASON_METADATA, ip
+
+
+
+# A URL parser reads a host as a WHATWG URL parser does (the Core Gateway's):
+# an IPv4 address written in decimal, hex, octal or with fewer than four parts
+# is that address, and `\` ends the authority of an http(s) URL.
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://2852039166/latest/meta-data/",  # 169.254.169.254
+        "http://0xa9fe.0xa9fe/",
+        "http://0xA9.0xFE.0xA9.0xFE/",
+        "http://0251.0376.0251.0376/",
+        "http://169.254.43518/",
+        "http://169.16689662/",
+        "http://2130706433/",  # 127.0.0.1
+        "http://0x7f.1/",
+        "http://127.1/",
+        "http://0177.0.0.1/",
+        "http://127.0.0.1./",
+        "http://%31%32%37.0.0.1/",
+        "HTTP://127.1:80/",
+        "http://evil.example\\@127.0.0.1/",
+        "http://127.0.0.1\\@evil.example/",
+        "http://user@0x7f000001/",
+        "http://\t127.0.0.1/",
+        "http://12\n7.0.0.1/",
+    ],
+)
+def test_every_spelling_of_an_ipv4_literal_is_judged(url):
+    assert op.check_url(url), url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://1.2.3.4.5/",  # five parts ending in a number: no URL at all
+        "http://0x100000000/",  # out of range
+        "http://256.0.0.1/",
+    ],
+)
+def test_an_ipv4_literal_out_of_range_is_not_a_url(url):
+    assert op.check_url(url) == "not a valid URL"
+
+
+def test_names_that_end_in_letters_are_names():
+    for url in ("http://example.com/", "http://0x7f.example/", "http://127.0.0.1.nip.io/"):
+        assert op.check_url(url) is None, url
+
+
+# The IPv6 transition forms that carry an IPv4 address (RFC 6890, the IANA
+# special-purpose registry): Teredo (2001::/32) is refused by
+# default, and always when the server or client address it carries is always
+# refused; the IPv4-translated form (::ffff:0:a.b.c.d) is judged as
+# the address it carries. The same table is in the Core Gateway's, KB
+# Connector Sync's and the MCP Registry's tests.
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "2001:0:4136:e378::5601:5601",  # Teredo, client 169.254.169.254
+        "2001::1",  # server 0.0.0.0
+        "2001:0:ffff:ffff::1",  # server 255.255.255.255
+        "2001:0:a9fe:a9fe::1",  # server 169.254.169.254
+        "2001:0:4136:e378::57c0:7eef",  # client 168.63.129.16
+        "2001:0:4136:e378::9b9b:9b37",  # client 100.100.100.200
+        "2001:0:4136:e378::ffff:fffe",  # client 0.0.0.1
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:a83f:8110",
+    ],
+)
+def test_teredo_and_ipv4_translated_metadata_are_never_allowed(monkeypatch, ip):
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "0.0.0.0/0,::/0")
+    assert op.check_ip(ipaddress.ip_address(ip)) in op.ALWAYS_DENIED_REASONS
+
+
+def test_teredo_is_refused_by_default_and_the_translated_form_is_its_ipv4(monkeypatch):
+    teredo = ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:0:4136:e378::1", "2001:0:4136:e378:8000:63bf:f5ff:fffa")
+    for ip in teredo:
+        assert op.check_ip(ipaddress.ip_address(ip)) == op.REASON_TEREDO, ip
+    assert op.check_ip(ipaddress.ip_address("::ffff:0:a00:5")) == op.REASON_RFC1918
+    assert op.check_ip(ipaddress.ip_address("::ffff:0:7f00:1")) == op.REASON_LOOPBACK
+    assert op.check_url("http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/")
+    for ip in ("2001:4860:4860::8888", "2001:200::1", "::ffff:0:808:808"):
+        assert op.check_ip(ipaddress.ip_address(ip)) is None, ip
+    # Only an entry for the Teredo address lifts it, not one for an address it carries.
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "192.0.2.0/24,65.54.227.120,10.0.0.0/8")
+    assert op.check_ip(ipaddress.ip_address(teredo[0])) == op.REASON_TEREDO
+    assert op.check_ip(ipaddress.ip_address("::ffff:0:a00:5")) is None
+    monkeypatch.setenv("BRUTOR_OUTBOUND_ALLOW_HOSTS", "2001::/32")
+    for ip in teredo:
+        assert op.check_ip(ipaddress.ip_address(ip)) is None, ip

@@ -19,11 +19,29 @@ refusal comes out wrapped in an `ExceptionGroup` whose own message says
 nothing ("unhandled errors in a TaskGroup"): `error_text` is what an answer
 or a log line says of such an error, the refusal where there is one.
 
-First-party clients that only talk to operator-configured services (the
-Core Gateway's internal URL, the witness, Qdrant, the MCP Registry, the
-licence server, email) do not use these: an operator's own internal
-endpoint is not an administrator-entered destination. The Core Gateway
-draws the same line.
+**The egress proxy.** When BRUTOR_OUTBOUND_PROXY is set
+(`egress_proxy`), each request is routed on its own (a redirect hop is a
+request of its own): an `http://` destination, and a host in
+BRUTOR_OUTBOUND_NO_PROXY, take the direct path above, unchanged; every other
+`https://` destination is judged first (`judge_proxied_host`: an IP literal
+by the policy, a name on EVERY address it resolves to, because the proxy
+picks the address; `OutboundRefused` before the proxy is contacted), then
+sent through the proxy: `CONNECT host:port` by name, with
+`Proxy-Authorization` when credentials are configured, TLS to an `https://`
+proxy and TLS end to end to the destination, both verified by
+`trust_context()`. The proxied pool connects to the configured proxy and
+nowhere else. A tunnel the proxy refuses is an `httpx.ProxyError` naming the
+proxy and its status, never a credential. The environment's proxy variables
+are never read (`trust_env=False`).
+
+The clients of the installation's own services, whose address is the
+installation's configuration (the Core Gateway's internal URL, the local
+witness, Qdrant, the installation's MCP Registry), are `first_party_http`'s,
+and each refuses any other origin. Every other destination is this
+module's: what an administrator entered, a public service the product calls
+(the A2A registry, GitHub, Docker Hub, Hugging Face, the email provider)
+and an address read from another server's answer. The Core Gateway draws
+the same line.
 """
 
 from __future__ import annotations
@@ -33,9 +51,13 @@ from typing import Any, List, Optional
 
 import anyio
 import httpcore
+
 import httpx
 
+from app.services import egress_proxy
 from app.services import outbound_policy as policy
+from app.services.egress_proxy import EgressProxy
+from app.services.extra_ca import trust_context
 
 
 class OutboundRefused(httpx.ConnectError):
@@ -170,61 +192,237 @@ class _SyncPolicyBackend(httpcore.NetworkBackend):
         self._inner.sleep(seconds)
 
 
-_TRANSPORT_ARGS = ("verify", "cert", "http1", "http2", "limits", "retries", "trust_env")
+_TRANSPORT_ARGS = ("cert", "http1", "http2", "limits", "retries", "trust_env")
+# Routing is the builder's: a caller's proxy, mounts or transport would decide instead.
+_ROUTING_ARGS = ("proxy", "proxies", "mounts", "transport")
 
 
 def _split(kwargs: dict) -> tuple[dict, dict]:
+    if "verify" in kwargs:
+        # What a server is verified against is the installation's trust, never the caller's.
+        raise TypeError("an outbound client takes no `verify`: it verifies against trust_context()")
+    routing = [name for name in _ROUTING_ARGS if name in kwargs]
+    if routing:
+        raise TypeError(
+            f"an outbound client takes no `{routing[0]}`: the outbound policy and BRUTOR_OUTBOUND_PROXY route it"
+        )
     transport = {k: kwargs.pop(k) for k in _TRANSPORT_ARGS if k in kwargs}
-    # The policy decides where a request goes; a proxy from the environment
-    # would make that decision instead.
+    # httpx's own default is certifi's bundle, not the system's roots.
+    transport["verify"] = trust_context()
+    # The policy and BRUTOR_OUTBOUND_PROXY decide where a request goes; a
+    # proxy from the environment would make that decision instead.
     transport["trust_env"] = False
     kwargs["trust_env"] = False
     return transport, kwargs
 
 
+def _pool_settings(pool: Any) -> dict:
+    return dict(
+        ssl_context=pool._ssl_context,
+        max_connections=pool._max_connections,
+        max_keepalive_connections=pool._max_keepalive_connections,
+        keepalive_expiry=pool._keepalive_expiry,
+        http1=pool._http1,
+        http2=pool._http2,
+        retries=pool._retries,
+    )
+
+
 class AsyncPolicyTransport(httpx.AsyncHTTPTransport):
+    """The direct path: every address judged, the connection pinned to a
+    permitted one."""
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        pool = self._pool
-        self._pool = httpcore.AsyncConnectionPool(
-            ssl_context=pool._ssl_context,
-            max_connections=pool._max_connections,
-            max_keepalive_connections=pool._max_keepalive_connections,
-            keepalive_expiry=pool._keepalive_expiry,
-            http1=pool._http1,
-            http2=pool._http2,
-            retries=pool._retries,
-            network_backend=_AsyncPolicyBackend(),
-        )
+        self._pool = httpcore.AsyncConnectionPool(**_pool_settings(self._pool), network_backend=_AsyncPolicyBackend())
 
 
 class PolicyTransport(httpx.HTTPTransport):
+    """The synchronous `AsyncPolicyTransport`."""
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        pool = self._pool
-        self._pool = httpcore.ConnectionPool(
-            ssl_context=pool._ssl_context,
-            max_connections=pool._max_connections,
-            max_keepalive_connections=pool._max_keepalive_connections,
-            keepalive_expiry=pool._keepalive_expiry,
-            http1=pool._http1,
-            http2=pool._http2,
-            retries=pool._retries,
-            network_backend=_SyncPolicyBackend(),
+        self._pool = httpcore.ConnectionPool(**_pool_settings(self._pool), network_backend=_SyncPolicyBackend())
+
+
+# --- the egress proxy ---------------------------------------------------------------------
+
+
+def judge_proxied_host(host: str) -> None:
+    """Step 1 of a request through the egress proxy, before the proxy is
+    contacted: an IP literal judged by the policy; a name resolved here and
+    EVERY address it resolves to permitted (for a name on
+    BRUTOR_OUTBOUND_ALLOW_HOSTS: none in an always-refused range), because
+    the proxy, not this process, picks the address. A name that does not
+    resolve is refused. Raises `OutboundRefused`."""
+    bare = host.strip("[]")
+    try:
+        literal = ipaddress.ip_address(bare)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        reason = policy.check_ip(literal)
+        if reason:
+            raise OutboundRefused(host, reason)
+        return
+    by_name = policy.host_allowed(host)
+    addresses = policy.resolve(host)
+    if not addresses:
+        raise OutboundRefused(host, "the name does not resolve")
+    for address in addresses:
+        reason = policy._always_denied(address) if by_name else policy.check_ip(address)
+        if reason:
+            raise OutboundRefused(
+                host, f"{host} resolves to a {reason} (through the egress proxy every address must be permitted)"
+            )
+
+
+class ProxyRoutingError(RuntimeError):
+    """The proxied pool was asked to connect somewhere else than the
+    configured proxy: a bug, refused."""
+
+
+def _proxy_endpoint(proxy: EgressProxy, host: Any, port: int) -> None:
+    if (_host(host).strip("[]").lower(), port) != (proxy.host, proxy.port):
+        raise ProxyRoutingError("the egress proxy's pool connects to the configured proxy only")
+
+
+class _AsyncProxyOnlyBackend(httpcore.AsyncNetworkBackend):
+    """Connects to the configured proxy and nowhere else."""
+
+    def __init__(self, proxy: EgressProxy) -> None:
+        self._proxy = proxy
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        _proxy_endpoint(self._proxy, host, port)
+        return await self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise ProxyRoutingError("the egress proxy's pool connects to the configured proxy only")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _SyncProxyOnlyBackend(httpcore.NetworkBackend):
+    def __init__(self, proxy: EgressProxy) -> None:
+        self._proxy = proxy
+        self._inner = httpcore.SyncBackend()
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        _proxy_endpoint(self._proxy, host, port)
+        return self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise ProxyRoutingError("the egress proxy's pool connects to the configured proxy only")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+def _proxy_settings(pool: Any, proxy: EgressProxy) -> dict:
+    """What httpcore's proxy pool takes: CONNECT for an https destination,
+    TLS to the destination through the tunnel with the installation's trust,
+    TLS to an https proxy with the same trust, and the credentials as
+    `Proxy-Authorization` on the CONNECT only."""
+    credentials = proxy.credentials
+    return dict(
+        _pool_settings(pool),
+        proxy_url=proxy.url,
+        proxy_auth=(credentials.username, credentials.password) if credentials else None,
+        proxy_ssl_context=trust_context() if proxy.scheme == "https" else None,
+    )
+
+
+def _tunnel_refused(proxy: EgressProxy, request: httpx.Request, error: httpx.ProxyError) -> httpx.ProxyError:
+    # httpcore's message is the proxy's status line ("407 Proxy Authentication Required").
+    return httpx.ProxyError(
+        f"the egress proxy {proxy.address} refused the tunnel to {request.url.host}: {error}", request=request
+    )
+
+
+class _AsyncProxiedTransport(httpx.AsyncHTTPTransport):
+    def __init__(self, proxy: EgressProxy, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pool = httpcore.AsyncHTTPProxy(
+            **_proxy_settings(self._pool, proxy), network_backend=_AsyncProxyOnlyBackend(proxy)
         )
 
 
+class _ProxiedTransport(httpx.HTTPTransport):
+    def __init__(self, proxy: EgressProxy, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pool = httpcore.HTTPProxy(**_proxy_settings(self._pool, proxy), network_backend=_SyncProxyOnlyBackend(proxy))
+
+
+class AsyncEgressTransport(httpx.AsyncBaseTransport):
+    """Routes each request (each redirect hop is one): an https destination
+    not in BRUTOR_OUTBOUND_NO_PROXY is judged (`judge_proxied_host`) and then
+    sent through the proxy; anything else takes the direct path."""
+
+    def __init__(self, proxy: EgressProxy, **kwargs: Any) -> None:
+        self.proxy = proxy
+        self._direct = AsyncPolicyTransport(**kwargs)
+        self._proxied = _AsyncProxiedTransport(proxy, **kwargs)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not self.proxy.applies_to(request.url.scheme, request.url.host):
+            return await self._direct.handle_async_request(request)
+        await anyio.to_thread.run_sync(judge_proxied_host, request.url.host)
+        try:
+            return await self._proxied.handle_async_request(request)
+        except httpx.ProxyError as error:
+            raise _tunnel_refused(self.proxy, request, error) from error
+
+    async def aclose(self) -> None:
+        try:
+            await self._proxied.aclose()
+        finally:
+            await self._direct.aclose()
+
+
+class EgressTransport(httpx.BaseTransport):
+    """The synchronous `AsyncEgressTransport`."""
+
+    def __init__(self, proxy: EgressProxy, **kwargs: Any) -> None:
+        self.proxy = proxy
+        self._direct = PolicyTransport(**kwargs)
+        self._proxied = _ProxiedTransport(proxy, **kwargs)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if not self.proxy.applies_to(request.url.scheme, request.url.host):
+            return self._direct.handle_request(request)
+        judge_proxied_host(request.url.host)
+        try:
+            return self._proxied.handle_request(request)
+        except httpx.ProxyError as error:
+            raise _tunnel_refused(self.proxy, request, error) from error
+
+    def close(self) -> None:
+        try:
+            self._proxied.close()
+        finally:
+            self._direct.close()
+
+
 def outbound_async_client(**kwargs: Any) -> httpx.AsyncClient:
-    """An `httpx.AsyncClient` for administrator-entered destinations. Takes
-    what `httpx.AsyncClient` takes but `transport`, `mounts` and `proxy`."""
+    """An `httpx.AsyncClient` for administrator destinations. Takes what
+    `httpx.AsyncClient` takes but `verify`, `transport`, `mounts` and
+    `proxy`: the policy judges every request, and BRUTOR_OUTBOUND_PROXY, when
+    set, carries the https ones."""
     transport_args, client_args = _split(kwargs)
-    return httpx.AsyncClient(transport=AsyncPolicyTransport(**transport_args), **client_args)
+    proxy = egress_proxy.configured()
+    transport = AsyncEgressTransport(proxy, **transport_args) if proxy else AsyncPolicyTransport(**transport_args)
+    return httpx.AsyncClient(transport=transport, **client_args)
 
 
 def outbound_client(**kwargs: Any) -> httpx.Client:
     """The synchronous `outbound_async_client`."""
     transport_args, client_args = _split(kwargs)
-    return httpx.Client(transport=PolicyTransport(**transport_args), **client_args)
+    proxy = egress_proxy.configured()
+    transport = EgressTransport(proxy, **transport_args) if proxy else PolicyTransport(**transport_args)
+    return httpx.Client(transport=transport, **client_args)
 
 
 def is_refusal(error: Optional[BaseException]) -> bool:

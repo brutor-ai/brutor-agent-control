@@ -17,9 +17,9 @@
 use crate::canon::CanonError;
 use crate::record::compute_record_id;
 use brutor_cose::CoseError;
-use brutor_cose::cbor::{self, as_i64, as_text, bytes, int, text};
+use brutor_cose::cbor::{self, as_i64, as_text, int, text};
+use brutor_cose::key::{CoseSigner, PublicKey};
 use brutor_cose::sign1::{self, CoseSign1, alg, cwt, label};
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::Value;
 
 pub const RECORD_CONTENT_TYPE: &str = "application/vnd.brutor.action-record+json";
@@ -40,22 +40,26 @@ pub enum StatementError {
 pub struct StatementInfo {
     pub iss: String,
     pub sub: String,
-    pub kid: [u8; 32],
+    /// The `kid`: the signer's public key in its normal form
+    /// ([`brutor_cose::key`]).
+    pub kid: Vec<u8>,
+    /// The key the `kid` names under the declared algorithm.
+    pub key: PublicKey,
     /// hex of the 32-byte payload (the record_id it commits to)
     pub record_id: String,
 }
 
-/// Seal `record` (already carrying `record_id`) with `key`.
-pub fn seal_record(
+/// Seal `record` (already carrying `record_id`) with `signer` (EdDSA or
+/// ES256; a local key or one a key backend holds).
+pub async fn seal_record(
     record: &Value,
     iss: &str,
     sub: &str,
-    key: &SigningKey,
+    signer: &dyn CoseSigner,
 ) -> Result<Vec<u8>, StatementError> {
     let id = compute_record_id(record)?;
     let digest = hex::decode(&id).map_err(|e| StatementError::Malformed(e.to_string()))?;
     let protected = vec![
-        (int(label::KID), bytes(key.verifying_key().as_bytes())),
         (
             int(label::CWT_CLAIMS),
             cbor::canonical_map(vec![(int(cwt::ISS), text(iss)), (int(cwt::SUB), text(sub))])?,
@@ -63,7 +67,9 @@ pub fn seal_record(
         (int(label::PAYLOAD_HASH_ALG), int(alg::SHA256)),
         (int(label::PREIMAGE_CONTENT_TYPE), text(RECORD_CONTENT_TYPE)),
     ];
-    Ok(sign1::sign_ed25519(protected, vec![], Some(&digest), key)?.encode()?)
+    Ok(sign1::sign(protected, vec![], Some(&digest), signer)
+        .await?
+        .encode()?)
 }
 
 /// Parse and verify a statement under a trusted key, then check that its
@@ -71,10 +77,10 @@ pub fn seal_record(
 pub fn verify_record_statement(
     raw: &[u8],
     record: &Value,
-    key: &VerifyingKey,
+    key: &PublicKey,
 ) -> Result<StatementInfo, StatementError> {
     let (info, s) = parse_statement(raw)?;
-    s.verify_ed25519(key, None)?;
+    s.verify(key, None)?;
     let id = compute_record_id(record)?;
     if info.record_id != id {
         return Err(StatementError::PayloadMismatch);
@@ -114,10 +120,9 @@ pub fn parse_statement(raw: &[u8]) -> Result<(StatementInfo, CoseSign1), Stateme
         .and_then(as_text)
         .ok_or_else(|| StatementError::Malformed("sub".into()))?
         .to_owned();
-    let kid: [u8; 32] = s
-        .kid()
-        .and_then(|k| k.try_into().ok())
-        .ok_or(CoseError::BadKid)?;
+    // The kid is the key, in the normal form of the declared algorithm.
+    let key = s.kid_key()?;
+    let kid = key.kid();
     let payload = s.payload.as_ref().ok_or(CoseError::DetachedPayload)?;
     if payload.len() != 32 {
         return Err(StatementError::Malformed("payload is not 32 bytes".into()));
@@ -126,6 +131,7 @@ pub fn parse_statement(raw: &[u8]) -> Result<(StatementInfo, CoseSign1), Stateme
         iss,
         sub,
         kid,
+        key,
         record_id: hex::encode(payload),
     };
     Ok((info, s))
@@ -135,11 +141,11 @@ pub fn parse_statement(raw: &[u8]) -> Result<(StatementInfo, CoseSign1), Stateme
 mod tests {
     use super::*;
     use crate::record::{Disposition, RecordBuilder, verdict};
+    use brutor_cose::key::{LocalKey, ready};
     use serde_json::json;
 
-    #[test]
-    fn seal_parse_verify_and_mismatch() {
-        let mut b = RecordBuilder::new("mcp/1", "tenant", "2026-09-19T00:00:00Z");
+    fn denied(action: &str) -> (Value, String) {
+        let mut b = RecordBuilder::new(action, "tenant", "2026-09-19T00:00:00Z");
         b.verdict = verdict::DENIED.into();
         b.disposition = Some(Disposition {
             decision: "reject".into(),
@@ -148,26 +154,55 @@ mod tests {
             authority: None,
             reason_digest: None,
         });
-        let (rec, id) = b.seal().unwrap();
-        let key = SigningKey::from_bytes(&[11u8; 32]);
-        let raw = seal_record(&rec, "urn:brutor:deployment:dev", "ai-system:sys-1", &key).unwrap();
+        b.seal().unwrap()
+    }
+
+    #[test]
+    fn seal_parse_verify_and_mismatch() {
+        let (rec, id) = denied("mcp/1");
+        let key = LocalKey::ed25519(&[11u8; 32]);
+        let raw = ready(seal_record(
+            &rec,
+            "urn:brutor:deployment:dev",
+            "ai-system:sys-1",
+            &key,
+        ))
+        .unwrap()
+        .unwrap();
         assert!(
             raw.len() < 260,
             "statement should be small, got {}",
             raw.len()
         );
-        let info = verify_record_statement(&raw, &rec, &key.verifying_key()).unwrap();
+        let info = verify_record_statement(&raw, &rec, key.public_key()).unwrap();
         assert_eq!(info.record_id, id);
         assert_eq!(info.iss, "urn:brutor:deployment:dev");
-        assert_eq!(info.kid, key.verifying_key().to_bytes());
+        assert_eq!(info.kid, key.public_key().kid());
 
         let mut other = rec.clone();
         other["verdict"] = json!("executed");
         assert!(matches!(
-            verify_record_statement(&raw, &other, &key.verifying_key()),
+            verify_record_statement(&raw, &other, key.public_key()),
             Err(StatementError::PayloadMismatch)
         ));
-        let wrong = SigningKey::from_bytes(&[12u8; 32]);
-        assert!(verify_record_statement(&raw, &rec, &wrong.verifying_key()).is_err());
+        let wrong = LocalKey::ed25519(&[12u8; 32]);
+        assert!(verify_record_statement(&raw, &rec, wrong.public_key()).is_err());
+    }
+
+    #[test]
+    fn es256_statements_name_their_p256_key() {
+        let (rec, id) = denied("mcp/2");
+        let key = LocalKey::p256(&[13u8; 32]).unwrap();
+        let raw = ready(seal_record(&rec, "urn:brutor:deployment:dev", "s", &key))
+            .unwrap()
+            .unwrap();
+        let (info, s) = parse_statement(&raw).unwrap();
+        assert_eq!(s.alg(), Some(alg::ES256));
+        assert_eq!(info.key, *key.public_key());
+        assert_eq!(info.kid.len(), brutor_cose::key::P256_KID_LEN);
+        let v = verify_record_statement(&raw, &rec, &info.key).unwrap();
+        assert_eq!(v.record_id, id);
+        let ed = LocalKey::ed25519(&[11u8; 32]);
+        assert!(verify_record_statement(&raw, &rec, ed.public_key()).is_err());
     }
 }

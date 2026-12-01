@@ -13,6 +13,35 @@
 //! prefix lists. It is the proof that the full assembly, with the portal's
 //! prefixes registered by the builder, resolves tenants as the gateway did
 //! before. What changed on purpose is listed in [`TIGHTENED`].
+//! Recorded again on purpose when a credential became bound to its own tenant
+//! and a suspended tenant was refused wherever a tenant is resolved: six
+//! cells were added to every row, and the rows answer the binding (1,861
+//! cells); the portal's knowledge-base connector list authenticates its
+//! caller (its row, 21 cells). Three rows were added (`GET /ready` and the portal's two
+//! self-registration routes).
+//! Two rows were added when the route table came to cover every router the
+//! application mounts: the tenants' token key set and the API document
+//! viewer's files (`/docs/{*rest}`). No recorded row changed.
+//! Seven rows were recorded again when a subject that is no end user (an
+//! administrator's session, a platform key) stopped being answered 503 for
+//! the group memberships it cannot hold: the MCP routes answer 403 and the
+//! one-model route 404, as for a caller no group grants (21 cells, the same
+//! change as in the credential matrix). No other cell changed.
+//! The Portal's acknowledge route (`POST /v1/portal/alerts/{alert_id}/acknowledge`)
+//! was deleted, and its row with it; every other row, the "(no route)" rows
+//! included, kept its recorded value. No other cell changed.
+//! 43 rows were added with the credential matrix's (the routes mounted
+//! since, and rows the table listed and the recording lacked); two rows of
+//! deleted routes left, and `GET (no route) /v1/auth/info` with them (the
+//! path is routed). Fifteen rows were recorded again, each for a change made
+//! on purpose: `/health`, `/healthz` and `/v1/version` (a credential is
+//! answered; the version's rule resolves a tenant), the seven MCP and vMCP
+//! routes and the two MCP health probes (a tenant is resolved when the
+//! request names one, and the route takes it from the server id for its
+//! answer to a call with no credential), `POST /v1/proxy/skills/execute`
+//! (a caller of no group is refused before the lookup), the enrolment step
+//! (its token from the body or the sign-in cookie) and
+//! `GET (no route) /v1/runs` (`/v1/runs` has a rule). No other cell changed.
 //!
 //! ## What a cell is
 //!
@@ -32,12 +61,21 @@
 //! [`CELLS`]: no tenant named at all; `X-Tenant-ID` of a tenant that is
 //! valid, unknown, suspended, on an expired trial, on a running trial; a
 //! tenant named only by an API key (valid, bearer form, unknown, of a
-//! suspended tenant); a tenant in a verified token (`X-Gateway-Authorization`)
-//! alone, and disagreeing with the header in each direction; an expired
-//! token beside a header; a token in `Authorization` only (the layer does
-//! not read it); a header beside a key of another tenant. And, with the
-//! table gone, a tenant whose status cannot be read and a key that cannot
-//! be looked up.
+//! suspended tenant); a tenant administrator's session
+//! (`X-Gateway-Authorization` or `Authorization`) alone, agreeing with the
+//! header, and disagreeing with it in every direction; a suspended tenant's
+//! session alone; an expired token beside a header; a header beside a key
+//! of another tenant. And, with the table gone, a tenant whose status
+//! cannot be read and a key that cannot be looked up.
+//!
+//! ## The binding guard
+//!
+//! [`binding_faults`] holds the recording, and every live run, to the rule
+//! that a credential is served for its own tenant only: no cell whose
+//! credential belongs to another tenant than the header names
+//! ([`Resolves::Mismatch`]) is answered 2xx or 3xx on any surface, and no
+//! cell whose credential is a suspended tenant's is, except on the surfaces
+//! [`TENANT_LESS`] lists with their reason.
 //!
 //! ## Paths no route serves
 //!
@@ -47,6 +85,9 @@
 //!
 //! Re-record (only on purpose, and say why in the change):
 //! `TENANT_MATRIX_RECORD=1 cargo nextest run --features db-tests -E 'test(tenant_resolution_matrix)'`
+//! in the Enterprise workspace. It adds the rows of new surfaces and drops
+//! those of surfaces that are gone; a recorded row is never rewritten
+//! ([`rerecorded`]).
 
 use std::collections::BTreeMap;
 
@@ -87,6 +128,9 @@ pub(crate) enum Resolves {
     Suspended,
     TrialOver,
     TrialRunning,
+    /// The credential belongs to another tenant than the one the header
+    /// names: refused by the layer on every surface.
+    Mismatch,
 }
 
 pub(crate) struct Cell {
@@ -110,12 +154,21 @@ pub(crate) const CELLS: &[Cell] = &[
     cell("api_key_unknown", Resolves::Nothing),
     cell("api_key_of_suspended", Resolves::Suspended),
     cell("token", Resolves::Valid),
-    cell("token_valid_header_suspended", Resolves::Valid),
-    cell("token_suspended_header_valid", Resolves::Suspended),
-    cell("token_unknown_header_valid", Resolves::Ghost),
+    cell("token_header_valid", Resolves::Valid),
+    cell("token_valid_header_suspended", Resolves::Mismatch),
+    cell("token_suspended_header_valid", Resolves::Mismatch),
+    cell("token_unknown_header_valid", Resolves::Mismatch),
+    // Two valid tenants: the token's and the header's.
+    cell("token_header_other", Resolves::Mismatch),
+    cell("token_in_authorization_header_other", Resolves::Mismatch),
+    // An expired token is no credential: the header's tenant.
     cell("token_expired_header_valid", Resolves::Valid),
-    cell("token_in_authorization_only", Resolves::Nothing),
-    cell("header_suspended_key_valid", Resolves::Suspended),
+    // The layer reads a session in `Authorization` as authentication does.
+    cell("token_in_authorization_only", Resolves::Valid),
+    cell("token_suspended", Resolves::Suspended),
+    cell("token_suspended_in_authorization", Resolves::Suspended),
+    cell("header_suspended_key_valid", Resolves::Mismatch),
+    cell("api_key_header_other", Resolves::Mismatch),
     // Workload identity: an agent's own token in
     // `Authorization`. The layer does not read it: the tenant is the
     // header's, and without a header no tenant is named.
@@ -136,12 +189,59 @@ pub(crate) struct World {
     _workload: surfaces::WorkloadWorld,
 }
 
+/// A session token of `tenant`: a tenant administrator's, whose session
+/// [`seed_session`] made (for a tenant that exists), so that the cells see
+/// the tenant rules and not a session refusal.
 pub(crate) fn token(tenant: &str, expires_in: i64) -> String {
-    let now = common::db_now().timestamp();
+    let now = common::db_now().unix_seconds();
     surfaces::sign(&json!({
-        "typ": "gateway", "user_id": "svc-1", "username": "service", "tenant_id": tenant,
+        "typ": "admin", "admin_type": "tenant", "jti": session_of(tenant),
+        "user_id": admin_of(tenant), "username": "admin", "tenant_id": tenant,
         "exp": now + expires_in, "iat": now - 7200,
     }))
+}
+
+fn admin_of(tenant: &str) -> String {
+    format!("tr-admin-{tenant}")
+}
+
+fn session_of(tenant: &str) -> String {
+    format!("tr-session-{tenant}")
+}
+
+/// A tenant administrator of `tenant` with a live session: the one
+/// [`token`] names.
+async fn seed_session(pool: &PgPool, tenant: &str) {
+    let (admin, role) = (admin_of(tenant), format!("tr-role-{tenant}"));
+    sqlx::query(
+        "INSERT INTO tenant_roles (id, tenant_id, name, is_system) VALUES ($1, $2, $1, false)",
+    )
+    .bind(&role)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .expect("role");
+    sqlx::query(
+        "INSERT INTO tenant_admins (id, tenant_id, role_id, username, email, password_hash, \
+         is_active, failed_login_attempts, totp_enabled) \
+         VALUES ($1, $2, $3, $1, $1 || '@test.local', 'x', true, 0, false)",
+    )
+    .bind(&admin)
+    .bind(tenant)
+    .bind(&role)
+    .execute(pool)
+    .await
+    .expect("tenant admin");
+    sqlx::query(
+        "INSERT INTO tenant_admin_sessions (id, tenant_id, admin_id, token_hash, risk_score, \
+         expires_at, is_active) VALUES ($1, $2, $3, 'h', 0.0, NOW() + interval '1 hour', true)",
+    )
+    .bind(session_of(tenant))
+    .bind(tenant)
+    .bind(&admin)
+    .execute(pool)
+    .await
+    .expect("tenant admin session");
 }
 
 pub(crate) fn headers(cell: &str, world: &World) -> Vec<(&'static str, String)> {
@@ -169,6 +269,23 @@ pub(crate) fn headers(cell: &str, world: &World) -> Vec<(&'static str, String)> 
         )],
         "api_key_of_suspended" => vec![("x-api-key", world.suspended_api_key.clone())],
         "token" => vec![gateway(token(VALID, 3600))],
+        "token_header_valid" => vec![gateway(token(VALID, 3600)), tenant(VALID)],
+        "token_header_other" => vec![gateway(token(VALID, 3600)), tenant(surfaces::OTHER_TENANT)],
+        "token_in_authorization_header_other" => vec![
+            ("authorization", format!("Bearer {}", token(VALID, 3600))),
+            tenant(surfaces::OTHER_TENANT),
+        ],
+        "token_suspended" => vec![gateway(token(SUSPENDED, 3600))],
+        "token_suspended_in_authorization" => {
+            vec![(
+                "authorization",
+                format!("Bearer {}", token(SUSPENDED, 3600)),
+            )]
+        }
+        "api_key_header_other" => vec![
+            ("x-api-key", world.api_key.clone()),
+            tenant(surfaces::OTHER_TENANT),
+        ],
         "token_valid_header_suspended" => vec![gateway(token(VALID, 3600)), tenant(SUSPENDED)],
         "token_suspended_header_valid" => vec![gateway(token(SUSPENDED, 3600)), tenant(VALID)],
         "token_unknown_header_valid" => vec![gateway(token(GHOST, 3600)), tenant(VALID)],
@@ -217,6 +334,9 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
     .execute(pool)
     .await
     .expect("trial running");
+    for tenant in [VALID, SUSPENDED] {
+        seed_session(pool, tenant).await;
+    }
     common::seed_resource_group(pool, "rg-tr-suspended", SUSPENDED).await;
     let suspended_api_key =
         common::seed_api_key(pool, SUSPENDED, "rg-tr-suspended", None, "tr-suspended").await;
@@ -230,10 +350,6 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
 // ---------------------------------------------------------------------------
 // The surfaces
 // ---------------------------------------------------------------------------
-
-/// The API document and its viewer: routes of the application that no
-/// route module declares (`openapi::docs_router`).
-pub(crate) const DOCS: &[&str] = &["/docs", "/docs/", "/api-docs/openapi.json"];
 
 /// Paths no route serves: a prefix nobody knows, and near misses of the
 /// prefixes the layer does know (a prefix is a prefix, not a word).
@@ -260,7 +376,6 @@ pub(crate) const UNROUTED: &[&str] = &[
     "/v1/public",
     "/v1/public/nothing-here",
     "/v1/publicity",
-    "/v1/auth/info",
     "/a2a",
     "/.well-known/nothing",
     "/health/deep",
@@ -283,13 +398,6 @@ pub(crate) fn surfaces_of(shard: usize) -> Vec<Surface> {
             route: Some(route),
         })
         .collect();
-    for path in DOCS {
-        all.push(Surface {
-            name: format!("GET {path}"),
-            uri: (*path).to_string(),
-            route: None,
-        });
-    }
     for path in UNROUTED {
         all.push(Surface {
             name: format!("GET (no route) {path}"),
@@ -333,6 +441,7 @@ pub(crate) type Matrix = BTreeMap<String, BTreeMap<String, String>>;
 
 pub(crate) const NO_TENANT: &str = "401 layer:no_tenant";
 pub(crate) const TENANT_NOT_FOUND: &str = "403 layer:tenant_not_found";
+pub(crate) const TENANT_MISMATCH: &str = "403 layer:tenant_mismatch";
 
 pub(crate) fn blocked(code: &str, message: &str) -> String {
     format!("403 layer:blocked {code}: {message}")
@@ -366,6 +475,18 @@ pub(crate) fn outcome(status: u16, body: &[u8]) -> String {
         .and_then(|j| j.get("message"))
         .and_then(|m| m.as_str());
     let fields = json.as_ref().and_then(|j| j.as_object()).map(|o| o.len());
+    // The layer's refusal of a credential of another tenant than the one
+    // the request names.
+    if status == 403
+        && fields == Some(2)
+        && json
+            .as_ref()
+            .and_then(|j| j.get("code"))
+            .and_then(|c| c.as_str())
+            == Some("tenant_mismatch")
+    {
+        return TENANT_MISMATCH.to_string();
+    }
     // The layer's block: its two-field body, with the code it gives — a
     // suspension, or (where the composition gates trials) a trial that is
     // over.
@@ -572,8 +693,113 @@ pub(crate) fn most_restrictive(cell: &str, trials: Trials) -> Option<String> {
         Resolves::TrialOver if trials == Trials::Gated => {
             Some(blocked("trial_expired", TRIAL_MESSAGE))
         }
+        Resolves::Mismatch => Some(TENANT_MISMATCH.to_string()),
         Resolves::Valid | Resolves::TrialRunning | Resolves::TrialOver => None,
     }
+}
+
+fn resolves(cell: &str) -> Option<Resolves> {
+    CELLS.iter().find(|c| c.name == cell).map(|c| c.resolves)
+}
+
+/// The cells whose credential is a suspended tenant's (a session, a key),
+/// with no header naming another tenant.
+pub(crate) const SUSPENDED_PRINCIPAL: &[&str] = &[
+    "api_key_of_suspended",
+    "token_suspended",
+    "token_suspended_in_authorization",
+];
+
+/// The surfaces that answer a suspended tenant's credential: they resolve
+/// no tenant and serve nothing of one. Each with its reason (`*`: a
+/// prefix); the tenant layer's registry lists them as open
+/// (`services::tenant_paths`).
+pub(crate) const TENANT_LESS: &[(&str, &str)] = &[
+    ("/health", "a probe"),
+    ("/healthz", "a probe"),
+    (
+        "/v1/auth/info",
+        "the edition, before a credential: the same for everyone",
+    ),
+    ("/docs", "the API document"),
+    ("/docs/", "the API document"),
+    ("/api-docs/openapi.json", "the API document"),
+    (
+        "/.well-known/brutor-evidence-keys.json",
+        "the public evidence key set, read without a credential",
+    ),
+    (
+        "/.well-known/brutor-token-keys/*",
+        "the public token key set of the tenant in the path, read without a credential: one sent \
+         along is not read",
+    ),
+    (
+        "/.well-known/brutor-session-keys.json",
+        "the session issuers' public key set, read without a credential",
+    ),
+    (
+        "/.well-known/brutor-forwarded-certificate-canary/*",
+        "the gateway's own forwarded-certificate self-test: answers what the hop forwarded, \
+         nothing of a tenant",
+    ),
+    ("/v1/assets/*", "public icons"),
+    (
+        "/v1/public/*",
+        "the theme of the portal's sign-in screen, public",
+    ),
+];
+
+fn tenant_less(path: &str) -> bool {
+    TENANT_LESS.iter().any(|(p, _)| match p.strip_suffix('*') {
+        Some(prefix) => path.starts_with(prefix),
+        None => path == *p,
+    })
+}
+
+/// The binding guard: what in `matrix` serves a credential for a tenant it
+/// does not belong to, or serves a suspended tenant's credential. A
+/// workload token is not among them: the layer cannot know its tenant, and
+/// authentication verifies it against the tenant the route acts for.
+pub(crate) fn binding_faults(matrix: &Matrix) -> Vec<String> {
+    let served = |outcome: &str| outcome.starts_with('2') || outcome.starts_with('3');
+    let mut faults = Vec::new();
+    for (surface, row) in matrix {
+        for (cell, outcome) in row {
+            if resolves(cell) == Some(Resolves::Mismatch) && served(outcome) {
+                faults.push(format!(
+                    "{surface} with {cell}: {outcome} (a credential of another tenant)"
+                ));
+            }
+        }
+        if surface.starts_with("GET (no route) ") {
+            continue;
+        }
+        let path = path_of(surface);
+        for cell in SUSPENDED_PRINCIPAL {
+            if let Some(outcome) = row.get(*cell)
+                && served(outcome)
+                && !tenant_less(&path)
+            {
+                faults.push(format!(
+                    "{surface} with {cell}: {outcome} (a suspended tenant's credential)"
+                ));
+            }
+        }
+    }
+    faults
+}
+
+/// The recording holds the binding rule.
+#[test]
+fn the_recording_serves_no_credential_for_another_tenant() {
+    let faults = binding_faults(&expected_with_tightenings(read_fixture(), Trials::Gated));
+    assert!(
+        faults.is_empty(),
+        "{} cells serve a credential for a tenant it does not belong to, or a suspended \
+         tenant's:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
 }
 
 /// Paths no route serves and no rule was registered for: before the
@@ -596,7 +822,6 @@ pub(crate) const TIGHTENED: &[(&str, &str)] = &[
         "/v1/approvals-report",
         "no rule: the approvals prefix is `/v1/approvals/`",
     ),
-    ("/v1/runs", "no rule: the runs prefix is `/v1/runs/`"),
     ("/v1beta", "no rule: the Gemini prefix is `/v1beta/`"),
     ("/v1/portal", "no rule: the portal prefix is `/v1/portal/`"),
     (
@@ -640,6 +865,34 @@ pub(crate) fn expected_with_tightenings(mut recorded: Matrix, trials: Trials) ->
     recorded
 }
 
+/// The recording after `measured` (a run of the code as it is) is recorded
+/// on it. The recording is the baseline the tightenings are applied to, so
+/// the row of a surface it holds is kept as it is: writing what the code
+/// answers now would record the tightened cells, and the comparison would
+/// tighten them a second time. A surface it does not hold gets the row it
+/// answers now, and a surface that is gone leaves; an unchanged tree recorded
+/// again is unchanged. A [`TIGHTENED`] path the recording does not hold has
+/// no row from before its tightening, and only the code before can record
+/// one: that refuses.
+pub(crate) fn rerecorded(recorded: Matrix, measured: Matrix) -> Matrix {
+    let mut out = Matrix::new();
+    for (surface, row) in measured {
+        if let Some(kept) = recorded.get(&surface) {
+            out.insert(surface, kept.clone());
+            continue;
+        }
+        if let Some(path) = surface.strip_prefix("GET (no route) ") {
+            assert!(
+                !TIGHTENED.iter().any(|(p, _)| *p == path),
+                "{surface} is in TIGHTENED and the recording has no row for it from before its \
+                 tightening: record it on the code before the change"
+            );
+        }
+        out.insert(surface, row);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // What the recording itself says (no database)
 // ---------------------------------------------------------------------------
@@ -669,7 +922,9 @@ pub(crate) fn path_of(surface: &str) -> String {
 /// suspended tenant.
 #[test]
 fn the_recording_shows_the_layers_classes() {
-    let matrix = read_fixture();
+    // What the full assembly answers: the recording with the intended
+    // tightenings applied to the paths no route serves.
+    let matrix = expected_with_tightenings(read_fixture(), Trials::Gated);
     assert!(matrix.len() > 150, "{} surfaces", matrix.len());
     for (surface, row) in &matrix {
         let path = path_of(surface);
@@ -678,62 +933,70 @@ fn the_recording_shows_the_layers_classes() {
         let refuses_no_tenant = row["none"] == NO_TENANT;
         let blocks_suspended = row["header_suspended"].starts_with("403 layer:blocked");
         let refuses_unknown = row["header_unknown"] == TENANT_NOT_FOUND;
-        // Before the registry: the three lists.
-        let open = ["/health", "/healthz", "/v1/version", "/v1/auth/info"].contains(&path)
+        // The paths that resolve no tenant, each listed with its reason in
+        // the registry.
+        let open = [
+            "/health",
+            "/healthz",
+            "/ready",
+            "/v1/auth/info",
+            "/docs",
+            "/api-docs/openapi.json",
+            "/.well-known/brutor-evidence-keys.json",
+            "/.well-known/brutor-session-keys.json",
+        ]
+        .contains(&path)
             || [
+                "/docs/",
                 "/v1/proxy/oauth/",
                 "/.well-known/agent-card/",
                 "/.well-known/a2a-jwks/",
+                "/.well-known/brutor-token-keys/",
+                "/.well-known/brutor-forwarded-certificate-canary/",
                 "/a2a/",
                 "/v1/public/",
-                // Added with the filesystem media store: a
-                // signed download link is its own credential and names its
-                // tenant.
+                "/v1/assets/",
+                // A signed download link is its own credential and names
+                // its tenant.
                 "/v1/media/",
             ]
             .iter()
             .any(|p| path.starts_with(p));
-        let required = path.starts_with("/v1/proxy/") || path.starts_with("/v1/messages");
-        let runtime = required
-            || path.starts_with("/v1/portal/")
-            || path.starts_with("/v1/approvals/")
-            || (path.starts_with("/v1/runs/") && path.ends_with("/feedback"))
-            || path.starts_with("/v1beta/");
+        // The token exchange, and the control plane's token verification,
+        // retrieval preview, guardrail test, prompt-cache pattern check and
+        // runtime-hooks status: a tenant is required.
+        let identity = path == "/v1/auth/token"
+            || path.starts_with("/v1/internal/identity/")
+            || path.starts_with("/v1/internal/kb/")
+            || path == "/v1/internal/guardrails/test"
+            || path == "/v1/internal/prompt-cache/validate-patterns"
+            || path == "/v1/internal/runtime-hooks/status";
+        // A path nobody registered gets the most restrictive rule.
+        let unregistered =
+            surface.starts_with("GET (no route) ") && TIGHTENED.iter().any(|(p, _)| *p == path);
+        // The governed MCP and vMCP routes resolve a tenant when the request
+        // names one: a standard MCP client names none before it has
+        // authorized (the route takes it from the server id).
+        let mcp = path.starts_with("/v1/proxy/mcp/") || path.starts_with("/v1/proxy/vmcp/");
+        let required = (path.starts_with("/v1/proxy/") && !mcp)
+            || path.starts_with("/v1/messages")
+            || identity
+            || unregistered;
         assert_eq!(refuses_no_tenant, !open && required, "{surface}: none");
-        assert_eq!(blocks_suspended, !open && runtime, "{surface}: suspended");
+        // A suspended tenant is refused wherever a tenant is resolved.
+        assert_eq!(blocks_suspended, !open, "{surface}: suspended");
         assert_eq!(refuses_unknown, !open, "{surface}: unknown tenant");
-        // The same tenant, however it is named, is treated the same.
-        assert_eq!(
-            row["header_suspended"].starts_with("403 layer:blocked"),
-            row["api_key_of_suspended"].starts_with("403 layer:blocked"),
-            "{surface}"
-        );
-        // A verified token's tenant wins over the header's, both ways.
-        assert_eq!(
-            row["token_suspended_header_valid"].starts_with("403 layer:blocked"),
-            blocks_suspended,
-            "{surface}"
-        );
-        assert!(
-            !row["token_valid_header_suspended"].starts_with("403 layer:blocked"),
-            "{surface}: the header overrode a verified token"
-        );
-        // A trial that is over blocks where a suspension does, with its own
-        // message; a running trial never does.
-        assert_eq!(
-            row["header_trial_expired"] == blocked("trial_expired", TRIAL_MESSAGE),
-            blocks_suspended,
-            "{surface}"
-        );
-        if blocks_suspended {
-            // A suspension is `tenant_suspended`: the
-            // recording said `trial_expired` for it.
-            for cell in [
-                "header_suspended",
-                "api_key_of_suspended",
-                "header_suspended_key_valid",
-                "token_suspended_header_valid",
-            ] {
+        // The same suspended tenant, however it is named: its header, its
+        // key, its administrator's session in either header.
+        for cell in [
+            "header_suspended",
+            "api_key_of_suspended",
+            "token_suspended",
+            "token_suspended_in_authorization",
+        ] {
+            if open {
+                assert!(!row[cell].contains("layer:"), "{surface}: {cell}");
+            } else {
                 assert_eq!(
                     row[cell],
                     blocked("tenant_suspended", SUSPENSION_REASON),
@@ -741,6 +1004,23 @@ fn the_recording_shows_the_layers_classes() {
                 );
             }
         }
+        // A credential of another tenant than the header names is refused
+        // by the layer, on every surface, open ones included.
+        for cell in CELLS.iter().filter(|c| c.resolves == Resolves::Mismatch) {
+            assert_eq!(row[cell.name], TENANT_MISMATCH, "{surface}: {}", cell.name);
+        }
+        // An agreeing header is no refusal, and a session is read in
+        // either header.
+        for cell in ["token", "token_header_valid", "token_in_authorization_only"] {
+            assert!(!row[cell].contains("layer:"), "{surface}: {cell}");
+        }
+        // A trial that is over blocks where a suspension does, with its own
+        // message; a running trial never does.
+        assert_eq!(
+            row["header_trial_expired"] == blocked("trial_expired", TRIAL_MESSAGE),
+            blocks_suspended,
+            "{surface}"
+        );
         assert!(!row["header_trial_running"].contains("layer:"), "{surface}");
         // What cannot be read is never "no tenant" or "not suspended".
         if !open {
@@ -760,11 +1040,14 @@ fn the_recording_shows_the_layers_classes() {
 // ---------------------------------------------------------------------------
 
 /// The prefixes an extension mounts under a Community prefix (batch
-/// jobs; the knowledge base's connector icons): a Community assembly serves no route under them (the mounted-route
+/// jobs; the knowledge base's connector icons and retrieval preview): a Community assembly serves no route under them (the mounted-route
 /// recordings differ by these and the portal's, `batch_extension.rs`,
 /// `portal_extension.rs`).
-pub(crate) const MOUNTED_BY_AN_EXTENSION: &[&str] =
-    &["/v1/proxy/batch", "/v1/assets/connector-icons"];
+pub(crate) const MOUNTED_BY_AN_EXTENSION: &[&str] = &[
+    "/v1/proxy/batch",
+    "/v1/assets/connector-icons",
+    "/v1/internal/kb",
+];
 
 pub(crate) fn mounted_by_an_extension(path: &str) -> bool {
     MOUNTED_BY_AN_EXTENSION
@@ -772,11 +1055,21 @@ pub(crate) fn mounted_by_an_extension(path: &str) -> bool {
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
-/// Is this a path of the Enterprise portal (its API, and the public theme
-/// its sign-in screen reads)? The Portal extension mounts them and
-/// registers their rules; a Community assembly has neither.
+/// Is this a path whose routes and rule an Enterprise extension mounts and
+/// registers: the portal's (its API, and the public theme its sign-in
+/// screen reads), the runtime hooks' Decision API and its control-plane
+/// view, the prompt cache's pattern check? A Community assembly has
+/// neither.
 pub(crate) fn portal_path(path: &str) -> bool {
-    path.starts_with("/v1/portal/") || path.starts_with("/v1/public/")
+    [
+        "/v1/portal/",
+        "/v1/public/",
+        "/v1/runtime-hooks/",
+        "/v1/internal/runtime-hooks/",
+        "/v1/internal/prompt-cache/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
 }
 
 /// What a Community assembly answers: the recording, except on the portal's
@@ -826,6 +1119,13 @@ pub(crate) fn expected_of_a_community_assembly(recorded: Matrix) -> Matrix {
 
 pub(crate) async fn the_community_shard(pool: PgPool, shard: usize) {
     let matrix = record(&pool, &common::community_app, shard).await;
+    let faults = binding_faults(&matrix);
+    assert!(
+        faults.is_empty(),
+        "a Community assembly serves a credential for a tenant it does not belong to, or a \
+         suspended tenant's:\n{}",
+        faults.join("\n")
+    );
     let recorded = read_fixture_part(shard);
 
     // The rule in its own words first: on a Community assembly a portal
@@ -880,3 +1180,80 @@ community_shards!(
     a_community_assembly_gives_portal_paths_the_most_restrictive_rule_6 = 6,
     a_community_assembly_gives_portal_paths_the_most_restrictive_rule_7 = 7,
 );
+
+// ---------------------------------------------------------------------------
+// Recording again
+// ---------------------------------------------------------------------------
+
+fn row(cells: &[(&str, &str)]) -> BTreeMap<String, String> {
+    cells
+        .iter()
+        .map(|(c, o)| ((*c).to_string(), (*o).to_string()))
+        .collect()
+}
+
+fn recorded_sample() -> Matrix {
+    let mut m = Matrix::new();
+    m.insert(
+        "GET /v1/version".to_string(),
+        row(&[("none", "200 inner"), ("header_unknown", "200 inner")]),
+    );
+    // An unrouted path recorded before its tightening: the router's 404.
+    m.insert(
+        "GET (no route) /v1/unknown".to_string(),
+        row(&[("none", "404 inner"), ("header_unknown", "404 inner")]),
+    );
+    m
+}
+
+/// What a recording run measures on the same tree: the tightened row as the
+/// code answers it now.
+fn measured_sample() -> Matrix {
+    expected_with_tightenings(recorded_sample(), Trials::Gated)
+}
+
+#[test]
+fn recording_an_unchanged_tree_again_changes_nothing() {
+    let once = rerecorded(recorded_sample(), measured_sample());
+    assert_eq!(once, recorded_sample());
+    assert_eq!(rerecorded(once.clone(), measured_sample()), once);
+    // And the comparison still applies the tightening once.
+    assert!(
+        differences(
+            &expected_with_tightenings(once, Trials::Gated),
+            &measured_sample()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn recording_a_new_route_adds_only_its_row_and_a_gone_one_leaves() {
+    let mut measured = measured_sample();
+    measured.insert(
+        "GET /v1/new".to_string(),
+        row(&[
+            ("none", "401 layer:no_tenant"),
+            ("header_unknown", "403 layer:tenant_not_found"),
+        ]),
+    );
+    measured.remove("GET /v1/version");
+    let got = rerecorded(recorded_sample(), measured.clone());
+    let mut want = recorded_sample();
+    want.remove("GET /v1/version");
+    want.insert("GET /v1/new".to_string(), measured["GET /v1/new"].clone());
+    assert_eq!(got, want);
+    assert_eq!(rerecorded(got.clone(), measured), got);
+}
+
+#[test]
+#[should_panic(expected = "TIGHTENED")]
+fn a_tightened_path_with_no_recording_before_its_tightening_is_refused() {
+    let mut measured = measured_sample();
+    measured.insert(
+        // A path TIGHTENED lists (`/v1/runs` left it when it got a rule).
+        "GET (no route) /v1/proxy".to_string(),
+        row(&[("none", "401 layer:no_tenant")]),
+    );
+    rerecorded(recorded_sample(), measured);
+}

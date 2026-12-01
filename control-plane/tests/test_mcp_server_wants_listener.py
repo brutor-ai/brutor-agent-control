@@ -57,6 +57,7 @@ class _FakeMCPServer:
         self.auth_type = "none"
         self.auth_token = None
         self.idp_id = None
+        self.service_oauth_client_id = None
         self.timeout = 30.0
         self.max_concurrent_requests = None
         self.enabled = True
@@ -70,6 +71,8 @@ class _FakeMCPServer:
         self.tenant_limits = None
         self.tenant_governance = None
         self.region = None
+        self.tool_pricing = None
+        self.trusted_fact_source = False
         # AI Resource version + authorship block. Present on the
         # real model; the shim has to carry them too or `to_response`
         # raises before it reaches the field under test.
@@ -85,6 +88,12 @@ class _FakeMCPServer:
 
     def get_health_status_dict(self):
         return None
+
+    def tool_fact_trust(self):
+        return {}
+
+    def tool_pricing_fields(self):
+        return {}
 
 
 @pytest.mark.parametrize(

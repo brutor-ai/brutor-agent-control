@@ -48,7 +48,7 @@ import {
     communityNavigation,
     communityScreens,
 } from '../../test/communityComposition';
-import { plane, resetControlPlane, SYSTEM_ADMIN, TENANT_ADMIN, TOKEN } from '../../test/controlPlane';
+import { CSRF, holdCookie, plane, resetControlPlane, sessionAnswer, SYSTEM_ADMIN, TENANT_ADMIN } from '../../test/controlPlane';
 import { NOT_SOURCE_DIRS, enterpriseUnderTest, importedPaths, scanRoots, sourceFile, sourceName } from '../../test/sourceRoots';
 import { resolveScreen } from '../screens';
 
@@ -58,15 +58,17 @@ import { resolveScreen } from '../screens';
 
 const CATALOG = 'platform:catalog:manage';
 
+/** The browser holds a session of `adminType` (its cookie), whose `/me` answers `user`. */
 function store(adminType: string | null, user: Record<string, unknown>): void {
-    localStorage.setItem('gateway_auth_token', TOKEN);
-    localStorage.setItem('gateway_user', JSON.stringify(user));
-    if (adminType !== null) localStorage.setItem('gateway_admin_type', adminType);
-    if (typeof user.tenant_id === 'string') localStorage.setItem('gateway_tenant_id', user.tenant_id);
+    holdCookie(adminType, typeof user.tenant_id === 'string' ? user.tenant_id : null);
+    plane.me = user;
 }
 
-const SESSION_KEYS = ['gateway_auth_token', 'gateway_user', 'gateway_admin_type', 'gateway_tenant_id'];
-const storedSession = () => SESSION_KEYS.filter((key) => localStorage.getItem(key) !== null);
+/** What is left of a session: its cookie, and anything the page stored. Nothing, after one is refused. */
+const storedSession = () => [
+    ...(plane.session ? ['cookie'] : []),
+    ...Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i) ?? '').filter((key) => /token|auth|session|gateway_/i.test(key)),
+];
 
 async function settled(): Promise<void> {
     for (let i = 0; i < 5; i++) {
@@ -151,11 +153,12 @@ describe('signing in, in the Community composition', () => {
         await settled();
         expect(screen.getByTestId('screen')).toHaveTextContent('MissionControlDashboard');
         expect(plane.requests.filter((r) => r.startsWith('POST'))).toEqual(['POST /v1/admin/users/tenant/login']);
-        expect(localStorage.getItem('gateway_admin_type')).toBe('tenant');
+        expect(plane.session?.admin_type).toBe('tenant');
+        expect(storedSession()).toEqual(['cookie']);
     });
 
     it('an answer for another kind of administrator is not a session', async () => {
-        plane.tenantLogin = { access_token: TOKEN, admin: SYSTEM_ADMIN };
+        plane.tenantLogin = sessionAnswer(SYSTEM_ADMIN);
         mountCommunity();
         await signInForm();
         submitPassword();
@@ -166,11 +169,11 @@ describe('signing in, in the Community composition', () => {
     });
 
     it.each([
-        ['names another kind in the admin', { token: TOKEN, admin: SYSTEM_ADMIN }],
-        ['names another kind beside the admin', { token: TOKEN, admin_type: 'system', admin: { username: 'x' } }],
-        ['names a kind that is not a string', { token: TOKEN, admin: { username: 'x', admin_type: 7 } }],
+        ['names another kind in the admin', sessionAnswer(SYSTEM_ADMIN)],
+        ['names another kind beside the admin', sessionAnswer({ username: 'x' }, { admin_type: 'system' })],
+        ['names a kind that is not a string', sessionAnswer({ username: 'x', admin_type: 7 })],
     ])('a second-factor answer that %s is not a session', async (_what, answer) => {
-        plane.tenantLogin = { requires_2fa: true, temp_token: 'tmp', tenant_id: 'acme' };
+        plane.tenantLogin = { requires_2fa: true, tenant_id: 'acme' };
         plane.secondFactor = answer;
         mountCommunity();
         await signInForm();
@@ -200,16 +203,15 @@ describe('a stored session, in the Community composition', () => {
         ['of a kind nobody knows', 'root', { ...TENANT_ADMIN, admin_type: 'root' }],
         ['whose kind the control plane states as something that is not a string', 'tenant', { ...TENANT_ADMIN, admin_type: ['tenant'] }],
         ['whose kind nothing states', null, { ...TENANT_ADMIN, admin_type: undefined }],
-    ])('%s, is not signed in and is cleared', async (_what, storedType, answered) => {
+    ])('%s, is not signed in and is signed out', async (_what, storedType, answered) => {
         store(storedType, answered);
-        plane.me = answered;
         mountCommunity();
         await signInForm();
         await settled();
         expect(shell()).toBeNull();
         expect(storedSession()).toEqual([]);
-        // Nothing was asked on its behalf after the check.
-        expect(plane.requests).toEqual(['GET /v1/admin/users/me']);
+        // Nothing was asked on its behalf after the check but its sign-out.
+        expect(plane.requests).toEqual(['GET /v1/admin/session', 'GET /v1/admin/users/me', 'POST /v1/admin/users/logout']);
     });
 });
 
@@ -235,35 +237,34 @@ describe('the auth context, without a provider of principals', () => {
     it('cannot sign anyone in as a system administrator, and asks the control plane nothing', async () => {
         const { login } = await mountAuth();
         await expect(login('sysadmin', 'secret', 'system')).rejects.toThrow('Sign-in refused: unknown administrator type');
-        expect(plane.requests).toEqual([]);
+        // Only whether the browser held a session, when it started.
+        expect(plane.requests).toEqual(['GET /v1/admin/session']);
         expect(storedSession()).toEqual([]);
         expect(auth?.user).toBeNull();
     });
 
     it('does not complete a second factor as a system administrator', async () => {
         const { complete2FALogin } = await mountAuth();
-        expect(() => complete2FALogin({ token: TOKEN, admin: SYSTEM_ADMIN }, 'system')).toThrow(
+        expect(() => complete2FALogin({ csrf_token: CSRF, admin: SYSTEM_ADMIN }, 'system')).toThrow(
             'Sign-in refused: unknown administrator type',
         );
         expect(storedSession()).toEqual([]);
     });
 
-    it('the token of a stored session it refuses is not used again', async () => {
+    it('a session it refuses is signed out and not used again', async () => {
         store('system', SYSTEM_ADMIN);
-        plane.me = SYSTEM_ADMIN;
         const { gatewayClient } = await mountAuth();
         expect(auth?.isAuthenticated).toBe(false);
-        expect(plane.withToken).toEqual(['GET /v1/admin/users/me']);
+        expect(plane.withSession).toEqual(['GET /v1/admin/session', 'GET /v1/admin/users/me', 'POST /v1/admin/users/logout']);
 
         await gatewayClient.request('/v1/admin/anything');
-        expect(plane.requests).toEqual(['GET /v1/admin/users/me', 'GET /v1/admin/anything']);
-        expect(plane.withToken).toEqual(['GET /v1/admin/users/me']);
+        expect(plane.requests[plane.requests.length - 1]).toBe('GET /v1/admin/anything');
+        expect(plane.withSession).not.toContain('GET /v1/admin/anything');
     });
 
     it('a tenant administrator with the system administrator’s marks holds only what its session lists', async () => {
         const admin = { ...TENANT_ADMIN, roles: ['super_admin'] };
         store('tenant', admin);
-        plane.me = admin;
         const context = await mountAuth();
         expect(context.isAuthenticated).toBe(true);
         expect(context.principal).toBeNull();
@@ -278,7 +279,6 @@ describe('the sidebar of the installation’s administrator, in the Community co
     async function signedInWith(permissions: string[]): Promise<void> {
         const admin = { ...TENANT_ADMIN, permissions };
         store('tenant', admin);
-        plane.me = admin;
         mountCommunity();
         await waitFor(() => expect(shell()).not.toBeNull());
         await settled();
@@ -313,7 +313,6 @@ describe('the catalog entries where everything is mounted', () => {
     async function tenantAdminWith(permissions: string[]): Promise<void> {
         const admin = { ...TENANT_ADMIN, permissions };
         store('tenant', admin);
-        plane.me = admin;
         render(<AppShell composition={everything} />);
         await waitFor(() => expect(shell()).not.toBeNull());
         await settled();
@@ -342,7 +341,8 @@ describe('the API client of the Community modules alone', () => {
         const client = new CommunityApiClient('http://cp.test') as CommunityApiClient & Pick<GatewayApiClient, 'login'>;
         const asked = { username: 'sysadmin', password: 'secret', adminType: 'system' };
         const result = await client.login(asked);
-        expect(plane.requests).toEqual(['POST /v1/admin/users/tenant/login']);
+        // The sign-in, then whether the browser kept its cookie.
+        expect(plane.requests).toEqual(['POST /v1/admin/users/tenant/login', 'GET /v1/admin/session']);
         expect(result.admin_type).toBe('tenant');
     });
 
@@ -352,7 +352,7 @@ describe('the API client of the Community modules alone', () => {
         const naming = readdirSync(dir)
             .filter((file) => file === 'base.ts' || community.has(file))
             .filter((file) => /admin\/users\/system|system\/login/.test(readFileSync(path.join(dir, file), 'utf8')));
-        expect(community.size).toBe(30);
+        expect(community.size).toBe(34);
         expect(naming).toEqual([]);
     });
 });

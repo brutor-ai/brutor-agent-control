@@ -25,6 +25,18 @@ PLANE_ALL = "all"
 _PLANE_TO_SOURCE = {PLANE_GOVERNED: "gateway", PLANE_OBSERVED: "observed"}
 
 
+#: Mission Control's rankings (AI models, MCP servers, agent cards) answer
+#: their TOP_RANKED most-called rows, each beside `<ranking>_total`, the
+#: number of rows it ranked, so the console can say "Top 8 of N".
+TOP_RANKED = 8
+
+
+def _top_ranked(ranked: List[Dict[str, Any]]) -> tuple:
+    """The first TOP_RANKED rows of a ranking, most called first, and how
+    many rows it holds."""
+    return ranked[:TOP_RANKED], len(ranked)
+
+
 def source_for_plane(plane: Optional[str]) -> Optional[str]:
     """Map a plane ('governed'|'observed'|'all'|None) to a proxy_metrics.source
     value, or None for "no filter" (all planes)."""
@@ -437,7 +449,9 @@ class UnifiedProxyMetricsService:
                     "mcp_methods": {},
                     "mcp_tool_calls": {},
                     "top_mcp_servers": [],
+                    "top_mcp_servers_total": 0,
                     "top_llm_models": [],
+                    "top_llm_models_total": 0,
                     "llm_economics": {
                         "prompt_tokens": 0,
                         "completion_tokens": 0,
@@ -454,6 +468,7 @@ class UnifiedProxyMetricsService:
                     },
                     "a2a_capabilities": {},
                     "top_a2a_agents": [],
+                    "top_a2a_agents_total": 0,
                     "a2a_overview": {
                         "total_requests": 0,
                         "successful_requests": 0,
@@ -592,19 +607,19 @@ class UnifiedProxyMetricsService:
                 for m in db.query(LLModel.id, LLModel.name, LLModel.model_name).filter(LLModel.id.in_(list(llm_model_counts.keys()))).all():
                     llm_model_names[m.id] = {"name": m.name, "model_name": m.model_name}
 
-            top_mcp_servers = [
+            top_mcp_servers, top_mcp_servers_total = _top_ranked([
                 {"server_id": sid, "server_name": mcp_server_names.get(sid, sid), "request_count": cnt}
-                for sid, cnt in sorted(mcp_server_counts.items(), key=lambda x: x[1], reverse=True)[:8]
-            ]
-            top_llm_models = [
+                for sid, cnt in sorted(mcp_server_counts.items(), key=lambda x: x[1], reverse=True)
+            ])
+            top_llm_models, top_llm_models_total = _top_ranked([
                 {
                     "model_id": mid,
                     "model_name": llm_model_names.get(mid, {}).get("model_name", mid),
                     "name": llm_model_names.get(mid, {}).get("name", mid),
                     "request_count": cnt,
                 }
-                for mid, cnt in sorted(llm_model_counts.items(), key=lambda x: x[1], reverse=True)[:8]
-            ]
+                for mid, cnt in sorted(llm_model_counts.items(), key=lambda x: x[1], reverse=True)
+            ])
 
             # Usage patterns — grouped on the writer-stamped columns
             requests_by_hour = {
@@ -688,6 +703,7 @@ class UnifiedProxyMetricsService:
                 a2a_capabilities, top_a2a_agents, a2a_overview = self._aggregate_a2a(
                     db, tenant_id, start_time, server_id, end_time=end_time
                 )
+            top_a2a_agents, top_a2a_agents_total = _top_ranked(top_a2a_agents)
 
             # ── Media aggregation ─────────────────────────────────────
             # Image / TTS / STT / video routes write typed billing-
@@ -742,11 +758,14 @@ class UnifiedProxyMetricsService:
                 "mcp_methods": mcp_methods_formatted,
                 "mcp_tool_calls": mcp_tool_calls_formatted,
                 "top_mcp_servers": top_mcp_servers,
+                "top_mcp_servers_total": top_mcp_servers_total,
                 "top_llm_models": top_llm_models,
+                "top_llm_models_total": top_llm_models_total,
                 "llm_economics": llm_economics,
                 "media_usage": media_usage,
                 "a2a_capabilities": a2a_capabilities,
                 "top_a2a_agents": top_a2a_agents,
+                "top_a2a_agents_total": top_a2a_agents_total,
                 "a2a_overview": a2a_overview,
                 "usage_patterns": {
                     "peak_hour": peak_hour,
@@ -768,7 +787,9 @@ class UnifiedProxyMetricsService:
                 "mcp_methods": {},
                 "mcp_tool_calls": {},
                 "top_mcp_servers": [],
+                "top_mcp_servers_total": 0,
                 "top_llm_models": [],
+                "top_llm_models_total": 0,
                 "llm_economics": {},
                 "media_usage": {
                     "request_count": 0,
@@ -777,6 +798,7 @@ class UnifiedProxyMetricsService:
                 },
                 "a2a_capabilities": {},
                 "top_a2a_agents": [],
+                "top_a2a_agents_total": 0,
                 "a2a_overview": {},
                 "usage_patterns": {}
             }
@@ -798,7 +820,9 @@ class UnifiedProxyMetricsService:
         agree on counts.
 
         Returns:
-            (a2a_capabilities, top_a2a_agents, a2a_overview)
+            (a2a_capabilities, a2a_agents, a2a_overview): `a2a_agents` is
+            every agent card called, most called first; the caller cuts it
+            to its top TOP_RANKED and counts it.
         """
         from app.database.models.proxy_log import ProxyLog
         from app.database.models.agent_card import AgentCard
@@ -878,13 +902,13 @@ class UnifiedProxyMetricsService:
             ).all():
                 card_names[c.id] = c.name
 
-        top_a2a_agents = [
+        a2a_agents = [
             {
                 "card_id": cid,
                 "card_name": card_names.get(cid, cid),
                 "request_count": int(cnt),
             }
-            for cid, cnt in sorted(card_rows, key=lambda r: r[1], reverse=True)[:8]
+            for cid, cnt in sorted(card_rows, key=lambda r: r[1], reverse=True)
         ]
 
         # Per-capability rollup — "(unknown)" buckets untagged rows, as
@@ -907,7 +931,7 @@ class UnifiedProxyMetricsService:
             for cap, cnt, dur_sum, succ, sid in cap_rows
         }
 
-        return a2a_capabilities, top_a2a_agents, a2a_overview
+        return a2a_capabilities, a2a_agents, a2a_overview
 
     def _aggregate_media_usage(
         self,

@@ -35,11 +35,16 @@ export const TenantScoped: React.FC<{ pageName: string; children: React.ReactNod
         return asks ? chosenTenant() : '';
     });
 
+    // Named on a change, cleared only when the page is left. A clean-up on
+    // every change would run before the effects of the page drawn for the
+    // new tenant, whose first requests then named no tenant.
+    useEffect(() => {
+        if (asks) setActingTenant(tenantId || null);
+    }, [asks, tenantId]);
     useEffect(() => {
         if (!asks) return undefined;
-        setActingTenant(tenantId || null);
         return () => setActingTenant(null);
-    }, [asks, tenantId]);
+    }, [asks]);
 
     if (!principal) return <>{children}</>;
 

@@ -12,7 +12,7 @@ table of them is `app/env_vars.py`; the Enterprise Edition's is in its own
 package and joins this registry through its extension
 (`Extension.env_vars`). Everything else follows from the table:
 
-* configuration is read through the definition (`JWT_SECRET.require()`,
+* configuration is read through the definition (`ENCRYPTION_KEY.require()`,
   `BRUTOR_LOG_LEVEL.string()`), so a name that is not registered cannot be
   read, and nothing else in either package touches `os.environ`;
 * a value that is not of its variable's type, and a required variable

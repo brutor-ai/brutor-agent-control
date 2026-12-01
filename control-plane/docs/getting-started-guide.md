@@ -9,7 +9,7 @@ Community package instead (seven containers, one command, nothing to build):
 
 ## What you need
 
-- Python 3.13.
+- Python 3.14.
 - Docker, for PostgreSQL and Redis.
 - Nothing else for the steps below. The Community Edition needs no licence key, no Qdrant and
   no object store. To send traffic you also need the Core Gateway: it reads the configuration
@@ -42,7 +42,6 @@ Then set the values a start depends on, in `.env` or in your shell:
 ```bash
 export DATABASE_URL=postgresql://<user>:<password>@localhost:5432/<database>
 export REDIS_URL=redis://localhost:6379/0
-export JWT_SECRET=$(openssl rand -hex 32)
 export ENCRYPTION_KEY=$(openssl rand -hex 32)
 export BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD=<a password of your own>
 ```
@@ -52,15 +51,15 @@ export BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD=<a password of your own>
 | Variable | Type | Default | Edition | Description | Accepted | Example |
 |---|---|---|---|---|---|---|
 | `DATABASE_URL` (secret) | url | **required** | both | PostgreSQL connection string of the installation's database. The Control Plane creates and migrates the schema there at start; the Core Gateway and the worker services read the same database. TLS towards PostgreSQL is set in the URL with libpq's own parameters (`?sslmode=verify-full&sslrootcert=/path/root.crt`, and `sslcert`, `sslkey` for a client certificate), as for the Core Gateway; the Control Plane never replaces them. | a postgresql:// URL | `postgresql://<user>:<password>@localhost:5432/<database>` |
-| `JWT_SECRET` (secret) | string | **required** | both | Secret the Control Plane signs administrator sessions with. Must equal the Core Gateway's JWT_SECRET. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
 | `ENCRYPTION_KEY` (secret) | string | **required** | both | Encrypts the credentials the Control Plane stores (provider keys, MCP server tokens, OAuth client secrets). Must equal the Core Gateway's ENCRYPTION_KEY, which decrypts them. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
-| `REDIS_URL` (secret) | url | none | both | Redis (or Valkey) the Control Plane publishes cache invalidations on, so that the Core Gateway applies a configuration change at once. Must be the gateway's Redis. Unset: nothing is published and the gateway picks changes up when its caches expire. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
+| `REDIS_URL` (secret) | url | none | both | Redis (or Valkey) the Control Plane publishes cache invalidations on, so that the Core Gateway applies a configuration change at once, and holds its rate limits and failed sign-in counts in, so that every Control Plane process counts the same (each worker, and in the Enterprise Edition every instance of a deployment of several). Must be the gateway's Redis. Unset: nothing is published, the gateway picks changes up when its caches expire, the limits hold per process, and no day of the cost roll-up closes (the gateways' audit watermarks are read here). rediss:// connects with TLS, verifying the server's certificate. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
 | `BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD` (secret) | string | none | both | Password of the administrator the first start creates. There is no default: the first start is refused without it. Read only when the account has to be created; changing it later does not change the account's password. | a password | `<a password of your own>` |
+| `BRUTOR_CORS_ORIGINS` | list | **required** | both | Origins that may call the admin API from a browser: the Admin Console's, exactly as the browser shows it (scheme, host and any port). Required: there is no default list, and never a wildcard. A browser sign-in from another origin is refused, and a session cookie is only accepted on a write that comes from one of them. The Core Gateway reads the same variable. | comma-separated origins (scheme://host[:port], http or https, no path, no wildcard) | `https://admin.example.com,https://portal.example.com` |
 
 <!-- env-vars:end -->
 
-Keep `JWT_SECRET` and `ENCRYPTION_KEY`: a later start with different values cannot read what
-this one stored.
+Keep `ENCRYPTION_KEY`: a later start with a different value cannot read what this one
+stored.
 
 A start refuses an environment it cannot use, one line per name: a name the Control Plane no
 longer reads (the line says what to set instead), a value that is not of its variable's type,
@@ -108,8 +107,8 @@ TOKEN=$(curl -s -X POST localhost:5050/v1/admin/users/tenant/login \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 ```
 
-Five wrong passwords lock an account for 15 minutes. If the only administrator is locked,
-`python main.py admin-unlock USERNAME` ends the lock.
+Wrong passwords never lock an account: after a few in a row the sign-in waits, and then asks
+the console for a second or two of proof of work.
 
 ## 5. A resource group and an API key
 
@@ -131,8 +130,7 @@ The key is shown once.
 
 ## 6. Next: the Core Gateway and the Admin Console
 
-- Start the Core Gateway with the same `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET` and
-  `ENCRYPTION_KEY`, and make a first call with the key: see the Core Gateway's
+- Start the Core Gateway with the same `DATABASE_URL`, `REDIS_URL` and `ENCRYPTION_KEY`, and make a first call with the key: see the Core Gateway's
   getting-started guide.
 - Start the Admin Console and sign in with the same administrator: see the Admin Console's
   getting-started guide. Models, MCP servers, guardrails and the rest are configured there.
@@ -169,9 +167,13 @@ Base, the response and prompt caches, Policy-as-Code, traffic import, discovery,
 Registry, model and MCP server deployment and batch jobs are Enterprise Edition features.
 Their routes are not mounted in a Community Control Plane.
 
-A Community start refuses a database that the Enterprise Edition has used and says so.
-`python main.py edition-reset` deletes the Enterprise Edition's data from such a database; it
-is a dry run unless given `--confirm-delete-enterprise-data`.
+A Community start refuses a database that the Enterprise Edition has used and says so: the
+edition marker, a row of an Enterprise-only table, a second tenant, an Enterprise feature flag
+switched on, or a row that holds a value only an Enterprise feature writes (a grant for
+`host_tool`, an argument policy on `host_tool_input`, a guardrail check on a host surface).
+`python main.py edition-reset` deletes the Enterprise Edition's data from such a database (a
+guardrail configuration loses the host surfaces and is kept); it is a dry run unless given
+`--confirm-delete-enterprise-data`.
 
 ## More
 

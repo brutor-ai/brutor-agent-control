@@ -76,6 +76,39 @@ HEADER = """-- GENERATED FILE — DO NOT EDIT.
 """
 
 
+def definitions(body: str) -> list[str]:
+    """The column and constraint definitions of a table body, each whole.
+
+    pg_dump writes one definition per line, except an expression it breaks
+    over several (a CHECK with a CASE): the body is split at the commas
+    outside parentheses and quotes, never at a line end.
+    """
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote = ""
+    for ch in body:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur))
+    # One line each: an expression's line breaks are only layout.
+    return [d for d in (" ".join(x.strip() for x in d.split("\n") if x.strip()) for d in out) if d]
+
+
 def build() -> str:
     fixture = FIXTURE.read_text()
     parts: list[str] = [HEADER]
@@ -96,6 +129,36 @@ def build() -> str:
                 f"END $$;"
             )
 
+    # ── Functions the CHECKs call ─────────────────────────────────────
+    # A table CHECK may call a function of the schema (a skill's risk
+    # classes, its bundle digest): without it every CREATE TABLE after it
+    # fails. Each such function, and every one its body calls, is created
+    # first, as the dump states it.
+    functions = {
+        m.group(1): m.group(0)
+        for m in re.finditer(
+            r"CREATE FUNCTION public\.(\w+)\(.*?\n    AS (\$\w*\$)\n.*?\n\2;", fixture, re.S
+        )
+    }
+    checks = " ".join(
+        line
+        for _name, body in re.findall(r"CREATE TABLE public\.(\w+) \((.*?)\n\);", fixture, re.S)
+        for line in definitions(body)
+        if line.startswith("CONSTRAINT ")
+    )
+    wanted: list[str] = []
+    pending = [n for n in functions if re.search(rf"\b{n}\(", checks)]
+    while pending:
+        name = pending.pop(0)
+        if name in wanted:
+            continue
+        wanted.append(name)
+        pending += [n for n in functions if n not in wanted and re.search(rf"\b{n}\(", functions[name].split("AS", 1)[1])]
+    if wanted:
+        parts.append("\n-- Functions the tables' CHECKs call, callees first.")
+        for name in reversed(wanted):
+            parts.append(functions[name].replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1))
+
     # Columns whose default is a sequence: pg_dump emits those as separate
     # ALTER COLUMN statements, so collect them before rendering the tables.
     serial: dict[str, set[str]] = {}
@@ -109,10 +172,7 @@ def build() -> str:
     parts.append("\n-- Tables.")
     for name, body in tables:
         cols = []
-        for line in body.split("\n"):
-            line = line.strip().rstrip(",")
-            if not line:
-                continue
+        for line in definitions(body):
             # Column nullability only. A table CONSTRAINT's own `IS NOT
             # NULL` (a lifecycle CHECK) is an expression, and stripping
             # it there leaves `IS))` — invalid SQL for every consumer.

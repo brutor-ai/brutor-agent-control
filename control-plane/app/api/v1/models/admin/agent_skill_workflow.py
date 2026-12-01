@@ -20,7 +20,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
+from app.core.model_base import BrutorModel
 
 
 # =============================================================================
@@ -85,7 +86,7 @@ class TimeoutAction(str, Enum):
 # Node Position (canvas coordinates)
 # =============================================================================
 
-class NodePosition(BaseModel):
+class NodePosition(BrutorModel):
     """XY position on the React Flow canvas."""
     x: float = 0.0
     y: float = 0.0
@@ -95,7 +96,7 @@ class NodePosition(BaseModel):
 # Data Mapping (field-to-field transformation between nodes)
 # =============================================================================
 
-class DataMapping(BaseModel):
+class DataMapping(BrutorModel):
     """Maps a field from one node's output to another node's input.
 
     source_field uses dot notation: "output.ticket_summary.priority"
@@ -114,7 +115,7 @@ class DataMapping(BaseModel):
 # Retry Policy
 # =============================================================================
 
-class RetryPolicy(BaseModel):
+class RetryPolicy(BrutorModel):
     """Retry configuration for skill nodes."""
     max_retries: int = Field(default=0, ge=0, le=10)
     backoff_seconds: float = Field(default=1.0, ge=0.1, le=300.0)
@@ -129,7 +130,7 @@ class RetryPolicy(BaseModel):
 # Node-Type-Specific Configurations
 # =============================================================================
 
-class SkillNodeConfig(BaseModel):
+class SkillNodeConfig(BrutorModel):
     """Configuration for a node that executes an agent skill."""
     skill_id: str = Field(..., description="ID of the agent skill to execute")
     skill_name: Optional[str] = Field(
@@ -150,7 +151,7 @@ class SkillNodeConfig(BaseModel):
     retry_policy: Optional[RetryPolicy] = None
 
 
-class ConditionNodeConfig(BaseModel):
+class ConditionNodeConfig(BrutorModel):
     """Configuration for a conditional branching node.
 
     The expression is evaluated against the workflow execution context.
@@ -169,7 +170,7 @@ class ConditionNodeConfig(BaseModel):
     false_label: str = Field(default="No", max_length=50)
 
 
-class TransformNodeConfig(BaseModel):
+class TransformNodeConfig(BrutorModel):
     """Configuration for a data transformation node.
 
     Either use field-level mappings or a Jinja2 template for complex transforms.
@@ -188,7 +189,7 @@ class TransformNodeConfig(BaseModel):
     )
 
 
-class HumanApprovalConfig(BaseModel):
+class HumanApprovalConfig(BrutorModel):
     """Configuration for a human-in-the-loop approval gate."""
     message: str = Field(
         default="Approval required to continue workflow execution",
@@ -213,7 +214,7 @@ class HumanApprovalConfig(BaseModel):
     )
 
 
-class ParallelForkConfig(BaseModel):
+class ParallelForkConfig(BrutorModel):
     """Configuration for a parallel execution fork."""
     branch_labels: list[str] = Field(
         default_factory=list,
@@ -225,7 +226,7 @@ class ParallelForkConfig(BaseModel):
     )
 
 
-class ParallelJoinConfig(BaseModel):
+class ParallelJoinConfig(BrutorModel):
     """Configuration for a parallel execution join (synchronization point)."""
     join_strategy: JoinStrategy = Field(
         default=JoinStrategy.ALL,
@@ -264,7 +265,7 @@ NODE_TYPE_CONFIGS = {
 # Workflow Node
 # =============================================================================
 
-class WorkflowNode(BaseModel):
+class WorkflowNode(BrutorModel):
     """A single node in the workflow DAG."""
     id: str = Field(..., min_length=1, max_length=100)
     type: WorkflowNodeType
@@ -289,7 +290,7 @@ class WorkflowNode(BaseModel):
 # Workflow Edge
 # =============================================================================
 
-class WorkflowEdge(BaseModel):
+class WorkflowEdge(BrutorModel):
     """A directed edge connecting two nodes in the workflow DAG."""
     id: str = Field(..., min_length=1, max_length=100)
     source: str = Field(..., description="Source node ID")
@@ -318,7 +319,7 @@ class WorkflowEdge(BaseModel):
 # Workflow Variable
 # =============================================================================
 
-class WorkflowVariable(BaseModel):
+class WorkflowVariable(BrutorModel):
     """Declares a workflow-level variable (input parameter or internal state)."""
     name: str = Field(..., min_length=1, max_length=100)
     type: str = Field(
@@ -334,7 +335,7 @@ class WorkflowVariable(BaseModel):
 # Workflow Viewport (canvas state persistence)
 # =============================================================================
 
-class WorkflowViewport(BaseModel):
+class WorkflowViewport(BrutorModel):
     """Persisted canvas viewport state for React Flow."""
     x: float = 0.0
     y: float = 0.0
@@ -345,7 +346,7 @@ class WorkflowViewport(BaseModel):
 # Workflow Definition (top-level)
 # =============================================================================
 
-class WorkflowDefinition(BaseModel):
+class WorkflowDefinition(BrutorModel):
     """A complete workflow DAG definition linked to an agent skill.
 
     A skill can have at most one workflow. The workflow orchestrates
@@ -390,7 +391,7 @@ class WorkflowDefinition(BaseModel):
 # Workflow Validation
 # =============================================================================
 
-class WorkflowValidationError(BaseModel):
+class WorkflowValidationError(BrutorModel):
     """A single validation error."""
     code: str
     message: str
@@ -399,7 +400,7 @@ class WorkflowValidationError(BaseModel):
     severity: str = "error"     # error, warning
 
 
-class WorkflowValidationResult(BaseModel):
+class WorkflowValidationResult(BrutorModel):
     """Result of validating a workflow definition."""
     valid: bool
     errors: list[WorkflowValidationError] = Field(default_factory=list)
@@ -416,7 +417,7 @@ class WorkflowValidationResult(BaseModel):
 # API Request/Response Models
 # =============================================================================
 
-class WorkflowResponse(BaseModel):
+class WorkflowResponse(BrutorModel):
     """Response wrapping a workflow definition."""
     workflow: WorkflowDefinition
     message: Optional[str] = None
@@ -426,7 +427,7 @@ class WorkflowResponse(BaseModel):
 # Workflow Execution Models (runtime)
 # =============================================================================
 
-class WorkflowNodeExecution(BaseModel):
+class WorkflowNodeExecution(BrutorModel):
     """Execution record for a single node within a workflow run."""
     node_id: str
     node_type: WorkflowNodeType
@@ -448,7 +449,7 @@ class WorkflowNodeExecution(BaseModel):
     approval_comment: Optional[str] = None
 
 
-class WorkflowExecution(BaseModel):
+class WorkflowExecution(BrutorModel):
     """A single execution instance of a workflow."""
     id: str
     workflow_id: str
@@ -478,7 +479,7 @@ class WorkflowExecution(BaseModel):
     output: Optional[dict[str, Any]] = None
 
 
-class WorkflowExecutionListResponse(BaseModel):
+class WorkflowExecutionListResponse(BrutorModel):
     """Paginated list of workflow executions."""
     executions: list[WorkflowExecution]
     total: int

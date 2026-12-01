@@ -306,7 +306,7 @@ describe('RoleManagement', () => {
             client.deleteRole.mockRejectedValue(
                 await thrownByClient(409, {
                     detail: {
-                        message: "Role 'Developer' is held by administrators and is not deleted.",
+                        code: 'in_use', message: "Role 'Developer' is held by administrators and is not deleted.",
                         used_by: { administrators: [{ id: 'adm-1', name: 'alice' }, { id: 'adm-2', name: 'bob' }] },
                     },
                 }),

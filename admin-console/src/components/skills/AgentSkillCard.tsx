@@ -18,12 +18,13 @@ import {
     ShieldCheck,
     FileCode,
     Layers,
-    Workflow,
     Eye,
     Archive,
 } from 'lucide-react';
-import { AgentSkillConfig, getSkillCategory, getSkillTags, SKILL_STATUS_CONFIG } from '../../lib/agentSkillTypes';
+import { AgentSkillConfig, splitAllowedTools, getSkillCategory, getSkillTags, SKILL_STATUS_CONFIG, isFixedSkillStatus } from '../../lib/agentSkillTypes';
+import SkillRevocationNotice from './SkillRevocationNotice';
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
+import { SkillPriceCell } from './AgentSkillListItem';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 
 interface AgentSkillCardProps {
@@ -59,10 +60,12 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
     const category = getSkillCategory(skill);
     const tags = getSkillTags(skill);
     const statusConfig = SKILL_STATUS_CONFIG[skill.status] || SKILL_STATUS_CONFIG.draft;
-    const isPublished = skill.status === 'published';
-    const approvalRequired = skill.metadata?.approval_required ?? false;
-    const costEstimate = skill.metadata?.cost_estimate_usd;
-    const isComposite = skill.metadata?.skill_type === 'composite';
+    // A draft or validated version is edited; a published, deprecated or
+    // archived one is viewed (its content is fixed: a change is a new
+    // version, from the panel).
+    const isFixed = isFixedSkillStatus(skill.status);
+    const allowedTools = splitAllowedTools(skill.allowed_tools);
+    const approvalRequired = skill.gateway_config?.approval_required ?? false;
 
     return (
         <div className={`relative rounded-lg border-2 transition-all hover:shadow-md ${
@@ -139,9 +142,9 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
 
                                     <div className="border-t border-default my-1" />
 
-                                    {/* View — only for published skills; drafts use Edit to open
+                                    {/* View — for a fixed version; a draft uses Edit to open
                                         the same panel and get write access. */}
-                                    {isPublished && (
+                                    {isFixed && (
                                         <button onClick={() => { onOpenTab('overview'); setShowMenu(false); }}
                                             className="w-full px-4 py-2 text-left text-sm hover:bg-surface-alt flex items-center space-x-2">
                                             <Eye className="w-4 h-4" /><span>View</span>
@@ -151,7 +154,7 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
                                     <div className="border-t border-default my-1" />
 
                                     {/* Actions */}
-                                    {!isPublished && (
+                                    {!isFixed && (
                                         <button onClick={() => { onEdit(); setShowMenu(false); }}
                                             className="w-full px-4 py-2 text-left text-sm hover:bg-surface-alt flex items-center space-x-2">
                                             <Edit className="w-4 h-4" /><span>Edit</span>
@@ -177,12 +180,6 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
                 {/* Status + Version row */}
                 <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                     <AgentSkillStatusBadge status={skill.status} />
-                    {isComposite && (
-                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 text-xs font-medium bg-primary-100 text-primary-700 rounded-full">
-                            <Workflow className="w-3 h-3" />
-                            <span>Composite</span>
-                        </span>
-                    )}
                     <span className="px-2 py-0.5 text-xs font-mono bg-surface-raised text-secondary rounded">
                         v{skill.version}
                     </span>
@@ -196,6 +193,7 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
 
             {/* Body */}
             <div className="p-4 space-y-3">
+                {skill.status === 'revoked' && <SkillRevocationNotice compact info={skill} />}
                 {/* Category */}
                 <div className="flex items-center space-x-2">
                     <Layers className="w-3.5 h-3.5 text-muted flex-shrink-0" />
@@ -230,12 +228,10 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
                         <Activity className="w-3.5 h-3.5" />
                         <span>{skill.execution_count.toLocaleString()}</span>
                     </div>
-                    {costEstimate != null && (
-                        <div className="flex items-center space-x-1" title="Estimated cost per execution">
-                            <DollarSign className="w-3.5 h-3.5" />
-                            <span>${costEstimate.toFixed(2)}</span>
-                        </div>
-                    )}
+                    <div className="flex items-center space-x-1" title="Declared price per invocation">
+                        <DollarSign className="w-3.5 h-3.5" />
+                        <SkillPriceCell pricing={skill.pricing} />
+                    </div>
                     {approvalRequired && (
                         <div className="flex items-center space-x-1 text-amber-600" title="Requires approval">
                             <ShieldCheck className="w-3.5 h-3.5" />
@@ -254,11 +250,11 @@ const AgentSkillCard: React.FC<AgentSkillCardProps> = ({
                 </div>
 
                 {/* Allowed tools */}
-                {skill.allowed_tools && skill.allowed_tools.length > 0 && (
+                {allowedTools.length > 0 && (
                     <div className="text-xs text-muted">
                         <span className="font-medium">Tools: </span>
-                        {skill.allowed_tools.slice(0, 3).join(', ')}
-                        {skill.allowed_tools.length > 3 && ` +${skill.allowed_tools.length - 3} more`}
+                        {allowedTools.slice(0, 3).join(', ')}
+                        {allowedTools.length > 3 && ` +${allowedTools.length - 3} more`}
                     </div>
                 )}
 

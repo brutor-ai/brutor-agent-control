@@ -157,10 +157,10 @@ pub fn detect_from_headers_and_path(headers: &HeaderMap, path: &str) -> Protocol
         return ProtocolVersion::V1_0;
     }
     // Retry with an optional tenant segment dropped.
-    if let Some((_tenant, rest)) = stripped.split_once('/') {
-        if starts_v1(rest) {
-            return ProtocolVersion::V1_0;
-        }
+    if let Some((_tenant, rest)) = stripped.split_once('/')
+        && starts_v1(rest)
+    {
+        return ProtocolVersion::V1_0;
     }
     ProtocolVersion::Unknown
 }

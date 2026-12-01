@@ -30,6 +30,7 @@
 //! No clock, no network, no randomness: the same inputs give the same
 //! report on every platform, including `wasm32-unknown-unknown`.
 
+pub mod audit;
 pub mod keys;
 pub mod receipt;
 mod report;
@@ -69,8 +70,13 @@ pub mod codes {
     /// The trusted set lists the kid as retired (info — retired keys stay
     /// trusted for what they signed).
     pub const KID_RETIRED: &str = "kid_retired";
-    /// The kid header is not a 32-byte Ed25519 public key.
+    /// The kid header is not the public key of the statement's declared
+    /// algorithm in its normal form (EdDSA: 32-byte Ed25519; ES256: P-256
+    /// SubjectPublicKeyInfo).
     pub const KID_INVALID: &str = "kid_invalid";
+    /// The statement declares an algorithm evidence is never signed with
+    /// (anything but EdDSA and ES256), or none.
+    pub const ALG_UNSUPPORTED: &str = "alg_unsupported";
     /// The statement is not a well-formed statement of its declared kind.
     pub const STATEMENT_MALFORMED: &str = "statement_malformed";
     /// The COSE_Sign1 signature does not verify under the key.

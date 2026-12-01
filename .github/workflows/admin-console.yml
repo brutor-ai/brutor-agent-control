@@ -1,11 +1,13 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-# The Admin Console (admin-console/): the dependency audit, type check, build,
-# the bundle scan (no Enterprise route or navigation id in the build), the
-# tests with their coverage floors, lint under its warning cap, and the
-# Community image built (through package/docker-bake.hcl) and started. No
-# repository secret.
+# The Admin Console's Community Edition (admin-console/, an npm workspace of
+# the repository root, with ui-style/): with admin-console/enterprise/
+# deleted, the dependency audit, type check, build, the third-party licence
+# file the build wrote, the bundle scan (no Enterprise route or navigation id
+# in the build), the tests with their coverage floors, lint under its warning
+# cap, and the Community image built (through package/docker-bake.hcl) and
+# started. No repository secret.
 
 name: Admin Console
 
@@ -14,11 +16,17 @@ on:
     branches: [main]
     paths:
       - "admin-console/**"
+      - "ui-style/**"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/admin-console.yml"
       - "package/docker-bake.hcl"
   pull_request:
     paths:
       - "admin-console/**"
+      - "ui-style/**"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/admin-console.yml"
       - "package/docker-bake.hcl"
   workflow_dispatch:
@@ -36,36 +44,61 @@ defaults:
     working-directory: admin-console
 
 jobs:
+  # The Community Edition stands alone: with enterprise/ deleted the console
+  # installs, type-checks, tests, lints and builds, and the build contains
+  # nothing of an Enterprise feature.
   community-alone:
     timeout-minutes: 30
     name: Type check, lint, tests, build, bundle scan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      # A test that cannot find what it reads (the Control Plane or the gateway
+      # core beside the console, the build the step before it made) fails here
+      # instead of skipping.
+      BRUTOR_TEST_SIBLINGS: required
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # adapted: this repository has no Enterprise tree to delete; the step asserts that
-      - name: The Enterprise tree is not here
-        run: test ! -e enterprise
+      - name: Delete the Enterprise tree
+        run: |
+          rm -rf enterprise
+          test ! -e enterprise
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26.13.1
           cache: npm
-          cache-dependency-path: admin-console/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - run: npm ci
+      # This workspace and what it depends on (ui-style), from the root lock.
+      - name: Install the Community console's dependencies
+        working-directory: .
+        run: npm ci --workspace admin-console
 
       - name: No Enterprise package was installed
-        run: test ! -e node_modules/monaco-editor && test ! -e node_modules/javascript-obfuscator
+        working-directory: .
+        run: |
+          for dir in node_modules admin-console/node_modules; do
+            test ! -e "$dir/@codemirror" && test ! -e "$dir/javascript-obfuscator"
+          done
 
-      - name: Dependency audit (production dependencies, high and above)
-        run: npm audit --omit=dev --audit-level=high
+      # Browser bundle: dev-only tooling is excluded here (repository.yml's
+      # "npm dependency audit" covers it). A fix goes in package.json
+      # "overrides" or a dependency upgrade, never in --force.
+      - name: Dependency audit (production dependencies, moderate and above)
+        working-directory: .
+        run: npm audit --workspace admin-console --omit=dev --audit-level=moderate
 
       - name: Type check, sources and tests
         run: npm run type-check
 
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build
+
+      - name: THIRD_PARTY_LICENSES is the one the build wrote
+        run: npm run licenses:check
 
       - name: Scan the build for Enterprise routes and navigation ids
         run: npm run scan:bundle
@@ -79,26 +112,27 @@ jobs:
   community-image:
     timeout-minutes: 60
     name: Community image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # adapted: the image is built through package/docker-bake.hcl, as publish-images.yml builds it, under a local tag (the bake file is the one place the published names are written)
+      # The image is built through package/docker-bake.hcl, as
+      # publish-images.yml builds it, under a local tag (the bake file is the
+      # one place the published names are written).
       - name: Build the Community image
         working-directory: .
         run: docker buildx bake -f package/docker-bake.hcl admin-console --load --set admin-console.tags=admin-console:ci
 
-      # adapted: the image under its local tag (the build step above)
       - name: Start the Community image and load the page
         run: |
           docker run -d --name community-admin-ui -p 3002:3002 \
             -e BRUTOR_CONTROL_PLANE_PUBLIC_URL=http://localhost:5050 \
             admin-console:ci
-          for i in {1..30}; do
+          for _ in {1..30}; do
             curl -fs http://localhost:3002/ >/dev/null && break
             sleep 2
           done

@@ -1,0 +1,10 @@
+# CI ONLY (the spire-pop job, deploy/e2e/spire-pop.sh): after
+# docker-compose.rotation-ci.yml, the SPIRE Server's bundle endpoint on the
+# https_spiffe profile (ci/server.https-spiffe.conf): it authenticates with
+# the server's own X.509-SVID, spiffe://brutor.local/spire/server, verified by
+# the gateway against the trust domain's bundle. The lifetimes stay the
+# rotation override's. Never shipped in a download.
+
+configs:
+  spire-server-conf:
+    file: ./spire/ci/server.https-spiffe.conf

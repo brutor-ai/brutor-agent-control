@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/copies.rs"]
+mod copies;
 #[allow(dead_code)]
 #[path = "../src/env_registry.rs"]
 mod env_registry;
@@ -162,7 +164,10 @@ fn environment_reads(code: &str) -> Vec<String> {
             if before.is_some_and(is_name_char) {
                 continue; // a longer name that ends in `env`
             }
-            if !line[at + "env::".len()..].starts_with("args") {
+            // `args` and `current_exe` (the binary's own path, for starting
+            // a sandbox through it) read no variable.
+            let rest = &line[at + "env::".len()..];
+            if !rest.starts_with("args") && !rest.starts_with("current_exe") {
                 offences.push("std::env");
             }
         }
@@ -561,20 +566,18 @@ fn the_readme_table_is_generated_from_the_registry() {
 
 #[test]
 fn the_registry_module_is_the_same_in_the_three_services() {
-    let mine = fs::read_to_string(root().join("src/env_registry.rs")).unwrap();
-    for sibling in [
-        "brutor-skill-runner",
-        "brutor-gateway-kb-uploader",
-        "brutor-kb-connector-sync",
-    ] {
-        let path = root().join("..").join(sibling).join("src/env_registry.rs");
-        match fs::read_to_string(&path) {
-            Ok(theirs) => assert!(
-                mine == theirs,
-                "src/env_registry.rs differs from {sibling}'s copy"
-            ),
-            // A checkout of this repository alone (CI) has no siblings.
-            Err(_) => eprintln!("SKIPPED: {sibling} is not checked out beside this repository"),
-        }
-    }
+    // The other services' copies, in their directories beside this one,
+    // byte for byte after the licence header (`common/copies.rs`).
+    copies::same_in(
+        &root(),
+        "src/env_registry.rs",
+        &["skill-runner", "kb-uploader", "kb-connectors"],
+    );
+}
+
+/// A copy is compared after its licence header, and only an exact header is
+/// taken off (`common/copies.rs`).
+#[test]
+fn a_copy_differs_from_the_others_only_in_its_licence_header() {
+    copies::check_the_headers();
 }

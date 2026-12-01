@@ -1,7 +1,7 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `ClientIp` extractor every handler takes, over a real state: the
+//! The `Caller` extractor every handler takes, over a real state: the
 //! peer the connection names and `BRUTOR_TRUSTED_PROXIES` decide the
 //! client's address, never a header from an untrusted peer.
 
@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use brutor_gateway_core::routes::request::ClientIp;
+use brutor_gateway_core::routes::request::Caller;
 use brutor_gateway_core::services::trusted_proxies::TrustedProxies;
 
 use crate::common;
@@ -28,7 +28,7 @@ fn app(pool: PgPool, trusted: &str) -> Router {
     Router::new()
         .route(
             "/ip",
-            get(|client: ClientIp| async move { client.ip().unwrap_or_else(|| "none".into()) }),
+            get(|client: Caller| async move { client.ip().unwrap_or_else(|| "none".into()) }),
         )
         .with_state(Arc::new(state))
 }

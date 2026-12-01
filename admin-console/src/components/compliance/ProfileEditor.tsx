@@ -47,6 +47,8 @@ import { EU_AI_ACT_ROLE_LABEL } from '../../lib/obligationTypes';
 import { classificationFieldFor, roleFieldFor } from '../../lib/complianceEvidenceTypes';
 import { RecordLink } from './ComplianceUi';
 import { useFrameworkCatalog } from './useFrameworkCatalog';
+import { HIGH_RISK_CLASSIFICATIONS } from '../../lib/aiAssetTypes';
+import { useIdentityFloorPreview } from '../identity/useIdentityFloorPreview';
 
 interface ProfileEditorProps {
     aiSystemId: string;
@@ -203,25 +205,46 @@ export default function ProfileEditor({ aiSystemId, framework, frameworks, onSav
         });
     const setJurisdictionsText = (text: string) => edit((d) => ({ ...d, jurisdictionsText: text }));
 
+    // The EU AI Act tier and a high-risk classification (Korea's) raise the
+    // credential floor of a system in production: a declaration that changes
+    // one is previewed first, and written once the operator confirms.
+    const floorPreview = useIdentityFloorPreview();
+    const floorField = framework === EU_AI_ACT ? 'risk_tier' : (HIGH_RISK_CLASSIFICATIONS[framework]?.field ?? null);
+
+    const body = (from: Draft) => {
+        const others = isRecord(profile?.frameworks) ? { ...profile.frameworks } : {};
+        const cleanedBlock = Object.fromEntries(Object.entries(from.block).filter(([, v]) => v !== '' && v !== undefined && v !== null));
+        return {
+            core: coreToWire({ ...from.core, jurisdictions: from.jurisdictionsText.split(',') }),
+            frameworks: { ...others, [framework]: cleanedBlock },
+        };
+    };
+
     const save = async () => {
         if (!profile || !current) return;
+        const sent = body(current);
+        const write = () => declare(sent);
+        if (floorField !== null && (current.block[floorField] ?? '') !== (base?.block[floorField] ?? '')) {
+            await floorPreview.guard(() => gatewayClient.previewAISystemComplianceProfile(aiSystemId, sent), write);
+        } else {
+            await write();
+        }
+    };
+
+    /** The declaration; answers whether it was written (a failure is shown). */
+    const declare = async (sent: ReturnType<typeof body>): Promise<boolean> => {
         setSaving(true);
         try {
-            const others = isRecord(profile.frameworks) ? { ...profile.frameworks } : {};
-            const cleanedBlock = Object.fromEntries(
-                Object.entries(current.block).filter(([, v]) => v !== '' && v !== undefined && v !== null),
-            );
-            const saved = await gatewayClient.putAISystemComplianceProfile(aiSystemId, {
-                core: coreToWire({ ...current.core, jurisdictions: current.jurisdictionsText.split(',') }),
-                frameworks: { ...others, [framework]: cleanedBlock },
-            });
+            const saved = await gatewayClient.putAISystemComplianceProfile(aiSystemId, sent);
             setData(() => saved);
             setDraft(null);
             if (saved.sealed) toast.success('Compliance profile declared and sealed');
             else toast.error(`Profile saved but not sealed${saved.seal_error ? ` (${saved.seal_error})` : ''}`);
             onSaved?.(saved);
+            return true;
         } catch (e: unknown) {
             toast.error(`Save failed: ${errorMessage(e)}`);
+            return false;
         } finally {
             setSaving(false);
         }
@@ -254,6 +277,7 @@ export default function ProfileEditor({ aiSystemId, framework, frameworks, onSav
 
     return (
         <div className="space-y-4 text-sm" data-testid="profile-editor">
+            {floorPreview.element}
             <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div>
                     <h3 className="text-sm font-semibold text-default">Compliance profile</h3>
@@ -288,7 +312,7 @@ export default function ProfileEditor({ aiSystemId, framework, frameworks, onSav
                 <button
                     type="button"
                     onClick={() => void save()}
-                    disabled={!dirty || saving}
+                    disabled={!dirty || saving || floorPreview.busy}
                     className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                     data-testid="profile-save"
                 >

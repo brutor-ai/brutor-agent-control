@@ -62,6 +62,19 @@ export const KB_STATS: KbStats = {
     estimate: { hosted_seconds: 120, local_seconds: 5400, note: '' },
 };
 
+const SPACE = {
+    id: 'kbspace-1', generation: 1, qdrant_collection: 'brutor_kb_t1_g1', embedding_model_id: 'e1',
+    model_name: 'text-embedding-3-small', dimension: 1536, distance: 'cosine', state: 'active', documents_total: 0,
+};
+/** The tenant's spaces: one active space of the stored model. */
+export const ACTIVE_SPACES = { tenant_id: 't1', active: SPACE, building: null, default_embedding_model_id: 'e1', model_mismatch: false, spaces: [SPACE] };
+const BUILDING = {
+    ...SPACE, id: 'kbspace-2', generation: 2, qdrant_collection: 'brutor_kb_t1_g2', state: 'building', documents_total: 7,
+    progress: { pending: 7, done: 0, skipped: 0, failed: 0 },
+};
+/** What starting a re-embedding answers. */
+export const STARTED_SPACES = { ...ACTIVE_SPACES, building: BUILDING, spaces: [BUILDING, SPACE] };
+
 export interface World {
     tenant?: Record<string, unknown>;
     stats?: KbStats | null;
@@ -77,7 +90,10 @@ export function answer({ tenant = TENANT, stats = KB_STATS, embedding = EMBEDDIN
         if (path === EMBEDDING_URL) return embedding instanceof Error ? Promise.reject(embedding) : Promise.resolve(embedding);
         if (path === JUDGE_URL) return Promise.resolve(JUDGE_MODELS);
         if (path.endsWith('/kb-stats')) return stats ? Promise.resolve(stats) : Promise.reject(new Error('no kb'));
-        if (path.endsWith('/re-embed-kb')) return Promise.resolve().then(() => (reembed ? reembed() : { documents_queued: 7 }));
+        if (path.endsWith('/kb-embedding-spaces') && options?.method === 'POST') {
+            return Promise.resolve().then(() => (reembed ? reembed() : STARTED_SPACES));
+        }
+        if (path.endsWith('/kb-embedding-spaces')) return Promise.resolve(ACTIVE_SPACES);
         if (options?.method === 'PATCH') {
             const body = JSON.parse(options.body ?? '{}') as Record<string, unknown>;
             return Promise.resolve().then(() => (patch ? patch(body) : { ...tenant, ...body }));
@@ -93,7 +109,7 @@ export const patches = () =>
         path,
         body: JSON.parse(options?.body ?? '{}') as Record<string, unknown>,
     }));
-export const reembeds = () => calls((path) => path.endsWith('/re-embed-kb'));
+export const reembeds = () => calls((path, options) => path.endsWith('/kb-embedding-spaces') && options?.method === 'POST');
 export const statsRequests = () => calls((path) => path.endsWith('/kb-stats')).length;
 
 /** The select under a label of the sub-tab (the labels are not tied to their fields). */

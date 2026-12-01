@@ -58,11 +58,13 @@ describe('the workflows', () => {
     });
 
     it('name the published image from its bake target', () => {
-        const block = (context: string, name: string): string =>
-            `target "admin-console" {\n  inherits = ["community"]\n  context = "${context}"\n  tags = tags("${name}")\n}\n`;
+        // The context is the repository root (the npm workspace root); the Dockerfile is the component's.
+        const block = (dir: string, name: string, context = '.'): string =>
+            `target "admin-console" {\n  inherits = ["community"]\n  context = "${context}"\n  dockerfile = "${dir}/Dockerfile"\n  tags = tags("${name}")\n}\n`;
         expect(publishedFromComponent(block('admin-console', 'brutor-ai/x'), 'brutor-ai/x', 'admin-console')).toBe(1);
         expect(publishedFromComponent(block('admin-console', 'brutor-ai/y'), 'brutor-ai/x', 'admin-console')).toBe(0);
         expect(publishedFromComponent(block('core-gateway', 'brutor-ai/x'), 'brutor-ai/x', 'admin-console')).toBe(0);
+        expect(publishedFromComponent(block('admin-console', 'brutor-ai/x', 'admin-console'), 'brutor-ai/x', 'admin-console')).toBe(0);
         expect(bakeRegistryIsGhcrOnce('variable "REGISTRY" {\n  default = "ghcr.io"\n}\n')).toBe(true);
         expect(bakeRegistryIsGhcrOnce('variable "REGISTRY" {\n  default = "docker.io"\n}\n')).toBe(false);
         expect(bakeBuilds('run: docker buildx bake -f package/docker-bake.hcl admin-console --load --set x', 'admin-console')).toBe(1);

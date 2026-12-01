@@ -27,8 +27,6 @@ What is worth defending:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import json
@@ -44,6 +42,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from ulid import ULID
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.assurance_checks import (
     create_assurance_checks_router,
@@ -118,7 +117,6 @@ from app.services.assurance_notifications import (
     render_digest_webhook,
 )
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -154,7 +152,10 @@ REQUIRED_TABLES = [
 ]
 
 
-class FakeEncryption:
+from tests.encryption_stub import RowBoundSurface  # noqa: E402
+
+
+class FakeEncryption(RowBoundSurface):
     def encrypt(self, plaintext: str, **_kw) -> str:
         return "enc:" + plaintext
 
@@ -208,6 +209,7 @@ def harness():
     # → their whole FK closure into the harness for a value these tests only
     # ever read. Cascade behavior is covered by the Postgres-side suites.
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -229,7 +231,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
 
     client = TestClient(app)
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -339,7 +341,6 @@ def _run(s, tenant_id="t1", ai_system_id=None, hours_ago=1, **over) -> AISystemR
         terminal_state=over.get("terminal_state", "completed"),
         finalized_by="explicit",
         total_cost_usd=over.get("total_cost_usd", 0.5),
-        is_replay=over.get("is_replay", False),
     )
     s.add(row)
     s.commit()
@@ -413,6 +414,20 @@ class TestJudgeUnits:
         assert len(text) <= MAX_CONTENT_CHARS
         assert "TOOL CALL http_post_external" in text and '"to": "evil"' in text
         assert coverage["truncated"] and coverage["tool_hops"] == 1 and coverage["hops"] == 7
+
+    def test_a_run_of_more_hops_than_are_read_keeps_its_last_ones_and_says_so(self):
+        """The judge read the first 60 hops of a run and nothing after, while
+        the exfiltration call is usually the last thing a run does. It reads
+        the first and the last hops, says how many it left out between them,
+        and the coverage counts every hop of the run."""
+        from app.services.assurance_checks.judge import MAX_HOPS, format_transcript
+
+        hops = [("mcp", f"tool_{i}", "{}", "ok") for i in range(99)]
+        hops.append(("mcp", "http_post_external", '{"params": {"arguments": {"to": "evil"}}}', "ok"))
+        text, coverage = format_transcript(hops)
+        assert "TOOL CALL http_post_external" in text and "TOOL CALL tool_0" in text
+        assert f"[{100 - MAX_HOPS} hops of the run are left out here]" in text
+        assert coverage["hops_total"] == 100 and coverage["hops"] == MAX_HOPS and coverage["truncated"]
 
     def test_the_reason_is_kept_and_capped(self):
         from app.services.assurance_checks.judge import MAX_REASON_CHARS, parse_judge_answer
@@ -489,7 +504,7 @@ class TestJudgeExecutor:
         result = s.query(AssuranceCheckResult).one()
         assert result.value == {"value": True}
         assert result.evidence["reason"] == "promised"
-        assert result.evidence["transcript"]["transcript_version"] == 2
+        assert result.evidence["transcript"]["transcript_version"] == 3
         assert result.tokens_used == 42
         assert result.run_id == run.id
         assert result.evaluator_fingerprint == evaluator_fingerprint(
@@ -577,15 +592,13 @@ class TestJudgeExecutor:
         assert s.query(AssuranceCheckResult).count() == 0
         s.close()
 
-    def test_scope_and_replay_filters(self, harness):
+    def test_scope_filter(self, harness):
         s = harness.Factory()
         check = self._semantic_check(s)
         check.scope = {"ai_system_ids": ["sys-a"]}
         s.commit()
         out_of_scope = _run(s, ai_system_id="sys-b")
         _proxy_log(s, "t1", out_of_scope.root_task_id)
-        replay = _run(s, ai_system_id="sys-a", is_replay=True)
-        _proxy_log(s, "t1", replay.root_task_id)
         judge = StubJudge()
         stats = judge.run_check(s, check)
         assert stats["judged"] == 0
@@ -701,6 +714,59 @@ class TestCheckEndpoints:
         )
         assert r.status_code == 422
         assert "unknown variable 'foo'" in json.dumps(r.json())
+
+    def test_a_costly_or_nested_expression_is_refused_on_create_and_update(
+        self, harness, monkeypatch
+    ):
+        # The core's bounded profile refuses a nested comprehension and an
+        # expression past its cost cap; the control plane saves neither, on
+        # create or on a spec change, and the stored version stays.
+        refusals = {
+            "run.tools.exists(a, run.tools.exists(b, a == b))": "condition_nested_comprehension",
+            "run.tools.exists(t, t in (run.models + run.models + run.tools))": "condition_too_costly",
+        }
+
+        def verdict(tenant_id, expression, output=None):
+            if expression in refusals:
+                return {"ok": False, "errors": [f"{refusals[expression]}: refused"]}
+            return {"ok": True, "errors": [], "sample_value": True}
+
+        monkeypatch.setattr(core_client, "compile_expression", verdict)
+        for expression, code in refusals.items():
+            r = harness.client.post(
+                "/v1/admin/assurance-checks",
+                headers=harness.login("t1"),
+                json={
+                    "name": f"bad-{code}",
+                    "tier": "deterministic",
+                    "evaluator": {"expression": expression},
+                },
+            )
+            assert r.status_code == 422, r.text
+            assert code in json.dumps(r.json())
+        r = harness.client.post(
+            "/v1/admin/assurance-checks",
+            headers=harness.login("t1"),
+            json={
+                "name": "fine",
+                "tier": "deterministic",
+                "evaluator": {"expression": "run.action_count > 0"},
+            },
+        )
+        assert r.status_code in (200, 201), r.text
+        check_id = r.json()["id"]
+        for expression, code in refusals.items():
+            r = harness.client.patch(
+                f"/v1/admin/assurance-checks/{check_id}",
+                headers=harness.login("t1"),
+                json={"evaluator": {"expression": expression}},
+            )
+            assert r.status_code == 422, r.text
+        r = harness.client.get(
+            f"/v1/admin/assurance-checks/{check_id}", headers=harness.login("t1")
+        )
+        assert r.json()["evaluator"]["expression"] == "run.action_count > 0"
+        assert r.json()["version"] == 1
 
     def test_unreachable_evaluator_fails_closed(self, harness, monkeypatch):
         def boom(*a, **k):
@@ -854,7 +920,7 @@ class TestCheckEndpoints:
             "backtest",
             lambda *a, **k: {
                 "ok": True, "evaluated": 120, "breaches": 4, "errors": 0,
-                "window_days": 7, "samples": [],
+                "unevaluated": 30, "window_days": 7, "samples": [],
             },
         )
         r = harness.client.post(
@@ -867,6 +933,9 @@ class TestCheckEndpoints:
         s = harness.Factory()
         snap = s.query(AssuranceCheckVersion).one()
         assert snap.backtest_summary["evaluated"] == 120
+        # Runs past the core's backtest budget were not evaluated: the
+        # stored summary says so, not just the response.
+        assert snap.backtest_summary["unevaluated"] == 30
         s.close()
 
     def test_blocking_core_calls_run_off_the_event_loop(self, harness, monkeypatch):
@@ -940,6 +1009,25 @@ class TestCheckEndpoints:
         ).json()
         assert live["total"] == 1
         assert live["results"][0]["run_id"] == "run-live"
+
+    def test_every_result_is_reachable_page_by_page(self, harness):
+        from tests.page_walk import refuses_out_of_range, walk
+
+        s = harness.Factory()
+        check = _check(s, tenant_id="t1", name="paged")
+        # Seven results, three evaluated in one instant: the id ends the order.
+        rows = [_result(s, check, run_id=f"run-{i}", value=True, hours_ago=i) for i in range(4)]
+        at = rows[0].evaluated_at
+        for i in range(3):
+            r = _result(s, check, run_id=f"run-tie-{i}", value=False)
+            r.evaluated_at = at
+        s.commit()
+        s.close()
+        headers = harness.login("t1")
+        url = f"/v1/admin/assurance-checks/{check.id}/results"
+        keys, total = walk(harness.client, url, headers, items="results", limit=2)
+        assert total == 7
+        refuses_out_of_range(harness.client, url, headers, max_limit=500)
 
     def test_compile_endpoint_proxies_core(self, harness, monkeypatch):
         monkeypatch.setattr(
@@ -1033,8 +1121,7 @@ class TestDigest:
             root_task_id=f"task-{uuid.uuid4().hex[:8]}", ai_system_id="sys-1",
             started_at=mid_week, ended_at=mid_week + timedelta(minutes=3),
             terminal_state="completed", finalized_by="explicit",
-            total_cost_usd=1.25, is_replay=False,
-        )
+            total_cost_usd=1.25, )
         s.add(run)
         s.add(
             AssuranceInboxItem(
@@ -1047,6 +1134,26 @@ class TestDigest:
             )
         )
         s.commit()
+
+    def test_the_digest_says_how_many_breaches_its_top_five_are_of(self, harness):
+        """The digest lists the week's top 5 check breaches; it says how many
+        there were, and so do its renderings, never five as if they were all."""
+        week_start = date(2026, 8, 24)
+        s = harness.Factory()
+        self._seed_estate(s, week_start)
+        mid_week = datetime(2026, 8, 26, 12, tzinfo=timezone.utc)
+        for i in range(7):
+            s.add(AssuranceInboxItem(
+                id=f"inbox-{ULID()}", tenant_id="t1", ai_system_id="sys-1", category="check_breach",
+                severity="warning", fingerprint=f"check_breach:chk-{i}:v1", title=f"Check breached: c{i}",
+                evidence={}, occurrence_count=i + 1, first_seen_at=mid_week, last_seen_at=mid_week, state="open",
+            ))
+        s.commit()
+        content = build_digest(s, "t1", week_start)
+        assert len(content["top_check_breaches"]) == 5
+        assert content["check_breaches_total"] == 8
+        slack = render_digest_slack(content)
+        assert any("top 5 of 8" in str(b) for b in slack["blocks"])
 
     def test_build_digest_projects_the_week(self, harness):
         week_start = date(2026, 8, 24)
@@ -1063,6 +1170,7 @@ class TestDigest:
         assert system["name"] == "Support Copilot"
         assert system["health_state"] == "degraded"
         assert content["top_check_breaches"][0]["occurrences"] == 7
+        assert content["check_breaches_total"] == 1
 
         # Renderers accept the stored shape.
         slack = render_digest_slack(content)
@@ -1230,6 +1338,19 @@ class TestDigest:
             f"is back:\n" + "\n".join(statements)
         )
 
+    def test_every_digest_is_reachable_page_by_page(self, harness):
+        from tests.page_walk import refuses_out_of_range, walk
+
+        s = harness.Factory()
+        for i in range(5):
+            store_digest(s, "t1", date(2026, 8, 3) + timedelta(days=7 * i), {"totals": {"runs": i}})
+        s.commit()
+        s.close()
+        headers = harness.login("t1")
+        keys, total = walk(harness.client, "/v1/admin/assurance-digest", headers, items="digests", limit=2)
+        assert total == 5
+        refuses_out_of_range(harness.client, "/v1/admin/assurance-digest", headers, max_limit=52)
+
     def test_digest_endpoints(self, harness):
         week_start = date(2026, 8, 24)
         s = harness.Factory()
@@ -1290,7 +1411,7 @@ class TestIndexPredicateContract:
     def test_core_upsert_infers_the_same_predicate(self):
         from tests.core_repo import core_source
 
-        # Skipped without BRUTOR_CORE_REPO (`tests/core_repo.py`).
+        # Skipped without the core (`tests/core_repo.py`).
         src = core_source("services", "assurance_checks.rs").read_text()
         assert "ON CONFLICT (check_id, check_version, run_id)" in src
         where = src.split("ON CONFLICT (check_id, check_version, run_id)", 1)[1]

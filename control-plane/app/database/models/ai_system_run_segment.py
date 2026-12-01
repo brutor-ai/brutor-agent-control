@@ -28,9 +28,12 @@ from sqlalchemy import (
     Numeric, SmallInteger, String, UniqueConstraint, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import validates
 from sqlalchemy.sql import func
 
+from app.constants.outcomes import BASIS_CONFORMANCES
 from app.database import Base
+from app.database.models.proxy_log import BASIS_CONFORMANCE_CHECK, OUTCOME_BASIS_SEALED_FORM_CHECK
 
 SEGMENT_ANSWERED = "answered"
 SEGMENT_FAILED = "failed"
@@ -96,6 +99,18 @@ class AISystemRunSegment(Base):
     approval_request_count = Column(Integer, nullable=False, default=0, server_default="0")
     total_tokens = Column(BigInteger, nullable=False, default=0, server_default="0")
     cost_usd = Column(Numeric(18, 8), nullable=False, default=0, server_default="0")
+    tool_cost_usd = Column(
+        Numeric(18, 8), nullable=False, default=0, server_default="0",
+        comment="Declared tool spend of this system's part of the run; included in cost_usd",
+    )
+    unpriced_tool_call_count = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Dispatched priceable calls of this part with no declared price, all kinds",
+    )
+    unpriced_by_kind = Column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'"),
+        comment="Unpriced dispatched calls of this part per price kind",
+    )
     models_used = Column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'"),
         comment='{"<model>": <call count>}',
@@ -121,6 +136,16 @@ class AISystemRunSegment(Base):
         String(16), nullable=True,
         comment="declared | undeclared | unreported (delegate's contract)",
     )
+    #: The delegate's basis on the call that decided the segment, in the
+    #: sealed form only (never a clear record id), re-judged at finalize.
+    outcome_basis = Column(
+        JSONB, nullable=True,
+        comment=(
+            "The delegate's sealed-form basis on the call that decided the segment, re-judged against "
+            "the segment's contract at finalize; never holds a clear record id"
+        ),
+    )
+    outcome_basis_conformance = Column(String(16), nullable=True, comment="That re-judgement")
     error_cause = Column(
         String(32), nullable=True,
         comment="Why the delegated call failed (blocked_by_policy, "
@@ -169,6 +194,18 @@ class AISystemRunSegment(Base):
             "agent_impl_trust IN ('verified', 'declared')",
             name="ck_ai_system_run_segments_agent_impl_trust",
         ),
+        CheckConstraint(
+            "jsonb_typeof(unpriced_by_kind) = 'object'",
+            name="ck_ai_system_run_segments_unpriced_by_kind",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(BASIS_CONFORMANCE_CHECK, name="ck_ai_system_run_segments_outcome_basis_conformance"),
+        CheckConstraint(
+            "outcome_basis IS NULL OR jsonb_typeof(outcome_basis) = 'object'",
+            name="ck_ai_system_run_segments_outcome_basis_object",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            OUTCOME_BASIS_SEALED_FORM_CHECK, name="ck_ai_system_run_segments_outcome_basis_sealed_form"
+        ).ddl_if(dialect="postgresql"),
         Index(
             "ix_ai_system_run_segments_system_first",
             "tenant_id", "segment_system_id", "first_action_at",
@@ -182,6 +219,14 @@ class AISystemRunSegment(Base):
             "tenant_id", "segment_system_id", "caller_system_id",
         ),
     )
+
+    @validates("outcome_basis_conformance")
+    def _validate_outcome_basis_conformance(self, _key, value):
+        if value is not None and value not in BASIS_CONFORMANCES:
+            raise ValueError(
+                f"outcome_basis_conformance must be one of {list(BASIS_CONFORMANCES)}, got {value!r}"
+            )
+        return value
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -205,6 +250,9 @@ class AISystemRunSegment(Base):
             "approval_request_count": self.approval_request_count,
             "total_tokens": int(self.total_tokens or 0),
             "cost_usd": float(self.cost_usd or 0),
+            "tool_cost_usd": float(self.tool_cost_usd or 0),
+            "unpriced_tool_call_count": int(self.unpriced_tool_call_count or 0),
+            "unpriced_by_kind": self.unpriced_by_kind or {},
             "models_used": self.models_used or {},
             "tool_set_signature": self.tool_set_signature,
             "caller_agent_id": self.caller_agent_id,
@@ -212,6 +260,8 @@ class AISystemRunSegment(Base):
             "outcome": self.outcome,
             "outcome_id": self.outcome_id,
             "outcome_conformance": self.outcome_conformance,
+            "outcome_basis": self.outcome_basis,
+            "outcome_basis_conformance": self.outcome_basis_conformance,
             "error_cause": self.error_cause,
             "agent_impl_name": self.agent_impl_name,
             "agent_impl_version": self.agent_impl_version,

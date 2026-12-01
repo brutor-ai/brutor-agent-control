@@ -30,7 +30,9 @@ from datetime import datetime, timezone
 from typing import Optional, Union, List, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
-from pydantic import BaseModel, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -41,6 +43,7 @@ from app.core.admin_user.permissions import Permission
 from app.core.admin_user.dependencies import require_permission, get_current_admin
 from app.composition.principals import PRINCIPALS
 from app.core.logging_system import BrutorLogger
+from app.services import admin_audit
 
 
 # ---------------------------------------------------------------------------
@@ -48,7 +51,7 @@ from app.core.logging_system import BrutorLogger
 # ---------------------------------------------------------------------------
 
 
-class SystemAlertResponse(BaseModel):
+class SystemAlertResponse(BrutorModel):
     """Single alert row as returned by the API."""
     id: str
     tenant_id: Optional[str] = None
@@ -74,7 +77,7 @@ class SystemAlertResponse(BaseModel):
     dedup_key: str
 
 
-class SystemAlertsSummary(BaseModel):
+class SystemAlertsSummary(BrutorModel):
     """Counts used to render the dashboard badges without rescanning rows."""
     total: int = 0
     active: int = 0
@@ -86,14 +89,19 @@ class SystemAlertsSummary(BaseModel):
     by_category: Dict[str, int] = Field(default_factory=dict)
 
 
-class SystemAlertsListResponse(BaseModel):
+class SystemAlertsListResponse(BrutorModel):
+    """One page of the alerts; the summary counts every alert matching."""
+
     alerts: List[SystemAlertResponse]
+    total: int = Field(description="Every alert the filters match, not only this page's.")
+    limit: int
+    offset: int
     summary: SystemAlertsSummary
     timestamp: str
     tenant_scope: str  # "self" or "all"
 
 
-class AcknowledgeResponse(BaseModel):
+class AcknowledgeResponse(BrutorModel):
     success: bool
     alert_id: str
     status: str
@@ -101,7 +109,9 @@ class AcknowledgeResponse(BaseModel):
     acknowledged_by: str
 
 
-class SystemAlertResolveRequest(BaseModel):
+class SystemAlertResolveRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     resolution_note: Optional[str] = Field(
         default=None,
         max_length=500,
@@ -109,7 +119,7 @@ class SystemAlertResolveRequest(BaseModel):
     )
 
 
-class ResolveResponse(BaseModel):
+class ResolveResponse(BrutorModel):
     success: bool
     alert_id: str
     status: str
@@ -175,6 +185,7 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
             ),
         ),
         limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm: AdminPrincipal = Depends(
@@ -220,40 +231,47 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
         if category:
             query = query.filter(SystemAlert.category == category)
 
-        # Mission Control ordering: newest last_seen first so the UI
-        # surfaces the active storm at the top. Severity tie-breaker
-        # keeps a single critical row visible even if it's older.
-        severity_order = {
-            "critical": 4,
-            "high": 3,
-            "medium": 2,
-            "low": 1,
-        }
-        rows = query.order_by(
-            SystemAlert.last_seen_at.desc(),
-        ).limit(limit).all()
-        # Stable secondary sort in Python (preserve DB-level ordering for
-        # equal severity, bump criticals to top within a same-minute burst).
-        rows.sort(
-            key=lambda r: (
-                0 if r.status == "active" else (1 if r.status == "acknowledged" else 2),
-                -severity_order.get(r.severity, 0),
-            )
-        )
-
+        # The summary: one aggregate over every alert the filters match.
         summary = SystemAlertsSummary()
-        summary.total = len(rows)
-        for r in rows:
-            if r.status == "active":
-                summary.active += 1
-            elif r.status == "acknowledged":
-                summary.acknowledged += 1
-            if r.severity in SEVERITIES:
-                setattr(summary, r.severity, getattr(summary, r.severity) + 1)
-            summary.by_category[r.category] = summary.by_category.get(r.category, 0) + 1
+        for alert_status_, severity_, category_, n in (
+            query.with_entities(
+                SystemAlert.status, SystemAlert.severity, SystemAlert.category, func.count(SystemAlert.id)
+            )
+            .group_by(SystemAlert.status, SystemAlert.severity, SystemAlert.category)
+            .all()
+        ):
+            n = int(n)
+            summary.total += n
+            if alert_status_ == "active":
+                summary.active += n
+            elif alert_status_ == "acknowledged":
+                summary.acknowledged += n
+            if severity_ in SEVERITIES:
+                setattr(summary, severity_, getattr(summary, severity_) + n)
+            summary.by_category[category_] = summary.by_category.get(category_, 0) + n
+
+        # Mission Control's order, all of it in the database so every page
+        # continues the one before: open before acknowledged before resolved,
+        # the most severe first, the latest seen first, then the id.
+        status_rank = case(
+            (SystemAlert.status == "active", 0), (SystemAlert.status == "acknowledged", 1), else_=2
+        )
+        severity_rank = case(
+            *[(SystemAlert.severity == sev, rank) for rank, sev in enumerate(("critical", "high", "medium", "low"))],
+            else_=4,
+        )
+        rows = (
+            query.order_by(status_rank, severity_rank, SystemAlert.last_seen_at.desc(), SystemAlert.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
 
         return SystemAlertsListResponse(
             alerts=[SystemAlertResponse(**r.to_dict()) for r in rows],
+            total=summary.total,
+            limit=limit,
+            offset=offset,
             summary=summary,
             timestamp=datetime.now(timezone.utc).isoformat(),
             tenant_scope=effective_scope,
@@ -309,10 +327,12 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
                 acknowledged_by=alert.acknowledged_by or admin_user.username,
             )
 
+        before = admin_audit.snapshot(alert)
         alert.status = "acknowledged"
         alert.acknowledged_at = datetime.now(timezone.utc)
         alert.acknowledged_by = admin_user.username
-        db.flush()
+        admin_audit.record(request, db, admin_user, _admin_type_val, action="system_alert_acknowledge",
+                           resource_type="system_alert", before=before, after=alert)
 
         logger.info(
             "System alert acknowledged",
@@ -379,11 +399,13 @@ def create_system_alerts_router(logger: BrutorLogger) -> APIRouter:
                 resolution_note=alert.resolution_note,
             )
 
+        before = admin_audit.snapshot(alert)
         alert.status = "resolved"
         alert.resolved_at = datetime.now(timezone.utc)
         alert.resolved_by = admin_user.username
         alert.resolution_note = body.resolution_note
-        db.flush()
+        admin_audit.record(request, db, admin_user, _admin_type_val, action="system_alert_resolve",
+                           resource_type="system_alert", before=before, after=alert)
 
         logger.info(
             "System alert resolved",

@@ -24,12 +24,13 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
+from app.core.model_base import BrutorModel
 
 from app.database.models.resource_mixins import DEFAULT_RESOURCE_VERSION
 
 
-class ResourceVersionField(BaseModel):
+class ResourceVersionField(BrutorModel):
     """Operator-authored version label. Writable."""
 
     version: Optional[str] = Field(
@@ -65,7 +66,7 @@ class ResourceVersionField(BaseModel):
         return self
 
 
-class ResourceAuthorshipFields(BaseModel):
+class ResourceAuthorshipFields(BrutorModel):
     """Who created and last modified this resource. Read-only.
 
     Response-side only. Never inherited by a Create or Update model.

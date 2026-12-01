@@ -46,6 +46,11 @@ pub struct ExecuteRequest {
     /// order.
     pub skill_md_content: String,
 
+    /// The version's content manifest (see `manifest.rs`). Its SHA-256 must
+    /// be the token's `sha` claim, and every file of the request must be in
+    /// it with the digest it states, before anything is written or run.
+    pub content_manifest: String,
+
     /// Optional user input. Forwarded into the execution context as
     /// `input_params` and into each script via the `SKILL_INPUT` env
     /// var + stdin payload.
@@ -90,7 +95,11 @@ pub struct ScriptInput {
 #[derive(Debug, Deserialize)]
 pub struct AssetInput {
     pub filename: String,
+    /// The stored text: the file itself (`utf-8`) or its bytes in canonical
+    /// base64 (`base64`). The manifest hashes the raw bytes.
     pub content: String,
+    /// `utf-8` or `base64`, as the content manifest states it.
+    pub encoding: String,
 }
 
 /// One resource (text resource — template fragment, fixture). Same
@@ -124,10 +133,13 @@ pub struct RunScriptRequest {
     pub execution_id: String,
     /// Tenant ID — namespaces the workspace path (tenant isolation).
     pub tenant_id: String,
-    /// Session key (the MCP correlation id) — the workspace is
-    /// `<workspace_root>/<tenant_id>/<session_id>`; reused across the runs of
-    /// one workflow so files persist between them.
+    /// Session key: the Core Gateway's key for (tenant, caller, correlation
+    /// id), bound in the token (`ses`). The runs of one skill in one session
+    /// share the data directory `<workspace_root>/<tenant_id>/<session_id>/
+    /// <skill_id>` so files persist between them.
     pub session_id: String,
+    /// The version's content manifest, as in [`ExecuteRequest`].
+    pub content_manifest: String,
     /// The one named script to run (already allowlist-checked by the proxy).
     pub script: ScriptInput,
     /// Caller-supplied args — forwarded as `input_params` via `SKILL_INPUT`
@@ -153,9 +165,13 @@ pub struct RunScriptResponse {
     pub duration_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Files present in the session workspace after the run (basenames only) —
-    /// lets the model/proxy see what a script produced for the next step.
+    /// Files in the session's data directory for this skill after the run,
+    /// as paths relative to it — what a script kept for the next step.
     pub workspace_files: Vec<String>,
+    /// The content hash the runner verified before it ran the script.
+    pub content_hash: String,
+    /// What the script reached on the network.
+    pub egress: crate::egress::EgressReport,
 }
 
 // ============================================================================
@@ -199,6 +215,10 @@ pub struct ExecuteResponse {
 
     /// Total wall-clock time for the runner's execution pipeline (ms).
     pub duration_ms: f64,
+    /// The content hash the runner verified before it ran anything.
+    pub content_hash: String,
+    /// What the scripts reached on the network, all scripts together.
+    pub egress: crate::egress::EgressReport,
 }
 
 /// Outcome of one script's subprocess execution.
@@ -226,4 +246,7 @@ pub struct ScriptResultOut {
 pub struct ErrorEnvelope {
     pub error: String,
     pub message: String,
+    /// The refusal's own fields (`line`, `expected`, `path`, `checks`, ...).
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, serde_json::Value>,
 }

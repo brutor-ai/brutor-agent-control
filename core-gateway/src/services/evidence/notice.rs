@@ -106,12 +106,12 @@ pub fn build_notice(
     tenant_id: &str,
     render: &NoticeRender,
     attr: Option<&Attribution>,
-    rendered_at: chrono::DateTime<chrono::Utc>,
+    rendered_at: brutor_time::UtcDateTime,
 ) -> Result<Minted, NoticeError> {
     let mut b = RecordBuilder::new(
         format!("{RECORD_TYPE}/{}", ulid::Ulid::new()),
         tenant_id.to_string(),
-        rendered_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        rendered_at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
     );
     b.kind = kind::FYI.into();
     b.verdict = verdict::RECORDED.into();
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn notice_record_is_an_fyi_with_the_rendered_control_and_text_digest() {
         let r = render();
-        let m = build_notice("tenant-a", &r, None, chrono::Utc::now()).unwrap();
+        let m = build_notice("tenant-a", &r, None, brutor_time::UtcDateTime::now()).unwrap();
         let rec = &m.record;
         assert_eq!(rec["kind"], "fyi");
         assert_eq!(rec["verdict"], "recorded");
@@ -392,7 +392,13 @@ mod tests {
             contract_hash: Some("d".repeat(64)),
             contract_version: Some(2),
         };
-        let m = build_notice("tenant-a", &render(), Some(&attr), chrono::Utc::now()).unwrap();
+        let m = build_notice(
+            "tenant-a",
+            &render(),
+            Some(&attr),
+            brutor_time::UtcDateTime::now(),
+        )
+        .unwrap();
         assert_eq!(m.record["system"]["ai_system_id"], "sys-1");
         assert_eq!(m.ai_system_id.as_deref(), Some("sys-1"));
         assert!(

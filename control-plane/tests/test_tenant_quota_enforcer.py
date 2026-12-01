@@ -29,7 +29,6 @@ What this pins:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from pathlib import Path
@@ -171,8 +170,8 @@ def check_at_limit_blocks_with_429(db, rt, field, model, ov):
     # A structured answer, as the licence's 403 is: it was one
     # sentence, which the Admin Console took apart by pattern.
     detail = exc.value.detail
-    assert set(detail) == {"error", "limit", "maximum", "current", "message"}
-    assert (detail["error"], detail["limit"], detail["maximum"], detail["current"]) == (
+    assert set(detail) == {"code", "limit", "maximum", "current", "message"}
+    assert (detail["code"], detail["limit"], detail["maximum"], detail["current"]) == (
         "tenant_quota_reached", field, 1, 1,
     )
     assert detail["message"].startswith("Quota exceeded for ") and "Current: 1, Maximum: 1." in detail["message"]

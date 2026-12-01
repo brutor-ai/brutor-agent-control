@@ -53,3 +53,6 @@ describe('AgentCardEditDialog and a stored limit the Control Plane refuses', () 
         );
     });
 });
+
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../../common/FactSourceTrustToggle', () => ({ default: () => null }));

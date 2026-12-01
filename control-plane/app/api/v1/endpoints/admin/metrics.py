@@ -6,11 +6,13 @@ Proxy Metrics Administration Endpoints with multi-tenant support for production 
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+from typing import Any, Dict, List, Optional
+
+from pydantic import Field
+from app.core.model_base import BrutorModel
 
 from fastapi.responses import StreamingResponse
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, status
-from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text, Integer
 
@@ -30,8 +32,9 @@ from app.services.proxy_metrics_service import (
     source_for_plane,
 )
 from app.services.agent_metrics_service import AgentMetricsService
-from app.services.cost_metrics_service import CostMetricsService
+from app.services.cost_metrics_service import SERIES_DIMENSIONS, CostMetricsService
 from app.services.governance_metrics_service import GovernanceMetricsService
+from app.services.streamed_export import EXPORT_BATCH_ROWS, stream_csv, stream_json
 
 
 def _metrics_start_time(db, tenant_id, end_time, period_hours):
@@ -51,6 +54,75 @@ def _metrics_start_time(db, tenant_id, end_time, period_hours):
     return row.min_ts if row and row.min_ts else end_time - timedelta(hours=24)
 
 
+# The metrics time series: constant SQL, every value the caller chooses (the
+# bucket width, the server, the plane's source) a bound parameter. A filter
+# left out is a NULL parameter, which matches every row.
+_TIMESERIES_FROM = """
+FROM proxy_metrics
+WHERE timestamp >= :start_time
+    AND timestamp <= :end_time
+    AND tenant_id = :tenant_id
+    AND (CAST(:server_id AS TEXT) IS NULL OR server_id = :server_id)
+    AND (CAST(:source AS TEXT) IS NULL OR source = :source)
+GROUP BY time_bucket
+ORDER BY time_bucket
+"""
+
+REQUESTS_SELECT = """
+SELECT
+    date_bin(make_interval(mins => :interval_minutes), timestamp, :origin) AS time_bucket,
+    COUNT(*)::int AS total_requests,
+    SUM(CASE WHEN success THEN 1 ELSE 0 END)::int AS successful_requests,
+    AVG(total_duration_ms) AS avg_duration
+"""
+
+LATENCY_SELECT = """
+SELECT
+    date_bin(make_interval(mins => :interval_minutes), timestamp, :origin) AS time_bucket,
+    AVG(total_duration_ms) AS avg_latency,
+    MIN(total_duration_ms) AS min_latency,
+    MAX(total_duration_ms) AS max_latency,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY total_duration_ms) AS p50,
+    percentile_cont(0.95) WITHIN GROUP (ORDER BY total_duration_ms) AS p95,
+    percentile_cont(0.99) WITHIN GROUP (ORDER BY total_duration_ms) AS p99,
+    COUNT(*)::int AS sample_count
+"""
+
+ERROR_RATE_SELECT = """
+SELECT
+    date_bin(make_interval(mins => :interval_minutes), timestamp, :origin) AS time_bucket,
+    COUNT(*)::int AS total,
+    SUM(CASE WHEN NOT success THEN 1 ELSE 0 END)::int AS error_count
+"""
+
+
+def timeseries_rows(
+    db: Session,
+    select_sql: str,
+    *,
+    tenant_id: str,
+    start_time: datetime,
+    end_time: datetime,
+    interval_minutes: int,
+    server_id: Optional[str],
+    source: Optional[str],
+):
+    """One time series: `select_sql` (one of the `*_SELECT` constants)
+    bucketed by `interval_minutes` from `start_time`."""
+    return db.execute(
+        text(select_sql + _TIMESERIES_FROM),
+        {
+            "origin": start_time,
+            "start_time": start_time,
+            "end_time": end_time,
+            "tenant_id": tenant_id,
+            "interval_minutes": int(interval_minutes),
+            "server_id": server_id,
+            "source": source,
+        },
+    ).fetchall()
+
+
 # Mission Control's "All AI Systems" selector sends the sentinel "all" (and can
 # leak "undefined"/"" from the client). Those are NOT real Resource-Group ids, so
 # treating them as a scope filter (`WHERE resource_group_id = 'all'`) matches
@@ -64,6 +136,51 @@ def _clean_group_id(group_id: Optional[str]) -> Optional[str]:
     if group_id and group_id.strip().lower() not in _GROUP_ID_SENTINELS:
         return group_id
     return None
+
+
+
+class MethodPerformance(BrutorModel):
+    method: str
+    count: int
+    avg_duration_ms: float
+    min_duration_ms: float
+    max_duration_ms: float
+    success_rate: float
+    error_count: int
+
+
+class MethodsPerformancePage(BrutorModel):
+    """One page of the MCP methods, the most called first."""
+
+    period_hours: int
+    server_id: Optional[str] = None
+    tenant_id: str
+    total: int = Field(description="Every method called in the period, not only this page's.")
+    limit: int
+    offset: int
+    methods: List[MethodPerformance]
+
+#: The columns of the metrics CSV export, one row per metric.
+METRICS_CSV_COLUMNS = [
+    "timestamp", "proxy_type", "server_id", "end_user_type", "mcp_method",
+    "success", "total_duration_ms", "http_status_code", "error_type",
+]
+
+
+def _metric_csv_row(metric: ProxyMetricEntry) -> Dict[str, Any]:
+    """One metric as a row of `METRICS_CSV_COLUMNS` (the MCP method is in the
+    row's `mcp_data`)."""
+    return {
+        "timestamp": metric.timestamp.isoformat(),
+        "proxy_type": metric.proxy_type,
+        "server_id": metric.server_id,
+        "end_user_type": metric.end_user_type,
+        "mcp_method": (metric.mcp_data or {}).get("method"),
+        "success": metric.success,
+        "total_duration_ms": metric.total_duration_ms,
+        "http_status_code": metric.http_status_code,
+        "error_type": metric.error_type,
+    }
 
 
 def create_proxy_metrics_admin_router(
@@ -519,37 +636,10 @@ def create_proxy_metrics_admin_router(
                     )
 
             # Clean raw SQL with date_bin for reliable time bucketing
-            server_filter = "AND server_id = :server_id" if server_id else ""
-            plane_source = source_for_plane(plane)
-            source_filter = "AND source = :source" if plane_source else ""
-            sql = text(f"""
-                SELECT
-                    date_bin(interval '{interval_minutes} minutes', timestamp, :origin) AS time_bucket,
-                    COUNT(*)::int AS total_requests,
-                    SUM(CASE WHEN success THEN 1 ELSE 0 END)::int AS successful_requests,
-                    AVG(total_duration_ms) AS avg_duration
-                FROM proxy_metrics
-                WHERE timestamp >= :start_time
-                    AND timestamp <= :end_time
-                    AND tenant_id = :tenant_id
-                    {server_filter}
-                    {source_filter}
-                GROUP BY time_bucket
-                ORDER BY time_bucket
-            """)
-
-            params = {
-                "origin": start_time,
-                "start_time": start_time,
-                "end_time": end_time,
-                "tenant_id": tenant_id,
-            }
-            if server_id:
-                params["server_id"] = server_id
-            if plane_source:
-                params["source"] = plane_source
-
-            results = db.execute(sql, params).fetchall()
+            results = timeseries_rows(
+                db, REQUESTS_SELECT, tenant_id=tenant_id, start_time=start_time, end_time=end_time,
+                interval_minutes=interval_minutes, server_id=server_id, source=source_for_plane(plane),
+            )
 
             logger.debug(f"Retrieved time-series data: {len(results)} points", context={
                 "tenant_id": tenant_id,
@@ -647,41 +737,10 @@ def create_proxy_metrics_admin_router(
                     )
 
             # Clean raw SQL with date_bin + percentile_cont for P50/P95/P99
-            server_filter = "AND server_id = :server_id" if server_id else ""
-            plane_source = source_for_plane(plane)
-            source_filter = "AND source = :source" if plane_source else ""
-            sql = text(f"""
-                SELECT
-                    date_bin(interval '{interval_minutes} minutes', timestamp, :origin) AS time_bucket,
-                    AVG(total_duration_ms) AS avg_latency,
-                    MIN(total_duration_ms) AS min_latency,
-                    MAX(total_duration_ms) AS max_latency,
-                    percentile_cont(0.5) WITHIN GROUP (ORDER BY total_duration_ms) AS p50,
-                    percentile_cont(0.95) WITHIN GROUP (ORDER BY total_duration_ms) AS p95,
-                    percentile_cont(0.99) WITHIN GROUP (ORDER BY total_duration_ms) AS p99,
-                    COUNT(*)::int AS sample_count
-                FROM proxy_metrics
-                WHERE timestamp >= :start_time
-                    AND timestamp <= :end_time
-                    AND tenant_id = :tenant_id
-                    {server_filter}
-                    {source_filter}
-                GROUP BY time_bucket
-                ORDER BY time_bucket
-            """)
-
-            params = {
-                "origin": start_time,
-                "start_time": start_time,
-                "end_time": end_time,
-                "tenant_id": tenant_id,
-            }
-            if server_id:
-                params["server_id"] = server_id
-            if plane_source:
-                params["source"] = plane_source
-
-            results = db.execute(sql, params).fetchall()
+            results = timeseries_rows(
+                db, LATENCY_SELECT, tenant_id=tenant_id, start_time=start_time, end_time=end_time,
+                interval_minutes=interval_minutes, server_id=server_id, source=source_for_plane(plane),
+            )
 
             logger.debug(f"Retrieved latency time-series data: {len(results)} points", context={
                 "tenant_id": tenant_id,
@@ -781,36 +840,10 @@ def create_proxy_metrics_admin_router(
                     )
 
             # Clean raw SQL with date_bin for reliable time bucketing
-            server_filter = "AND server_id = :server_id" if server_id else ""
-            plane_source = source_for_plane(plane)
-            source_filter = "AND source = :source" if plane_source else ""
-            sql = text(f"""
-                SELECT
-                    date_bin(interval '{interval_minutes} minutes', timestamp, :origin) AS time_bucket,
-                    COUNT(*)::int AS total,
-                    SUM(CASE WHEN NOT success THEN 1 ELSE 0 END)::int AS error_count
-                FROM proxy_metrics
-                WHERE timestamp >= :start_time
-                    AND timestamp <= :end_time
-                    AND tenant_id = :tenant_id
-                    {server_filter}
-                    {source_filter}
-                GROUP BY time_bucket
-                ORDER BY time_bucket
-            """)
-
-            params = {
-                "origin": start_time,
-                "start_time": start_time,
-                "end_time": end_time,
-                "tenant_id": tenant_id,
-            }
-            if server_id:
-                params["server_id"] = server_id
-            if plane_source:
-                params["source"] = plane_source
-
-            results = db.execute(sql, params).fetchall()
+            results = timeseries_rows(
+                db, ERROR_RATE_SELECT, tenant_id=tenant_id, start_time=start_time, end_time=end_time,
+                interval_minutes=interval_minutes, server_id=server_id, source=source_for_plane(plane),
+            )
 
             return {
                 "period_hours": period_hours,
@@ -966,13 +999,15 @@ def create_proxy_metrics_admin_router(
 
     @router.get(
         "/methods/performance",
+        response_model=MethodsPerformancePage,
         summary="Get methods performance",
-        description="Get detailed performance metrics grouped by MCP method"
+        description="One page of the performance metrics grouped by MCP method, the most called first",
     )
     def get_methods_performance(
         request: Request,
         period_hours: int = Query(24, ge=0, le=2160),
-        limit: int = Query(20, ge=1, le=100, description="Number of top methods"),
+        limit: int = Query(20, ge=1, le=100, description="Methods per page"),
+        offset: int = Query(0, ge=0, description="Methods to skip"),
         server_id: Optional[str] = Query(None),
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.METRICS)
@@ -985,7 +1020,7 @@ def create_proxy_metrics_admin_router(
 
         Query Parameters:
         - period_hours: Time period (1-720 hours)
-        - limit: Number of top methods (1-100)
+        - limit, offset: one page of the methods (1-100 per page)
         - server_id: Optional server filter
 
         Returns:
@@ -1038,8 +1073,11 @@ def create_proxy_metrics_admin_router(
 
                 query = query.filter(ProxyMetricEntry.server_id == server_id)
 
-            results = query.group_by(method_col) \
-                .order_by(func.count(ProxyMetricEntry.id).desc()) \
+            grouped = query.group_by(method_col)
+            total = db.query(func.count()).select_from(grouped.subquery()).scalar() or 0
+            results = grouped \
+                .order_by(func.count(ProxyMetricEntry.id).desc(), method_col) \
+                .offset(offset) \
                 .limit(limit) \
                 .all()
 
@@ -1047,7 +1085,9 @@ def create_proxy_metrics_admin_router(
                 "period_hours": period_hours,
                 "server_id": server_id,
                 "tenant_id": tenant_id,
-                "methods_count": len(results),
+                "total": int(total),
+                "limit": limit,
+                "offset": offset,
                 "methods": [
                     {
                         "method": method,
@@ -1164,7 +1204,13 @@ def create_proxy_metrics_admin_router(
     @router.get(
         "/cost/breakdown",
         summary="Cost breakdown (FinOps)",
-        description="Cost & tokens by provider/model/team/user with governed/observed split",
+        description=(
+            "Cost & tokens by provider/model/team/user with the governed/observed split and "
+            "the model/tool split (by_resource_type: model cost, and declared prices of tools, "
+            "resources, prompts, skills and A2A tasks per kind, with failed and unpriced calls). "
+            "Governed cost is read from the audit log (a closed UTC day from its daily roll-up), "
+            "so it counts every dispatched priced call, failed ones included, as the run ledger does."
+        ),
     )
     def get_cost_breakdown(
         request: Request,
@@ -1251,7 +1297,10 @@ def create_proxy_metrics_admin_router(
         "/cost/series",
         summary="Cost composition over time (FinOps)",
         description=(
-            "Daily cost per provider/model/team for the stacked-area chart. "
+            "Daily cost per provider/model/team, per resource type (model or tool) "
+            "or per price kind for the stacked-area chart. Governed cost is read "
+            "from the audit log, so it includes failed priced calls and equals "
+            "the run ledger. "
             "Always daily buckets; the client rolls days up to weeks/months "
             "with the shared grain rule. Tail beyond top_n is returned as "
             "'other' so the bands still sum to the real total."
@@ -1259,7 +1308,13 @@ def create_proxy_metrics_admin_router(
     )
     def get_cost_series(
         request: Request,
-        dimension: str = Query("provider", description="provider | model | team"),
+        dimension: str = Query(
+            "provider",
+            description=(
+                "provider | model | team | resource_type (model, tool) | price_kind "
+                "(model, tool, resource, prompt, skill, a2a_task)"
+            ),
+        ),
         period_hours: int = Query(2160, ge=0, le=8760, description="Period in hours; 0 = all time"),
         start: Optional[datetime] = Query(None, description="Explicit window start (ISO). Overrides period_hours"),
         end: Optional[datetime] = Query(None, description="Explicit window end (ISO, exclusive)"),
@@ -1272,8 +1327,10 @@ def create_proxy_metrics_admin_router(
     ) -> Dict[str, Any]:
         """Composition-over-time feed for the Cost tab."""
         _admin, tenant_id, _t = admin_and_tenant
-        if dimension not in ("provider", "model", "team"):
-            raise HTTPException(status_code=422, detail="dimension must be provider | model | team")
+        if dimension not in SERIES_DIMENSIONS:
+            raise HTTPException(
+                status_code=422, detail=f"dimension must be {' | '.join(SERIES_DIMENSIONS)}"
+            )
         try:
             return cost_service.series(
                 db, tenant_id=tenant_id, dimension=dimension,
@@ -1329,7 +1386,10 @@ def create_proxy_metrics_admin_router(
         summary="FOCUS cost export (FinOps Open Cost & Usage Specification)",
         description=(
             "Daily-grain cost rows as FOCUS-conformant CSV — one row per "
-            "day x provider x model x resource group. A documented subset "
+            "day x provider x model x resource group for model cost, and one "
+            "per day x target (MCP server, skill, agent card) x item x resource "
+            "group for declared prices, with the custom columns x_ToolName, "
+            "x_PriceKind, x_FailedCalls and x_UnpricedCalls. A documented subset "
             "of FOCUS 1.x columns (see CostMetricsService.FOCUS_COLUMNS): "
             "columns we cannot answer truthfully are omitted, not faked. "
             "Ingestible by any FOCUS-aware FinOps platform."
@@ -1500,66 +1560,33 @@ def create_proxy_metrics_admin_router(
 
                 query = query.filter(ProxyMetricEntry.server_id == server_id)
 
-            metrics = query.order_by(ProxyMetricEntry.timestamp.desc()).limit(10000).all()
+            # Every metric of the window, newest first, then id: the query
+            # runs here (before the response starts, so a failure is a 500),
+            # and the rows are read in batches as the stream writes them.
+            metrics = iter(
+                query.order_by(ProxyMetricEntry.timestamp.desc(), ProxyMetricEntry.id)
+                .yield_per(EXPORT_BATCH_ROWS)
+            )
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%d')
+            logger.debug("Exporting metrics", context={
+                "tenant_id": tenant_id, "admin_id": admin_id, "format": format.lower(),
+            })
 
             if format.lower() == "csv":
-                # Generate CSV
-                import csv
-                from io import StringIO
-
-                output = StringIO()
-                writer = csv.writer(output)
-
-                # Write header
-                writer.writerow([
-                    'timestamp', 'server_id', 'user_type', 'mcp_method',
-                    'success', 'total_duration_ms', 'status_code', 'error_type'
-                ])
-
-                # Write data
-                for metric in metrics:
-                    writer.writerow([
-                        metric.timestamp.isoformat(),
-                        metric.server_id,
-                        metric.user_type,
-                        metric.mcp_method,
-                        metric.success,
-                        metric.total_duration_ms,
-                        metric.status_code,
-                        metric.error_type
-                    ])
-
-                logger.debug(f"Exported {len(metrics)} metrics to CSV", context={
-                    "tenant_id": tenant_id,
-                    "admin_id": admin_id
-                })
-
-                return Response(
-                    content=output.getvalue(),
-                    media_type="text/csv",
-                    headers={
-                        "Content-Disposition": f"attachment; filename=metrics_{tenant_id}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
-                    }
+                return stream_csv(
+                    METRICS_CSV_COLUMNS,
+                    (_metric_csv_row(m) for m in metrics),
+                    f"metrics_{tenant_id}_{stamp}.csv",
                 )
-            else:
-                # Return JSON
-                data = [metric.to_dict() for metric in metrics]
-
-                logger.debug(f"Exported {len(metrics)} metrics to JSON", context={
+            return stream_json(
+                {
+                    "period": {"start": start_time.isoformat(), "end": end_time.isoformat()},
                     "tenant_id": tenant_id,
-                    "admin_id": admin_id
-                })
-
-                return {
-                    "metrics": data,
-                    "count": len(data),
-                    "period": {
-                        "start": start_time.isoformat(),
-                        "end": end_time.isoformat()
-                    },
-                    "tenant_id": tenant_id,
-                    "exported_by": extract_user_context(admin)
-                }
+                    "exported_by": extract_user_context(admin),
+                },
+                (m.to_dict() for m in metrics),
+                key="metrics",
+            )
 
         except HTTPException:
             raise

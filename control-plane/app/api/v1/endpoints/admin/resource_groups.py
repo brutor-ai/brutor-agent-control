@@ -6,7 +6,7 @@ Resource Groups API Endpoints
 Manages resource groups for organizing AI resuorces, such as LLMs and MCPs, into hierarchies with limits.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from ulid import ULID
 from typing import Any, Dict, Optional, Union, List
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
@@ -14,6 +14,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import or_, and_, text, select, func, case
 
+from app.core.refusal import Refusal
+from app.database.models.agent_identity import AGENT_BINDINGS_REFUSING_API_KEYS
+from app.services import admin_audit
 from app.constants.outcomes import starter_catalogue
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
@@ -69,6 +72,7 @@ from app.api.v1.models.admin.resource_group import (
     SkillGlobalGovernanceResponse, SkillGovernanceResponse,
     LLModelInfo, ServerConfigInfo, GroupAPIKeyUsageResponse,
     APIKeyCreatedResponse, APIKeyCreate, APIKeyUpdate, GroupAPIKeysResponse, APIKeyRevokeRequest,
+    APIKeyRotate, APIKeyRotatedResponse,
     GroupUsageResponse, UsageSummary, A2AUsageMetrics,
     AgentCardUsageInfo, AgentCapabilityUsageInfo,
     GroupAlertResponse, TenantAlertsResponse, AlertAcknowledgeResponse, AddLLMModelToGroupRequest,
@@ -79,9 +83,11 @@ from app.api.v1.models.admin.resource_group import (
     ModelLimitInfo, PerModelCapacityInfo,
     ServerLimitInfo, PerServerCapacityInfo,
     SkillLimitInfo, PerSkillCapacityInfo,
-    ApprovalWindowUpdate, ApprovalWindowResponse,
+    ApprovalWindowUpdate, ApprovalWindowResponse, ApprovalRemindersUpdate,
 )
 from app.api.v1.models.admin.resource_group import GuardrailConfigInfo, EffectiveGuardrailsResponse
+from app.api.v1.models.admin.resource_group import IdentityFloorPreview
+from app.services import identity_floor_change
 
 import copy
 from app.middleware.trusted_proxies import client_ip
@@ -953,6 +959,37 @@ def _acting_tenant(request: Request, admin_and_type: tuple = Depends(get_current
     return acting_tenant_id(request, admin_and_type[0])
 
 
+def _usage_alert_page(query, limit: int, offset: int):
+    """One page of usage alerts and the counts of every alert `query` matches.
+
+    Hard stops first, then the highest utilization, then the newest, then the
+    id, so consecutive pages neither repeat nor skip an alert. The counts are
+    one aggregate over the whole match: a page never narrows them.
+    """
+    from app.database.models.usage_alert import UsageAlert
+
+    total, active, hard_stops, groups = query.with_entities(
+        func.count(UsageAlert.id),
+        func.count(case((UsageAlert.status == "active", 1))),
+        func.count(case(((UsageAlert.status == "active") & (UsageAlert.alert_type == "hard_stop"), 1))),
+        func.count(func.distinct(UsageAlert.group_id)),
+    ).one()
+    # An explicit rank: by the text, "warning" sorts above "hard_stop".
+    hard_stop_first = case((UsageAlert.alert_type == "hard_stop", 0), else_=1)
+    rows = (
+        query.order_by(
+            hard_stop_first,
+            UsageAlert.utilization_pct.desc(),
+            UsageAlert.created_at.desc(),
+            UsageAlert.id,
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return rows, int(total), int(active), int(hard_stops), int(groups)
+
+
 def create_resource_groups_router(
         usage_limit_enforcer: UsageLimitEnforcer,
         logger: BrutorLogger) -> APIRouter:
@@ -973,6 +1010,11 @@ def create_resource_groups_router(
         is_active: Optional[bool] = Query(None, description="Filter by active status"),
         group_type: Optional[GroupType] = Query(None, description="Filter by group type"),
         parent_group_id: Optional[str] = Query(None, description="Filter by parent (null for root groups)"),
+        q: Optional[str] = Query(
+            None,
+            max_length=255,
+            description="A case-insensitive part of the group's name, display name or ID (a search, not a pattern)",
+        ),
         page: int = Query(1, ge=1, description="Page number"),
         page_size: int = Query(50, ge=1, le=100, description="Page size"),
         db: Session = Depends(get_db),
@@ -983,6 +1025,7 @@ def create_resource_groups_router(
         List all resource groups for the tenant with optional filtering
 
         Supports filtering by:
+        - q: a case-insensitive part of the name, display name or ID
         - is_active: Active/inactive status
         - group_type: Organization, department, team, project, application, agent, etc.
         - parent_group_id: Parent group (use 'null' for root groups)
@@ -1005,6 +1048,15 @@ def create_resource_groups_router(
 
             if group_type:
                 query = query.filter(ResourceGroup.group_type == group_type)
+
+            if q is not None and q.strip():
+                # Searched as text: `%`, `_` and the escape itself match only themselves.
+                needle = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                query = query.filter(or_(
+                    ResourceGroup.name.ilike(needle, escape="\\"),
+                    ResourceGroup.display_name.ilike(needle, escape="\\"),
+                    ResourceGroup.id.ilike(needle, escape="\\"),
+                ))
 
             if parent_group_id is not None:
                 if parent_group_id.lower() == 'null':
@@ -1658,7 +1710,8 @@ def create_resource_groups_router(
                 None,
                 description="Optional: filter to a specific group ID"
             ),
-            limit: int = Query(100, ge=1, le=500, description="Maximum number of alerts to return"),
+            limit: int = Query(100, ge=1, le=500, description="Alerts per page"),
+            offset: int = Query(0, ge=0, description="Alerts to skip"),
             db: Session = Depends(get_db),
             admin_and_type: tuple = Depends(get_current_admin),
             admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -1721,20 +1774,16 @@ def create_resource_groups_router(
             if group_id:
                 query = query.filter(UsageAlert.group_id == group_id)
 
-            alerts = query.order_by(
-                UsageAlert.alert_type.desc(),
-                UsageAlert.utilization_pct.desc(),
-                UsageAlert.created_at.desc()
-            ).limit(limit).all()
-
-            active_count = sum(1 for a in alerts if a.status == 'active')
-            hard_stop_count = sum(1 for a in alerts if a.alert_type == 'hard_stop' and a.status == 'active')
-            groups_affected = len(set(a.group_id for a in alerts))
+            alerts, total, active_count, hard_stop_count, groups_affected = _usage_alert_page(
+                query, limit, offset
+            )
 
             return TenantAlertsResponse(
                 tenant_id=tenant_id,
                 alerts=[a.to_dict() for a in alerts],
-                total_count=len(alerts),
+                total=total,
+                limit=limit,
+                offset=offset,
                 active_count=active_count,
                 hard_stop_count=hard_stop_count,
                 groups_affected=groups_affected
@@ -2066,7 +2115,9 @@ def create_resource_groups_router(
         "/api-keys/{key_id}",
         summary="Update an API key",
         description="Update an API key's name, description, expiry, enabled "
-                    "state, or agent-identity binding (pass agent_id=\"\" to unbind)."
+                    "state, agent-identity binding (pass agent_id=\"\" to unbind), or the "
+                    "networks it may be used from (`allowed_cidrs`; null clears it). A change the "
+                    "group's identity policy would refuse is refused with 422 and its code."
     )
     def update_api_key(
             key_id: str,
@@ -2098,13 +2149,18 @@ def create_resource_groups_router(
                     detail="Cannot update a revoked API key"
                 )
 
-            # `expires_at` sent as null clears the expiry; not sent leaves it.
+            # `expires_at` / `allowed_cidrs` sent as null clear them; not
+            # sent leaves them.
             expiry_sent = "expires_at" in key_data.model_fields_set
-            if expiry_sent:
+            cidrs_sent = "allowed_cidrs" in key_data.model_fields_set
+            new_cidrs = _allowed_cidrs_or_422(key_data.allowed_cidrs) if cidrs_sent else key.allowed_cidrs
+            if expiry_sent or cidrs_sent:
                 _refuse_key_by_identity_policy(
                     db, admin_tenant_id, key.group_id,
-                    personal=key.scope == 'user', expires_at=key_data.expires_at,
-                    creating=False, expiry_changed=True,
+                    personal=key.scope == 'user',
+                    expires_at=key_data.expires_at if expiry_sent else key.expires_at,
+                    creating=False, expiry_changed=expiry_sent,
+                    allowed_cidrs=new_cidrs, cidrs_changed=cidrs_sent,
                 )
 
             changes = {}
@@ -2117,6 +2173,9 @@ def create_resource_groups_router(
             if expiry_sent:
                 changes["expires_at"] = key_data.expires_at.isoformat() if key_data.expires_at else None
                 key.expires_at = key_data.expires_at
+            if cidrs_sent:
+                changes["allowed_cidrs"] = new_cidrs
+                key.allowed_cidrs = new_cidrs
             if key_data.enabled is not None:
                 changes["enabled"] = key_data.enabled
                 key.enabled = key_data.enabled
@@ -2391,6 +2450,138 @@ def create_resource_groups_router(
                 detail="Failed to revoke API key"
             )
 
+    @router.post(
+        "/api-keys/{key_id}/rotate",
+        response_model=APIKeyRotatedResponse,
+        status_code=status.HTTP_201_CREATED,
+        summary="Rotate an API key",
+        description=(
+            "Mints the key's successor (its secret shown once) with the same name, scope, group, "
+            "agent, user, skills and allowed networks, and ends the old key after "
+            "`overlap_hours` (1 to 168, default 24). The successor expires at `expires_at`, else "
+            "after the old key's lifetime counted from now (never when the old key never did); "
+            "it is held to everything a new key is held to (422 and the code). 409 "
+            "`key_already_rotated` for a key with a rotation in flight; 409 `key_not_rotatable` "
+            "for a revoked, expired or disabled key and the platform's own key."
+        ),
+    )
+    def rotate_api_key(
+            key_id: str,
+            body: APIKeyRotate,
+            request: Request,
+            db: Session = Depends(get_db),
+            admin_and_type: tuple = Depends(get_current_admin),
+            admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+            audit: UnifiedAdminAuditLogger = Depends(get_audit_logger)
+    ):
+        admin, admin_type = admin_and_type
+        admin_tenant_id = acting_tenant_id(request, admin)
+
+        key = db.query(APIKey).filter(
+            APIKey.id == key_id,
+            APIKey.tenant_id == admin_tenant_id
+        ).with_for_update().first()
+        if not key:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"API key '{key_id}' not found"
+            )
+        if key.rotation_overlap_until is not None:
+            raise Refusal(
+                status.HTTP_409_CONFLICT,
+                "key_already_rotated",
+                "This key has already been rotated",
+            )
+        now = datetime.now(timezone.utc)
+        expired = key.expires_at is not None and _aware_dt(key.expires_at) <= now
+        if key.revoked or expired or not key.enabled or key.is_platform_service:
+            raise Refusal(
+                status.HTTP_409_CONFLICT,
+                "key_not_rotatable",
+                (
+                    "Only an enabled key that is neither revoked nor expired can be rotated, "
+                    "and never the platform's own key"
+                ),
+            )
+
+        expires_at = body.expires_at
+        if expires_at is None and key.expires_at is not None and key.created_at is not None:
+            expires_at = now + (_aware_dt(key.expires_at) - _aware_dt(key.created_at))
+        _refuse_key_by_identity_policy(
+            db, admin_tenant_id, key.group_id,
+            personal=key.scope == 'user', expires_at=expires_at,
+            creating=True, expiry_changed=True,
+            allowed_cidrs=key.allowed_cidrs, cidrs_changed=True,
+        )
+
+        full_key, key_hash, key_prefix = AuthenticationContext.generate_api_key()
+        successor = APIKey(
+            id=f"apikey-{ULID()}",
+            tenant_id=admin_tenant_id,
+            name=key.name,
+            description=key.description,
+            key_hash=key_hash,
+            key_prefix=key_prefix,
+            scope=key.scope,
+            user_id=key.user_id,
+            user_email=key.user_email,
+            group_id=key.group_id,
+            agent_id=key.agent_id,
+            allowed_skill_ids=key.allowed_skill_ids,
+            skill_rate_limit_daily=key.skill_rate_limit_daily,
+            allowed_cidrs=key.allowed_cidrs,
+            rotated_from_id=key.id,
+            expires_at=expires_at,
+            enabled=True,
+            created_by=admin.id,
+        )
+        db.add(successor)
+        overlap_until = now + timedelta(hours=body.overlap_hours)
+        key.rotation_overlap_until = overlap_until
+        if key.expires_at is None or _aware_dt(key.expires_at) > overlap_until:
+            key.expires_at = overlap_until
+        key.updated_by = admin.id
+        db.flush()
+        db.refresh(successor)
+
+        block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, key.group_id, action="update"))
+        audit.log(
+            action="resource_group.api_key.rotate",
+            admin=admin,
+            admin_type=admin_type,
+            tenant_id=admin_tenant_id,
+            success=True,
+            resource_type="api_key",
+            resource_id=successor.id,
+            details={
+                "key_name": key.name,
+                "predecessor_id": key.id,
+                "successor_id": successor.id,
+                "group_id": key.group_id,
+                "overlap_hours": body.overlap_hours,
+                "rotation_overlap_until": overlap_until.isoformat(),
+                "expires_at": successor.expires_at.isoformat() if successor.expires_at else None,
+            },
+            ip_address=client_ip(request),
+            user_agent=request.headers.get('user-agent'),
+            request_method=request.method,
+            request_path=str(request.url.path),
+            db=db
+        )
+        logger.info("Rotated API key", context={
+            "key_id": key.id, "successor_id": successor.id, "admin_id": admin.id,
+        })
+
+        group = key.group
+        return APIKeyRotatedResponse(
+            **_created_key_response(db, successor, full_key, group.name if group else None),
+            predecessor={
+                "id": key.id,
+                "expires_at": key.expires_at,
+                "rotation_overlap_until": overlap_until,
+            },
+        )
+
 
     # =================================================================
     # PARAMETRIC ROUTES - /{group_id}/... (must be AFTER fixed paths)
@@ -2460,11 +2651,23 @@ def create_resource_groups_router(
                 detail="Failed to retrieve user group"
             )
 
-    @router.patch("/{group_id}", response_model=ResourceGroupResponse)
+    @router.patch(
+        "/{group_id}",
+        response_model=Union[ResourceGroupResponse, IdentityFloorPreview],
+        description=(
+            "Update a resource group. A change that raises the credential floor of an AI System in "
+            "production (the group's EU AI Act tier to a high-risk tier, a move under another AI System) is "
+            "applied at once and answered with `identity_floor_change`: the floor before and after and the "
+            "credentials the gateway refuses from now on (an Assurance Inbox item names them). "
+            "`?dry_run=true` validates the update exactly as the real one and answers `{identity_floor_change, "
+            "dry_run: true}` with nothing written, audited, notified or raised."
+        ),
+    )
     def update_resource_group(
         group_id: str,
         group_data: ResourceGroupUpdate,
         request: Request,
+        dry_run: bool = Query(False, description="Validate and answer what the update would change; write nothing"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
@@ -2486,6 +2689,10 @@ def create_resource_groups_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"User group '{group_id}' not found"
                 )
+
+            # The credential floor of every group the update can move, as it
+            # stands before it.
+            floor_before = identity_floor_change.snapshot(db, admin_tenant_id, [group.id])
 
             # Track changes for audit
             changes = {}
@@ -2697,6 +2904,47 @@ def create_resource_groups_router(
                     }
                     group.enforce_accepted_callers = _enforce
 
+            # Whether this system's basis deviations as a delegate count in
+            # its own health. A health setting, not a promise: no contract
+            # version; audited with before and after; the health is scored
+            # again under the new setting below, so the stored verdict
+            # always says what it was scored under.
+            _rescore_health = False
+            if 'delegate_basis_health' in group_data.model_fields_set:
+                _on = bool(group_data.delegate_basis_health)
+                if _on and group.group_type != GroupType.AI_SYSTEM:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "delegate_basis_health is only valid on an AI System "
+                            f"(this group is {getattr(group.group_type, 'value', group.group_type)!r})"
+                        ),
+                    )
+                if bool(group.delegate_basis_health) != _on:
+                    changes['delegate_basis_health'] = {
+                        'old': bool(group.delegate_basis_health), 'new': _on,
+                    }
+                    group.delegate_basis_health = _on
+                    _rescore_health = True
+
+            # Refusing undeclared skill versions is a promise of the
+            # AI System's contract: only an AI System has one.
+            if 'enforce_declared_skills' in group_data.model_fields_set:
+                _enforce_skills = bool(group_data.enforce_declared_skills)
+                if _enforce_skills and group.group_type != GroupType.AI_SYSTEM:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "enforce_declared_skills is only valid on an AI System "
+                            f"(this group is {getattr(group.group_type, 'value', group.group_type)!r})"
+                        ),
+                    )
+                if bool(group.enforce_declared_skills) != _enforce_skills:
+                    changes['enforce_declared_skills'] = {
+                        'old': bool(group.enforce_declared_skills), 'new': _enforce_skills,
+                    }
+                    group.enforce_declared_skills = _enforce_skills
+
             # AI System kind. Applied after group_type above so
             # the coupling check below sees the merged state.
             if 'system_kind' in group_data.model_fields_set:
@@ -2705,6 +2953,16 @@ def create_resource_groups_router(
                 )
                 changes['system_kind'] = {'old': group.system_kind, 'new': _new_kind}
                 group.system_kind = _new_kind
+
+            # A run's idle window and how long a dispatched A2A step waits
+            # for its task's terminal state: per AI System, an explicit null
+            # restores the platform default.
+            for _run_field in ('run_idle_timeout_seconds', 'a2a_pending_timeout_seconds'):
+                if _run_field in group_data.model_fields_set:
+                    _new = getattr(group_data, _run_field)
+                    if getattr(group, _run_field) != _new:
+                        changes[_run_field] = {'old': getattr(group, _run_field), 'new': _new}
+                        setattr(group, _run_field, _new)
 
             # A PATCH can break the group_type/system_kind coupling in ways
             # neither request model can see on its own, because an omitted
@@ -2804,6 +3062,19 @@ def create_resource_groups_router(
             group.updated_by = admin_id
             db.flush()
 
+            # What the update did to the credential floor of AI Systems in
+            # production: computed the same way for a dry run, which then
+            # rolls back and answers with it alone.
+            floor_changes = identity_floor_change.changes(
+                db, admin_tenant_id, floor_before, identity_floor_change.snapshot(db, admin_tenant_id, [group.id])
+            )
+            if dry_run:
+                db.rollback()
+                return IdentityFloorPreview(identity_floor_change=floor_changes)
+            identity_floor_change.raise_findings(
+                db, admin_tenant_id, floor_changes, cause=f"resource group {group_id} was changed"
+            )
+
             block_on(invalidate_proxy_cache(request, "resource_group", admin_tenant_id, group_id, action="update"))
 
             logger.info("Resource group updated", context={
@@ -2824,7 +3095,8 @@ def create_resource_groups_router(
                 details={
                     "group_id": group_id,
                     "group_name": group.name,
-                    "changes": changes
+                    "changes": changes,
+                    "identity_floor_change": floor_changes,
                 },
                 ip_address=client_ip(request),
                 user_agent=request.headers.get('user-agent'),
@@ -2833,13 +3105,29 @@ def create_resource_groups_router(
                 db=db
             )
 
+            if _rescore_health:
+                # In a savepoint: a health computation that fails leaves the
+                # setting saved and the stored verdict to the next sweep.
+                from app.services.ai_system_assurance import upsert_health
+
+                try:
+                    with db.begin_nested():
+                        upsert_health(db, group)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Health not rescored after a delegate_basis_health change", context={
+                        "group_id": group_id, "error": str(exc),
+                    })
+
             # Invalidate enforcer cache so new limits take effect immediately
             usage_limit_enforcer.invalidate_group(admin_tenant_id, group_id)
 
             # include_limits=True so the response echoes the just-saved
             # limits/governance (incl. a2a/media) — otherwise the admin UI's
             # form reload showed null and the edit appeared to vanish.
-            return ResourceGroupResponse(**group.to_dict(include_limits=True))
+            return ResourceGroupResponse(
+                **group.to_dict(include_limits=True),
+                identity_floor_change=floor_changes,
+            )
 
         except HTTPException:
             raise
@@ -3332,11 +3620,15 @@ def create_resource_groups_router(
             "auth_type": mcp_server.auth_type,
             "timeout": mcp_server.timeout,
             "enabled": mcp_server.enabled,
+            "mcp_apps_enabled": bool(mcp_server.mcp_apps_enabled),
+            "trusted_fact_source": bool(mcp_server.trusted_fact_source),
+            "tool_fact_trust": mcp_server.tool_fact_trust(),
             "idp_id": mcp_server.idp_id,
             "icon": mcp_server.get_icon_info(),
             "capabilities": mcp_server.capabilities,
             "discovered_at": mcp_server.discovered_at.isoformat() if mcp_server.discovered_at else None,
             "health_status": mcp_server.get_health_status_dict() if hasattr(mcp_server, 'get_health_status_dict') else None,
+            "tool_pricing": mcp_server.tool_pricing,
         }
 
     @router.get("/{group_id}/effective-server-configs", response_model=EffectiveServerConfigsResponse)
@@ -3471,7 +3763,7 @@ def create_resource_groups_router(
     # Helper function to convert AgentSkill database model to AgentSkillInfo
     def convert_agent_skill_info(skill: AgentSkill, is_inherited: bool = False, has_limits: bool = False, has_governance: bool = False) -> AgentSkillInfo:
         """Convert AgentSkill database model to AgentSkillInfo response"""
-        metadata = skill.skill_metadata or {}
+        metadata = skill.gateway_config or {}
         return AgentSkillInfo(
             id=skill.id,
             name=skill.name,
@@ -3796,44 +4088,13 @@ def create_resource_groups_router(
                     detail=f"Model '{model.name}' is already assigned to group '{group.name}'"
                 )
 
-            # Portal visibility default. We only auto-hide a routing
-            # MEMBER when its routing group is itself associated with THIS
-            # resource group (directly or inherited) — i.e. the member is
-            # bound here purely so the routing group can resolve to it, and
-            # exposing it as a standalone picker entry would break the
-            # single-virtual-model story. If the routing group is NOT on
-            # this RG (e.g. binding gpt-6-luna directly to Ops, which has
-            # no routing group), the model is a directly-addressable model
-            # here and stays visible. Routing virtual models (mode='routing')
-            # and plain standalone models always default visible. Embedding
-            # models default hidden — you can't chat with an embedding model,
-            # so it has no business in the end-user model picker. An explicit
-            # body.portal_visible overrides all of this.
-            if getattr(body, "portal_visible", None) is not None:
-                portal_visible = bool(body.portal_visible)
-            elif getattr(model, "mode", None) == "embedding":
-                portal_visible = False
-            else:
-                is_routing_member = (
-                    bool(getattr(model, "routing_group_id", None))
-                    and getattr(model, "mode", None) != "routing"
-                )
-                if is_routing_member:
-                    chain_ids = [group_id] + [a.id for a in group.get_ancestors()]
-                    routing_group_on_rg = db.execute(
-                        resource_group_llm_models.select().where(
-                            resource_group_llm_models.c.resource_group_id.in_(chain_ids),
-                            resource_group_llm_models.c.llm_model_id.in_(
-                                select(LLModel.id).where(
-                                    LLModel.routing_group_id == model.routing_group_id,
-                                    LLModel.mode == "routing",
-                                )
-                            ),
-                        )
-                    ).first() is not None
-                    portal_visible = not routing_group_on_rg
-                else:
-                    portal_visible = True
+            # Portal visibility default: one rule with a change preview's
+            # binding (app/services/model_binding_defaults.py).
+            from app.services.model_binding_defaults import portal_visible_for
+
+            portal_visible = portal_visible_for(
+                db, group, model, getattr(body, "portal_visible", None)
+            )
 
             # Insert association
             db.execute(
@@ -5733,6 +5994,46 @@ def create_resource_groups_router(
             request_path=str(request.url.path),
             db=db,
         )
+        return ApprovalWindowResponse(**describe(db, group))
+
+    @router.put("/{group_id}/approval-reminders", response_model=ApprovalWindowResponse)
+    def update_approval_reminders(
+        group_id: str,
+        body: ApprovalRemindersUpdate,
+        request: Request,
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+    ):
+        """Set when this group's pending holds remind their approvers and
+        escalate to the AI System's owner (full replace; null inherits)."""
+        from app.constants.approval_window import validate_percents
+        from app.services.approval_window import describe
+
+        admin, admin_type = admin_and_type
+        group = db.query(ResourceGroup).filter(
+            ResourceGroup.id == group_id,
+            ResourceGroup.tenant_id == acting_tenant_id(request, admin),
+        ).first()
+        if not group:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"User group '{group_id}' not found")
+        problem = validate_percents(body.approval_reminder_percent, body.approval_escalation_percent)
+        if problem:
+            raise Refusal(422, "approval_reminders_invalid", problem)
+        before = {"approval_reminder_percent": group.approval_reminder_percent,
+                  "approval_escalation_percent": group.approval_escalation_percent}
+        group.approval_reminder_percent = body.approval_reminder_percent
+        group.approval_escalation_percent = body.approval_escalation_percent
+        group.updated_by = admin.id
+        admin_audit.record(
+            request, db, admin, admin_type, action="resource_group_update_approval_reminders",
+            resource_type=TenantResourceTypes.RESOURCE_GROUPS.value, resource_id=group.id,
+            tenant_id=group.tenant_id, before=before,
+            after={"approval_reminder_percent": group.approval_reminder_percent,
+                   "approval_escalation_percent": group.approval_escalation_percent},
+        )
+        db.flush()
         return ApprovalWindowResponse(**describe(db, group))
 
     # =========================================================================
@@ -7783,7 +8084,8 @@ def create_resource_groups_router(
                 None,
                 description="Filter by alert type: 'warning' or 'hard_stop'"
             ),
-            limit: int = Query(50, ge=1, le=200, description="Maximum number of alerts to return"),
+            limit: int = Query(50, ge=1, le=200, description="Alerts per page"),
+            offset: int = Query(0, ge=0, description="Alerts to skip"),
             db: Session = Depends(get_db),
             admin_and_type: tuple = Depends(get_current_admin),
             admin: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ))
@@ -7860,21 +8162,17 @@ def create_resource_groups_router(
             if alert_type:
                 query = query.filter(UsageAlert.alert_type == alert_type)
 
-            alerts = query.order_by(
-                UsageAlert.alert_type.desc(),      # hard_stop first
-                UsageAlert.utilization_pct.desc(),  # highest utilization first
-                UsageAlert.created_at.desc()        # newest first
-            ).limit(limit).all()
-
-            # Compute summary counts
-            active_count = sum(1 for a in alerts if a.status == 'active')
-            hard_stop_count = sum(1 for a in alerts if a.alert_type == 'hard_stop' and a.status == 'active')
+            alerts, total, active_count, hard_stop_count, _groups = _usage_alert_page(
+                query, limit, offset
+            )
 
             return GroupAlertResponse(
                 group_id=group_id,
                 group_name=group.display_name or group.name,
                 alerts=[a.to_dict() for a in alerts],
-                total_count=len(alerts),
+                total=total,
+                limit=limit,
+                offset=offset,
                 active_count=active_count,
                 hard_stop_count=hard_stop_count
             )
@@ -8402,9 +8700,22 @@ def create_resource_groups_router(
             ).all()
 
             # Convert to summary dicts and add access_mode
+            resolution = _key_resolution(db, admin_tenant_id, group_id)
+            now = datetime.now(timezone.utc)
+            last_classes = _last_network_classes(db, admin_tenant_id, keys)
             keys_data = []
             for key in keys:
                 key_dict = key.to_summary_dict()
+                key_dict.update(
+                    description=key.description,
+                    allowed_cidrs=key.allowed_cidrs,
+                    rotated_from_id=key.rotated_from_id,
+                    rotation_overlap_until=key.rotation_overlap_until,
+                    last_used_ip=key.last_used_ip,
+                    last_used_network=key.last_used_network,
+                    last_used_network_class=last_classes.get(key.id),
+                    reachable_level=_reachable_level(resolution, key, now),
+                )
                 # Map scope to access_mode for UI
                 key_dict['access_mode'] = 'user' if key.scope == 'user' else 'shared'
                 # Ensure user_id is int not str
@@ -8437,9 +8748,40 @@ def create_resource_groups_router(
                 detail="Failed to retrieve group API keys"
             )
 
-    def _refuse_key_by_identity_policy(db, tenant_id: str, group_id, **check):
-        """422 when the effective identity policy of the key's group refuses
-        the key (`identity_policy.check_key`)."""
+    def _aware_dt(value):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+    def _last_network_classes(db: Session, tenant_id: str, keys: List[APIKey]) -> Dict[str, str]:
+        """The network class of each key's last-used network, as the core stamped
+        it on the key's sighting of that network (one primary-key read for the
+        page). A key with no last-used network, or whose sighting was pruned or
+        erased, has none."""
+        from sqlalchemy import tuple_
+
+        from app.database.models.credential_sighting import CredentialNetworkSighting
+
+        pairs = {(f"api_key:{key.id}", key.last_used_network): key.id for key in keys if key.last_used_network}
+        if not pairs:
+            return {}
+        rows = (
+            db.query(
+                CredentialNetworkSighting.credential_ref,
+                CredentialNetworkSighting.source_network,
+                CredentialNetworkSighting.network_class,
+            )
+            .filter(
+                CredentialNetworkSighting.tenant_id == tenant_id,
+                tuple_(CredentialNetworkSighting.credential_ref, CredentialNetworkSighting.source_network).in_(
+                    list(pairs)
+                ),
+            )
+            .all()
+        )
+        return {pairs[(ref, network)]: cls for ref, network, cls in rows if (ref, network) in pairs}
+
+    def _key_resolution(db, tenant_id: str, group_id):
+        """The identity policy resolution of a key's group (none: the
+        tenant's ungrouped policy)."""
         from app.services import identity_policy
 
         group = None
@@ -8447,16 +8789,80 @@ def create_resource_groups_router(
             group = db.query(ResourceGroup).filter(
                 ResourceGroup.id == group_id, ResourceGroup.tenant_id == tenant_id
             ).first()
-        resolution = (
+        return (
             identity_policy.resolve_group(db, group) if group is not None
             else identity_policy.resolve_ungrouped(db, tenant_id)
         )
+
+    def _reachable_level(resolution, key, now):
+        from app.services import identity_policy
+
+        return identity_policy.reachable_level(
+            allowed_cidrs=key.allowed_cidrs,
+            expires_at=key.expires_at,
+            effective=resolution["effective"],
+            lowered=identity_policy.is_lowered(resolution),
+            min_prefix=resolution["min_prefix"],
+            now=now,
+        )
+
+    def _allowed_cidrs_or_422(value):
+        """`allowed_cidrs` as stored (null stays null), or 422
+        `allowed_cidrs_invalid` naming every problem."""
+        from app.services import identity_policy
+
+        if value is None:
+            return None
+        try:
+            return identity_policy.normalize_allowed_cidrs(value)
+        except identity_policy.InvalidAllowedCidrs as invalid:
+            raise Refusal(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "allowed_cidrs_invalid",
+                (
+                    "allowed_cidrs must be 1 to 20 distinct CIDRs in network form "
+                    "(IPv4 /8 to /32, IPv6 /32 to /128); say null for no binding"
+                ),
+                entries=invalid.problems,
+            )
+
+    def _created_key_response(db, key, full_key: str, group_name):
+        """The creation response's members (the secret is shown only here)."""
+        return dict(
+            id=key.id,
+            key_value=full_key,  # ⚠️ ONLY SHOWN ONCE!
+            full_key=full_key,  # Alias for compatibility
+            key=full_key,  # Another alias
+            key_prefix=key.key_prefix,
+            name=key.name,
+            description=key.description,
+            scope=key.scope,
+            access_mode='user' if key.scope == 'user' else 'shared',
+            user_id=key.user_id,
+            user_email=key.user_email,
+            group_id=key.group_id,
+            group_name=group_name,
+            agent_id=key.agent_id,
+            enabled=key.enabled,
+            expires_at=key.expires_at,
+            created_at=key.created_at,
+            allowed_cidrs=key.allowed_cidrs,
+            rotated_from_id=key.rotated_from_id,
+            reachable_level=_reachable_level(
+                _key_resolution(db, key.tenant_id, key.group_id), key, datetime.now(timezone.utc)
+            ),
+        )
+
+    def _refuse_key_by_identity_policy(db, tenant_id: str, group_id, **check):
+        """422 when the effective identity policy of the key's group refuses
+        the key (`identity_policy.check_key`)."""
+        from app.services import identity_policy
+
+        resolution = _key_resolution(db, tenant_id, group_id)
         try:
             identity_policy.check_key(resolution, now=datetime.now(timezone.utc), **check)
         except identity_policy.KeyRefused as refused:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=refused.detail()
-            )
+            raise refused.refusal() from None
 
     def _resolve_agent_binding(db, tenant_id: str, agent_id):
         """Validate an agent-identity id for key binding. Returns the
@@ -8469,11 +8875,25 @@ def create_resource_groups_router(
         agent = db.query(AgentIdentity).filter(
             AgentIdentity.id == agent_id,
             AgentIdentity.tenant_id == tenant_id,
+            # A deleted identity (a tombstone) takes no new key.
+            AgentIdentity.deleted_at.is_(None),
         ).first()
         if not agent:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Agent identity '{agent_id}' not found",
+            )
+        # An API key is a bearer secret: an agent whose credential binding
+        # asks for a certificate or proof of possession takes none (the
+        # gateway refuses such a key on every request as well).
+        if agent.credential_binding in AGENT_BINDINGS_REFUSING_API_KEYS:
+            raise Refusal(
+                409,
+                "credential_binding_refuses_api_key",
+                f"Agent identity '{agent.id}' has credential_binding {agent.credential_binding}: it "
+                "authenticates only with a certificate or proof of possession, never with an API key",
+                agent_id=agent.id,
+                binding=agent.credential_binding,
             )
         return agent.id
 
@@ -8540,14 +8960,18 @@ def create_resource_groups_router(
             # UI sends: 'shared' or 'user'
             # DB expects: 'global' or 'user'
             scope = 'user' if key_data.access_mode == 'user' else 'global'
+            allowed_cidrs = _allowed_cidrs_or_422(key_data.allowed_cidrs)
 
             # What the group's identity policy would refuse at use is refused
-            # here: a key where the policy needs more than a key, a personal
-            # key where it refuses them, an expiry beyond its ceiling.
+            # here: a key where the policy needs more than a key can reach, a
+            # personal key where it refuses them, a key without the network
+            # binding the policy needs, a range wider than a lowered floor
+            # accepts, an expiry beyond its ceiling.
             _refuse_key_by_identity_policy(
                 db, admin_tenant_id, group_id,
                 personal=scope == 'user', expires_at=key_data.expires_at,
                 creating=True, expiry_changed=True,
+                allowed_cidrs=allowed_cidrs, cidrs_changed=True,
             )
 
             # Optional agent-identity binding (actor attribution for agent authz).
@@ -8596,6 +9020,7 @@ def create_resource_groups_router(
                 user_email=user_email,
                 group_id=group_id,  # Associate with resource group
                 agent_id=bound_agent_id,
+                allowed_cidrs=allowed_cidrs,
                 expires_at=key_data.expires_at,
                 enabled=key_data.enabled if key_data.enabled is not None else True,
                 created_by=admin_id
@@ -8636,7 +9061,8 @@ def create_resource_groups_router(
                     "access_mode": key_data.access_mode,
                     "user_id": new_key.user_id,
                     "user_email": user_email,
-                    "expires_at": new_key.expires_at.isoformat() if new_key.expires_at else None
+                    "expires_at": new_key.expires_at.isoformat() if new_key.expires_at else None,
+                    "allowed_cidrs": new_key.allowed_cidrs,
                 },
                 ip_address=client_ip(request),
                 user_agent=request.headers.get('user-agent'),
@@ -8646,25 +9072,7 @@ def create_resource_groups_router(
             )
 
             # Return response with FULL KEY (only time it's shown!)
-            return APIKeyCreatedResponse(
-                id=new_key.id,
-                key_value=full_key,  # ⚠️ ONLY SHOWN ONCE!
-                full_key=full_key,  # Alias for compatibility
-                key=full_key,  # Another alias
-                key_prefix=new_key.key_prefix,
-                name=new_key.name,
-                description=new_key.description,
-                scope=new_key.scope,
-                access_mode=key_data.access_mode,  # Return what UI sent
-                user_id=new_key.user_id,
-                user_email=new_key.user_email,
-                group_id=new_key.group_id,
-                group_name=group.name,
-                agent_id=new_key.agent_id,
-                enabled=new_key.enabled,
-                expires_at=new_key.expires_at,
-                created_at=new_key.created_at
-            )
+            return APIKeyCreatedResponse(**_created_key_response(db, new_key, full_key, group.name))
 
         except HTTPException:
             raise

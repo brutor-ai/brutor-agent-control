@@ -16,6 +16,7 @@ import type {
     AISystemFleetFilters,
     AISystemFleetResponse,
     BuildSuiteRequest,
+    LiveRunsQuery,
     RunListFilters,
     RunListResponse,
     ServedCallListResponse,
@@ -30,6 +31,8 @@ import type {
     DriftListResponse,
     BaselineListResponse,
     DependencyDraft,
+    ReplayCriticality,
+    ChangeOp,
 } from '../../lib/aiSystemTypes';
 import type {
     CloseDriftRequest,
@@ -39,7 +42,6 @@ import type {
 import {
     GroupHierarchyResponse,
     GroupMemberListResponse,
-    CreateResourceGroupRequest,
     ResourceGroup,
 } from '../../lib/groupTypes';
 import type { GatewayCore } from './core';
@@ -107,8 +109,8 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
     }, [gatewayClient]);
 
     // Operator abort of one in-flight run.
-    const fetchLiveRuns = useCallback(async (windowSeconds?: number) => {
-        return gatewayClient.fetchLiveRuns(windowSeconds);
+    const fetchLiveRuns = useCallback(async (query?: LiveRunsQuery) => {
+        return gatewayClient.fetchLiveRuns(query);
     }, [gatewayClient]);
 
     const abortRun = useCallback(async (rootTaskId: string, reason: string) => {
@@ -325,8 +327,8 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         return gatewayClient.captureAssuranceReport(aiSystemId, periodHours);
     }, [gatewayClient]);
 
-    const fetchAssuranceHistory = useCallback(async (aiSystemId: string) => {
-        return gatewayClient.fetchAssuranceHistory(aiSystemId);
+    const fetchAssuranceHistory = useCallback(async (aiSystemId: string, page?: { limit?: number; offset?: number }) => {
+        return gatewayClient.fetchAssuranceHistory(aiSystemId, page);
     }, [gatewayClient]);
 
     const fetchResponsePolicies = useCallback(async (
@@ -335,14 +337,14 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         return gatewayClient.fetchResponsePolicies(aiSystemId, includeInherited);
     }, [gatewayClient]);
 
-    const createResponsePolicy = useCallback(async (
-        aiSystemId: string, body: Record<string, unknown>
+    const createResponsePolicy = useCallback(async <Sent>(
+        aiSystemId: string, body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/response-policies', 'post', Sent>
     ) => {
         return gatewayClient.createResponsePolicy(aiSystemId, body);
     }, [gatewayClient]);
 
-    const previewResponsePolicy = useCallback(async (
-        aiSystemId: string, body: Record<string, unknown>
+    const previewResponsePolicy = useCallback(async <Sent>(
+        aiSystemId: string, body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/response-policies/preview', 'post', Sent>
     ) => {
         return gatewayClient.previewResponsePolicy(aiSystemId, body);
     }, [gatewayClient]);
@@ -357,12 +359,12 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         return gatewayClient.deleteResponsePolicy(policyId);
     }, [gatewayClient]);
 
-    const fetchResponseHistory = useCallback(async (aiSystemId: string) => {
-        return gatewayClient.fetchResponseHistory(aiSystemId);
+    const fetchResponseHistory = useCallback(async (aiSystemId: string, page?: { limit?: number; offset?: number }) => {
+        return gatewayClient.fetchResponseHistory(aiSystemId, page);
     }, [gatewayClient]);
 
-    const restoreAutonomy = useCallback(async (
-        aiSystemId: string, body: Record<string, unknown>
+    const restoreAutonomy = useCallback(async <Sent>(
+        aiSystemId: string, body: ApiBodyExactly<'/v1/admin/ai-systems/{ai_system_id}/restore', 'post', Sent>
     ) => {
         return gatewayClient.restoreAutonomy(aiSystemId, body);
     }, [gatewayClient]);
@@ -429,6 +431,76 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         [gatewayClient]
     );
 
+    const listReplayCases = useCallback(
+        async (aiSystemId: string, suiteId: string) => {
+            return gatewayClient.listReplayCases(aiSystemId, suiteId);
+        },
+        [gatewayClient]
+    );
+
+    const updateReplayCase = useCallback(
+        async (aiSystemId: string, suiteId: string, caseId: string, criticality: ReplayCriticality) => {
+            return gatewayClient.updateReplayCase(aiSystemId, suiteId, caseId, criticality);
+        },
+        [gatewayClient]
+    );
+
+    const acceptRemovedReplayCases = useCallback(
+        async (aiSystemId: string, suiteId: string) => {
+            return gatewayClient.acceptRemovedReplayCases(aiSystemId, suiteId);
+        },
+        [gatewayClient]
+    );
+
+    const getChangeOptions = useCallback(
+        async (aiSystemId: string) => {
+            return gatewayClient.getChangeOptions(aiSystemId);
+        },
+        [gatewayClient]
+    );
+
+    const createChangePreview = useCallback(
+        async (aiSystemId: string, changes: ChangeOp[], note?: string) => {
+            return gatewayClient.createChangePreview(aiSystemId, changes, note);
+        },
+        [gatewayClient]
+    );
+
+    const listChangePreviews = useCallback(
+        async (aiSystemId: string) => {
+            return gatewayClient.listChangePreviews(aiSystemId);
+        },
+        [gatewayClient]
+    );
+
+    const getChangePreview = useCallback(
+        async (aiSystemId: string, previewId: string) => {
+            return gatewayClient.getChangePreview(aiSystemId, previewId);
+        },
+        [gatewayClient]
+    );
+
+    const replayChangePreview = useCallback(
+        async (aiSystemId: string, previewId: string, suiteId?: string) => {
+            return gatewayClient.replayChangePreview(aiSystemId, previewId, suiteId);
+        },
+        [gatewayClient]
+    );
+
+    const applyChangePreview = useCallback(
+        async (aiSystemId: string, previewId: string) => {
+            return gatewayClient.applyChangePreview(aiSystemId, previewId);
+        },
+        [gatewayClient]
+    );
+
+    const discardChangePreview = useCallback(
+        async (aiSystemId: string, previewId: string) => {
+            return gatewayClient.discardChangePreview(aiSystemId, previewId);
+        },
+        [gatewayClient]
+    );
+
     const fetchAISystemLifecycle = useCallback(async (aiSystemId: string) => {
         return gatewayClient.fetchAISystemLifecycle(aiSystemId);
     }, [gatewayClient]);
@@ -446,7 +518,7 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
 
     const putAISystemEnvelope = useCallback(async (
         aiSystemId: string,
-        envelope: Record<string, number> | null
+        envelope: Record<string, number | true | Record<string, number>> | null
     ) => {
         return gatewayClient.putAISystemEnvelope(aiSystemId, envelope);
     }, [gatewayClient]);
@@ -506,7 +578,7 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         return gatewayClient.fetchResourceGroup(groupId, includes);
     }, []);
 
-    const createResourceGroup = useCallback(async (data: CreateResourceGroupRequest): Promise<ResourceGroup> => {
+    const createResourceGroup = useCallback(async <Sent>(data: ApiBodyExactly<'/v1/admin/resource-groups', 'post', Sent>): Promise<ResourceGroup> => {
         return gatewayClient.createResourceGroup(data);
     }, []);
 
@@ -516,6 +588,12 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
     ): Promise<ResourceGroup> => {
         return gatewayClient.updateResourceGroup(groupId, data);
     }, []);
+
+    const setDelegateBasisHealth = async (groupId: string, enabled: boolean): Promise<ResourceGroup> =>
+        gatewayClient.setDelegateBasisHealth(groupId, enabled);
+
+    const setEnforceDeclaredSkills = async (groupId: string, enabled: boolean): Promise<ResourceGroup> =>
+        gatewayClient.setEnforceDeclaredSkills(groupId, enabled);
 
     const deleteResourceGroup = useCallback(async (groupId: string): Promise<void> => {
         return gatewayClient.deleteResourceGroup(groupId);
@@ -626,6 +704,16 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         rejectContract,
         removeGroupMember,
         requestReplayRun,
+        listReplayCases,
+        updateReplayCase,
+        acceptRemovedReplayCases,
+        getChangeOptions,
+        createChangePreview,
+        listChangePreviews,
+        getChangePreview,
+        replayChangePreview,
+        applyChangePreview,
+        discardChangePreview,
         restoreAutonomy,
         searchActions,
         transitionAISystemLifecycle,
@@ -635,6 +723,8 @@ export function useResourceGroupsGateway(ctx: Pick<GatewayCore, 'gatewayClient'>
         updateIncidentWindow,
         updateReachRule,
         updateResourceGroup,
+        setDelegateBasisHealth,
+        setEnforceDeclaredSkills,
         updateResponsePolicy,
     };
 }

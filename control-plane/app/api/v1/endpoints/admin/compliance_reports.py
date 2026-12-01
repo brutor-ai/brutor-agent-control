@@ -22,7 +22,8 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import (
@@ -48,7 +49,7 @@ from app.database.models.resource_mixins import actor_name
 from app.services.compliance import reports as svc
 
 
-class ReportSummaryOut(BaseModel):
+class ReportSummaryOut(BrutorModel):
     id: str
     tenant_id: str
     framework_id: str
@@ -73,12 +74,18 @@ class ReportOut(ReportSummaryOut):
     rows: List[Dict[str, Any]] = Field(default_factory=list)
 
 
-class ReportListResponse(BaseModel):
+class ReportListResponse(BrutorModel):
+    """One page of the generated reports, newest period first."""
+
     items: List[ReportSummaryOut]
-    total: int
+    total: int = Field(description="Every report matching the filters, not only this page's.")
+    limit: int
+    offset: int
 
 
-class ReportGenerateRequest(BaseModel):
+class ReportGenerateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     framework_id: str
     cadence: str = Field("monthly", description="daily | weekly | monthly")
     ai_system_id: Optional[str] = None
@@ -86,7 +93,7 @@ class ReportGenerateRequest(BaseModel):
     force: bool = Field(False, description="Regenerate an existing period in place")
 
 
-class ReportGenerateResponse(BaseModel):
+class ReportGenerateResponse(BrutorModel):
     report: ReportOut
     created: bool
     regenerated: bool
@@ -94,7 +101,7 @@ class ReportGenerateResponse(BaseModel):
     bundle_error: Optional[str] = None
 
 
-class OversightSummary(BaseModel):
+class OversightSummary(BrutorModel):
     tenant_id: str
     ai_system_id: Optional[str] = None
     window_start: str
@@ -147,6 +154,7 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
         ai_system_id: Optional[str] = Query(None, description="A system id, or 'estate' for estate-wide only"),
         cadence: Optional[str] = Query(None),
         limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -165,8 +173,20 @@ def create_compliance_reports_router(logger: BrutorLogger) -> APIRouter:
             q = q.filter(ComplianceReport.ai_system_id == ai_system_id)
         if cadence:
             q = q.filter(ComplianceReport.cadence == cadence)
-        rows = q.order_by(ComplianceReport.period_start.desc(), ComplianceReport.created_at.desc()).limit(limit).all()
-        return ReportListResponse(items=[ReportSummaryOut(**_summary_out(r)) for r in rows], total=len(rows))
+        total = q.count()
+        rows = (
+            q.order_by(
+                ComplianceReport.period_start.desc(),
+                ComplianceReport.created_at.desc(),
+                ComplianceReport.id,
+            )
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return ReportListResponse(
+            items=[ReportSummaryOut(**_summary_out(r)) for r in rows], total=total, limit=limit, offset=offset
+        )
 
     @router.post("/reports", response_model=ReportGenerateResponse, summary="Generate an Evidence Report now")
     def generate_report(

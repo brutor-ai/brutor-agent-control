@@ -34,6 +34,7 @@ vi.mock('../../../hooks/useGateway', () => ({
 
 import { DependencyDialog } from '../DependencyDialog';
 import { ADDRESS_EDGE } from './fixtures/compositionPayload';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 
 const onSaved = vi.fn();
 const onCancel = vi.fn();
@@ -94,6 +95,12 @@ describe('DependencyDialog — validation mirrors the server 422 rules', () => {
         save();
         expect(await screen.findByTestId('dependency-error-depends_on_system_id')).toBeInTheDocument();
         expect(mockCreate).not.toHaveBeenCalled();
+    });
+
+    it('offers every AI System as a target, not only the first page', async () => {
+        mockFetchAISystems.mockImplementation(pagedFleet(650));
+        open();
+        expect(await screen.findByRole('option', { name: 'System 649' })).toBeInTheDocument();
     });
 
     it('never offers the system itself as a target', async () => {
@@ -245,7 +252,8 @@ describe('DependencyDialog — follow the active contract, or pin', () => {
         mockFetchContracts.mockResolvedValue(TARGET_CONTRACTS);
         open({ prefill: { system_id: 'sys-address', agent_card_id: null, name: 'Address Validator' } });
         expect(screen.getByTestId('dependency-pin-follow')).toBeChecked();
-        expect(await screen.findByTestId('dependency-active-version')).toHaveTextContent('(currently v3)');
+        // The element exists (empty) before the contracts load; the version text is the settled state.
+        await waitFor(() => expect(screen.getByTestId('dependency-active-version')).toHaveTextContent('(currently v3)'));
         expect(screen.queryByTestId('dependency-pin')).toBeNull();
     });
 

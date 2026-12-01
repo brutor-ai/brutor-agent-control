@@ -16,10 +16,14 @@ from __future__ import annotations
 
 from typing import Literal, Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field, computed_field
+from app.core.model_base import BrutorModel
+
+#: How a delegate's outcome basis was judged (`app/constants/outcomes.py`).
+BasisConformance = Literal["none", "ok", "capped", "missing", "invalid"]
 
 
-class RunSummary(BaseModel):
+class RunSummary(BrutorModel):
     """One row in a run list."""
 
     id: str
@@ -53,6 +57,13 @@ class RunSummary(BaseModel):
     error_cause: Optional[str] = Field(
         None, description="Why the execution failed (set iff errored / exhausted)"
     )
+    delegate_basis_deviation_count: int = Field(
+        0,
+        description=(
+            "Delegated segments of this run whose delegate gave no valid basis for its "
+            "outcome (basis conformance missing or invalid); never part of the run class"
+        ),
+    )
     # WHAT software ran the run and WHICH release, from its
     # first action that carries one. `agent_impl_trust` says whether it came
     # from a verified token claim or was self-declared; describes only.
@@ -65,7 +76,14 @@ class RunSummary(BaseModel):
     agent_impl_version: Optional[str] = None
     agent_impl_build: Optional[str] = None
     agent_impl_trust: Optional[Literal["verified", "declared"]] = None
-    implementation_fingerprint: Optional[str] = None
+    implementation_fingerprints: Optional[Dict[str, List[str]]] = Field(
+        None,
+        description=(
+            "What the run's software presented, per component (`user_agent.<surface>`, "
+            "`mcp_client`, `instructions`): the `sha256:` fingerprints of the distinct values. "
+            "A component the run did not present is absent."
+        ),
+    )
 
     started_at: Optional[str] = None
     ended_at: Optional[str] = None
@@ -117,22 +135,75 @@ class RunSummary(BaseModel):
     scope_unbound_count: Optional[int] = None
 
     total_tokens: int = 0
-    total_cost_usd: float = 0.0
+    total_cost_usd: float = Field(
+        0.0, description="What the run cost: model spend plus declared tool spend (tool_cost_usd)."
+    )
+    tool_cost_usd: float = Field(
+        0.0,
+        description=(
+            "Declared tool spend of the run: the declared prices of every dispatched priced tool "
+            "call, resource read, prompt get, skill invocation and A2A task. Included in "
+            "total_cost_usd. Calls an agent makes outside the gateway are not counted."
+        ),
+    )
+    unpriced_tool_call_count: int = Field(
+        0, description="Dispatched priceable calls of the run with no declared price, all kinds"
+    )
+    unpriced_by_kind: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Unpriced dispatched calls per price kind (tool, resource, prompt, skill, a2a_task); non-zero kinds only",
+    )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def model_cost_usd(self) -> float:
+        """Model spend of the run: total_cost_usd − tool_cost_usd. Derived, never stored."""
+        return round(max(self.total_cost_usd - self.tool_cost_usd, 0.0), 8)
 
     error_count: int = 0
     tool_error_count: int = 0
     guardrail_block_count: int = 0
     policy_denial_count: int = 0
 
+    # Run policies and the run history.
+    run_policy_denial_count: int = Field(0, description="Enforce run-policy denials that refused a step")
+    run_policy_hold_count: int = Field(0, description="Enforce run-policy holds that held a step for approval")
+    run_policy_audit_hit_count: int = Field(0, description="Audit-mode run-policy verdicts other than pass")
+    run_history_events: int = Field(0, description="Events recorded in the run's history")
+    run_history_level: int = Field(
+        0, description="0; 80 at 80 % of a published history limit; 100 when the run reached one"
+    )
+    run_history_incomplete: bool = Field(
+        False, description="Rows of the run's history were lost; steps a run policy applies to are refused"
+    )
+
     chain_integrity: str
     # gateway | otel | mixed. Read it before trusting any figure above:
     # an `otel` run is the exporter's account, with no gateway control behind it.
     source: str = "gateway"
     reopened_count: int = 0
-    is_replay: bool = False
+
+    # The lowest credential level over the run's steps (null: none on the
+    # ladder, or an anonymous step), whether several credentials made them,
+    # and their references (first seen first, at most 8).
+    credential_assurance_min: Optional[str] = None
+    credential_mixed: Optional[bool] = None
+    credential_refs: Optional[List[str]] = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def credential_attribution(self) -> Optional[Literal["possession", "network", "workload"]]:
+        """What the run's weakest credential attributes it to: `possession`
+        (a key), `network` (a network-bound key: any process inside the
+        allowed ranges holding a copy counts as this system), `workload`
+        (workload identity); null outside the ladder. Derived from
+        `credential_assurance_min`, never stored."""
+        from app.services.identity_policy import credential_attribution
+
+        return credential_attribution(self.credential_assurance_min)  # type: ignore[return-value]
 
 
-class RunAction(BaseModel):
+class RunAction(BrutorModel):
     """One governed call inside a run — the leaf of the trajectory.
 
     The unit the authorization plane has always called an *action*
@@ -148,6 +219,14 @@ class RunAction(BaseModel):
 
     timestamp: Optional[str] = None
     proxy_type: str
+    opened_by: Optional[str] = Field(
+        None,
+        description=(
+            "The opening of a run (`proxy_type` `run`, subtype `run_open`): who opened it, `api` "
+            "for the run API, else the extension's name. Null on every action. The opening is not "
+            "an action: it has no number, target or turn."
+        ),
+    )
     proxy_subtype: Optional[str] = None
     capability: Optional[str] = Field(
         None, description="MCP capability / A2A capability for tool-ish actions"
@@ -156,7 +235,45 @@ class RunAction(BaseModel):
     status_code: Optional[int] = None
     success: Optional[bool] = None
     duration_ms: Optional[float] = None
-    cost_usd: Optional[float] = None
+    cost_usd: Optional[float] = Field(None, description="Model cost of a model call (llm_estimated_cost_usd)")
+    tool_cost_usd: Optional[float] = Field(
+        None,
+        description=(
+            "Declared price charged for a dispatched priced call (0 = declared free); "
+            "null = not priced, not dispatched or not priceable"
+        ),
+    )
+    tool_unpriced: Optional[bool] = Field(
+        None, description="True on a dispatched priceable call with no declared price"
+    )
+    tool_charge_waived: Optional[bool] = Field(
+        None,
+        description=(
+            "True on a dispatched priced call not charged: its price is charged only on "
+            "success and the answer was an error"
+        ),
+    )
+    priced_kind: Optional[str] = Field(
+        None,
+        description="Price kind of a dispatched priceable call: tool, resource, prompt, skill, a2a_task",
+    )
+    tool_list_currency: Optional[str] = Field(
+        None,
+        description=(
+            "Currency the price of a priced or waived call was declared in (ISO 4217; USD for a "
+            "table declared in US dollars)"
+        ),
+    )
+    tool_list_price: Optional[str] = Field(
+        None, description="The declared price in tool_list_currency, as an exact decimal string"
+    )
+    tool_fx_rate: Optional[str] = Field(
+        None,
+        description=(
+            "US dollars per unit of tool_list_currency the declared price was converted at "
+            "(\"1\" for USD); tool_cost_usd is the US-dollar price charged"
+        ),
+    )
     total_tokens: Optional[int] = None
     trace_continuity: Optional[str] = None
     delegation_depth: Optional[int] = None
@@ -230,17 +347,64 @@ class RunAction(BaseModel):
     delegate_system_name: Optional[str] = None
     a2a_task_state: Optional[str] = None
 
+    # --- A delegate's report, on the outbound A2A call only (null elsewhere).
+    outcome_id: Optional[str] = Field(
+        None, description="Outbound A2A calls: the outcome id the delegate reported"
+    )
+    outcome_basis: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "Outbound A2A calls: the basis the delegate reported, as sealed in the audit chain "
+            "(record ids as keyed hashes id_hmac, the raw text as raw_hmac)"
+        ),
+    )
+    outcome_basis_conformance: Optional[BasisConformance] = Field(
+        None, description="How the basis was judged at call time; null = not judged"
+    )
+    outcome_basis_clear: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "The clear record ids and raw text of the basis (outside the audit chain, erasable); "
+            "only for a caller who may read stored bodies"
+        ),
+    )
+    outcome_basis_erased: bool = Field(
+        False, description="The clear basis was erased (the sealed keyed hashes stay)"
+    )
+    outcome_basis_clear_withheld: bool = Field(
+        False, description="The clear basis is stored and the caller may not read stored bodies"
+    )
+    outcome_basis_unreadable: bool = Field(
+        False, description="The stored basis is not of the stored form; nothing of it is returned"
+    )
+
+
+class RunContinuityCounts(BrutorModel):
+    """How the run's steps joined it, counted over its steps (the opening of
+    the run is not a step)."""
+
+    handle: int = Field(0, description="Steps that echoed the run handle issued to the same principal.")
+    chain: int = Field(0, description="Steps that arrived with a verified delegation chain.")
+    asserted: int = Field(0, description="Steps that named the run themselves; nothing proves they belong to it.")
+    minted: int = Field(0, description="Steps that carried no handle, chain or run id the gateway accepted.")
+
 
 class RunDetail(RunSummary):
     """A single run, with everything the rollup carries."""
 
+    continuity: Optional[RunContinuityCounts] = Field(
+        None,
+        description="How the run's steps joined it, counted on read; null when none of its steps is on record.",
+    )
+
     actions: List[RunAction] = Field(
         default_factory=list,
         description=(
-            "The run's actions in order — the run's timeline. "
-            "Capped; action_count on the summary is authoritative for totals."
+            "The run's actions in order — the run's timeline: the first 500 "
+            "when the run has more (actions_total says how many)."
         ),
     )
+    actions_total: int = Field(0, description="Every action of the run's timeline, not only those listed")
     agent_id: Optional[str] = None
     #: The contract version that governed this run — id and hash, so the row
     #: can be tied to the exact rules an approver signed.
@@ -260,12 +424,6 @@ class RunDetail(RunSummary):
     models_used: List[Dict[str, Any]] = Field(default_factory=list)
     cache_hit_count: int = 0
     tokens_saved: int = 0
-    # The lowest credential level over the run's steps (null: none on the
-    # ladder, or an anonymous step), whether several credentials made them,
-    # and their references (first seen first, at most 8).
-    credential_assurance_min: Optional[str] = None
-    credential_mixed: Optional[bool] = None
-    credential_refs: Optional[List[str]] = None
 
     retry_count: int = 0
     fallback_count: int = 0
@@ -293,14 +451,14 @@ class RunDetail(RunSummary):
     is_fragmented: bool = False
 
 
-class RunListResponse(BaseModel):
+class RunListResponse(BrutorModel):
     runs: List[RunSummary]
     total: int
     limit: int
     offset: int
 
 
-class ServedCall(BaseModel):
+class ServedCall(BrutorModel):
     """One call a shared service served inside another system's run — its
     segment of that run. The figures are the SERVICE's slice
     only; the run's own totals belong to the system that started it."""
@@ -323,13 +481,37 @@ class ServedCall(BaseModel):
     total_tokens: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float = Field(0.0, description="The service's slice of the run: model plus declared tool spend")
+    tool_cost_usd: float = Field(0.0, description="Declared tool spend of the service's slice; included in cost_usd")
+    unpriced_tool_call_count: int = Field(
+        0, description="Dispatched priceable calls of the slice with no declared price, all kinds"
+    )
+    unpriced_by_kind: Dict[str, int] = Field(
+        default_factory=dict, description="Unpriced dispatched calls of the slice per price kind"
+    )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def model_cost_usd(self) -> float:
+        """Model spend of the slice: cost_usd − tool_cost_usd. Derived."""
+        return round(max(self.cost_usd - self.tool_cost_usd, 0.0), 8)
+
     models: List[str] = Field(default_factory=list)
     outcome: str = Field(
         ..., description="answered | rejected | failed | timed_out | blocked (gateway refusal)"
     )
     outcome_id: Optional[str] = None
     outcome_conformance: Optional[str] = None
+    outcome_basis: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "The delegate's basis on the call that decided this segment, in sealed form only "
+            "(record ids as keyed hashes); re-judged against the segment's contract"
+        ),
+    )
+    outcome_basis_conformance: Optional[BasisConformance] = Field(
+        None, description="That re-judgement; null = not judged"
+    )
     error_cause: Optional[str] = None
     a2a_task_state: Optional[str] = None
     agent_impl_name: Optional[str] = None
@@ -338,7 +520,7 @@ class ServedCall(BaseModel):
     policy_denial_count: int = 0
 
 
-class ServedCallListResponse(BaseModel):
+class ServedCallListResponse(BrutorModel):
     calls: List[ServedCall]
     total: int
     limit: int
@@ -350,7 +532,7 @@ class ServedCallListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class OutcomeCostRow(BaseModel):
+class OutcomeCostRow(BrutorModel):
     """Cost of ONE processed outcome (per full outcome id — `<outcome>` or
     `<outcome>.<variant>`), over its `success` runs only."""
 
@@ -362,7 +544,7 @@ class OutcomeCostRow(BaseModel):
     p95_cost_usd: Optional[float] = None
 
 
-class CostPerRunSignal(BaseModel):
+class CostPerRunSignal(BrutorModel):
     """Signal 1 — cost per *processed outcome*.
 
     The denominator is the point. "Cost per token" is a vendor metric; cost
@@ -375,7 +557,12 @@ class CostPerRunSignal(BaseModel):
     """
 
     processed_runs: int = Field(0, description="success runs — the population every per-run figure averages")
-    total_cost_usd: float = 0.0
+    total_cost_usd: float = Field(0.0, description="Spend of the runs: model plus declared tool spend")
+    tool_cost_usd: float = Field(0.0, description="Declared tool spend of the runs; included in total_cost_usd")
+    model_cost_usd: float = Field(0.0, description="Model spend of the runs: total_cost_usd − tool_cost_usd")
+    unpriced_tool_call_count: int = Field(
+        0, description="Dispatched priceable calls of the runs with no declared price, all kinds"
+    )
     cost_per_processed_outcome: Optional[float] = Field(
         None, description="null when no run processed an outcome in the window"
     )
@@ -398,13 +585,13 @@ class CostPerRunSignal(BaseModel):
     tokens_per_processed_outcome: Optional[float] = None
 
 
-class ActionDistributionBucket(BaseModel):
+class ActionDistributionBucket(BrutorModel):
     lower: int
     upper: Optional[int] = Field(None, description="null on the open-ended top bucket")
     count: int
 
 
-class OutcomeActionRow(BaseModel):
+class OutcomeActionRow(BrutorModel):
     """Run length of ONE processed outcome, over its `success` runs."""
 
     outcome_id: str
@@ -414,7 +601,7 @@ class OutcomeActionRow(BaseModel):
     max_actions: Optional[int] = None
 
 
-class ActionCountSignal(BaseModel):
+class ActionCountSignal(BrutorModel):
     """Signal 2 — trajectory length and exhaustion.
 
     A rising step count is the earliest visible sign that a system has
@@ -452,7 +639,7 @@ class ActionCountSignal(BaseModel):
     by_outcome: List[OutcomeActionRow] = Field(default_factory=list)
 
 
-class ToolErrorRow(BaseModel):
+class ToolErrorRow(BrutorModel):
     tool: str
     calls: int
     errors: int
@@ -460,7 +647,7 @@ class ToolErrorRow(BaseModel):
     error_types: Dict[str, int] = Field(default_factory=dict)
 
 
-class ToolErrorSignal(BaseModel):
+class ToolErrorSignal(BrutorModel):
     """Signal 3 — tool error rate, per tool.
 
     Silent degradation of an MCP dependency surfaces here before anywhere
@@ -473,7 +660,7 @@ class ToolErrorSignal(BaseModel):
     by_tool: List[ToolErrorRow] = Field(default_factory=list)
 
 
-class StepErrorKindRow(BaseModel):
+class StepErrorKindRow(BrutorModel):
     kind: str = Field(description="model | tool | skill | agent | other")
     calls: int = 0
     errors: int = 0
@@ -484,7 +671,7 @@ class StepErrorKindRow(BaseModel):
     )
 
 
-class StepErrorSignal(BaseModel):
+class StepErrorSignal(BrutorModel):
     """Every failed call inside the window's runs, by kind of call.
 
     The tool signal above only sees MCP calls, so a model provider going
@@ -501,13 +688,13 @@ class StepErrorSignal(BaseModel):
     by_kind: List[StepErrorKindRow] = Field(default_factory=list)
 
 
-class TerminalStateRow(BaseModel):
+class TerminalStateRow(BrutorModel):
     state: str
     count: int
     share: float
 
 
-class TerminalStateSignal(BaseModel):
+class TerminalStateSignal(BrutorModel):
     """Signal 4 — the execution mix (how did the execution end?).
 
     `success_rate` is THE success rate (`ai_system_outcomes.success_rate`):
@@ -521,7 +708,7 @@ class TerminalStateSignal(BaseModel):
     success_rate: Optional[float] = None
 
 
-class OutcomeRow(BaseModel):
+class OutcomeRow(BrutorModel):
     """One reported outcome (or none) in one run class."""
 
     outcome_id: Optional[str] = Field(None, description="Full id as reported; null = nothing reported")
@@ -533,7 +720,7 @@ class OutcomeRow(BaseModel):
     cost_usd: float = 0.0
 
 
-class OutcomeSignal(BaseModel):
+class OutcomeSignal(BrutorModel):
     """How runs ended: by declared outcome, conformance and THE
     run class. Undeclared and unreported runs are listed, never hidden;
     no-work outcomes are their own class, never success."""
@@ -546,20 +733,20 @@ class OutcomeSignal(BaseModel):
     by_outcome: List[OutcomeRow] = Field(default_factory=list)
 
 
-class ErrorCauseRow(BaseModel):
+class ErrorCauseRow(BrutorModel):
     cause: str
     runs: int = 0
     share: float = Field(0.0, description="Share of failed runs")
 
 
-class ErrorCauseSignal(BaseModel):
+class ErrorCauseSignal(BrutorModel):
     """Why runs failed (errored / exhausted), by error cause."""
 
     failed_runs: int = 0
     by_cause: List[ErrorCauseRow] = Field(default_factory=list)
 
 
-class ContextSignal(BaseModel):
+class ContextSignal(BrutorModel):
     """How large a context the work took — a drift metric, not a health signal.
 
     Over the WORK population, like the action figures. `measured_runs` beside
@@ -584,7 +771,7 @@ class ContextSignal(BaseModel):
     max_utilization: Optional[float] = None
 
 
-class RunStatsResponse(BaseModel):
+class RunStatsResponse(BrutorModel):
     """The run signal set for one AI System (or the whole tenant)."""
 
     ai_system_id: Optional[str] = None
@@ -641,7 +828,7 @@ class RunStatsResponse(BaseModel):
     fragmented_runs: int = 0
 
 
-class RunTimeseriesPoint(BaseModel):
+class RunTimeseriesPoint(BrutorModel):
     """One time bucket of run activity — the chartable shape of the
     run signals. Sparse: buckets with no runs are omitted; the client
     zero-fills, because an empty bucket is real data (quiet), not a gap
@@ -657,7 +844,8 @@ class RunTimeseriesPoint(BaseModel):
     deviation: int = 0
     failed: int = 0
     not_decisive: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float = Field(0.0, description="Spend of the bucket's runs: model plus declared tool spend")
+    tool_cost_usd: float = Field(0.0, description="Declared tool spend of the bucket's runs; included in cost_usd")
     processed_cost_usd: float = 0.0
     cost_per_processed_outcome: Optional[float] = None
     tool_calls: int = 0
@@ -673,7 +861,7 @@ class RunTimeseriesPoint(BaseModel):
     avg_actions: Optional[float] = None
 
 
-class RunTimeseriesResponse(BaseModel):
+class RunTimeseriesResponse(BrutorModel):
     """Bucketed run signals for charts. Same window semantics as
     /runs/stats; hourly buckets at 48h and under, daily above."""
 
@@ -685,7 +873,7 @@ class RunTimeseriesResponse(BaseModel):
     points: List[RunTimeseriesPoint] = Field(default_factory=list)
 
 
-class UnattributedRunGroup(BaseModel):
+class UnattributedRunGroup(BrutorModel):
     """One cluster of traffic nobody has organised into an AI System yet."""
 
     resource_group_id: Optional[str] = None
@@ -697,7 +885,7 @@ class UnattributedRunGroup(BaseModel):
     sample_root_task_ids: List[str] = Field(default_factory=list)
 
 
-class UnattributedRunsResponse(BaseModel):
+class UnattributedRunsResponse(BrutorModel):
     """The adoption funnel.
 
     Unattributed runs are not an error state — they are precisely the
@@ -708,6 +896,9 @@ class UnattributedRunsResponse(BaseModel):
     total_unattributed_runs: int = 0
     total_cost_usd: float = 0.0
     groups: List[UnattributedRunGroup] = Field(default_factory=list)
+    total: int = Field(description="Every cluster of unattributed runs, not only this page's.")
+    limit: int
+    offset: int
     period_hours: int = 0
 
 
@@ -721,7 +912,7 @@ class UnattributedRunsResponse(BaseModel):
 # ══════════════════════════════════════════════════════════════════════
 
 
-class TrajectoryStep(BaseModel):
+class TrajectoryStep(BrutorModel):
     """One client-asserted phase, with what it cost."""
 
     step_id: str
@@ -733,7 +924,7 @@ class TrajectoryStep(BaseModel):
     first_at: Optional[str] = None
 
 
-class TrajectoryTurn(BaseModel):
+class TrajectoryTurn(BrutorModel):
     """One pass of the agent loop, with the actions it contained."""
 
     turn_id: Optional[str] = None
@@ -752,7 +943,7 @@ class TrajectoryTurn(BaseModel):
     blocked: bool = False
 
 
-class TrajectoryResponse(BaseModel):
+class TrajectoryResponse(BrutorModel):
     run_id: str
     root_task_id: Optional[str] = None
     action_count: int = 0
@@ -769,10 +960,13 @@ class TrajectoryResponse(BaseModel):
         ),
     )
     steps: List[TrajectoryStep] = Field(default_factory=list)
-    turns: List[TrajectoryTurn] = Field(default_factory=list)
+    turns: List[TrajectoryTurn] = Field(default_factory=list, description="One page of the turns, in run order")
+    total: int = Field(0, description="Every turn matching (the step filter applied), not only this page's")
+    limit: int = 0
+    offset: int = 0
 
 
-class ConsequencePair(BaseModel):
+class ConsequencePair(BrutorModel):
     """A trip, and a tool action that ran shortly after it.
 
     Co-occurrence in execution order. The field is `actions_apart`, not
@@ -799,15 +993,19 @@ class ConsequencePair(BaseModel):
     actions_apart: int
 
 
-class ConsequenceResponse(BaseModel):
+class ConsequenceResponse(BrutorModel):
     run_id: str
     within: int
-    pairs: List[ConsequencePair] = Field(default_factory=list)
+    pairs: List[ConsequencePair] = Field(default_factory=list, description="One page of the pairs, in time order")
+    total: int = Field(0, description="Every pair within the look-ahead, not only this page's")
+    limit: int = 0
+    offset: int = 0
 
 
-class ActionHit(BaseModel):
+class ActionHit(BrutorModel):
     """One action found by fleet-wide search, with its ancestry attached."""
 
+    proxy_log_id: str
     root_task_id: Optional[str] = None
     step_id: Optional[str] = None
     step_name: Optional[str] = None
@@ -827,6 +1025,107 @@ class ActionHit(BaseModel):
     terminal_state: Optional[str] = None
 
 
-class ActionSearchResponse(BaseModel):
+class ActionSearchResponse(BrutorModel):
+    """One page of the actions found, newest first."""
+
     actions: List[ActionHit] = Field(default_factory=list)
-    total: int = 0
+    total: int = Field(description="Every action the filters match, not only this page's.")
+    limit: int
+    offset: int
+
+
+# ---------------------------------------------------------------------------
+# Run history: the events and the run-policy decisions of one run
+# ---------------------------------------------------------------------------
+
+
+class RunHistoryState(BrutorModel):
+    """The run's history against its published limits."""
+
+    events: int = Field(0, description="Events recorded so far (the highest seq)")
+    total_bytes: Optional[int] = Field(
+        None, description="Recorded event data in bytes, when the core has reported it; NULL otherwise"
+    )
+    level: int = Field(0, description="0; 80 at 80 % of a published limit; 100 at a limit")
+    incomplete: bool = Field(False, description="Rows of the history were lost")
+    max_events: int = Field(100_000, description="The published limit of events per run")
+
+
+class RunEvent(BrutorModel):
+    """One event of a run: a governed step, its decision, outcome, inputs and facts."""
+
+    seq: int
+    action: str
+    ai_system_id: str
+    decision: str = Field(..., description="allowed, refused or held")
+    phase: str = Field(..., description="The final phase: request, response or error")
+    provenance: str
+    decided_at: Optional[str] = None
+    occurred_at: Optional[str] = None
+    durability: str = Field(..., description="sync: written before the step acted; async: by the background writer")
+    proxy_log_id: str
+    inputs: Optional[Dict[str, Any]] = Field(
+        None, description="Argument values the run's policies read; a sensitive value as \"(sensitive)\""
+    )
+    facts: Optional[Dict[str, Any]] = Field(
+        None, description="Facts extracted from the result; a sensitive value as \"(sensitive)\""
+    )
+    facts_state: str = Field(..., description="none, extracted, untrusted, unparseable or oversize")
+    source_trusted: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether the source was a trusted fact source when the step ran: false when its result was "
+            "untrusted, true when facts were read from it, NULL when no extractor read it"
+        ),
+    )
+    final_reason: Optional[str] = Field(
+        None,
+        description=(
+            "Why the gateway made the event final without its outcome: a2a_pending_timeout (the A2A task "
+            "reported no terminal state within the AI System's pending timeout); NULL otherwise"
+        ),
+    )
+    pending: bool = Field(
+        ...,
+        description=(
+            "Whether the event is still waiting for its outcome: dispatched (or a delegate's placeholder) and "
+            "not yet completed. Read from the stored event, not inferred from its facts"
+        ),
+    )
+    status_code: Optional[int] = Field(None, description="The step's HTTP status, from its audit row")
+    success: Optional[bool] = None
+    duration_ms: Optional[float] = Field(
+        None, description="The step's duration in milliseconds, from its audit row (fractional, as recorded)"
+    )
+    error_type: Optional[str] = None
+    server_id: Optional[str] = None
+    skill_id: Optional[str] = None
+
+
+class RunEventsResponse(BrutorModel):
+    run_id: Optional[str] = Field(None, description="The finalized run's id; NULL while the run is open")
+    root_task_id: str
+    events: List[RunEvent]
+    next_after_seq: Optional[int] = Field(None, description="Pass as after_seq for the next page; NULL at the end")
+    history: RunHistoryState
+
+
+class RunPolicyDecisionItem(BrutorModel):
+    seq: int
+    proxy_log_id: str
+    ai_system_id: str
+    policy_id: str
+    policy_version: int
+    kind: str
+    verdict: str = Field(..., description="pass, deny, approval_required or warn")
+    mode: str = Field(..., description="audit or enforce")
+    reason: Optional[str] = None
+    relied_on_seqs: List[int] = Field(default_factory=list, description="The events the verdict rested on")
+    correlation_ref: Optional[str] = None
+    decided_at: Optional[str] = None
+
+
+class RunPolicyDecisionsResponse(BrutorModel):
+    run_id: Optional[str] = None
+    root_task_id: str
+    decisions: List[RunPolicyDecisionItem]

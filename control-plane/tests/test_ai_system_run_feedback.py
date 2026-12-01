@@ -12,7 +12,7 @@ Two properties are load-bearing and neither is obvious from reading the model:
 
   * **Feedback outlives — and precedes — the run it describes.** A run does not
     appear in `ai_system_runs` until it is finalized, and portal chats close on
-    the 120-second idle sweeper while users click thumbs in about two. So there
+    the idle sweeper (24 hours by default) while users click thumbs within seconds. So there
     is deliberately no foreign key, and the tests below pin that absence: a
     well-meaning "add the FK for integrity" change would reject essentially
     every real rating.
@@ -84,7 +84,7 @@ def test_scoped_by_tenant():
 def test_no_foreign_key_to_ai_system_runs():
     """Feedback legitimately arrives before the run row exists.
 
-    Portal chats are finalized by the 120s idle sweeper; users rate in about
+    Portal chats are finalized by the idle sweeper (24 h by default); users rate in about
     two seconds. An FK here would reject the rating with a constraint
     violation and the endpoint would 404 a user who did nothing wrong — the
     exact silent-loss failure this feature exists to fix.

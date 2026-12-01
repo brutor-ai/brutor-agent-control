@@ -26,7 +26,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -416,7 +415,7 @@ class TestRecommendedControlRules:
         )
         kw.update(overrides)
         return _recommended_controls(
-            system or SimpleNamespace(eu_ai_act_risk_tier=None), **kw
+            system or SimpleNamespace(eu_ai_act_risk_tier=None), frameworks={}, **kw
         )
 
     def test_a_fully_governed_system_gets_no_recommendations(self):

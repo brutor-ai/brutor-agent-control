@@ -3,14 +3,15 @@
 
 //! Guard: every read of `idp_servers` takes OpenID Connect providers only.
 //!
-//! An identity provider row carries a `protocol` (`oidc` or `saml`). This
+//! An identity provider row carries a `protocol` (`oidc`, `saml` or `aws_iam`). This
 //! release serves no SAML: a query that selects a provider by id or by
 //! issuer and ignores the protocol picks a stored SAML row and treats it as
 //! an OAuth / OIDC provider (its key set verifies workload tokens, its
 //! endpoints receive codes and refresh tokens). Every `FROM idp_servers` and
 //! `JOIN idp_servers` in production code of both workspaces must state
-//! `protocol = 'oidc'` in its statement. The one exception is the Enterprise
-//! data check, which counts the SAML rows.
+//! `protocol = 'oidc'` in its statement. The exceptions state their own
+//! protocol instead: the Enterprise data check counts the SAML rows, and the
+//! token exchange reads the AWS IAM issuers (`protocol = 'aws_iam'`).
 //!
 //! Proven against the shape it forbids
 //! ([`the_scan_catches_a_query_that_ignores_the_protocol`]).
@@ -27,7 +28,15 @@ const WINDOW: usize = 400;
 const OIDC_ONLY: &str = "protocol = 'oidc'";
 /// `(file, condition)`: a file whose read of the table is about another
 /// protocol, and the condition it states instead.
-const OTHER_PROTOCOL: &[(&str, &str)] = &[("src/services/edition_guard.rs", "protocol = 'saml'")];
+const OTHER_PROTOCOL: &[(&str, &str)] = &[
+    ("src/services/edition_guard.rs", "protocol = 'saml'"),
+    // The token exchange reads the AWS IAM issuers, which are not OpenID
+    // Connect providers: they verify a signed STS request, not a JWT.
+    (
+        "src/services/token_service/exchange.rs",
+        "protocol = 'aws_iam'",
+    ),
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {

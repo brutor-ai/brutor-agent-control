@@ -103,7 +103,8 @@ describe('GroupApprovalWindowTab', () => {
             expect(mockPut).toHaveBeenCalledWith('rg-sys', { approval_window_seconds: 86400 }),
         );
         await waitFor(() => expect(onUpdate).toHaveBeenCalled());
-        expect(screen.getByTestId('approval-window-effective')).toHaveTextContent(/set on this group/);
+        // The new effective window shows once the saved response has rendered, after onUpdate.
+        await waitFor(() => expect(screen.getByTestId('approval-window-effective')).toHaveTextContent(/set on this group/));
     });
 
     it('clearing sends null (inherit), not zero', async () => {

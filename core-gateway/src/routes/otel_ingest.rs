@@ -88,13 +88,14 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 )]
 pub(crate) async fn export_traces(
     State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     body: Bytes,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // Header-only shape check before auth: reading one header costs nothing
@@ -123,10 +124,9 @@ pub(crate) async fn export_traces(
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        None,
+        &client_addr,
         true,
     )
     .await

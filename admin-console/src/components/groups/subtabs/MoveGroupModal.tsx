@@ -32,6 +32,7 @@ import { ResourceGroup, GroupHierarchyTree as GroupTree, formatGroupLabel } from
 import { useGateway } from '../../../hooks/useGateway';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { useIdentityFloorPreview } from '../../identity/useIdentityFloorPreview';
 
 interface Props {
     group: ResourceGroup;
@@ -85,7 +86,11 @@ const collectDescendantIds = (tree: GroupTree[], targetId: string): Set<string> 
 };
 
 const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
-    const { fetchGroupHierarchyTree, updateResourceGroup } = useGateway();
+    const { fetchGroupHierarchyTree, updateResourceGroup, gatewayClient } = useGateway();
+    // Under another AI System another credential floor applies: a move is
+    // previewed first (a dry run of the same update), and made once confirmed
+    // when the floor would rise.
+    const floorPreview = useIdentityFloorPreview();
 
     const [tree, setTree] = useState<GroupTree[]>([]);
     const [loading, setLoading] = useState(true);
@@ -130,9 +135,8 @@ const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
 
     const isCurrentParent = selectedParentId === (group.parent_group_id || null);
 
-    const handleMove = async () => {
-        if (isCurrentParent) return;
-
+    /** The move; answers whether it was made (a refusal is shown). */
+    const move = async (): Promise<boolean> => {
         try {
             setMoving(true);
             setError('');
@@ -142,11 +146,19 @@ const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
             });
 
             onMove();
+            return true;
         } catch (err) {
             console.error('Failed to move group:', errorKind(err));
             setError(errorMessage(err, 'Failed to move group'));
             setMoving(false);
+            return false;
         }
+    };
+
+    const handleMove = async () => {
+        if (isCurrentParent) return;
+        setError('');
+        await floorPreview.guard(() => gatewayClient.previewResourceGroupUpdate(group.id, { parent_group_id: selectedParentId }), move);
     };
 
     const toggleNode = (nodeId: string) => {
@@ -363,7 +375,7 @@ const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
                         </button>
                         <button
                             onClick={asyncHandler(handleMove, 'click')}
-                            disabled={moving || isCurrentParent}
+                            disabled={moving || isCurrentParent || floorPreview.busy}
                             className="px-4 py-2 text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 flex items-center space-x-2"
                         >
                             <FolderSymlink className="w-4 h-4" />
@@ -372,6 +384,7 @@ const MoveGroupModal: React.FC<Props> = ({ group, onMove, onClose }) => {
                     </div>
                 </div>
             </div>
+            {floorPreview.element}
         </div>
     );
 };

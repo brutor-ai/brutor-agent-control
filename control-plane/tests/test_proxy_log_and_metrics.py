@@ -20,7 +20,6 @@ Run: pytest tests/test_proxy_log_and_metrics.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import asyncio
@@ -37,6 +36,9 @@ from app.database import Base
 from app.database.models.proxy_log import ProxyLog
 from app.database.models.tenant import Tenant
 from app.services.proxy_log_service import UnifiedProxyLogService
+
+# Every prune is sealed by the Core Gateway before rows go; here a fake gateway seals.
+pytestmark = pytest.mark.usefixtures("fake_prune_sealer")
 
 
 REQUIRED_TABLES = [Tenant.__table__, ProxyLog.__table__]
@@ -335,10 +337,9 @@ class TestGetStatistics:
 
     def test_mcp_rollup_basic_counts(self, db: Session, svc):
         # The returned stats_by_type['mcp'] is the basic-counts branch
-        # from the per-type loop (total/successful/failed). The richer
-        # block with top_methods / top_tools is built in the code but
-        # not surfaced in the response shape — this test locks in the
-        # behavior operators see on the dashboard.
+        # from the per-type loop (total/successful/failed): the only MCP
+        # block of the answer (a ranked block, cut at ten and never
+        # returned, is gone). This test locks in what operators see.
         now = _now()
         _seed_log(db, proxy_type="mcp", mcp_method="tools/call", success=True, duration_ms=50)
         _seed_log(db, proxy_type="mcp", mcp_method="tools/call", success=True, duration_ms=100)

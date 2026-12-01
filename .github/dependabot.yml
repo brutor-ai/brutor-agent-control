@@ -1,0 +1,65 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Dependabot keeps the actions the workflows run current. Every action is
+# pinned to a commit with its release in a comment
+# (`uses: owner/action@<sha> # v1.2.3`); Dependabot reads the comment,
+# proposes the next release's commit and rewrites both. The pull request
+# runs every check like any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
+  # The base image of every Dockerfile is pinned by digest (tag@sha256:...).
+  # Dependabot proposes the tag's next digest, and the patch releases a tag
+  # may take, all in one weekly pull request that rebuilds and tests every
+  # image.
+  #
+  # It never moves a runtime's line: a new Node, Python, nginx or Rust release
+  # line is a deliberate change that also moves what the Dockerfile cannot
+  # (.nvmrc and every workflow's setup-node, the Python of the locks, CI and
+  # the SDK, rust-toolchain.toml, the licence records), and checks the line is
+  # supported and its whole lock installs from wheels. A pull request that
+  # edits only the Dockerfile is red by construction, so those updates are
+  # ignored, not merely ungrouped:
+  #   node, rust   - the exact release is pinned in .nvmrc / rust-toolchain.toml:
+  #                  no version update, digests only;
+  #   python       - the tag names a line (3.14); its patches come as digests;
+  #   nginx        - the tag names a stable line (even minor; odd is mainline).
+  #   spiffe-helper - a third party's binary, pinned to one release at one
+  #                  digest (spire/README.md): a new one is a deliberate change.
+  - package-ecosystem: docker
+    directories:
+      - /admin-console
+      - /control-plane
+      - /core-gateway
+      - /core-gateway/crates/brutor-keyring/interop
+      - /deploy/compose/spire/sample-agent
+      - /deploy/compose/spire/tls-helper
+      - /skill-runner
+      - /witness
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: nginx
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: ghcr.io/spiffe/spiffe-helper
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+    groups:
+      base-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: "build"

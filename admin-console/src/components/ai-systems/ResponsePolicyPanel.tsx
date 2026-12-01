@@ -39,6 +39,10 @@ import {
 } from 'lucide-react';
 
 import { HelpTip } from '../ui/HelpTip';
+import { Pagination } from '../ui/Pagination';
+
+/** Responses per page; the server pages them against `total`. */
+const RESPONSES_PAGE_SIZE = 50;
 
 import { useGateway } from '../../hooks/useGateway';
 import {
@@ -79,6 +83,7 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
 
     const [policies, setPolicies] = useState<ResponsePolicyListResponse | null>(null);
     const [history, setHistory] = useState<ResponseHistory | null>(null);
+    const [historyOffset, setHistoryOffset] = useState(0);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [busy, setBusy] = useState('');
@@ -99,7 +104,7 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
             setError('');
             const [p, h] = await Promise.all([
                 fetchResponsePolicies(aiSystemId),
-                fetchResponseHistory(aiSystemId),
+                fetchResponseHistory(aiSystemId, { limit: RESPONSES_PAGE_SIZE, offset: historyOffset }),
             ]);
             setPolicies(p);
             setHistory(h);
@@ -110,7 +115,7 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
         } finally {
             setLoading(false);
         }
-    }, [aiSystemId, fetchResponsePolicies, fetchResponseHistory]);
+    }, [aiSystemId, fetchResponsePolicies, fetchResponseHistory, historyOffset]);
 
     useEffect(() => {
         void load();
@@ -394,6 +399,16 @@ export function ResponsePolicyPanel({ aiSystemId }: ResponsePolicyPanelProps) {
 
             {history && history.responses.length > 0 && (
                 <HistoryBlock history={history} busy={busy} onRestore={() => void doRestore()} />
+            )}
+            {history && history.total > 0 && (
+                <Pagination
+                    offset={historyOffset}
+                    pageSize={RESPONSES_PAGE_SIZE}
+                    total={history.total}
+                    onChange={setHistoryOffset}
+                    testIdPrefix="response-history"
+                    noun="findings"
+                />
             )}
         </div>
     );

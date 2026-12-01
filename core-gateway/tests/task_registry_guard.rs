@@ -29,6 +29,17 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // taken while the gateway was built; its renewal starts before anything
     // else does.
     ("instance_lease_renewal", None),
+    // New. The Redis eviction policy, read at once and again every 30 s:
+    // the gateway's readiness. Second, so the gateway becomes ready (or
+    // says why not) before the rest starts.
+    ("redis_policy_watch", None),
+    // New. Whether the Redis the limits live on answers (every 2 s), the
+    // live replicas it divides by when the installation chose to, and the
+    // alert while it does not answer. Beside the readiness it feeds.
+    ("limits_store_watch", None),
+    // New. The trust bundles of the spiffe identity providers: the
+    // certificate and JWT-SVID trust, the 30 s safety poll, the fetches.
+    ("trust_bundles", None),
     ("pool_sampler", None),
     ("model_metrics_flusher", None),
     ("pool_saturation_monitor", None),
@@ -51,6 +62,10 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // extension's task now ([`RECORDED_EXTENSION_TASKS`]) and starts after
     // the built-in ones.
     ("cache_invalidation_listener", None),
+    // New. The run barrier: an explicit run end asks every replica, over
+    // Redis pub/sub, whether it still holds steps of the run not yet in
+    // Postgres; this replica answers, and hears the answers to its own.
+    ("run_barrier_listener", None),
     ("system_notify_listener", None),
     ("run_abort_listener", None),
     ("a2a_stream_listener", None),
@@ -60,6 +75,13 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("evidence_witness_retry", None),
     ("tool_approval_expiry", None),
     ("skill_execution_reaper", None),
+    // New (owner, Q3 b). The skill scan worker: the scans the Control Plane
+    // queues, claimed under a lease and run by the skill runner with this
+    // gateway's runner credential.
+    ("skill_scan_worker", None),
+    // A dispatched A2A step whose task never became terminal: final
+    // `error` in its run's history after the AI System's timeout.
+    ("a2a_pending_timeout", None),
     // `batch_submitter` and `batch_poller` stood here.
     // They are the batch extension's tasks now ([`RECORDED_EXTENSION_TASKS`]).
     ("system_alert_resolver", None),
@@ -67,15 +89,51 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("ai_system_liveness", None),
     ("behavioural_drift", None),
     ("replay_runner", None),
+    // The installation keyring: reload of its document, re-encryption.
+    ("keyring_maintenance", None),
+    // New. The network classification: the cloud IP ranges and the IP
+    // intelligence databases, reloaded when their files change, and the
+    // range-age alert and gauges kept in step.
+    ("network_classification", None),
+    // New. The session issuer keys: read again on every change and every
+    // 30 s (loaded once while the gateway was built).
+    ("session_issuer_keys_watch", None),
+    // New. The forwarded-certificate self-test, through the operator's proxy
+    // (nothing when forwarded certificates are off).
+    ("forwarded_self_test", None),
 ];
+
+fn listed() -> Vec<(&'static str, Option<&'static str>)> {
+    BACKGROUND_TASKS
+        .iter()
+        .map(|task| (task.name, task.feature))
+        .collect()
+}
 
 #[test]
 fn the_tasks_are_these_in_this_order() {
-    let actual: Vec<(&str, Option<&str>)> = BACKGROUND_TASKS
+    assert_eq!(listed(), RECORDED);
+}
+
+/// Plant: a task the record does not name, or one moved, still fails the
+/// comparison above (the record is what the list is held to, entry by entry
+/// and in order).
+#[test]
+fn an_unrecorded_or_moved_task_fails_the_record() {
+    let mut planted = listed();
+    planted.push(("planted_unrecorded_task", None));
+    assert_ne!(planted, RECORDED, "an unrecorded task passes");
+    let mut moved = listed();
+    let at = moved
         .iter()
-        .map(|task| (task.name, task.feature))
-        .collect();
-    assert_eq!(actual, RECORDED);
+        .position(|(name, _)| *name == "skill_scan_worker")
+        .expect("the scan worker is listed");
+    let worker = moved.remove(at);
+    moved.insert(0, worker);
+    assert_ne!(moved, RECORDED, "a task moved in the order passes");
+    let mut dropped = listed();
+    dropped.retain(|(name, _)| *name != "skill_scan_worker");
+    assert_ne!(dropped, RECORDED, "a task left out passes");
 }
 
 #[test]

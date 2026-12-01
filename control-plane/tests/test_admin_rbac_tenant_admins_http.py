@@ -22,7 +22,6 @@ from app.database.models.admin import (
     TenantRole,
 )
 from tests.admin_endpoint_harness import (
-    JWT_SECRET,
     PASSWORD,
     build_admin_harness,
     throwaway_pg_database,
@@ -44,7 +43,7 @@ def _new_admin(h, tenant_id: str, username: str) -> str:
     """A second admin to act on, holding the tenant's admin role. Returns its id."""
     s = h.Factory()
     try:
-        admin = UnifiedAuthService(jwt_secret=JWT_SECRET).create_tenant_admin(
+        admin = UnifiedAuthService().create_tenant_admin(
             username=username,
             email=f"{username}@{tenant_id}.example",
             password=PASSWORD,
@@ -121,11 +120,10 @@ class TestReadAdmin:
         import jwt as pyjwt
 
         admin = _admin_row(h, "admin_t1")
-        expired = pyjwt.encode(
-            {"sub": admin.id, "admin_id": admin.id, "admin_type": "tenant", "tenant_id": "t1", "exp": 1000},
-            JWT_SECRET,
-            algorithm="HS256",
-        )
+        from tests.issuer_tokens import session_token
+
+        expired = session_token(h.Factory, {"typ": "admin", "user_id": admin.id, "admin_type": "tenant",
+                                            "tenant_id": "t1", "jti": "expired"}, expired=True)
         r = h.client.get(f"{BASE}/tenant/x", headers={"Authorization": f"Bearer {expired}"})
         assert r.status_code == 401
 
@@ -480,7 +478,6 @@ class TestAuditReads:
             ({"request_methods": ["DELETE"], "q": "zz_"}, set()),
             ({"admin_ids": ["nobody"], "q": "zz_"}, set()),
             ({"hours_ago": 1, "q": "zz_"}, {"zz_alpha", "zz_beta"}),
-            ({"hours_ago": "not-a-number", "q": "zz_"}, {"zz_alpha", "zz_beta"}),
             ({"q": "/x/zz_alpha"}, {"zz_alpha"}),
         ],
     )
@@ -488,6 +485,11 @@ class TestAuditReads:
         r = h.client.post(f"{BASE}/audit-logs/search", json=body, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
         assert {x["action"] for x in r.json()["logs"]} == expected
+
+    def test_a_malformed_filter_is_refused_not_ignored(self, h):
+        r = h.client.post(f"{BASE}/audit-logs/search", json={"hours_ago": "not-a-number", "q": "zz_"},
+                          headers=h.headers("t1"))
+        assert r.status_code == 422, r.text
 
     def test_facets_do_not_leak_another_tenant(self, h):
         r = h.client.post(f"{BASE}/audit-logs/facets", json={"fields": ["action"]}, headers=h.headers("t1"))

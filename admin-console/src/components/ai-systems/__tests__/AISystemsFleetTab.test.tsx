@@ -311,6 +311,32 @@ describe('AISystemsFleetTab', () => {
             );
         });
     });
+    it('pages through a fleet larger than one page and starts again on a filter change', async () => {
+        const many = Array.from({ length: 230 }, (_, i): AISystemSummary => ({
+            ...documentedSystem,
+            id: `group-${i}`,
+            name: `system-${i}`,
+            display_name: `System ${i}`,
+        }));
+        mockFetchAISystems.mockImplementation(({ limit = 100, offset = 0 }: { limit?: number; offset?: number }) =>
+            Promise.resolve({ ...fleet(many.slice(offset, offset + limit)), total: many.length, limit, offset }),
+        );
+        render(<AISystemsFleetTab />);
+        await screen.findByTestId('ai-system-row-group-0');
+        expect(screen.queryByTestId('ai-system-row-group-100')).toBeNull();
+        expect(screen.getByTestId('fleet-pager-page')).toHaveTextContent('Page 1 of 3');
+        fireEvent.click(screen.getByTestId('fleet-pager-next'));
+        expect(await screen.findByTestId('ai-system-row-group-100')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('fleet-pager-next'));
+        expect(await screen.findByTestId('ai-system-row-group-229')).toBeInTheDocument();
+        expect(mockFetchAISystems).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 100, offset: 200 }));
+        fireEvent.change(screen.getByLabelText('Filter by kind'), { target: { value: 'integration' } });
+        await waitFor(() =>
+            expect(mockFetchAISystems).toHaveBeenLastCalledWith(
+                expect.objectContaining({ system_kind: 'integration', limit: 100, offset: 0 }),
+            ),
+        );
+    });
 });
 
 describe('assurance stripe', () => {
@@ -724,6 +750,25 @@ describe('gallery view', () => {
 
         render(<AISystemsFleetTab />);
         expect(await screen.findByTestId('ai-system-row-group-refund')).toBeInTheDocument();
+    });
+
+    it("reads a Korean high-impact system as high risk on its card, and says why", async () => {
+        mockFetchAISystems.mockResolvedValue(fleet([
+            {
+                ...documentedSystem,
+                eu_ai_act_risk_tier: 'limited',
+                risk_tier_effective: 'limited',
+                compliance_frameworks: { korea: { classification: 'high_impact' } },
+                card: CARD_FACTS,
+            },
+        ]));
+        render(<AISystemsFleetTab />);
+        await screen.findByTestId('ai-system-card-group-refund');
+        expandCard('group-refund');
+        const risk = screen.getByTestId('card-risk-group-refund');
+        expect(risk).toHaveTextContent('limited');
+        expect(risk).toHaveTextContent('high risk: Korea high_impact');
+        expect(within(risk).getByText('limited')).toHaveClass('text-red-600');
     });
 
     it('outlines each card with the shared ladder: green earned twice', async () => {

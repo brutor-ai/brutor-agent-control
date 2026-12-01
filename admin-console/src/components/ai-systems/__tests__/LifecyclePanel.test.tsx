@@ -104,6 +104,22 @@ describe('LifecyclePanel', () => {
         expect(screen.getByTestId('high-risk-badge')).toBeInTheDocument();
     });
 
+    it('draws the floor and the badge on an unacceptable-risk system as on a high-risk one', async () => {
+        mockLifecycle.mockResolvedValue(lifecycle({ eu_ai_act_risk_tier: 'unacceptable' }));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'true');
+        expect(screen.getByTestId('high-risk-badge')).toBeInTheDocument();
+    });
+
+    it("draws the floor and the badge on a Korean high-impact system whatever its EU tier", async () => {
+        mockLifecycle.mockResolvedValue(
+            lifecycle({ eu_ai_act_risk_tier: 'limited', compliance_frameworks: { korea: { classification: 'high_impact' } } }),
+        );
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'true');
+        expect(screen.getByTestId('high-risk-badge')).toBeInTheDocument();
+    });
+
     // -- the operations that open a gate -----------------------------------
 
     it('mints the contract from the rail and refreshes the checklist', async () => {
@@ -496,6 +512,20 @@ describe('LifecyclePanel — the workload identity requirement', () => {
         expect(list).not.toHaveTextContent('more not listed');
     });
 
+    // Where it is met: the system's identity policy, its gate exceptions.
+    it('links the unmet requirement to the system\'s Governance → Identity', async () => {
+        const setActiveTab = vi.fn();
+        mockLifecycle.mockResolvedValue(lifecycle({
+            current_stage: 'approved',
+            transitions: [option('active', [req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false)])],
+        }));
+        render(<LifecyclePanel aiSystemId="sys-1" setActiveTab={setActiveTab} />);
+        const link = await screen.findByTestId('req-fix-workload_identity_enforced');
+        expect(link).toHaveTextContent('Open Governance → Identity');
+        fireEvent.click(link);
+        expect(setActiveTab).toHaveBeenCalledWith('groups:sys-1:governance:identity');
+    });
+
     it('lists the offending credentials the refusal of a move carries', async () => {
         // The checklist said the move was open; by the time it was sent a
         // credential below the level had called. The 409 carries the gate's
@@ -514,7 +544,7 @@ describe('LifecyclePanel — the workload identity requirement', () => {
         mockTransition.mockRejectedValue(
             new GatewayAPIError('Cannot move from approved to active: Machine callers authenticate with workload identity', 409, undefined, {
                 detail: {
-                    message: 'Cannot move from approved to active: Machine callers authenticate with workload identity',
+                    code: 'lifecycle_gate_refused', message: 'Cannot move from approved to active: Machine callers authenticate with workload identity',
                     decision: { from_stage: 'approved', to_stage: 'active', allowed: false, requirements: [unmet], unmet: [unmet] },
                 },
             }),
@@ -536,7 +566,7 @@ describe('LifecyclePanel — the workload identity requirement', () => {
         const unmet = req('owner_set', 'An accountable owner is named', false, 'No owner set');
         mockTransition.mockRejectedValue(
             new GatewayAPIError('Cannot move from approved to active: An accountable owner is named', 409, undefined, {
-                detail: { message: 'Cannot move', decision: { allowed: false, requirements: [unmet], unmet: [unmet] } },
+                detail: { code: 'lifecycle_gate_refused', message: 'Cannot move', decision: { allowed: false, requirements: [unmet], unmet: [unmet] } },
             }),
         );
         render(<LifecyclePanel aiSystemId="sys-1" />);
@@ -604,5 +634,165 @@ describe('LifecyclePanel — agent releases', () => {
         render(<LifecyclePanel aiSystemId="sys-1" />);
         await screen.findByTestId('stage-diagram');
         expect(screen.queryByTestId('lifecycle-agent-releases')).toBeNull();
+    });
+});
+
+describe('LifecyclePanel — a requirement met by a lowered floor', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockContracts.mockResolvedValue({ contracts: [], total: 0, active_version: null, config_drifted: false });
+    });
+
+    it('shows the evidence on the satisfied requirement: the tenant setting with who turned it on, and the exception', async () => {
+        const requirement = {
+            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', true),
+            evidence: {
+                lowered_by: ['tenant_setting', 'gate_exception'],
+                tenant_setting: { min_ipv4_prefix_length: 28, min_ipv6_prefix_length: 64, enabled_at: '2026-11-19T10:00:00Z', enabled_by: 'admin' },
+                gate_exception: {
+                    id: 'gx-1', ai_system_id: 'sys-1', requirement: 'workload_identity_enforced', granted_level: 'bound_key',
+                    justification: 'The appliance gets workload identity in March.', granted_by: 'ops', granted_at: '2026-11-19T10:00:00Z',
+                    expires_at: '2027-01-19T00:00:00Z', active: true, revoked_at: null, revoked_by: null,
+                },
+            },
+        };
+        mockLifecycle.mockResolvedValue(lifecycle({ current_stage: 'approved', transitions: [option('active', [requirement])] }));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        const row = await screen.findByTestId('transition-active');
+        const evidence = within(row).getByTestId('floor-evidence-active');
+        expect(evidence).toHaveTextContent(/Met at bound_key, network-attributed/);
+        expect(evidence).toHaveTextContent(/network-bound keys accepted in production/);
+        expect(evidence).toHaveTextContent('/28');
+        expect(evidence).toHaveTextContent('admin');
+        expect(evidence).toHaveTextContent(/gate exception granted by ops/);
+    });
+
+    it('shows nothing more on a requirement met by workload identity', async () => {
+        mockLifecycle.mockResolvedValue(
+            lifecycle({ current_stage: 'approved', transitions: [option('active', [req('workload_identity_enforced', 'Machine callers authenticate with workload identity', true)])] }),
+        );
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        await screen.findByTestId('transition-active');
+        expect(screen.queryByTestId('floor-evidence-active')).not.toBeInTheDocument();
+    });
+});
+
+describe('LifecyclePanel — a level nobody can present', () => {
+    const PRESENTABILITY = {
+        required: 'workload_pop',
+        stage: 'active',
+        lowered_by: [],
+        installation_offers_level: false,
+        offered_forms: [
+            { form: 'api_key', level: 'key', credential_kind: 'api_key', label: 'API key' },
+            { form: 'workload_token', level: 'workload', credential_kind: 'workload_token', label: 'workload token (bearer)' },
+        ],
+        forms_at_level: [],
+        agents_total: 2,
+        agents_unable: [
+            {
+                agent_id: 'agent-1', name: 'screener', idp_server_id: 'spire', group_id: 'sys-1', reason: 'below_level',
+                required: 'workload_pop', required_differs: false, reaches: 'workload', forms: ['workload_token'], forms_not_offered: [],
+            },
+        ],
+        agents_unable_total: 3,
+        docs_url: 'https://docs.brutor.ai/build-an-agent/identity/production/#a-level-nobody-can-present',
+    };
+    const unmet = {
+        ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, 'In active this system requires workload_pop, and it cannot be presented'),
+        unmet_reasons: ['required_level_not_presentable'],
+        presentability: PRESENTABILITY,
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockContracts.mockResolvedValue({ contracts: [], total: 0, active_version: null, config_drifted: false });
+    });
+
+    it('names the reason, the level, what the installation offers and the agents, with the way to Identity', async () => {
+        const setActiveTab = vi.fn();
+        mockLifecycle.mockResolvedValue(lifecycle({ current_stage: 'approved', transitions: [option('active', [unmet])] }));
+        render(<LifecyclePanel aiSystemId="sys-1" setActiveTab={setActiveTab} />);
+        const row = await screen.findByTestId('transition-active');
+        const block = within(row).getByTestId('not-presentable-active');
+        expect(within(block).getByTestId('not-presentable-active-reason')).toHaveTextContent('Level cannot be presented');
+        expect(block).toHaveTextContent('required_level_not_presentable');
+        expect(block).toHaveTextContent('requires Workload + proof of possession');
+        expect(within(block).getByTestId('not-presentable-active-installation')).toHaveTextContent(
+            'offers no credential form at Workload + proof of possession. It offers: API key (Key), workload token (bearer) (Workload).',
+        );
+        const agents = within(block).getByTestId('not-presentable-active-agents');
+        expect(agents).toHaveTextContent("3 of the system's 2 agent(s) cannot present it");
+        expect(agents).toHaveTextContent('screener: reaches Workload at most (workload_token)');
+        expect(agents).toHaveTextContent('2 more not listed');
+        expect(within(block).getByRole('link', { name: 'What production requires' })).toHaveAttribute('href', PRESENTABILITY.docs_url);
+        fireEvent.click(within(block).getByTestId('not-presentable-active-identity-link'));
+        expect(setActiveTab).toHaveBeenCalledWith('groups:sys-1:governance:identity');
+    });
+
+    it('shows the same answer when the move itself is refused', async () => {
+        mockLifecycle.mockResolvedValue(
+            lifecycle({ current_stage: 'approved', transitions: [option('active', [req('workload_identity_enforced', 'Machine callers authenticate with workload identity', true)])] }),
+        );
+        mockTransition.mockRejectedValue(
+            new GatewayAPIError('Cannot move from approved to active: Machine callers authenticate with workload identity', 409, undefined, {
+                detail: {
+                    message: 'Cannot move from approved to active: Machine callers authenticate with workload identity',
+                    code: 'lifecycle_gate_refused',
+                    reason: 'required_level_not_presentable',
+                    decision: { from_stage: 'approved', to_stage: 'active', allowed: false, requirements: [unmet], unmet: [unmet] },
+                },
+            }),
+        );
+        render(<LifecyclePanel aiSystemId="sys-1" setActiveTab={vi.fn()} />);
+        fireEvent.click(await screen.findByTestId('go-active'));
+        const block = await screen.findByTestId('refused-not-presentable-workload_identity_enforced');
+        expect(block).toHaveTextContent('Level cannot be presented');
+        expect(within(block).getByTestId('refused-not-presentable-workload_identity_enforced-identity-link')).toBeInTheDocument();
+    });
+
+    it('shows nothing of it for a requirement unmet by the calls alone', async () => {
+        const byCalls = {
+            ...req('workload_identity_enforced', 'Machine callers authenticate with workload identity', false, '1 credential(s) reached this system below workload'),
+            unmet_reasons: ['credentials_below_level'],
+            offending_credentials: [{ credential_ref: 'api_key:k-1', credential_kind: 'api_key', credential_assurance: 'key', calls: 1, last_seen: null }],
+            offending_total: 1,
+        };
+        mockLifecycle.mockResolvedValue(lifecycle({ current_stage: 'approved', transitions: [option('active', [byCalls])] }));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        await screen.findByTestId('offending-active');
+        expect(screen.queryByTestId('not-presentable-active')).not.toBeInTheDocument();
+    });
+});
+
+
+describe('LifecyclePanel — the run policies requirement', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockContracts.mockResolvedValue({ contracts: [], total: 0, active_version: null, config_drifted: false });
+    });
+
+    const requirement = (satisfied: boolean) => ({
+        ...req('run_policies_enforceable', 'No enforce run policy is blocked by a check', satisfied, satisfied ? undefined : '1 enforced run policy can never pass'),
+        offending_policies: [{ policy_id: 'kyc-first', code: 'unreachable_prerequisite', reason: 'no_common_caller', message: 'No caller can do both.' }],
+    });
+
+    it('names the offending rules under the requirement and opens the run policies from them', async () => {
+        const onOpen = vi.fn();
+        mockLifecycle.mockResolvedValue(lifecycle({ current_stage: 'approved', transitions: [option('active', [requirement(false)])] }));
+        render(<LifecyclePanel aiSystemId="sys-1" onOpen={onOpen} />);
+        const row = await screen.findByTestId('transition-active');
+        const list = within(row).getByTestId('offending-policies-active');
+        expect(list).toHaveTextContent('kyc-first');
+        expect(list).toHaveTextContent('No caller can do both.');
+        fireEvent.click(within(list).getByRole('button', { name: 'kyc-first' }));
+        expect(onOpen).toHaveBeenCalledWith({ section: 'contract', sub: 'run-policies' });
+    });
+
+    it('names nothing once the requirement is met', async () => {
+        mockLifecycle.mockResolvedValue(lifecycle({ current_stage: 'approved', transitions: [option('active', [requirement(true)])] }));
+        render(<LifecyclePanel aiSystemId="sys-1" />);
+        await screen.findByTestId('transition-active');
+        expect(screen.queryByTestId('offending-policies-active')).toBeNull();
     });
 });

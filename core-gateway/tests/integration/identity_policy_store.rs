@@ -30,10 +30,9 @@ async fn authenticate(state: &SharedState, raw_key: &str) -> AuthContext {
     authenticate_request(
         &bearer(raw_key),
         T,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        None,
+        &crate::common::caller(None),
         true,
     )
     .await
@@ -78,6 +77,8 @@ fn policy(mode: &str, min: &str) -> serde_json::Value {
         "allowed_issuers": null,
         "max_token_lifetime_s": 3600,
         "max_key_ttl_days": null,
+        "network_findings_include_workload": false,
+        "key_refused_network_classes": [],
     })
 }
 
@@ -157,8 +158,68 @@ async fn a_development_system_serves_a_key_and_an_explicit_policy_is_read(pool: 
         Some(serde_json::json!({"mode": "monitor"})),
     )
     .await;
-    let refused = refusal(judged(&state, "rg-broken").await);
-    assert_eq!(refused.required, CredentialAssurance::WorkloadPop);
+    // The strictest policy refuses every network class, and that rule is
+    // decided before the ladder: an API key is refused on its network first.
+    match judged(&state, "rg-broken").await {
+        Err(AuthError::NetworkPolicyRefused(refusal)) => {
+            let (_, requirement) = refusal.member.clone().expect("network_requirement");
+            assert_eq!(
+                requirement["refused_classes"],
+                serde_json::json!([
+                    "cgnat",
+                    "cloud",
+                    "link_local",
+                    "loopback",
+                    "other",
+                    "private"
+                ])
+            );
+        }
+        other => panic!("expected the strictest policy to refuse, got {other:?}"),
+    }
+    // The strictest policy's ladder is still the highest: a workload's call
+    // (never judged by the network rule) needs workload_pop.
+    assert_eq!(
+        brutor_gateway_core::services::identity_policy::IdentityPolicy::strictest().min_assurance,
+        CredentialAssurance::WorkloadPop
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_korean_high_impact_system_is_held_by_the_high_risk_floors(pool: PgPool) {
+    common::seed_tenant(&pool, T).await;
+    for (id, classification) in [("rg-kr", "high_impact"), ("rg-kr-no", "not_high_impact")] {
+        common::seed_resource_group(&pool, id, T).await;
+        make_ai_system(&pool, id, "active").await;
+        common::set_rg_eu_ai_act_tier(&pool, id, "limited").await;
+        sqlx::query(
+            "INSERT INTO ai_system_compliance_profiles (ai_system_id, tenant_id, core, frameworks) \
+             VALUES ($1, $2, '{}'::jsonb, $3)",
+        )
+        .bind(id)
+        .bind(T)
+        .bind(serde_json::json!({"korea": {"classification": classification}}))
+        .execute(&pool)
+        .await
+        .expect("a compliance profile");
+    }
+    common::seed_resource_group(&pool, "rg-kr-child", T).await;
+    common::set_rg_parent(&pool, "rg-kr-child", "rg-kr").await;
+    let state = common::build_community_test_state(pool.clone());
+
+    // High impact: the high-risk production floor (workload_pop), on the
+    // system and on its sub-groups.
+    for group in ["rg-kr", "rg-kr-child"] {
+        let refused = refusal(judged(&state, group).await);
+        assert_eq!(
+            refused.required,
+            CredentialAssurance::WorkloadPop,
+            "{group}"
+        );
+    }
+    // Not high impact: the production floor only.
+    let refused = refusal(judged(&state, "rg-kr-no").await);
+    assert_eq!(refused.required, CredentialAssurance::Workload);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -289,5 +350,5 @@ async fn a_refused_call_writes_one_sealed_row(pool: PgPool) {
     assert_eq!(row.7.as_deref(), Some("key"));
     assert_eq!(row.8, auth.credential_ref);
     assert_eq!(row.9.as_deref(), Some("refused"));
-    assert_eq!(row.10.as_deref(), Some("v5"), "sealed under v5");
+    assert_eq!(row.10.as_deref(), Some("v6"), "sealed under v6");
 }

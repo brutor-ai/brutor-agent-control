@@ -223,14 +223,20 @@ describe('A2ADelegationGraphsTab — list, filters and paging', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Next' }));
         await waitFor(() => expect(lastListQuery()).toMatchObject({ offset: 50 }));
         await screen.findByText(/Showing 51–51 of/);
+        // "Showing 51–51" already renders from the stale list while loading; Prev is enabled only once settled.
+        await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Prev' }).disabled).toBe(false));
 
         fireEvent.click(screen.getByRole('button', { name: 'Prev' }));
         await waitFor(() => expect(lastListQuery()).toMatchObject({ offset: 0 }));
         await screen.findByText(/Showing 1–1 of/);
+        // Next stays disabled while the page loads.
+        await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Next' }).disabled).toBe(false));
 
         fireEvent.click(screen.getByRole('button', { name: 'Next' }));
         await waitFor(() => expect(lastListQuery()).toMatchObject({ offset: 50 }));
         await screen.findByText(/Showing 51–51 of/);
+        // "Showing 51–51" already renders from the stale list while loading; Prev is enabled only once settled.
+        await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Prev' }).disabled).toBe(false));
 
         fireEvent.change(screen.getByLabelText('Page size'), { target: { value: '100' } });
         await waitFor(() => expect(lastListQuery()).toMatchObject({ limit: 100, offset: 0 }));

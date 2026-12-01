@@ -28,7 +28,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import SealStatus, client_info, seal_status
@@ -55,7 +56,7 @@ from app.services.compliance import incidents as svc
 # ---------------------------------------------------------------------------
 
 
-class DeadlineOut(BaseModel):
+class DeadlineOut(BrutorModel):
     framework_id: str
     rule: str
     stage: str
@@ -77,7 +78,7 @@ class DeadlineOut(BaseModel):
     staged: bool = False
 
 
-class IncidentOut(BaseModel):
+class IncidentOut(BrutorModel):
     id: str
     tenant_id: str
     ai_system_id: Optional[str] = None
@@ -104,7 +105,7 @@ class IncidentOut(BaseModel):
     updated_at: Optional[str] = None
 
 
-class IncidentEventOut(BaseModel):
+class IncidentEventOut(BrutorModel):
     id: str
     incident_id: str
     tenant_id: str
@@ -115,7 +116,7 @@ class IncidentEventOut(BaseModel):
     record_id: Optional[str] = None
 
 
-class IncidentListResponse(BaseModel):
+class IncidentListResponse(BrutorModel):
     items: List[IncidentOut]
     total: int
 
@@ -124,18 +125,20 @@ class IncidentDetail(IncidentOut):
     events: List[IncidentEventOut] = Field(default_factory=list)
 
 
-class IncidentChangeResponse(BaseModel):
+class IncidentChangeResponse(BrutorModel):
     incident: IncidentOut
     event: Optional[IncidentEventOut] = None
     seal: SealStatus
 
 
-class IncidentEventListResponse(BaseModel):
+class IncidentEventListResponse(BrutorModel):
     items: List[IncidentEventOut]
     total: int
 
 
-class IncidentCreateRequest(BaseModel):
+class IncidentCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     title: str = Field(..., min_length=1, max_length=255)
     description: str = Field("", max_length=20000)
     classification: str = Field(..., min_length=1, max_length=64,
@@ -151,7 +154,7 @@ class IncidentCreateRequest(BaseModel):
     linked_inbox_item_ids: List[str] = Field(default_factory=list)
 
 
-class IncidentUpdateRequest(BaseModel):
+class IncidentUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     title: Optional[str] = Field(None, min_length=1, max_length=255)
@@ -168,23 +171,31 @@ class IncidentUpdateRequest(BaseModel):
     external_reference: Optional[str] = Field(None, max_length=255)
 
 
-class IncidentReportRequest(BaseModel):
+class IncidentReportRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     authority: str = Field(..., min_length=1, max_length=255)
     reported_at: Optional[datetime] = None
     external_reference: Optional[str] = Field(None, max_length=255)
 
 
-class IncidentSubmissionRequest(BaseModel):
+class IncidentSubmissionRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     framework_id: str = Field(..., min_length=1, max_length=64)
     stage: str = Field(..., min_length=1, max_length=64, description="e.g. initial, intermediate, final")
     submitted_at: Optional[datetime] = None
 
 
-class IncidentCloseRequest(BaseModel):
+class IncidentCloseRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     note: Optional[str] = Field(None, max_length=4000)
 
 
-class IncidentNoteRequest(BaseModel):
+class IncidentNoteRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     note: str = Field(..., min_length=1, max_length=4000)
 
 

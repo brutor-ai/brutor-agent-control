@@ -34,6 +34,7 @@ vi.mock('../RecordDialog', () => ({
 }));
 
 import TransparencyPage from '../pages/TransparencyPage';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 import { PORTAL_LOCALES } from '../../../lib/complianceEvidenceTypes';
 
 const TENANT_CONFIG = {
@@ -141,6 +142,8 @@ describe('TransparencyPage', () => {
         expect(screen.getByTestId('notice-editor')).toHaveTextContent('Stored but not sealed');
         fireEvent.click(screen.getByTestId('notice-save'));
         await waitFor(() => expect(putNoticeConfig).toHaveBeenCalledWith(expect.objectContaining({ enabled: false, surface: 'inline' }), 'sys-1'));
+        // Remove stays disabled while the save is in flight.
+        await waitFor(() => expect(screen.getByTestId('notice-delete')).toBeEnabled());
         fireEvent.click(screen.getByTestId('notice-delete'));
         await waitFor(() => expect(deleteNoticeConfig).toHaveBeenCalledWith('nc-sys'));
         expect(await screen.findByTestId('notice-delete-seal')).toHaveTextContent('removal is sealed');
@@ -165,5 +168,13 @@ describe('TransparencyPage — the notice a system resolves to', () => {
             'Failed to load the notice this system resolves to: resolver down',
         );
         expect(screen.getByTestId('notice-editor')).toBeInTheDocument();
+    });
+
+    it('offers every AI System in the system filter, not only the first page', async () => {
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        render(<TransparencyPage {...props()} />);
+        const select = await screen.findByTestId('transparency-scope');
+        await waitFor(() => expect(select.querySelector('option[value="sys-649"]')).not.toBeNull());
+        expect(select.querySelectorAll('option[value^="sys-"]')).toHaveLength(650);
     });
 });

@@ -48,10 +48,11 @@
 //!      auth (the GeminiAdapter uses the same shape).
 //!   5. Return native response.
 
+use crate::services::err_response::ErrResponse;
 use std::time::Instant;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 
 // `Path` and `State` are imported above for the dispatcher's extractor
 // list; the dispatched-to handlers receive plain args (the dispatcher
@@ -65,11 +66,11 @@ use crate::middleware::tenant::TenantContext;
 use crate::models::db::ProxyLogInsert;
 use crate::routes::llm_helpers;
 use crate::routes::route_helpers;
-use crate::services::call_chain::{derive_tenant_key, parse_or_mint};
 use crate::services::llm_preflight::PreflightOptions;
 use crate::services::proxy_logger::{
     self, body_preview, extract_user_agent, populate_llm_request_fields,
 };
+use crate::services::url_params::Path;
 use crate::services::{SharedState, llm_preflight, proxy_metrics, usage};
 
 pub fn router() -> Router<SharedState> {
@@ -93,7 +94,7 @@ pub fn router() -> Router<SharedState> {
 pub(crate) async fn dispatch_model_action(
     State(state): State<SharedState>,
     Path(model_action): Path<String>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Json(body): Json<Value>,
@@ -107,25 +108,25 @@ pub(crate) async fn dispatch_model_action(
     };
     match action {
         "generateContent" => {
-            generate_content(
+            Box::pin(generate_content(
                 state,
                 model_name.to_string(),
                 client_addr,
                 headers,
                 tenant,
                 body,
-            )
+            ))
             .await
         }
         "streamGenerateContent" => {
-            stream_generate_content(
+            Box::pin(stream_generate_content(
                 state,
                 model_name.to_string(),
                 client_addr,
                 headers,
                 tenant,
                 body,
-            )
+            ))
             .await
         }
         other => gemini_error(
@@ -161,7 +162,7 @@ pub(crate) async fn dispatch_model_action(
 pub(crate) async fn generate_content(
     state: SharedState,
     model_path: String,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     mut gemini_body: Value,
@@ -170,7 +171,7 @@ pub(crate) async fn generate_content(
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     let tenant_id = match extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Resolve the requested model — name lives in the URL path
@@ -189,61 +190,75 @@ pub(crate) async fn generate_content(
     // Preflight: auth → model resolution → access check → quota.
     // The model name comes from the URL path, not the body — pass it
     // through to llm_preflight.
-    // Call chain. Same shape as routes/llm.rs:
-    // parse the inbound delegation headers (or mint a root) so this
-    // Gemini-native request joins the cross-surface trace and emits
-    // chain headers onto the upstream send.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    let (call_chain, current_task_id, trace_continuity) = parse_or_mint(
-        |n| {
-            headers
-                .get(n)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from)
-        },
-        &tenant_key,
-    );
-    let current_task_id_str = current_task_id.to_string();
+    // The preflight resolves the run once the caller is authenticated and
+    // judged, so this Gemini-native request joins the cross-surface trace
+    // and emits its chain headers onto the upstream send.
+    let chain_key = crate::services::run_identity::chain_signing_key(&state, &tenant_id);
 
     let pf_body = gemini_body.to_string();
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr = crate::services::llm_refusal::RunAttribution::chain(
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
-    );
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
         &correlation_id,
         Some(&model_name),
         None,
-        // Arm the run-level ceilings with the chain minted above.
-        &PreflightOptions::with_guardrails(run_attr.clone()),
+        // Arm the run-level ceilings on the run the preflight resolves.
+        &PreflightOptions::with_guardrails()
+            .chat_view(llm_preflight::ChatView::Gemini(&gemini_body)),
         gemini_error,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let auth_ctx = pf.auth_ctx;
     let model = pf.model;
     let target_group = pf.target_group;
+    // The run the preflight resolved: every row and response of this
+    // request carries it.
+    let run = pf.run;
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // What the policy attachments passed on is what every later step judges
+    // and what is forwarded.
+    let attachments = pf.attachments;
+    if let Some(view) = &pf.transformed_messages
+        && let Err(llm_preflight::chat_view::Unsupported(detail)) =
+            llm_preflight::chat_view::write_gemini(&mut gemini_body, view)
+    {
+        return llm_preflight::refuse_inexpressible(
+            &state,
+            &crate::services::llm_refusal::RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                &format!("/v1beta/models/{model_name}"),
+                &run_attr,
+            ),
+            "request",
+            crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+            detail,
+            gemini_error,
+        )
+        .await;
+    }
     // The output this call was admitted for (every token and spend cap's
     // room): bound `maxOutputTokens` — and the thinking budget inside it.
     if let Some(ceiling) = pf.out_ceiling {
         crate::services::llm_governance::apply_output_ceiling(&mut gemini_body, ceiling);
     }
 
-    let trace_root_kind =
-        proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let trace_root_kind = proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Agent authorization, the autonomy kill switch and
     // semantic policy, the same three planes the OpenAI surface runs. Without
@@ -261,15 +276,13 @@ pub(crate) async fn generate_content(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         gemini_error,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Hard rule: the native client surface only handles Gemini-family
@@ -313,16 +326,14 @@ pub(crate) async fn generate_content(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         gemini_error,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -354,16 +365,18 @@ pub(crate) async fn generate_content(
             &run_attr,
         )
         .started(start),
-        &input_text,
+        llm_preflight::RedactableInput {
+            text: &input_text,
+            write_back: |r| apply_redactions_to_input(&mut gemini_body, r),
+        },
         crate::constants::guardrail_surface::CHAT_INPUT,
         None,
         Some(&guard_target),
     )
     .await
     {
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
         Ok(Some(redaction)) => {
-            apply_redactions_to_input(&mut gemini_body, &redaction.content);
             input_pii_redacted = redaction.pii;
         }
         Ok(None) => {}
@@ -405,7 +418,7 @@ pub(crate) async fn generate_content(
         .await
         {
             Ok(_caps) => apply_gemini_chat_view_back(&mut gemini_body, &gov_view),
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         }
     }
 
@@ -437,7 +450,7 @@ pub(crate) async fn generate_content(
     let (upstream_url, auth_header) =
         match resolve_gemini_endpoint(&model, GeminiAction::GenerateContent).await {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
 
     // Force stream=false off the body (clients sometimes paste it from
@@ -472,7 +485,7 @@ pub(crate) async fn generate_content(
     .await
     {
         Ok(guard) => guard,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     state.router_state.increment_rpm(&model.id);
@@ -487,7 +500,13 @@ pub(crate) async fn generate_content(
         .header(auth_header.0.as_str(), auth_header.1.as_str())
         .timeout(std::time::Duration::from_secs(timeout_secs));
     // Chain headers on Gemini upstream.
-    for (k, v) in call_chain.to_header_pairs(&tenant_key) {
+    for (k, v) in chain_key
+        .as_ref()
+        .map(|key| {
+            call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
+        })
+        .unwrap_or_default()
+    {
         req = req.header(k, v);
     }
     let result = req.json(&body).send().await;
@@ -687,7 +706,28 @@ pub(crate) async fn generate_content(
     // `apply_response_governance` owns its own block audit row, so on a block
     // we skip the deferred success write below (single-audit-row contract).
     let mut guardrail_block: Option<Response> = None;
+    // The policy attachments judge the response first; every later step
+    // judges what they let through.
+    if let Err(resp) = llm_preflight::judge_model_response(
+        &state,
+        &crate::services::llm_refusal::RefusalScope::new(
+            &auth_ctx,
+            &headers,
+            &correlation_id,
+            &format!("/v1beta/models/{model_name}:generateContent"),
+            &run_attr,
+        )
+        .started(start),
+        attachments.as_ref(),
+        llm_preflight::chat_view::ResponseFormat::Gemini,
+        &mut response_body_json,
+        gemini_error,
+    )
+    .await
     {
+        guardrail_block = Some(resp.into());
+    }
+    if guardrail_block.is_none() {
         let tool_view = gemini_response_to_chat_tool_view(&response_body_json);
         if let Err(resp) = llm_preflight::apply_response_governance(
             &state,
@@ -706,7 +746,7 @@ pub(crate) async fn generate_content(
         )
         .await
         {
-            guardrail_block = Some(resp);
+            guardrail_block = Some(resp.into());
         }
     }
 
@@ -756,7 +796,7 @@ pub(crate) async fn generate_content(
                     .await
                     {
                         Err(resp) => {
-                            guardrail_block = Some(resp);
+                            guardrail_block = Some(resp.into());
                             break 'guard;
                         }
                         Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -780,6 +820,31 @@ pub(crate) async fn generate_content(
             }
         }
     }
+    // Function-call arguments, function responses, generated code and code
+    // output, judged as a streamed answer's parts are.
+    if guardrail_block.is_none() {
+        match llm_preflight::apply_tool_argument_guardrails(
+            &state,
+            &tenant_id,
+            &crate::services::llm_refusal::RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                &format!("/v1beta/models/{model_name}:generateContent"),
+                &run_attr,
+            )
+            .started(start),
+            &mut response_body_json,
+            crate::constants::guardrail_surface::CHAT_OUTPUT,
+            Some(gemini_guardrail_violation_response),
+        )
+        .await
+        {
+            Err(resp) => guardrail_block = Some(resp.into()),
+            Ok(true) => proxy_logger::apply_pii_detected(&mut log),
+            Ok(false) => {}
+        }
+    }
     // On a block, `apply_output_guardrails` already wrote the authoritative
     // block audit row (with compliance stamps), so SKIP the deferred write to
     // avoid a duplicate. On pass/redact, write the deferred row with the
@@ -796,6 +861,8 @@ pub(crate) async fn generate_content(
             trace_continuity,
             trace_root_kind,
         );
+        // The call's row carries its response's tool calls' decisions too.
+        crate::services::run_controls::restamp_model_row(&mut log);
         state
             .background_writer
             .write_proxy_log(state.db.clone(), log.clone());
@@ -838,6 +905,15 @@ pub(crate) async fn generate_content(
             .headers_mut()
             .insert(axum::http::header::CONTENT_TYPE, ct.clone());
     }
+    // The run this response belongs to: a fresh handle, so the caller can
+    // continue the run on its next call.
+    crate::services::run_identity::stamp(
+        &state,
+        response.headers_mut(),
+        &run,
+        acting_group_id.as_deref(),
+    )
+    .await;
     response
 }
 
@@ -1074,6 +1150,8 @@ pub async fn forward_via_openai_surface(
     start: Instant,
     bridge_chain: &BridgeChain,
     input_pii_redacted: bool,
+    // The step the policy attachments judge the response of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
     // Keep the client's original OpenAI-shape request: the audit row's
     // model-parameter columns are read from it, and it names the model the
@@ -1090,7 +1168,9 @@ pub async fn forward_via_openai_surface(
     let mut body = openai_body;
     if let Some(obj) = body.as_object_mut() {
         let adapter = crate::services::llm_adapter::get_adapter(&model.provider);
-        adapter.transform_request(obj, model);
+        if let Err(unsupported) = adapter.transform_request(obj, model) {
+            return (StatusCode::BAD_REQUEST, axum::Json(unsupported.body())).into_response();
+        }
         // The OpenAI surface attaches `stream` here too; native Vertex
         // rejects it.
         obj.remove("stream");
@@ -1119,7 +1199,7 @@ pub async fn forward_via_openai_surface(
     };
     let (upstream_url, auth_header) = match resolve_gemini_endpoint(model, action).await {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Cluster-wide RG / per-model concurrency gate — acquired before the
@@ -1149,7 +1229,7 @@ pub async fn forward_via_openai_surface(
     .await
     {
         Ok(guard) => guard,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     state.router_state.increment_rpm(&model.id);
@@ -1319,8 +1399,11 @@ pub async fn forward_via_openai_surface(
         let openai_req_bg = openai_request.clone();
         let model_requested_bg = model_requested.clone();
         let user_agent_bg = user_agent.clone();
+        // Whether the policy attachments hold this stream whole until judged.
+        let held_bg =
+            crate::services::stream_guard::hold::HeldResponse::of(state, attachments.as_ref());
 
-        tokio::spawn(async move {
+        crate::services::audit_admission::spawn_in_call(async move {
             // Hold the RG concurrency slot for the whole stream.
             let _stream_conc_guard = conc_guard;
             use crate::services::llm_adapter::StreamNormalizer;
@@ -1335,7 +1418,8 @@ pub async fn forward_via_openai_surface(
                 stream_guardrail_configs.into_vec(),
                 state_bg.http_client.clone(),
             )
-            .for_run(tenant_bg.clone(), chain_bg.chain.root_task_id.to_string());
+            .for_run(tenant_bg.clone(), chain_bg.chain.root_task_id.to_string())
+            .held(held_bg);
             let mut guardrail_blocked = false;
             let mut total_chunks = 0u32;
             // What actually went on the wire, post-redaction — the audit body
@@ -1347,6 +1431,20 @@ pub async fn forward_via_openai_surface(
             let mut total_tokens: Option<i32> = None;
 
             let mut buffer = String::with_capacity(4096);
+            // Held whole until judged, where the attachments say so; frames
+            // rebuilt from a transformed response are native Gemini chunks,
+            // which the normalizer below reads as it reads the upstream's.
+            let passed = stream_guard
+                .hold_or_pass(
+                    byte_stream,
+                    crate::services::stream_guard::hold::HoldShape::Gemini,
+                    || crate::services::stream_guard::hold::Decode::Sse,
+                    crate::services::refusal_envelope::StreamFamily::OpenAiChat,
+                    &tx,
+                )
+                .await;
+            guardrail_blocked |= passed.refused;
+            let byte_stream = passed.stream;
             futures::pin_mut!(byte_stream);
             'stream: while let Some(chunk_result) = byte_stream.next().await {
                 match chunk_result {
@@ -1486,7 +1584,9 @@ pub async fn forward_via_openai_surface(
     let (prompt_tokens, completion_tokens, total_tokens) = gemini_usage_counts(&response_json);
 
     let provider_adapter = crate::services::llm_adapter::get_adapter(&model.provider);
-    provider_adapter.normalize_response(&mut response_json);
+    if let Err(unmappable) = provider_adapter.normalize_response(&mut response_json) {
+        return gemini_error(StatusCode::BAD_GATEWAY, &unmappable.to_string());
+    }
 
     // Output guardrails on the translated (OpenAI-shape) choices, so a
     // block returns the same envelope this surface's clients already
@@ -1494,11 +1594,40 @@ pub async fn forward_via_openai_surface(
     // authoritative audit row; a Redaction is spliced back in.
     let mut guardrail_block: Option<Response> = None;
     let mut output_pii = false;
-    let choice_count = response_json
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+    // The policy attachments judge the response first; the output guardrails
+    // judge what they let through.
+    if let Err(resp) = llm_preflight::judge_model_response(
+        state,
+        &crate::services::llm_refusal::RefusalScope::new(
+            auth_ctx,
+            headers,
+            correlation_id,
+            "/chat/completions",
+            &crate::services::llm_refusal::RunAttribution::chain(
+                &bridge_chain.chain,
+                &bridge_chain.current_task_id,
+                bridge_chain.continuity,
+            ),
+        )
+        .started(start),
+        attachments.as_ref(),
+        llm_preflight::chat_view::ResponseFormat::OpenAiChat,
+        &mut response_json,
+        crate::services::error_envelope::canonical_error_response,
+    )
+    .await
+    {
+        guardrail_block = Some(resp.into());
+    }
+    let choice_count = if guardrail_block.is_some() {
+        0
+    } else {
+        response_json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
     'guard: for ci in 0..choice_count {
         let text = response_json
             .pointer(&format!("/choices/{ci}/message/content"))
@@ -1530,7 +1659,7 @@ pub async fn forward_via_openai_surface(
         .await
         {
             Err(resp) => {
-                guardrail_block = Some(resp);
+                guardrail_block = Some(resp.into());
                 break 'guard;
             }
             Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -1547,6 +1676,34 @@ pub async fn forward_via_openai_surface(
                     output_pii = true;
                 }
             }
+        }
+    }
+
+    // The tool calls' arguments, judged as a streamed answer's are.
+    if guardrail_block.is_none() {
+        match llm_preflight::apply_tool_argument_guardrails(
+            state,
+            tenant_id,
+            &crate::services::llm_refusal::RefusalScope::new(
+                auth_ctx,
+                headers,
+                correlation_id,
+                "/chat/completions",
+                &crate::services::llm_refusal::RunAttribution::chain(
+                    &bridge_chain.chain,
+                    &bridge_chain.current_task_id,
+                    bridge_chain.continuity,
+                ),
+            )
+            .started(start),
+            &mut response_json,
+            crate::constants::guardrail_surface::CHAT_OUTPUT,
+            None,
+        )
+        .await
+        {
+            Err(resp) => guardrail_block = Some(resp.into()),
+            Ok(pii) => output_pii |= pii,
         }
     }
 
@@ -1573,7 +1730,7 @@ pub async fn forward_via_openai_surface(
         )
         .await
     {
-        guardrail_block = Some(resp);
+        guardrail_block = Some(resp.into());
     }
 
     let final_body_str = serde_json::to_string(&response_json).unwrap_or_default();
@@ -1676,14 +1833,12 @@ async fn emit_gemini_text_action(
     }
 }
 
-/// Redact (sync) or block-scan (async) one native Gemini SSE chunk,
-/// re-injecting redacted text into `candidates[].content.parts[].text`
-/// while preserving the envelope (finishReason / usageMetadata /
-/// safetyRatings). Returns `true` to stop forwarding.
-///
-/// Multi-candidate chunks (`n > 1`, rare for streaming) are forwarded
-/// verbatim with only a block-scan, to avoid dropping non-primary
-/// candidates we don't reconstruct.
+/// Run one native Gemini SSE chunk through the output guard
+/// ([`StreamGuard::process_gemini_chunk`](crate::services::stream_guard::StreamGuard::process_gemini_chunk))
+/// and send what it releases: every text-carrying part checked (answer text
+/// held back across chunks, function calls, code and code output whole), the
+/// envelope (finishReason / usageMetadata / safetyRatings) preserved.
+/// Returns `true` to stop forwarding.
 async fn redact_and_emit_gemini_event(
     tx: &GeminiSseSender,
     event_data: &str,
@@ -1693,146 +1848,54 @@ async fn redact_and_emit_gemini_event(
     wire_content: &mut String,
     corr_id: &str,
 ) -> bool {
-    use crate::services::stream_guard::TextAction;
+    let action = stream_guard.process_gemini_chunk(event_data).await;
+    emit_gemini_chunk_action(
+        tx,
+        action,
+        total_chunks,
+        guardrail_blocked,
+        wire_content,
+        corr_id,
+    )
+    .await
+}
+
+/// Send a [`ChunkAction`](crate::services::stream_guard::ChunkAction) to the
+/// client, recording the answer text sent for the audit row. Returns `true`
+/// to stop forwarding.
+async fn emit_gemini_chunk_action(
+    tx: &GeminiSseSender,
+    action: crate::services::stream_guard::ChunkAction,
+    total_chunks: &mut u32,
+    guardrail_blocked: &mut bool,
+    wire_content: &mut String,
+    corr_id: &str,
+) -> bool {
+    use crate::services::stream_guard::{ChunkAction, TextAction};
     use axum::response::sse::Event;
-
-    let mut chunk: Value = match serde_json::from_str(event_data) {
-        Ok(v) => v,
-        Err(_) => {
-            // Non-JSON frame — forward verbatim.
-            if tx
-                .send(Ok(Event::default().data(event_data)))
-                .await
-                .is_err()
-            {
-                return true;
+    match action {
+        ChunkAction::Block(reason) => {
+            emit_gemini_text_action(
+                tx,
+                TextAction::Block(reason),
+                total_chunks,
+                guardrail_blocked,
+                wire_content,
+                corr_id,
+            )
+            .await
+        }
+        ChunkAction::Emit(payloads) => {
+            for payload in payloads {
+                wire_content.push_str(&crate::services::stream_guard::gemini_chunk_text(&payload));
+                if tx.send(Ok(Event::default().data(payload))).await.is_err() {
+                    return true;
+                }
+                *total_chunks += 1;
             }
-            *total_chunks += 1;
-            return false;
-        }
-    };
-
-    let n_candidates = chunk
-        .get("candidates")
-        .and_then(|c| c.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    // Primary-candidate text delta.
-    let text: String = chunk
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(|p| p.as_array())
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect::<String>()
-        })
-        .unwrap_or_default();
-
-    let has_terminal = chunk
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("finishReason"))
-        .is_some()
-        || chunk.get("usageMetadata").is_some();
-
-    // Async mode, or multi-candidate: forward verbatim, scan for Block only.
-    if !stream_guard.is_sync() || n_candidates > 1 {
-        if !text.is_empty() {
-            if let TextAction::Block(reason) = stream_guard.process_text(&text).await {
-                return emit_gemini_text_action(
-                    tx,
-                    TextAction::Block(reason),
-                    total_chunks,
-                    guardrail_blocked,
-                    wire_content,
-                    corr_id,
-                )
-                .await;
-            }
-            wire_content.push_str(&text);
-        }
-        if tx
-            .send(Ok(Event::default().data(chunk.to_string())))
-            .await
-            .is_err()
-        {
-            return true;
-        }
-        *total_chunks += 1;
-        return false;
-    }
-
-    // Sync mode: redact the text, hold back across frames.
-    if !text.is_empty() {
-        let action = stream_guard.process_text(&text).await;
-        if emit_gemini_text_action(
-            tx,
-            action,
-            total_chunks,
-            guardrail_blocked,
-            wire_content,
-            corr_id,
-        )
-        .await
-        {
-            return true;
+            false
         }
     }
-
-    if has_terminal {
-        // Flush the held-back tail before the structural frame…
-        let action = stream_guard.finish_text().await;
-        if emit_gemini_text_action(
-            tx,
-            action,
-            total_chunks,
-            guardrail_blocked,
-            wire_content,
-            corr_id,
-        )
-        .await
-        {
-            return true;
-        }
-        // …then forward the terminal chunk with its (already-emitted) text
-        // parts stripped so nothing unredacted is re-sent.
-        if let Some(parts) = chunk
-            .get_mut("candidates")
-            .and_then(|c| c.get_mut(0))
-            .and_then(|c| c.get_mut("content"))
-            .and_then(|c| c.get_mut("parts"))
-            .and_then(|p| p.as_array_mut())
-        {
-            parts.clear();
-        }
-        if tx
-            .send(Ok(Event::default().data(chunk.to_string())))
-            .await
-            .is_err()
-        {
-            return true;
-        }
-        *total_chunks += 1;
-    } else if text.is_empty() {
-        // Non-terminal, non-text frame (e.g. promptFeedback) — forward as-is.
-        if tx
-            .send(Ok(Event::default().data(chunk.to_string())))
-            .await
-            .is_err()
-        {
-            return true;
-        }
-        *total_chunks += 1;
-    }
-    // Non-terminal text-only frame: text already emitted redacted above;
-    // nothing further to forward.
-
-    false
 }
 
 /// Streaming variant of `generate_content`. Same governance/cache/log
@@ -1843,7 +1906,7 @@ async fn redact_and_emit_gemini_event(
 pub(crate) async fn stream_generate_content(
     state: SharedState,
     model_path: String,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     mut gemini_body: Value,
@@ -1856,7 +1919,7 @@ pub(crate) async fn stream_generate_content(
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     let tenant_id = match extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let model_name = model_path
@@ -1870,60 +1933,74 @@ pub(crate) async fn stream_generate_content(
     );
 
     // Preflight (shared shape with generate_content).
-    // Call chain. Same shape as routes/llm.rs:
-    // parse the inbound delegation headers (or mint a root) so this
-    // Gemini-native request joins the cross-surface trace and emits
-    // chain headers onto the upstream send.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    let (call_chain, current_task_id, trace_continuity) = parse_or_mint(
-        |n| {
-            headers
-                .get(n)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from)
-        },
-        &tenant_key,
-    );
-    let current_task_id_str = current_task_id.to_string();
+    // The preflight resolves the run once the caller is authenticated and
+    // judged, so this Gemini-native request joins the cross-surface trace
+    // and emits its chain headers onto the upstream send.
+    let chain_key = crate::services::run_identity::chain_signing_key(&state, &tenant_id);
 
     let pf_body = gemini_body.to_string();
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr = crate::services::llm_refusal::RunAttribution::chain(
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
-    );
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
         &correlation_id,
         Some(&model_name),
         None,
-        // Arm the run-level ceilings with the chain minted above.
-        &PreflightOptions::with_guardrails(run_attr.clone()),
+        // Arm the run-level ceilings on the run the preflight resolves.
+        &PreflightOptions::with_guardrails()
+            .chat_view(llm_preflight::ChatView::Gemini(&gemini_body)),
         gemini_error,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let auth_ctx = pf.auth_ctx;
     let model = pf.model;
     let target_group = pf.target_group;
+    // The run the preflight resolved: every row and response of this
+    // request carries it.
+    let run = pf.run;
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // What the policy attachments passed on is what every later step judges
+    // and what is forwarded.
+    let attachments = pf.attachments;
+    if let Some(view) = &pf.transformed_messages
+        && let Err(llm_preflight::chat_view::Unsupported(detail)) =
+            llm_preflight::chat_view::write_gemini(&mut gemini_body, view)
+    {
+        return llm_preflight::refuse_inexpressible(
+            &state,
+            &crate::services::llm_refusal::RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                &format!("/v1beta/models/{model_name}"),
+                &run_attr,
+            ),
+            "request",
+            crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+            detail,
+            gemini_error,
+        )
+        .await;
+    }
     // The output this call was admitted for (every token and spend cap's
     // room): bound `maxOutputTokens` — and the thinking budget inside it.
     if let Some(ceiling) = pf.out_ceiling {
         crate::services::llm_governance::apply_output_ceiling(&mut gemini_body, ceiling);
     }
 
-    let trace_root_kind =
-        proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let trace_root_kind = proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Agent authorization, the autonomy kill switch and
     // semantic policy, the same three planes the OpenAI surface runs. Without
@@ -1941,15 +2018,13 @@ pub(crate) async fn stream_generate_content(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         gemini_error,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     if !matches!(
@@ -1984,16 +2059,14 @@ pub(crate) async fn stream_generate_content(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         gemini_error,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -2018,16 +2091,18 @@ pub(crate) async fn stream_generate_content(
             &run_attr,
         )
         .started(start),
-        &input_text,
+        llm_preflight::RedactableInput {
+            text: &input_text,
+            write_back: |r| apply_redactions_to_input(&mut gemini_body, r),
+        },
         crate::constants::guardrail_surface::CHAT_INPUT,
         None,
         Some(&guard_target),
     )
     .await
     {
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
         Ok(Some(redaction)) => {
-            apply_redactions_to_input(&mut gemini_body, &redaction.content);
             input_pii_redacted = redaction.pii;
         }
         Ok(None) => {}
@@ -2064,7 +2139,7 @@ pub(crate) async fn stream_generate_content(
         .await
         {
             Ok(_caps) => apply_gemini_chat_view_back(&mut gemini_body, &gov_view),
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         }
     }
 
@@ -2083,7 +2158,7 @@ pub(crate) async fn stream_generate_content(
     let (upstream_url, auth_header) =
         match resolve_gemini_endpoint(&model, GeminiAction::StreamGenerateContent).await {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
 
     if let Some(obj) = body.as_object_mut() {
@@ -2103,7 +2178,13 @@ pub(crate) async fn stream_generate_content(
         .header(auth_header.0.as_str(), auth_header.1.as_str())
         .timeout(std::time::Duration::from_secs(timeout_secs));
     // Chain headers on Gemini streaming.
-    for (k, v) in call_chain.to_header_pairs(&tenant_key) {
+    for (k, v) in chain_key
+        .as_ref()
+        .map(|key| {
+            call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
+        })
+        .unwrap_or_default()
+    {
         req = req.header(k, v);
     }
     let result = req.json(&body).send().await;
@@ -2196,7 +2277,7 @@ pub(crate) async fn stream_generate_content(
         Ok(guard) => guard,
         Err(resp) => {
             state.router_state.end_request(&model.id);
-            return resp;
+            return resp.into();
         }
     };
 
@@ -2264,7 +2345,10 @@ pub(crate) async fn stream_generate_content(
 
     proxy_metrics::stream_opened();
 
-    tokio::spawn(async move {
+    // Whether the policy attachments hold this stream whole until judged.
+    let held_bg =
+        crate::services::stream_guard::hold::HeldResponse::of(&state, attachments.as_ref());
+    crate::services::audit_admission::spawn_in_call(async move {
         // Hold the RG concurrency slot for the whole stream.
         let _stream_conc_guard = stream_conc_guard;
         let mut buffer = String::with_capacity(4096);
@@ -2279,7 +2363,8 @@ pub(crate) async fn stream_generate_content(
             stream_guardrail_configs.into_vec(),
             state_bg.http_client.clone(),
         )
-        .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string());
+        .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string())
+        .held(held_bg);
         let mut guardrail_blocked = false;
         // Accumulate emitted `functionCall` parts across the stream so
         // post-response governance (banned-arg patterns + AST argument
@@ -2294,6 +2379,18 @@ pub(crate) async fn stream_generate_content(
         // same emit path if the calls pass; dropped if refused.
         let mut held_events: Vec<String> = Vec::new();
 
+        // Held whole until judged, where the attachments say so.
+        let passed = stream_guard
+            .hold_or_pass(
+                byte_stream,
+                crate::services::stream_guard::hold::HoldShape::Gemini,
+                || crate::services::stream_guard::hold::Decode::Sse,
+                crate::services::refusal_envelope::StreamFamily::Gemini,
+                &tx,
+            )
+            .await;
+        guardrail_blocked |= passed.refused;
+        let byte_stream = passed.stream;
         futures::pin_mut!(byte_stream);
         'outer: while let Some(chunk_result) = byte_stream.next().await {
             match chunk_result {
@@ -2482,8 +2579,8 @@ pub(crate) async fn stream_generate_content(
         // the terminal chunk already flushed it). After the held turn, so
         // the text stays in order; not after a refusal's terminal chunk.
         if !guardrail_blocked && !tool_governance_blocked {
-            let action = stream_guard.finish_text().await;
-            let _ = emit_gemini_text_action(
+            let action = stream_guard.finish_gemini().await;
+            let _ = emit_gemini_chunk_action(
                 &tx,
                 action,
                 &mut total_chunks,
@@ -2630,9 +2727,19 @@ pub(crate) async fn stream_generate_content(
         );
     });
 
-    Sse::new(ReceiverStream::new(rx))
+    let mut response = Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    // The run this stream belongs to: a fresh handle, so the caller can
+    // continue the run on its next call.
+    crate::services::run_identity::stamp(
+        &state,
+        response.headers_mut(),
+        &run,
+        acting_group_id.as_deref(),
+    )
+    .await;
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -2666,97 +2773,61 @@ fn extract_input_text(body: &Value) -> String {
 fn push_text_parts(parts_value: Option<&Value>, out: &mut Vec<String>) {
     if let Some(parts) = parts_value.and_then(|p| p.as_array()) {
         for part in parts {
-            if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
+            if let Some(t) = part.get("text").and_then(|t| t.as_str())
+                && !t.is_empty()
+            {
+                out.push(t.to_string());
             }
         }
     }
 }
 
-/// Inverse of [`extract_input_text`] for Gemini: walks
-/// `systemInstruction.parts[].text` then `contents[].parts[].text`
-/// in the SAME order as the extractor and overwrites each non-
-/// empty text slot with the next `\n`-separated segment of
-/// `redacted`. Returns `false` on split-count mismatch — caller
-/// then forwards the original body rather than partial-rewrite
-/// into a corrupted Gemini envelope.
+/// Inverse of [`extract_input_text`] for Gemini: writes the redaction back
+/// into the same slots (the non-empty `text` of each part of
+/// `systemInstruction`, `system_instruction`, then each `contents` entry),
+/// through the shared
+/// [`write_back::splice`](crate::services::guardrails::write_back::splice).
+/// `false`, and nothing written, when it cannot be mapped back: the caller
+/// refuses the request, never forwards the original.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
 fn apply_redactions_to_input(body: &mut Value, redacted: &str) -> bool {
-    fn count_text_parts(parts_value: Option<&Value>) -> usize {
-        parts_value
-            .and_then(|p| p.as_array())
-            .map(|parts| {
+    use crate::services::guardrails::write_back::{json_str_mut, splice};
+    fn text_parts<'v>(parts: Option<&'v mut Value>, out: &mut Vec<&'v mut String>) {
+        if let Some(Value::Array(parts)) = parts {
+            out.extend(
                 parts
-                    .iter()
-                    .filter(|p| {
-                        p.get("text")
-                            .and_then(|t| t.as_str())
-                            .map(|s| !s.is_empty())
-                            .unwrap_or(false)
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    }
-    let mut expected = 0usize;
-    if let Some(si) = body.get("systemInstruction") {
-        expected += count_text_parts(si.get("parts"));
-    }
-    if let Some(si) = body.get("system_instruction") {
-        expected += count_text_parts(si.get("parts"));
-    }
-    if let Some(contents) = body.get("contents").and_then(|c| c.as_array()) {
-        for entry in contents {
-            expected += count_text_parts(entry.get("parts"));
+                    .iter_mut()
+                    .filter_map(|p| p.get_mut("text").and_then(json_str_mut))
+                    .filter(|t| !t.is_empty()),
+            );
         }
     }
-    if expected == 0 {
+    let Some(obj) = body.as_object_mut() else {
         return false;
-    }
-    let parts: Vec<&str> = redacted.split('\n').collect();
-    if parts.len() != expected {
-        tracing::warn!(
-            target: "guardrails",
-            surface = crate::constants::guardrail_surface::CHAT_INPUT,
-            "Gemini redaction split-count mismatch (got {}, expected {}); forwarding original",
-            parts.len(),
-            expected,
-        );
-        return false;
-    }
-    fn replace_text_parts(parts_value: Option<&mut Value>, parts: &[&str], idx: &mut usize) {
-        if let Some(arr) = parts_value.and_then(|p| p.as_array_mut()) {
-            for part in arr.iter_mut() {
-                if let Some(obj) = part.as_object_mut() {
-                    let has_text = obj
-                        .get("text")
-                        .and_then(|t| t.as_str())
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false);
-                    if has_text {
-                        if let Some(p) = parts.get(*idx) {
-                            obj.insert("text".to_string(), Value::String((*p).to_string()));
-                        }
-                        *idx += 1;
-                    }
-                }
-            }
+    };
+    let (mut camel, mut snake, mut contents) = (None, None, None);
+    for (k, v) in obj.iter_mut() {
+        match k.as_str() {
+            "systemInstruction" => camel = Some(v),
+            "system_instruction" => snake = Some(v),
+            "contents" => contents = Some(v),
+            _ => {}
         }
     }
-    let mut idx = 0usize;
-    if let Some(si) = body.get_mut("systemInstruction") {
-        replace_text_parts(si.get_mut("parts"), &parts, &mut idx);
+    let mut out = Vec::new();
+    for si in [camel, snake].into_iter().flatten() {
+        text_parts(si.get_mut("parts"), &mut out);
     }
-    if let Some(si) = body.get_mut("system_instruction") {
-        replace_text_parts(si.get_mut("parts"), &parts, &mut idx);
-    }
-    if let Some(contents) = body.get_mut("contents").and_then(|c| c.as_array_mut()) {
+    if let Some(Value::Array(contents)) = contents {
         for entry in contents.iter_mut() {
-            replace_text_parts(entry.get_mut("parts"), &parts, &mut idx);
+            text_parts(entry.get_mut("parts"), &mut out);
         }
     }
-    true
+    splice(
+        out,
+        redacted,
+        crate::constants::guardrail_surface::CHAT_INPUT,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2910,15 +2981,14 @@ fn apply_gemini_chat_view_back(
         .find(|m| m.role == "system")
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_str())
+        && !sys.is_empty()
     {
-        if !sys.is_empty() {
-            obj.insert(
-                "systemInstruction".to_string(),
-                json!({ "parts": [{ "text": sys }] }),
-            );
-            // Drop the snake_case variant so we don't leave two slots.
-            obj.remove("system_instruction");
-        }
+        obj.insert(
+            "systemInstruction".to_string(),
+            json!({ "parts": [{ "text": sys }] }),
+        );
+        // Drop the snake_case variant so we don't leave two slots.
+        obj.remove("system_instruction");
     }
 }
 
@@ -3027,14 +3097,15 @@ impl GeminiAction {
 ///     `x-goog-api-key`. Cheapest path; one HTTP call per request.
 ///   * `vertex_ai` / `vertex` → Vertex regional host
 ///     (`{region}-aiplatform.googleapis.com`) + OAuth Bearer token
-///     of the row's own service account, obtained via `gcp_auth`
-///     (never the gateway's own Google identity). The token is
+///     of the row's own service account, obtained from the account's
+///     token endpoint through the outbound-policy client (never the
+///     gateway's own Google identity). The token is
 ///     cached per service account, so the second-and-onward requests
 ///     skip the auth round-trip.
 async fn resolve_gemini_endpoint(
     model: &crate::models::db::LlmModel,
     action: GeminiAction,
-) -> Result<(String, (String, String)), Response> {
+) -> Result<(String, (String, String)), ErrResponse> {
     let suffix = action.suffix();
     let bare_model = model
         .model_name
@@ -3054,7 +3125,8 @@ async fn resolve_gemini_endpoint(
                 return Err(gemini_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Gemini model has no api_key configured",
-                ));
+                )
+                .into());
             };
             Ok((url, ("x-goog-api-key".to_string(), api_key)))
         }
@@ -3068,13 +3140,12 @@ async fn resolve_gemini_endpoint(
             // neither is refused at dispatch; this is the backstop.
             let base = match crate::services::anthropic_adapter::backend::vertex::VertexBackend::publisher_model_url(model, "google", bare_model) {
                 Ok(base) => base,
-                Err(reason) => return Err(gemini_error(StatusCode::NOT_IMPLEMENTED, &reason)),
+                Err(reason) => return Err(gemini_error(StatusCode::NOT_IMPLEMENTED, &reason).into()),
             };
             let url = format!("{base}{suffix}");
 
-            // OAuth token via gcp_auth. The same crate the existing
-            // anthropic_adapter::backend::vertex backend uses — token
-            // caching is shared at the static provider level.
+            // The row's service-account token, as the Anthropic-on-Vertex
+            // backend obtains it: one cache per service account.
             match crate::services::anthropic_adapter::backend::vertex::get_access_token(model).await
             {
                 Ok(token) => Ok((
@@ -3084,12 +3155,13 @@ async fn resolve_gemini_endpoint(
                 // A row with no service account of its own is refused at
                 // dispatch; this is the backstop, the same answer.
                 Err(e) if e.starts_with("provider_credential_missing") => {
-                    Err(gemini_error(StatusCode::NOT_IMPLEMENTED, &e))
+                    Err(gemini_error(StatusCode::NOT_IMPLEMENTED, &e).into())
                 }
                 Err(e) => Err(gemini_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("Vertex auth failed: {e}"),
-                )),
+                )
+                .into()),
             }
         }
         other => Err(gemini_error(
@@ -3098,7 +3170,8 @@ async fn resolve_gemini_endpoint(
                 "Unsupported Gemini-family provider '{other}'. Expected \
                  `gemini`, `google_ai_studio`, or `vertex_ai`."
             ),
-        )),
+        )
+        .into()),
     }
 }
 
@@ -3109,13 +3182,12 @@ fn vertex_endpoint_parts(model: &crate::models::db::LlmModel) -> (Option<String>
     crate::services::anthropic_adapter::backend::vertex::VertexBackend::location_and_project(model)
 }
 
-fn extract_tenant_id(tenant: Option<axum::Extension<TenantContext>>) -> Result<String, Response> {
+fn extract_tenant_id(
+    tenant: Option<axum::Extension<TenantContext>>,
+) -> Result<String, ErrResponse> {
     match tenant {
         Some(axum::Extension(ctx)) => Ok(ctx.tenant_id.clone()),
-        None => Err(gemini_error(
-            StatusCode::BAD_REQUEST,
-            "X-Tenant-ID header required",
-        )),
+        None => Err(gemini_error(StatusCode::BAD_REQUEST, "X-Tenant-ID header required").into()),
     }
 }
 
@@ -3224,6 +3296,7 @@ mod tests {
             chat_output_enabled: Some(true),
             pii_detection_enabled: true,
             pii_action: Some("redact".into()),
+            placeholder_key: Some(crate::services::guardrails::pii::test_placeholder_key()),
             ..Default::default()
         };
         let mut guard =
@@ -3233,7 +3306,7 @@ mod tests {
             "redact on chat_output must derive sync mode"
         );
 
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let mut total = 0u32;
         let mut blocked = false;
         let mut wire = String::new();
@@ -3267,17 +3340,101 @@ mod tests {
         assert!(!stop2 && !blocked);
 
         assert!(
-            wire.contains("[REDACTED-EMAIL]"),
+            wire.contains("[REDACTED-EMAIL:"),
             "gemini-envelope redaction must fire, wire={wire:?}"
         );
         assert!(
             !wire.contains("alice@example.com"),
             "raw PII must not reach the wire, wire={wire:?}"
         );
+        // The held-back text is released in the terminal chunk, ahead of its
+        // finishReason and usage.
+        let mut sent = Vec::new();
+        while let Ok(Ok(e)) = rx.try_recv() {
+            sent.push(format!("{e:?}"));
+        }
+        assert_eq!(total as usize, sent.len());
+        let terminal = sent.last().expect("the terminal frame is sent");
         assert!(
-            total >= 2,
-            "expected a redacted text frame + the terminal frame, got {total}"
+            terminal.contains("finishReason") && terminal.contains("usageMetadata"),
+            "{terminal}"
         );
+        assert!(terminal.contains("REDACTED-EMAIL"), "{terminal}");
+    }
+
+    fn redacting_guard() -> crate::services::stream_guard::StreamGuard {
+        let cfg = crate::models::db::GuardrailConfig {
+            chat_output_enabled: Some(true),
+            pii_detection_enabled: true,
+            pii_action: Some("redact".into()),
+            placeholder_key: Some(crate::services::guardrails::pii::test_placeholder_key()),
+            ..Default::default()
+        };
+        crate::services::stream_guard::StreamGuard::new(vec![cfg], reqwest::Client::new())
+    }
+
+    /// Feed native chunks; return the debug renderings of what was sent and
+    /// whether the stream was stopped.
+    async fn run_native(
+        guard: &mut crate::services::stream_guard::StreamGuard,
+        chunks: &[&str],
+    ) -> (Vec<String>, bool) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (mut total, mut blocked, mut wire) = (0u32, false, String::new());
+        for chunk in chunks {
+            if redact_and_emit_gemini_event(
+                &tx,
+                chunk,
+                guard,
+                &mut total,
+                &mut blocked,
+                &mut wire,
+                "corr",
+            )
+            .await
+            {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        while let Ok(Ok(e)) = rx.try_recv() {
+            out.push(format!("{e:?}"));
+        }
+        (out, blocked)
+    }
+
+    #[tokio::test]
+    async fn a_function_call_in_a_terminal_chunk_is_kept_and_its_args_redacted() {
+        let mut guard = redacting_guard();
+        let chunk = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"send_email","args":{"to":"alice@example.com"}}}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"totalTokenCount":5}}"#;
+        let (out, blocked) = run_native(&mut guard, &[chunk]).await;
+        let all = out.join("\n");
+        assert!(!blocked, "{all}");
+        assert!(
+            all.contains("functionCall"),
+            "the call must not be dropped: {all}"
+        );
+        assert!(all.contains("send_email"), "{all}");
+        assert!(
+            !all.contains("alice@example.com"),
+            "args must be redacted: {all}"
+        );
+        assert!(all.contains("REDACTED-EMAIL"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn code_execution_parts_are_scanned_and_kept() {
+        let mut guard = redacting_guard();
+        let chunk = r#"{"candidates":[{"content":{"parts":[{"executableCode":{"language":"PYTHON","code":"send('carol@example.com')"}},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"sent to carol@example.com"}}],"role":"model"},"index":0}]}"#;
+        let fin = r#"{"candidates":[{"content":{"parts":[],"role":"model"},"finishReason":"STOP","index":0}]}"#;
+        let (out, blocked) = run_native(&mut guard, &[chunk, fin]).await;
+        let all = out.join("\n");
+        assert!(!blocked, "{all}");
+        assert!(
+            all.contains("executableCode") && all.contains("codeExecutionResult"),
+            "{all}"
+        );
+        assert!(!all.contains("carol@example.com"), "{all}");
     }
 
     /// Regression guard: Axum 0.8's matchit router rejects mixed
@@ -3303,9 +3460,9 @@ mod tests {
         );
     }
 
-    // Vertex's full `resolve_gemini_endpoint` path requires real
-    // GCP credentials (gcp_auth crate initialises a rustls TLS
-    // stack) — can't be cleanly unit-tested. The URL builder
+    // Vertex's full `resolve_gemini_endpoint` path requires a token
+    // from Google's endpoint (the token exchange is tested in
+    // `anthropic_adapter::backend::vertex`). The URL builder
     // `vertex_endpoint_parts` is exercised in its own tests below;
     // the full path is covered by live e2e tests gated on a Vertex
     // credential.
@@ -3375,6 +3532,25 @@ mod tests {
     }
 
     // ── apply_redactions_to_input ───────────────────────────────────
+
+    /// A multi-line part is redacted in place; an empty part is no slot.
+    #[test]
+    fn a_multi_line_gemini_part_is_redacted_in_place() {
+        let mut body = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": ""}, {"text": "sys"}]},
+            "contents": [{"parts": [{"text": "line one\nmail a@b.io"}]}]
+        });
+        let redacted = extract_input_text(&body).replace("a@b.io", "[R]");
+        assert!(apply_redactions_to_input(&mut body, &redacted));
+        assert_eq!(body["systemInstruction"]["parts"][1]["text"], "sys");
+        assert_eq!(
+            body["contents"][0]["parts"][0]["text"],
+            "line one\nmail [R]"
+        );
+        let before = body.clone();
+        assert!(!apply_redactions_to_input(&mut body, "[R]"));
+        assert_eq!(body, before);
+    }
 
     #[test]
     fn gemini_redact_system_and_contents_text_parts() {

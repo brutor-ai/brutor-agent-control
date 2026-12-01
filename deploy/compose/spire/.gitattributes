@@ -1,0 +1,3 @@
+# register.sh runs inside a Linux container on Windows too: always LF.
+*.sh text eol=lf
+*.conf text eol=lf

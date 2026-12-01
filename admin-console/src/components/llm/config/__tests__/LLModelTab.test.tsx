@@ -174,7 +174,8 @@ describe('LLModelTab', () => {
             await loadTab();
             click('Refresh');
             await waitFor(() => expect(client.listLLMs).toHaveBeenCalledTimes(2));
-            expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy();
+            // The Refresh button is absent while the reload is in flight.
+            expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
         });
 
         it('marks the deep-linked model as focused', async () => {
@@ -328,17 +329,16 @@ describe('LLModelTab', () => {
             expect(screen.getByText('form for a new model')).toBeTruthy();
         });
 
-        it('strips read-only fields, defaults enabled, then closes and reloads', async () => {
+        // The create refuses a field it does not take: a catalog entry's three
+        // are not a model's, so they never go with a model's create.
+        it("sends no catalog entry's field, defaults enabled, then closes and reloads", async () => {
             client.createLLM.mockResolvedValue({ id: 'new-1', mode: 'chat' });
             await openForm();
             formStub.payload = {
                 ...valid,
-                id: 'stale',
-                health_status: {},
-                performance_metrics: {},
-                created_at: 'x',
-                updated_at: 'y',
-                groups: [],
+                recommended: true,
+                deprecated: false,
+                icon_url: 'https://example.test/icon.png',
                 group_ids: ['g1'],
             };
             click('form save');
@@ -644,7 +644,7 @@ describe('LLModelTab', () => {
             // What the control plane answers since enabling counts as one more model.
             client.updateLLM.mockRejectedValueOnce(
                 await thrownByClient(403, {
-                    detail: { error: 'licence_limit_reached', limit: 'max_llm_models', maximum: 5, current: 5, message: 'server words (max_llm_models)' },
+                    detail: { code: 'licence_limit_reached', limit: 'max_llm_models', maximum: 5, current: 5, message: 'server words (max_llm_models)' },
                 }),
             );
             await loadTab();
@@ -657,7 +657,7 @@ describe('LLModelTab', () => {
 
             client.updateLLM.mockRejectedValueOnce(
                 await thrownByClient(429, {
-                    detail: { error: 'tenant_quota_reached', limit: 'max_llm_models', maximum: 3, current: 3, message: 'server words' },
+                    detail: { code: 'tenant_quota_reached', limit: 'max_llm_models', maximum: 3, current: 3, message: 'server words' },
                 }),
             );
             click('enable A');

@@ -5,7 +5,7 @@
 // SQLx row types matching the Python SQLAlchemy models.
 // Only the columns the proxy layer actually reads/writes are included.
 
-use chrono::{DateTime, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -53,11 +53,11 @@ pub struct ApiKey {
     pub agent_id: Option<String>,
     pub allowed_skill_ids: Option<serde_json::Value>,
     pub skill_rate_limit_daily: Option<i32>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
     pub enabled: bool,
     pub revoked: bool,
     pub usage_count: i32,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<UtcDateTime>,
     /// The platform service key; see `AuthContext::api_key_is_platform`.
     pub is_platform_service: bool,
     // Populated via LEFT JOIN when needed, not a direct column
@@ -77,7 +77,12 @@ pub struct ApiKey {
 
 impl ApiKey {
     pub fn is_valid(&self) -> bool {
-        self.enabled && !self.revoked && self.expires_at.map(|exp| exp > Utc::now()).unwrap_or(true)
+        self.enabled
+            && !self.revoked
+            && self
+                .expires_at
+                .map(|exp| exp > UtcDateTime::now())
+                .unwrap_or(true)
     }
 
     pub fn is_global(&self) -> bool {
@@ -106,18 +111,15 @@ pub struct EndUser {
     pub password_hash: String,
     pub is_active: bool,
     pub is_verified: bool,
-    pub created_at: Option<DateTime<Utc>>,
-    pub last_login: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub last_login: Option<UtcDateTime>,
     pub user_metadata: Option<serde_json::Value>,
     pub avatar_url: Option<String>,
     pub totp_enabled: Option<bool>,
     pub totp_secret: Option<String>,
     /// First time the user completed TOTP verification — kept for
     /// audit / "enabled on" display and nothing else.
-    pub totp_verified_at: Option<DateTime<Utc>>,
-    /// Hashed one-time backup codes. Stored as a JSON array of bcrypt
-    /// hashes so a DB dump can't be used to bypass TOTP.
-    pub backup_codes: Option<serde_json::Value>,
+    pub totp_verified_at: Option<UtcDateTime>,
     /// Primary resource group — the user's default active runtime scope.
     /// NULL only for users with no group memberships.
     pub primary_group_id: Option<String>,
@@ -143,7 +145,7 @@ pub struct McpServer {
     pub enabled: bool,
     /// MCP Apps governance flag — when False, the gateway suppresses
     /// `_meta.ui.resourceUri` for tools served by this server and
-    /// refuses the `/v1/portal/mcp-apps/{server_id}/resource` proxy.
+    /// refuses a view of its apps (`/v1/portal/mcp-apps/{server_id}/views`).
     /// `Option<bool>` so older DBs (column not yet present) are
     /// tolerated and treated as enabled by default. `None` ≡ enabled.
     pub mcp_apps_enabled: Option<bool>,
@@ -186,9 +188,30 @@ pub struct McpServer {
     /// server/discover). NULL is treated as handshake.
     #[sqlx(default)]
     pub dialect: Option<String>,
+    /// Declared prices (USD) of the server's tool calls, resource reads and
+    /// prompt gets, as the control plane stored them; NULL: nothing on the
+    /// server is priced. Read through [`McpServer::pricing`]. Never
+    /// defaulted: a query that does not read it fails, it never reads a
+    /// priced server as unpriced.
+    pub tool_pricing: Option<serde_json::Value>,
+    /// The operator vouches for this server's results as a source of run
+    /// facts (each tool may override it). Untrusted by default.
+    #[sqlx(default)]
+    pub trusted_fact_source: bool,
+    /// The OAuth App Client the gateway obtains this server's service token
+    /// with (`auth_type = "oauth_client_credentials"`); NULL otherwise.
+    #[sqlx(default)]
+    pub service_oauth_client_id: Option<String>,
 }
 
 impl McpServer {
+    /// The server's price table, compiled once per table
+    /// (`tool_pricing::for_server`): the listing and the call of one row see
+    /// one price.
+    pub fn pricing(&self) -> std::sync::Arc<crate::services::tool_pricing::CompiledPricing> {
+        crate::services::tool_pricing::for_server(&self.id, self.tool_pricing.as_ref())
+    }
+
     /// True when this server may serve MCP-Apps `_meta.ui.*` fields to
     /// portal clients. Treats `None` (column absent on a legacy DB)
     /// as enabled by default — flipping the default would silently
@@ -241,7 +264,17 @@ impl McpServer {
         }
         match self.auth_token.as_deref().filter(|v| !v.is_empty()) {
             None => Ok(None),
-            Some(stored) => encryption.decrypt(stored).map(Some),
+            Some(stored) => encryption
+                .decrypt_row(
+                    crate::services::encryption::Row::new(
+                        "mcp_servers",
+                        "auth_token",
+                        &self.id,
+                        Some(&self.tenant_id),
+                    ),
+                    stored,
+                )
+                .map(Some),
         }
     }
 }
@@ -428,9 +461,9 @@ pub struct LlmModel {
     pub max_video_duration_seconds: Option<i32>,
     // Connection settings
     pub timeout: Option<f64>,
-    /// Max simultaneous in-flight requests to this model. Enforced by a
-    /// per-model semaphore at dispatch (`AppState.llm_concurrency`).
-    /// `None` → unbounded (fall back to rpm/tpm rate-limiters).
+    /// Max simultaneous in-flight requests to this model, across every
+    /// gateway instance: an in-flight slot of the call's concurrency
+    /// admission (`usage::model_slot_dim`). `None` → unbounded.
     pub max_concurrent_requests: Option<i32>,
     // Circuit breaker / cooldown (per-model, overrides routing group if set).
     // `allowed_fails` + `cooldown_time` drive `llm_resilience::gate_dispatch`.
@@ -442,8 +475,8 @@ pub struct LlmModel {
     pub capabilities: Option<serde_json::Value>,
     // Health status
     pub health_status: Option<String>,
-    pub last_health_check: Option<DateTime<Utc>>,
-    pub last_health_success: Option<DateTime<Utc>>,
+    pub last_health_check: Option<UtcDateTime>,
+    pub last_health_success: Option<UtcDateTime>,
     pub consecutive_health_failures: Option<i32>,
     pub health_check_error: Option<String>,
     // Performance metrics
@@ -452,8 +485,8 @@ pub struct LlmModel {
     pub total_tokens_consumed: Option<i32>,
     pub avg_latency_ms: Option<f64>,
     // Timestamps
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
     /// Runtime-only annotation (not a `llm_model` column): when this model was
     /// selected as a member of a routing group, the router stamps the routing
     /// group's id here so the shared dispatch path can also charge the
@@ -604,8 +637,8 @@ pub struct ResourceGroup {
     pub enforce_accepted_callers: bool,
     pub created_by: Option<String>,
     pub updated_by: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +670,12 @@ pub struct ResourceGroupMembership {
 pub struct GuardrailConfig {
     pub id: String,
     pub tenant_id: String,
+    /// The tenant's PII placeholder key (keyring purpose `pii-placeholder`),
+    /// set by the loader (`GuardrailsCache`), never read from the row.
+    /// `None`: PII is found but not replaced, so a redaction blocks.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub placeholder_key: Option<crate::services::guardrails::pii::PlaceholderKey>,
     pub name: String,
     pub enabled: bool,
     pub is_default: bool,
@@ -687,18 +726,6 @@ pub struct GuardrailConfig {
     pub mcp_input_enabled: Option<bool>,
     #[sqlx(default)]
     pub mcp_output_enabled: Option<bool>,
-    /// Scan tool descriptions from MCP servers' `tools/list`
-    /// responses for prompt-injection payloads at server registration
-    /// and on every catalog refresh. Enforced by the Python control
-    /// plane in `mcp_server_manager.discover_capabilities`, NOT by
-    /// the runtime proxy — this field is present here purely so that
-    /// proxy `SELECT *` style reads of the guardrail row round-trip
-    /// without sqlx complaining about a missing column. `sqlx(default)`
-    /// keeps reads against a not-yet-migrated DB working (the bool
-    /// defaults to false in that case, which is harmless since the
-    /// proxy doesn't act on this field).
-    #[sqlx(default)]
-    pub mcp_registration_enabled: Option<bool>,
     #[sqlx(default)]
     pub skill_input_enabled: Option<bool>,
     #[sqlx(default)]
@@ -842,8 +869,12 @@ pub struct GuardrailConfig {
     pub scope_mcp_server_id: Option<String>,
     #[sqlx(default)]
     pub scope_tool_name: Option<String>,
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// 1 when the configuration is created, one more on every change the
+    /// Control Plane saves (a stale edit is refused there): which version
+    /// of the configuration a check ran.
+    pub revision: i32,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -871,10 +902,11 @@ pub struct OAuthToken {
     pub idp_id: String,
     pub client_id: Option<String>,
     pub encrypted_client_secret: Option<String>,
-    pub encrypted_access_token: String,
+    /// Erased (`NULL`) when the credential is revoked.
+    pub encrypted_access_token: Option<String>,
     pub encrypted_refresh_token: Option<String>,
     pub token_type: Option<String>,
-    pub expires_at: chrono::NaiveDateTime,
+    pub expires_at: brutor_time::CivilDateTime,
     pub scopes: Option<String>,
     /// SEP-2352: the IdP `issuer` this token was
     /// minted under. Refresh against a *different* issuer is refused
@@ -883,20 +915,20 @@ pub struct OAuthToken {
     #[sqlx(default)]
     pub issuer: Option<String>,
     pub revoked: bool,
-    pub revoked_at: Option<chrono::NaiveDateTime>,
-    pub created_at: chrono::NaiveDateTime,
-    pub last_refreshed_at: Option<chrono::NaiveDateTime>,
+    pub revoked_at: Option<brutor_time::CivilDateTime>,
+    pub created_at: brutor_time::CivilDateTime,
+    pub last_refreshed_at: Option<brutor_time::CivilDateTime>,
     pub refresh_count: i32,
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: brutor_time::CivilDateTime,
 }
 
 impl OAuthToken {
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now().naive_utc()
+        self.expires_at < UtcDateTime::now().civil()
     }
 
     pub fn is_near_expiry(&self, minutes: i64) -> bool {
-        self.expires_at < (Utc::now() + chrono::Duration::minutes(minutes)).naive_utc()
+        self.expires_at < (UtcDateTime::now() + SignedDuration::from_mins(minutes)).civil()
     }
 
     pub fn is_valid(&self) -> bool {
@@ -957,6 +989,11 @@ pub struct IdpServer {
     pub jwks_uri: Option<String>,
     pub userinfo_endpoint: Option<String>,
     pub registration_endpoint: Option<String>,
+    /// Who may register a client for this provider (`disabled`, the
+    /// default; `initial_access_token`; `open`): the Control Plane's
+    /// endpoint and the OAuth facade's relay alike.
+    #[sqlx(default)]
+    pub dcr_mode: Option<String>,
     pub supports_pkce: Option<bool>,
     pub supports_refresh_tokens: Option<bool>,
     pub supports_client_credentials: Option<bool>,
@@ -965,14 +1002,14 @@ pub struct IdpServer {
     pub response_types_supported: Option<serde_json::Value>,
     pub grant_types_supported: Option<serde_json::Value>,
     pub cached_config: Option<serde_json::Value>,
-    pub last_discovered: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_discovered: Option<UtcDateTime>,
     pub discovery_cache_ttl: Option<i32>,
     pub enabled: bool,
     pub verified: Option<bool>,
     pub description: Option<String>,
     pub logo_url: Option<String>,
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -985,23 +1022,45 @@ pub struct AgentSkill {
     pub name: String,
     pub description: String,
     pub license: Option<String>,
-    pub compatibility: Option<serde_json::Value>,
-    pub allowed_tools: Option<serde_json::Value>,
+    /// Agent Skills `compatibility`: a string of 1-500 characters.
+    pub compatibility: Option<String>,
+    /// Agent Skills `allowed-tools`: the tools separated by spaces, as written.
+    pub allowed_tools: Option<String>,
     pub version: String,
     pub status: String, // SkillStatus enum cast to text
     pub enabled: bool,
+    /// Agent Skills `metadata`: the author's string-to-string map. The
+    /// gateway reads nothing from it; its settings are `gateway_config`.
     pub metadata: Option<serde_json::Value>,
+    /// The version's gateway settings (approval_required, required_mcp_servers,
+    /// required_llm_models, tags, category, icon_name, input_schema, ...),
+    /// canonical as the control plane stores them. Not defaulted: a query
+    /// that does not read it fails.
+    pub gateway_config: serde_json::Value,
     /// SKILL.md body content — parsed by `skill_executor` at tools/call time
     /// to extract file references, run scripts, and render templates.
     pub skill_md_content: Option<String>,
     pub execution_count: i32,
-    pub last_executed_at: Option<DateTime<Utc>>,
-    pub published_at: Option<DateTime<Utc>>,
-    pub created_at: Option<DateTime<Utc>>,
+    pub last_executed_at: Option<UtcDateTime>,
+    pub published_at: Option<UtcDateTime>,
+    pub created_at: Option<UtcDateTime>,
     /// Provenance for git-sourced skills. NULL for
     /// manually authored skills; otherwise the id of the SkillSource
     /// this skill was synced from.
     pub source_repo_id: Option<String>,
+    /// The declared price of one invocation (USD), as the control plane
+    /// stored it; NULL: unpriced (`tool_pricing::resolve_skill`). Never
+    /// defaulted: a query that does not read it fails.
+    pub pricing: Option<serde_json::Value>,
+    /// The operator vouches for this skill's output as a source of run
+    /// facts. Untrusted by default. Not defaulted: a query that does not
+    /// read it fails (a skill is never read as untrusted by omission).
+    pub trusted_fact_source: bool,
+    /// SHA-256 (hex) of the version's content manifest: its identity, filled
+    /// by the database when the version stops being a draft; NULL for a
+    /// draft. What evidence and the contract check (`skill_contract`) name.
+    /// Not defaulted: a query that does not read it fails.
+    pub content_hash: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,9 +1083,9 @@ pub struct AgentSkillScript {
     pub language: String,       // python, javascript, typescript, bash
     pub execution_mode: String, // sandbox, trusted, disabled
     pub approved_by: Option<String>,
-    pub approved_at: Option<DateTime<Utc>>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub approved_at: Option<UtcDateTime>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 impl AgentSkillScript {
@@ -1060,8 +1119,8 @@ pub struct AgentSkillAsset {
     pub mime_type: Option<String>,
     pub size_bytes: Option<i32>,
     pub encoding: String, // utf-8, base64
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,26 +1142,33 @@ pub struct AgentSkillResource {
     pub content_hash: String,
     pub mime_type: Option<String>,
     pub size_bytes: Option<i32>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub updated_at: Option<UtcDateTime>,
 }
 
 impl AgentSkill {
-    /// Get a value from the metadata JSON.
-    pub fn get_metadata_value(&self, key: &str) -> Option<&serde_json::Value> {
-        self.metadata.as_ref()?.get(key)
+    /// A gateway setting of this version (`gateway_config`).
+    pub fn get_gateway_value(&self, key: &str) -> Option<&serde_json::Value> {
+        self.gateway_config.get(key)
+    }
+
+    /// The pre-approved tools (`allowed-tools`), split on whitespace.
+    pub fn allowed_tools_list(&self) -> Option<Vec<String>> {
+        self.allowed_tools
+            .as_deref()
+            .map(|s| s.split_whitespace().map(String::from).collect())
     }
 
     /// Check if this skill requires approval by default.
     pub fn is_approval_required(&self) -> bool {
-        self.get_metadata_value("approval_required")
+        self.get_gateway_value("approval_required")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
 
     /// Get categorization tags.
     pub fn get_tags(&self) -> Vec<String> {
-        self.get_metadata_value("tags")
+        self.get_gateway_value("tags")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
@@ -1122,9 +1188,8 @@ impl AgentSkill {
             "status": self.status,
             "license": self.license,
             "tags": self.get_tags(),
-            "category": self.get_metadata_value("category"),
-            "icon_name": self.get_metadata_value("icon_name"),
-            "cost_estimate_usd": self.get_metadata_value("cost_estimate_usd"),
+            "category": self.get_gateway_value("category"),
+            "icon_name": self.get_gateway_value("icon_name"),
             "approval_required": self.is_approval_required(),
             "compatibility": self.compatibility,
             "execution_count": self.execution_count,
@@ -1144,15 +1209,18 @@ pub struct AgentSkillExecution {
     pub user_id: Option<i32>,
     pub skill_name: Option<String>,
     pub skill_version: Option<String>,
+    /// The content hash of the version that ran (a trigger copies it from the
+    /// skill row and refuses a contradicting one).
+    pub skill_content_hash: Option<String>,
     pub group_name: Option<String>,
     pub username: Option<String>,
     pub request_id: String,
     pub correlation_id: Option<String>,
     pub parent_execution_id: Option<String>,
     pub execution_status: String,
-    pub started_at: Option<DateTime<Utc>>,
-    pub running_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Option<UtcDateTime>,
+    pub running_at: Option<UtcDateTime>,
+    pub completed_at: Option<UtcDateTime>,
     pub duration_ms: Option<i32>,
     pub error_type: Option<String>,
     pub error_message: Option<String>,
@@ -1197,13 +1265,13 @@ pub struct BatchJob {
     pub error_type: Option<String>,
     pub error_message: Option<String>,
     pub error_details: Option<serde_json::Value>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub submitted_at: Option<DateTime<Utc>>,
-    pub validating_at: Option<DateTime<Utc>>,
-    pub in_progress_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub cancelled_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub submitted_at: Option<UtcDateTime>,
+    pub validating_at: Option<UtcDateTime>,
+    pub in_progress_at: Option<UtcDateTime>,
+    pub completed_at: Option<UtcDateTime>,
+    pub expires_at: Option<UtcDateTime>,
+    pub cancelled_at: Option<UtcDateTime>,
     pub cancelled_by: Option<String>,
     /// The run the submitting request was a step of, its step and
     /// depth. The result fetcher's block rows land on this run. NULL for
@@ -1211,6 +1279,13 @@ pub struct BatchJob {
     pub root_task_id: Option<String>,
     pub submit_task_id: Option<String>,
     pub delegation_depth: Option<i32>,
+    /// The cost reserved against the group's budgets, the run's ceiling and
+    /// the conversation's at submission (micro-USD): the sum of every
+    /// request's estimated maximum. NULL = nothing reserved.
+    pub reserved_cost_micros: Option<i64>,
+    /// What the requests whose results arrived actually cost (micro-USD),
+    /// settled against the reservation. NULL = nothing settled yet.
+    pub settled_cost_micros: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,8 +1308,8 @@ pub struct BatchRequest {
     pub estimated_cost_usd: Option<f64>,
     pub error_type: Option<String>,
     pub error_message: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
+    pub completed_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,7 +1319,7 @@ pub struct BatchRequest {
 pub struct ProxyLogInsert {
     pub id: String,
     pub tenant_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcDateTime,
     pub proxy_type: String,
     pub proxy_subtype: Option<String>,
     pub skill_id: Option<String>,
@@ -1457,6 +1532,11 @@ pub struct ProxyLogInsert {
     pub guardrails_skipped: Option<serde_json::Value>,
     /// Checks that ran on a degraded rung: [{config, check, tier}].
     pub guardrails_degraded: Option<serde_json::Value>,
+    /// The key versions the PII placeholders in the stored bodies name
+    /// (`[REDACTED-<CAT>:<kid>:<mac>]`), a JSON array of key ids (JSONB),
+    /// set by the writer after `store_bodies`. A version is not retired
+    /// while a row cites it.
+    pub pii_placeholder_kids: Option<serde_json::Value>,
     /// Autonomy level in force; `None` when the call was denied before the
     /// autonomy gate ran, so no level was ever resolved.
     pub autonomy_level: Option<String>,
@@ -1550,6 +1630,86 @@ pub struct ProxyLogInsert {
     /// `exempt`. NULL when no surface judged the call.
     #[serde(default)]
     pub credential_policy_outcome: Option<String>,
+    // --- Declared tool prices (metering, outside the audit chain) -------
+    /// Declared price (USD) of a dispatched priced call of any kind (tool,
+    /// resource, prompt, skill, A2A task); NULL when not priced. Bound as
+    /// `f64` into `NUMERIC(18,8)`.
+    #[serde(default)]
+    pub tool_cost_usd: Option<f64>,
+    /// TRUE on a dispatched priceable call with no declared price.
+    #[serde(default)]
+    pub tool_unpriced: Option<bool>,
+    /// `tool` | `resource` | `prompt` | `skill` | `a2a_task`: set exactly
+    /// when the call was priced, unpriced or its charge waived.
+    #[serde(default)]
+    pub priced_kind: Option<String>,
+    /// TRUE on a dispatched priced call that was not charged: its price
+    /// charges on success and the answer was an error.
+    #[serde(default)]
+    pub tool_charge_waived: Option<bool>,
+    /// What a priced or waived call's price was declared as: its ISO 4217
+    /// currency, the declared amount (an exact decimal string, bound as
+    /// NUMERIC) and the rate to US dollars (likewise); `USD`, the price and
+    /// `1` for a table declared in US dollars. NULL on every other row.
+    #[serde(default)]
+    pub tool_list_currency: Option<String>,
+    #[serde(default)]
+    pub tool_list_price: Option<String>,
+    #[serde(default)]
+    pub tool_fx_rate: Option<String>,
+    // --- The client's network (outside the audit chain) -----------------
+    /// The client address's network (its `/24` or `/48`: an identifier
+    /// erasure clears, like `client_ip`), class and label, as the audit
+    /// writer stamps them. Every build site leaves it unstamped.
+    #[serde(default)]
+    pub network: crate::services::source_network::NetworkStamp,
+    // --- What a delegate reported with its outcome ----------------------
+    /// The basis in its sealed form (record ids and the raw text only as
+    /// keyed hashes); sealed in the audit chain. Never a clear record id
+    /// (a database CHECK refuses one).
+    #[serde(default)]
+    pub outcome_basis: Option<serde_json::Value>,
+    /// The clear record ids and raw text of `outcome_basis`: outside the
+    /// audit chain, erasable. Spooled like `client_ip`.
+    #[serde(default)]
+    pub outcome_basis_clear: Option<serde_json::Value>,
+    /// `none` | `ok` | `capped` | `missing` | `invalid`; sealed.
+    #[serde(default)]
+    pub outcome_basis_conformance: Option<String>,
+    // --- Run-policy decisions on this step (sealed) ---------------------
+    /// One element per applicable run policy per judged event of this
+    /// step, in `(seq, policy_id)` order; NULL when no run policy applied.
+    /// Sealed in the audit chain; its shape is enforced by a database
+    /// CHECK.
+    #[serde(default)]
+    pub run_policy_decisions: Option<serde_json::Value>,
+    /// The same decisions as records, for the writer's
+    /// `run_policy_decisions` rows: not a column of `proxy_logs` (spooled
+    /// with the row). Set only with the sealed column, by
+    /// `run_policy::attach_decisions`.
+    #[serde(default)]
+    pub run_policy_decision_records: Vec<crate::services::run_policy::DecisionRecord>,
+    // --- Run history of this step (not columns of proxy_logs; spooled) --
+    /// The run events this row carries: the step's own (its outcome, or its
+    /// decision for a refused or held step), a model response's emitted
+    /// calls, an A2A step a relayed message completed. The writer upserts
+    /// them into `run_event_facts` in the row's transaction.
+    #[serde(default)]
+    pub run_events: Vec<crate::services::run_history_durable::RunEventRecord>,
+    /// A delegate's reported event on this step (`provenance =
+    /// delegate_reported`): not a column of `proxy_logs`; written by the
+    /// writer with `run_events`, in the row's transaction, and spooled.
+    #[serde(default)]
+    pub delegate_event: Option<crate::services::run_history_durable::RunEventRecord>,
+    /// The run's history crossed a level with this step (80 or 100): the
+    /// writer sets `ai_system_runs.run_history_level` / `_events`.
+    #[serde(default)]
+    pub run_history_level: Option<u8>,
+    #[serde(default)]
+    pub run_history_events: Option<i32>,
+    /// A cold read of the run found a lost row it could not rule out.
+    #[serde(default)]
+    pub run_history_incomplete: bool,
     // Custom
     pub custom_metadata: Option<serde_json::Value>,
     pub tags: Option<serde_json::Value>,
@@ -1562,7 +1722,7 @@ pub struct ProxyLogInsert {
 pub struct ProxyMetricInsert {
     pub id: String,
     pub tenant_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcDateTime,
     pub proxy_type: String,
     pub request_id: String,
     pub correlation_id: Option<String>,
@@ -1624,7 +1784,7 @@ pub struct UsageLogInsert {
     pub user_agent: Option<String>,
     pub is_inherited: bool,
     pub inherited_from_group_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,16 +1806,16 @@ pub struct UsageAlert {
     pub limit_value_float: Option<f64>,
     pub utilization_pct: f64,
     pub period: String, // "daily" or "monthly"
-    pub period_start: DateTime<Utc>,
+    pub period_start: UtcDateTime,
     pub status: String, // "active", "acknowledged", "resolved"
-    pub notified_at: Option<DateTime<Utc>>,
+    pub notified_at: Option<UtcDateTime>,
     pub acknowledged_by: Option<String>,
-    pub acknowledged_at: Option<DateTime<Utc>>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub acknowledged_at: Option<UtcDateTime>,
+    pub resolved_at: Option<UtcDateTime>,
     pub resolution_note: Option<String>,
     pub triggered_by_request_id: Option<String>,
     pub message: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1678,12 +1838,12 @@ pub struct SystemAlert {
     pub message: String,
     pub context: Option<serde_json::Value>,
     pub status: String, // "active" | "acknowledged" | "resolved"
-    pub first_seen_at: DateTime<Utc>,
-    pub last_seen_at: DateTime<Utc>,
+    pub first_seen_at: UtcDateTime,
+    pub last_seen_at: UtcDateTime,
     pub occurrence_count: i32,
-    pub acknowledged_at: Option<DateTime<Utc>>,
+    pub acknowledged_at: Option<UtcDateTime>,
     pub acknowledged_by: Option<String>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<UtcDateTime>,
     pub resolved_by: Option<String>,
     pub resolution_note: Option<String>,
     pub dedup_key: String,
@@ -1692,7 +1852,7 @@ pub struct SystemAlert {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use brutor_time::{SignedDuration, UtcDateTime};
 
     fn make_api_key() -> ApiKey {
         ApiKey {
@@ -1743,7 +1903,7 @@ mod tests {
     #[test]
     fn test_api_key_is_valid_expired() {
         let mut key = make_api_key();
-        key.expires_at = Some(Utc::now() - Duration::hours(1));
+        key.expires_at = Some(UtcDateTime::now() - SignedDuration::from_hours(1));
         assert!(!key.is_valid());
     }
 
@@ -1852,24 +2012,49 @@ mod tests {
             status: "active".to_string(),
             enabled: true,
             metadata: None,
+            gateway_config: serde_json::json!({}),
             skill_md_content: None,
             execution_count: 42,
             last_executed_at: None,
             published_at: None,
             created_at: None,
             source_repo_id: None,
+            pricing: None,
+            trusted_fact_source: false,
+            content_hash: None,
         }
     }
 
     #[test]
-    fn test_agent_skill_is_approval_required_with_metadata() {
+    fn test_agent_skill_is_approval_required_with_gateway_config() {
         let mut skill = make_agent_skill();
-        skill.metadata = Some(serde_json::json!({"approval_required": true}));
+        skill.gateway_config = serde_json::json!({"approval_required": true});
         assert!(skill.is_approval_required());
     }
 
     #[test]
-    fn test_agent_skill_is_approval_required_without_metadata() {
+    fn test_the_authors_metadata_never_carries_policy() {
+        // Agent Skills `metadata` is the author's string map: a key there
+        // named like a gateway setting means nothing to the gateway.
+        let mut skill = make_agent_skill();
+        skill.metadata = Some(serde_json::json!({"approval_required": "true", "tags": "x"}));
+        assert!(!skill.is_approval_required());
+        assert!(skill.get_tags().is_empty());
+    }
+
+    #[test]
+    fn test_allowed_tools_is_the_space_separated_string() {
+        let mut skill = make_agent_skill();
+        assert_eq!(skill.allowed_tools_list(), None);
+        skill.allowed_tools = Some("Bash(git:*) Read".to_string());
+        assert_eq!(
+            skill.allowed_tools_list(),
+            Some(vec!["Bash(git:*)".to_string(), "Read".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_agent_skill_is_approval_required_without_gateway_config() {
         let skill = make_agent_skill();
         assert!(!skill.is_approval_required());
     }
@@ -1877,7 +2062,7 @@ mod tests {
     #[test]
     fn test_agent_skill_get_tags_with_tags() {
         let mut skill = make_agent_skill();
-        skill.metadata = Some(serde_json::json!({"tags": ["analytics", "sales"]}));
+        skill.gateway_config = serde_json::json!({"tags": ["analytics", "sales"]});
         assert_eq!(skill.get_tags(), vec!["analytics", "sales"]);
     }
 
@@ -1891,15 +2076,16 @@ mod tests {
     #[test]
     fn test_agent_skill_to_catalog_json() {
         let mut skill = make_agent_skill();
-        skill.metadata = Some(serde_json::json!({
+        skill.compatibility = Some("Requires git".to_string());
+        skill.gateway_config = serde_json::json!({
             "tags": ["analytics"],
             "category": "data",
             "icon_name": "chart",
-            "cost_estimate_usd": 0.05,
             "approval_required": true
-        }));
+        });
 
         let json = skill.to_catalog_json();
+        assert!(json.get("cost_estimate_usd").is_none());
         assert_eq!(json["id"], "skill-1");
         assert_eq!(json["name"], "query-sales-data");
         assert_eq!(json["description"], "Query sales data from the warehouse");
@@ -1910,6 +2096,7 @@ mod tests {
         assert_eq!(json["category"], "data");
         assert_eq!(json["icon_name"], "chart");
         assert_eq!(json["approval_required"], true);
+        assert_eq!(json["compatibility"], "Requires git");
         assert_eq!(json["execution_count"], 42);
     }
 }

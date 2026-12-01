@@ -15,7 +15,7 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 
 import type { AgentSkillConfig } from '../../../lib/agentSkillTypes';
 import { thrownByClient } from '../../../test/serverAnswers';
@@ -44,6 +44,9 @@ const gateway = {
     listSkillAssets: vi.fn(),
 };
 vi.mock('../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
+// The permissions the signed-in administrator holds; a test narrows this set.
+const granted = vi.hoisted(() => ({ set: new Set<string>() }));
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (p: string) => granted.set.has(p) }) }));
 
 interface PanelProps {
     skill: AgentSkillConfig;
@@ -56,6 +59,8 @@ interface PanelProps {
     onValidate: () => void;
     onDeprecate: (reason: string) => void;
     onArchive: () => void;
+    canRevoke: boolean;
+    onRevoked: (result: { skill: Partial<AgentSkillConfig> }) => void;
     loadExecutions: (id: string, offset: number, limit: number) => Promise<unknown>;
     loadResources: (id: string) => Promise<unknown>;
     loadScripts: (id: string) => Promise<unknown>;
@@ -119,19 +124,21 @@ function skill(id: string, over: Partial<AgentSkillConfig> = {}): AgentSkillConf
         execution_count: 1234,
         is_global: false,
         group_ids: [],
+        gateway_config: {},
         ...over,
     };
 }
 
 const DRAFT = skill('summarize', {
-    metadata: { category: 'Writing', tags: ['alpha', 'beta', 'c', 'd', 'e', 'f'], cost_estimate_usd: 0.5, approval_required: true },
-    allowed_tools: ['a', 'b', 'c', 'd'],
+    pricing: { currency: 'USD', per_invocation: 0.5 },
+    gateway_config: { category: 'Writing', tags: ['alpha', 'beta', 'c', 'd', 'e', 'f'], approval_required: true },
+    allowed_tools: 'a b c d',
     license: 'MIT',
     last_executed_at: '2026-07-01T00:00:00Z',
 });
 const PUBLISHED = skill('translate', {
     status: 'published',
-    metadata: { category: 'Language', skill_type: 'composite' },
+    gateway_config: { category: 'Language' },
 });
 const DISABLED = skill('archive-me', { enabled: false, status: 'deprecated' });
 
@@ -163,6 +170,7 @@ describe('AgentSkillsTab', () => {
         vi.clearAllMocks();
         localStorage.clear();
         panel.props = null;
+        granted.set = new Set(['agent_skill:publish', 'agent_skill:update', 'agent_skill:admission:manage']);
         vi.spyOn(console, 'error').mockImplementation(() => {});
         gatewayClient.listAgentSkills.mockResolvedValue(list(DRAFT, PUBLISHED, DISABLED));
         gatewayClient.createAgentSkill.mockResolvedValue({ skill: { id: 'new-id' }, auto_bound_server_group_ids: [] });
@@ -199,13 +207,12 @@ describe('AgentSkillsTab', () => {
             await load();
             const card = within(cardOf('summarize'));
             expect(card.getByText('+1 more')).toBeTruthy();
-            expect(card.getByText('$0.50')).toBeTruthy();
+            expect(card.getByText(/\$0\.50/)).toBeTruthy();
             expect(card.getByText('Approval')).toBeTruthy();
             expect(card.getByText('abcdef01')).toBeTruthy();
             expect(card.getByText(/\+1 more$/, { selector: 'div' })).toBeTruthy();
             expect(card.getByText('MIT')).toBeTruthy();
             expect(within(cardOf('archive-me')).getByText('Disabled')).toBeTruthy();
-            expect(within(cardOf('translate')).getByText('Composite')).toBeTruthy();
         });
 
         it('filters by name, description and tag, and says when nothing matches', async () => {
@@ -263,7 +270,7 @@ describe('AgentSkillsTab', () => {
             fireEvent.click(screen.getByText('New Skill'));
         }
 
-        it('sends the whole draft, including disclosure mode, and returns the new id', async () => {
+        it('sends the whole draft, including disclosure mode and network access, and returns the new id', async () => {
             await openNew();
             let id: string | undefined;
             await panelProps().onSave({
@@ -272,12 +279,14 @@ describe('AgentSkillsTab', () => {
                 skill_md_content: '# md',
                 version: '2.0.0',
                 license: 'MIT',
-                compatibility: ['x'],
-                allowed_tools: ['t'],
+                compatibility: 'x',
+                allowed_tools: 't',
                 disclosure_mode: 'full',
-                metadata: { category: 'c' },
+                metadata: { author: 'c' },
+                gateway_config: { category: 'c' },
                 enabled: false,
                 group_ids: ['g-1'],
+                egress_allowlist: [{ host: 'api.example.com', ports: [443] }],
             }).then((r) => { id = r; });
 
             expect(id).toBe('new-id');
@@ -287,14 +296,29 @@ describe('AgentSkillsTab', () => {
                 skill_md_content: '# md',
                 version: '2.0.0',
                 license: 'MIT',
-                compatibility: ['x'],
-                allowed_tools: ['t'],
+                compatibility: 'x',
+                allowed_tools: 't',
                 disclosure_mode: 'full',
-                metadata: { category: 'c' },
+                metadata: { author: 'c' },
+                gateway_config: { category: 'c' },
                 enabled: false,
                 group_ids: ['g-1'],
+                egress_allowlist: [{ host: 'api.example.com', ports: [443] }],
+                // Not declared unless the draft declares it.
+                risk_classes: null,
             });
             expect(toast.success).toHaveBeenCalledWith('Skill "n1" created');
+        });
+
+        it('sends the declared price the draft carries', async () => {
+            await openNew();
+            await panelProps().onSave({
+                name: 'n1', description: 'd', skill_md_content: '# md',
+                pricing: { currency: 'USD', per_invocation: 0.15, charge_on: 'success' },
+            });
+            expect(gatewayClient.createAgentSkill).toHaveBeenCalledWith(
+                expect.objectContaining({ pricing: { currency: 'USD', per_invocation: 0.15, charge_on: 'success' } }),
+            );
         });
 
         it('refuses a draft with no SKILL.md without calling the API', async () => {
@@ -366,8 +390,8 @@ describe('AgentSkillsTab', () => {
                 license: 'MIT',
                 enabled: false,
                 disclosure_mode: 'full',
-                compatibility: ['c'],
-                allowed_tools: ['t'],
+                compatibility: 'c',
+                allowed_tools: 't',
             });
             expect(sentBody()).toEqual({
                 name: 'renamed',
@@ -376,8 +400,8 @@ describe('AgentSkillsTab', () => {
                 license: 'MIT',
                 enabled: false,
                 disclosure_mode: 'full',
-                compatibility: ['c'],
-                allowed_tools: ['t'],
+                compatibility: 'c',
+                allowed_tools: 't',
             });
             expect(toast.success).toHaveBeenCalledWith('Skill updated');
             await waitFor(() => expect(gatewayClient.listAgentSkills).toHaveBeenCalledTimes(2));
@@ -386,8 +410,8 @@ describe('AgentSkillsTab', () => {
         it('sends SKILL.md, metadata and groups, and explains an auto-bind', async () => {
             gatewayClient.updateAgentSkill.mockResolvedValue({ auto_bound_server_group_ids: ['g-1'] });
             await openEdit();
-            await panelProps().onSave({ skill_md_content: 'm', metadata: { a: 1 }, group_ids: ['g-1'] });
-            expect(sentBody()).toEqual({ skill_md_content: 'm', metadata: { a: 1 }, group_ids: ['g-1'] });
+            await panelProps().onSave({ skill_md_content: 'm', metadata: { a: '1' }, group_ids: ['g-1'] });
+            expect(sentBody()).toEqual({ skill_md_content: 'm', metadata: { a: '1' }, group_ids: ['g-1'] });
             expect(toast.success).toHaveBeenCalledWith(
                 'Agent Skills execution server added to 1 group so the skill can run.',
                 { duration: 6000 },
@@ -482,12 +506,43 @@ describe('AgentSkillsTab', () => {
             fireEvent.click(within(openMenu('summarize')).getByText('Publish'));
             await waitFor(() => expect(gatewayClient.publishAgentSkill).toHaveBeenCalledWith('summarize'));
             await waitFor(() =>
-                expect(toast.success).toHaveBeenCalledWith('Skill published! It is now immutable and available for execution.'),
+                expect(toast.success).toHaveBeenCalledWith('Skill published: its content is fixed and it is available for execution.'),
             );
 
             gatewayClient.publishAgentSkill.mockRejectedValue(new Error('not validated'));
             fireEvent.click(within(openMenu('summarize')).getByText('Publish'));
             await waitFor(() => expect(toast.error).toHaveBeenCalledWith('not validated'));
+        });
+
+        it('offers no Publish without agent_skill:publish', async () => {
+            granted.set = new Set(['agent_skill:update']);
+            await load();
+            expect(within(openMenu('summarize')).queryByText('Publish')).toBeNull();
+        });
+
+        it('explains an admission refusal reason by reason and opens the Admission tab', async () => {
+            await load();
+            gatewayClient.publishAgentSkill.mockRejectedValue(await thrownByClient(409, {
+                detail: {
+                    code: 'admission_refused',
+                    message: 'The admission policy does not admit this version: scanner:cisco-skill-scanner',
+                    admission: {
+                        admitted: false,
+                        requirements: [
+                            { requirement: 'scanner:cisco-skill-scanner', satisfied: false, state: 'not_scanned', detail: 'no scan of this content hash: scan it' },
+                            { requirement: 'separation_of_duties', satisfied: false, state: 'author_is_publisher', detail: 'x' },
+                            { requirement: 'content_identity', satisfied: true, state: 'ok' },
+                        ],
+                    },
+                },
+            }));
+            fireEvent.click(within(openMenu('summarize')).getByText('Publish'));
+            await waitFor(() => expect(toast.error).toHaveBeenCalled());
+            const text = String(toast.error.mock.calls[0][0]);
+            expect(text).toContain('Scanner cisco-skill-scanner: no scan of this content hash: scan it');
+            expect(text).toContain('Separation of duties: the admission policy requires the publisher to be none of the version');
+            expect(text).not.toContain('Content identity');
+            expect(await screen.findByTestId('panel')).toHaveTextContent('on admission');
         });
 
         it('archives, and reports failure', async () => {
@@ -513,7 +568,57 @@ describe('AgentSkillsTab', () => {
             await waitFor(() => expect(toast.error).toHaveBeenCalledWith('nope'));
         });
 
-        it('offers View on a published composite, not Edit, and no Workflow', async () => {
+        it('explains a refused deprecate or archive of a pinned or active version, and leaves the message up long enough to read', async () => {
+            await load();
+            gatewayClient.archiveAgentSkill.mockRejectedValue(await thrownByClient(409, {
+                detail: { code: 'skill_version_in_use', message: 'raw database text' },
+            }));
+            fireEvent.click(within(openMenu('archive-me')).getByText('Archive'));
+            await waitFor(() => expect(toast.error).toHaveBeenCalled());
+            const [text, options] = toast.error.mock.calls[0] as [string, { duration: number }];
+            expect(text).toContain('pinned by a group or is the active version');
+            expect(text).toContain('Move the pin or the selection');
+            expect(text).not.toContain('raw database text');
+            expect(options.duration).toBeGreaterThanOrEqual(10000);
+
+            gatewayClient.deprecateAgentSkill.mockRejectedValue(await thrownByClient(409, {
+                detail: { code: 'skill_version_in_use', message: 'raw database text' },
+            }));
+            fireEvent.click(within(openMenu('translate')).getByText('View'));
+            panelProps().onDeprecate('replaced');
+            await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+            expect(String(toast.error.mock.calls[1][0])).toContain('cannot be deprecated or archived');
+        });
+
+        it('lets agent_skill:update revoke, and shows the revoked version in the panel afterwards', async () => {
+            await load();
+            fireEvent.click(within(openMenu('translate')).getByText('View'));
+            expect(panelProps().canRevoke).toBe(true);
+            const revoked = { status: 'revoked' as const, revoked_by: 'alice', revoked_at: '2026-11-25T10:00:00Z', revocation_reason: 'leaks' };
+            act(() => panelProps().onRevoked({ skill: revoked }));
+            await waitFor(() => expect(gatewayClient.listAgentSkills).toHaveBeenCalledTimes(2));
+            expect(panelProps().skill).toMatchObject({ id: 'translate', ...revoked });
+        });
+
+        it('does not offer Revoke without agent_skill:update', async () => {
+            granted.set = new Set(['agent_skill:publish']);
+            await load();
+            fireEvent.click(within(openMenu('translate')).getByText('View'));
+            expect(panelProps().canRevoke).toBe(false);
+        });
+
+        it('shows a revoked version with its reason, who and when in the list, and offers no Archive', async () => {
+            gatewayClient.listAgentSkills.mockResolvedValue(list(DRAFT, skill('withdrawn', {
+                status: 'revoked', revoked_by: 'alice', revoked_at: '2026-11-25T10:00:00Z', revocation_reason: 'leaks tokens',
+            })));
+            await load();
+            const card = within(cardOf('withdrawn'));
+            expect(card.getByText('Revoked', { selector: 'span span' })).toBeTruthy();
+            expect(card.getByTestId('skill-revocation').textContent).toContain('by alice: leaks tokens');
+            expect(within(openMenu('withdrawn')).queryByText('Archive')).toBeNull();
+        });
+
+        it('offers View on a published skill, not Edit, and no Workflow', async () => {
             await load();
             const card = within(openMenu('translate'));
             expect(card.queryByText('Edit')).toBeNull();
@@ -534,7 +639,7 @@ describe('AgentSkillsTab', () => {
             expect(copy.skill_md_hash).toBe('');
             expect(copy.last_executed_at).toBeUndefined();
             expect(copy.description).toBe('summarize description');
-            expect(copy.allowed_tools).toEqual(['a', 'b', 'c', 'd']);
+            expect(copy.allowed_tools).toBe('a b c d');
         });
     });
 
@@ -555,7 +660,8 @@ describe('AgentSkillsTab', () => {
             await waitFor(() => expect(gatewayClient.deleteAgentSkill).toHaveBeenCalledWith('summarize'));
             await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Skill "summarize" deleted'));
             await waitFor(() => expect(gatewayClient.listAgentSkills).toHaveBeenCalledTimes(2));
-            expect(screen.queryByPlaceholderText('Enter "summarize"')).toBeNull();
+            // The dialog closes once the delete has settled, after the toast and the reload call.
+            await waitFor(() => expect(screen.queryByPlaceholderText('Enter "summarize"')).toBeNull());
         });
 
         it('shows the server reason and keeps the dialog open', async () => {

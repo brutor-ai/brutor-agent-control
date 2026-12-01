@@ -31,10 +31,11 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
 
-# repo layout: .../brutor-gateway-control/tests/live/governance/helpers.py
+# layout: <platform>/<repository>/control-plane/tests/live/governance/helpers.py;
+# the demo checkout is beside the repository.
 _HERE = Path(__file__).resolve()
 DEMO_DIR = Path(
-    os.environ.get("BRUTOR_DEMO_DIR", _HERE.parents[4] / "brutor-demo-mcp")
+    os.environ.get("BRUTOR_DEMO_DIR", _HERE.parents[5] / "brutor-demo-mcp")
 )
 PROVIDER_KEYS_FILE = Path(
     os.environ.get(

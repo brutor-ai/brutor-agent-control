@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Stored secrets are encrypted under the installation's encryption key, and
-nothing else.
+Stored secrets are sealed with the installation keyring, and nothing else.
 
-The product offers no key provider and no tenant key: every secret at rest
-is a Fernet token under the key derived from `ENCRYPTION_KEY`, which the
-gateway derives the same way. There is no second wire format, no setting
-that selects a provider, and no key identifier on a tenant.
+There is no key provider of its own and no tenant key: every secret at rest
+is a keyring envelope (`bk1.`) under the installation's keyring, which the
+gateway holds too. What protects the keyring's roots is the keyring's key
+backend (`BRUTOR_KEYRING_BACKEND`, `app/services/keyring/providers/`), never
+a second wire format, a setting of the retired key provider, or a key
+identifier on a tenant.
 
 Whether a stored value is ciphertext is decided by its shape, as the
 gateway decides it (`has_ciphertext_shape`), never by trying to decrypt
@@ -34,6 +35,12 @@ from tests.core_repo import core_revision, core_source
 REPO = Path(__file__).resolve().parents[1]
 
 
+from app.services.keyring.context import Row  # noqa: E402
+
+#: The row the values of these tests are sealed for.
+ROW = Row("test_values", "secret", "1", "t1")
+
+
 def _service(key: str | None = None, monkeypatch=None) -> EncryptionService:
     if key is not None:
         monkeypatch.setenv("ENCRYPTION_KEY", key)
@@ -43,48 +50,50 @@ def _service(key: str | None = None, monkeypatch=None) -> EncryptionService:
 # --- one key, one format ------------------------------------------------------
 
 
-def test_a_secret_is_a_fernet_token_under_the_encryption_key(monkeypatch):
+def test_a_secret_is_a_keyring_envelope_under_the_encryption_key(monkeypatch):
     service = _service("k" * 44, monkeypatch)
-    token = service.encrypt("s3cret")
-    assert token != "s3cret" and service.decrypt(token) == "s3cret"
-    assert token.startswith("gAAAA") and ":" not in token
+    token = service.seal_row(ROW, "s3cret")
+    assert token != "s3cret" and service.open_row(ROW, token) == "s3cret"
+    assert token.startswith("bk1.") and ":" not in token
     assert has_ciphertext_shape(token)
     # The same key in another process reads it; another key does not.
-    assert _service("k" * 44, monkeypatch).decrypt(token) == "s3cret"
+    assert _service("k" * 44, monkeypatch).open_row(ROW, token) == "s3cret"
     with pytest.raises(ValueError):
-        _service("another-key-" * 4, monkeypatch).decrypt(token)
+        _service("another-key-" * 4, monkeypatch).open_row(ROW, token)
 
 
-def test_encrypt_takes_the_secret_and_nothing_else():
+def test_seal_takes_the_row_and_the_secret_and_nothing_else():
     import inspect
 
-    assert list(inspect.signature(EncryptionService.encrypt).parameters) == ["self", "plaintext"]
+    assert list(inspect.signature(EncryptionService.seal_row).parameters) == ["self", "row", "plaintext"]
     assert list(inspect.signature(EncryptionService.__init__).parameters) == ["self", "config_manager", "logger"]
 
 
-@pytest.mark.parametrize("name", ["aws_kms_provider", "vault_provider", "envelope", "factory", "provider"])
-def test_there_is_no_key_provider_but_the_local_one(name):
+def test_there_is_no_key_provider_module():
+    """Keys come from the keyring; the module that derived a Fernet key
+    from `ENCRYPTION_KEY` is gone."""
     with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(f"app.services.key_management.{name}")
-    from app.services import key_management
-
-    assert key_management.__all__ == ["LocalKeyProvider"]
+        importlib.import_module("app.services.key_management")
 
 
 def test_no_source_names_a_provider_or_the_envelope_format():
     offenders = []
     for path in [*REPO.glob("app/**/*.py"), *REPO.glob("enterprise/brutor_enterprise/**/*.py")]:
         text = path.read_text(encoding="utf-8")
-        for word in ("BAEv1", "aws_kms", "hvac", "VAULT_", "BRUTOR_KEY_PROVIDER", "BRUTOR_KMS_", "KeyProviderFactory"):
+        for word in ("BAEv1", "hvac", "BRUTOR_KEY_PROVIDER", "BRUTOR_KMS_", "KeyProviderFactory"):
             if word in text and not (word == "BAEv1" and path.name == "encryption_service.py"):
                 offenders.append(f"{path.relative_to(REPO)}: {word}")
+        # The retired provider's own settings and module, not the keyring
+        # backends' (BRUTOR_KEYRING_VAULT_*, providers/aws_kms.py).
+        for match in re.finditer(r"(?<![A-Z_])(VAULT_[A-Z_]+|KMS_KEY_ID|AWS_KMS_ENDPOINT_URL)|\bkey_providers?\b", text):
+            offenders.append(f"{path.relative_to(REPO)}: {match.group(0)}")
     assert offenders == []
 
 
 def test_a_value_in_the_old_envelope_format_is_not_decrypted(monkeypatch):
     service = _service("k" * 44, monkeypatch)
     with pytest.raises(ValueError):
-        service.decrypt("BAEv1:local:AAAA:" + service.encrypt("x"))
+        service.open_row(ROW, "BAEv1:local:AAAA:" + service.seal_row(ROW, "x"))
 
 
 REMOVED_SETTINGS = [
@@ -150,28 +159,43 @@ def test_a_tenant_has_no_key_identifier():
 
 
 def test_the_shape_rule_is_the_gateways():
+    """The gateway's rule is this module's: a keyring envelope, the retired
+    envelope prefix, or the whole layout of a retired Fernet token."""
     rust = core_source("services", "encryption.rs").read_text(encoding="utf-8")
     body = rust[rust.index("pub fn has_ciphertext_shape"):]
     body = body[: body.index("\n}\n")]
     for part in (
-        "value.starts_with(ENVELOPE_PREFIX)", "raw.len() >= FERNET_MIN_LEN",
-        "(raw.len() - FERNET_OVERHEAD).is_multiple_of(16)", "raw[0] == FERNET_VERSION", "raw[1..5] == [0, 0, 0, 0]",
+        "envelope::is_envelope(value)", "value.starts_with(RETIRED_ENVELOPE_PREFIX)",
+        "has_retired_fernet_layout(value)",
     ):
         assert part in body, (part, core_revision())
-    assert f'const ENVELOPE_PREFIX: &str = "{module.RETIRED_ENVELOPE_PREFIX}";' in rust
-    assert f"const FERNET_OVERHEAD: usize = {module.FERNET_OVERHEAD};" in rust
-    assert "const FERNET_MIN_LEN: usize = FERNET_OVERHEAD + 16;" in rust
-    assert module.FERNET_MIN_LEN == module.FERNET_OVERHEAD + 16
-    assert "const FERNET_VERSION: u8 = 0x80;" in rust and module.FERNET_VERSION == 0x80
+    assert f'const RETIRED_ENVELOPE_PREFIX: &str = "{module.RETIRED_ENVELOPE_PREFIX}";' in rust
+    shape = rust[rust.index("fn has_retired_fernet_layout"):]
+    shape = shape[: shape.index("\n}\n")]
+    for part in (
+        "raw.len() >= RETIRED_FERNET_MIN_LEN", "(raw.len() - RETIRED_FERNET_OVERHEAD).is_multiple_of(16)",
+        "raw[0] == RETIRED_FERNET_VERSION", "raw[1..5] == [0, 0, 0, 0]",
+    ):
+        assert part in shape, (part, core_revision())
+    assert f"const RETIRED_FERNET_OVERHEAD: usize = {module.RETIRED_FERNET_OVERHEAD};" in rust
+    assert "const RETIRED_FERNET_MIN_LEN: usize = RETIRED_FERNET_OVERHEAD + 16;" in rust
+    assert module.RETIRED_FERNET_MIN_LEN == module.RETIRED_FERNET_OVERHEAD + 16
+    assert "const RETIRED_FERNET_VERSION: u8 = 0x80;" in rust and module.RETIRED_FERNET_VERSION == 0x80
 
 
 def test_what_has_the_shape(monkeypatch):
     service = _service("k" * 44, monkeypatch)
     for plaintext in ("x", "a longer secret " * 9, "sk-" + "A" * 48):
-        token = service.encrypt(plaintext)
+        token = service.seal_row(ROW, plaintext)
         assert has_ciphertext_shape(token)
-        assert has_ciphertext_shape(token + "=" * (-len(token) % 4))
+        # The envelope is unpadded base64url, as the gateway parses it: a
+        # padded copy is no envelope.
+        if len(token) % 4:
+            assert not has_ciphertext_shape(token + "=" * (-len(token) % 4))
     assert has_ciphertext_shape("BAEv1:aws_kms:AAAA:BBBB")
+    # The retired Fernet layout: ciphertext, never taken for a secret.
+    fernet = base64.urlsafe_b64encode(b"\x80" + b"\x00" * 8 + b"\x22" * 64).decode()
+    assert has_ciphertext_shape(fernet) and has_ciphertext_shape(fernet.rstrip("="))
 
 
 @pytest.mark.parametrize(
@@ -182,6 +206,7 @@ def test_what_has_the_shape(monkeypatch):
         base64.urlsafe_b64encode(b"\x81" + b"\x00" * 72).decode(),  # another version byte
         base64.urlsafe_b64encode(b"\x80\x01" + b"\x00" * 71).decode(),  # a timestamp past 2106
         "gAAAA" + "!" * 95,
+        "bk1.made-up-provider-key", "bk1." + "A" * 60,
     ],
 )
 def test_what_does_not(clear):
@@ -190,19 +215,28 @@ def test_what_does_not(clear):
 
 def test_a_secret_encrypted_under_another_key_is_not_encrypted_again(monkeypatch):
     """What trying to decrypt got wrong: the value does not decrypt, so it
-    was taken for clear text and encrypted a second time."""
+    was taken for clear text and encrypted a second time. Told by its
+    shape, it is ciphertext: a stored value of this row is kept, and one
+    the row does not store is refused, never sealed again as clear text."""
     from app.api.v1.endpoints.admin.guardrails import create_guardrails_router  # noqa: F401
     from app.services.guardrails import provider_secrets
 
-    foreign = _service("another-key-" * 4, monkeypatch).encrypt("AKIA-secret")
+    foreign = _service("another-key-" * 4, monkeypatch).seal_row(ROW.at("/0/config/aws_secret_access_key"), "AKIA-secret")
     service = _service("k" * 44, monkeypatch)
+    stored = [{"provider": "bedrock", "config": {"aws_secret_access_key": foreign}}]
     providers = [{"provider": "bedrock", "config": {"aws_secret_access_key": foreign, "aws_session_token": "clear-token"}}]
 
-    provider_secrets.encrypt_config_secrets(providers, lambda value, column: service.encrypt(value), has_ciphertext_shape)
+    provider_secrets.seal_for_row(providers, stored, ROW, service, has_ciphertext_shape)
 
     config = providers[0]["config"]
     assert config["aws_secret_access_key"] == foreign
-    assert config["aws_session_token"] != "clear-token" and service.decrypt(config["aws_session_token"]) == "clear-token"
+    assert config["aws_session_token"] != "clear-token"
+    assert service.open_row(ROW.at("/0/config/aws_session_token"), config["aws_session_token"]) == "clear-token"
+    with pytest.raises(provider_secrets.SealedElsewhere):
+        provider_secrets.seal_for_row(
+            [{"provider": "bedrock", "config": {"aws_secret_access_key": foreign}}], None, ROW, service,
+            has_ciphertext_shape,
+        )
 
 
 def test_nothing_decides_by_trying_to_decrypt():

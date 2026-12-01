@@ -27,6 +27,7 @@ describe('AgentSkillStatusBadge — lifecycle', () => {
         ['published', 'Published'],
         ['deprecated', 'Deprecated'],
         ['archived', 'Archived'],
+        ['revoked', 'Revoked'],
     ])('labels %s as "%s"', (status, label) => {
         render(<AgentSkillStatusBadge status={status as SkillStatus} />);
         expect(screen.getByText(label)).toBeInTheDocument();
@@ -36,7 +37,12 @@ describe('AgentSkillStatusBadge — lifecycle', () => {
         // Colour alone does not tell an operator that a deprecated skill still
         // runs. The description has to be reachable.
         render(<AgentSkillStatusBadge status="deprecated" />);
-        expect(screen.getByTitle('Superseded, still executable')).toBeInTheDocument();
+        expect(screen.getByTitle('Not resolvable by name; a group assigned this version still runs it by id')).toBeInTheDocument();
+    });
+
+    it('says a revoked version is final', () => {
+        render(<AgentSkillStatusBadge status="revoked" />);
+        expect(screen.getByTitle('Withdrawn for good: refused everywhere, never changes status again')).toBeInTheDocument();
     });
 
     it('falls back to Draft for a status this build does not know', () => {

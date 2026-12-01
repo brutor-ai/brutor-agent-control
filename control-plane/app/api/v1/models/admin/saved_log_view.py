@@ -21,7 +21,8 @@ search model.
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 
 # Scope literal — mirrors `SavedLogView.scope` exactly. Pydantic will
@@ -30,7 +31,7 @@ from pydantic import BaseModel, Field, ConfigDict
 SavedViewScope = Literal["proxy_logs", "admin_audit_logs"]
 
 
-class SavedLogViewCreateRequest(BaseModel):
+class SavedLogViewCreateRequest(BrutorModel):
     """Body for POST /saved-log-views.
 
     `is_shared` defaults to False: a saved view is its owner's until the
@@ -73,7 +74,7 @@ class SavedLogViewCreateRequest(BaseModel):
     )
 
 
-class SavedLogViewUpdateRequest(BaseModel):
+class SavedLogViewUpdateRequest(BrutorModel):
     """Body for PATCH /saved-log-views/{id}.
 
     Every field is optional — only the keys present in the request
@@ -93,7 +94,7 @@ class SavedLogViewUpdateRequest(BaseModel):
     is_shared: Optional[bool] = None
 
 
-class SavedLogViewResponse(BaseModel):
+class SavedLogViewResponse(BrutorModel):
     """API representation of a saved log view."""
 
     model_config = ConfigDict(extra="forbid")
@@ -110,7 +111,7 @@ class SavedLogViewResponse(BaseModel):
     updated_at: Optional[str]
 
 
-class SavedLogViewListResponse(BaseModel):
+class SavedLogViewListResponse(BrutorModel):
     """List wrapper — `items` carries the views the requester can see
     (their own + any shared) for the requested scope. The admin UI
     splits the list client-side into "Mine" vs "Shared" via

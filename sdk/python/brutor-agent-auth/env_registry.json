@@ -1,0 +1,77 @@
+{
+  "package": "brutor-agent-auth",
+  "variables": [
+    {
+      "name": "BRUTOR_WORKLOAD_SOURCE",
+      "description": "the source to use: spiffe, file, github_actions, gcp, entra or aws"
+    },
+    {
+      "name": "BRUTOR_GATEWAY_URL",
+      "description": "the gateway's base URL, for the token exchange"
+    },
+    {
+      "name": "BRUTOR_GATEWAY_PUBLIC_URL",
+      "description": "with dpop: the gateway's public URL, the base of every DPoP proof's htu (unset: the gateway URL)"
+    },
+    {
+      "name": "BRUTOR_GATEWAY_CA_FILE",
+      "description": "with mtls: a PEM file of the authorities that issue the gateway's server certificate (unset: the trust bundles of the SPIFFE Workload API)"
+    },
+    {
+      "name": "BRUTOR_GATEWAY_SPIFFE_ID",
+      "description": "with mtls: the SPIFFE ID the gateway's server certificate must carry as its URI SAN"
+    },
+    {
+      "name": "BRUTOR_WORKLOAD_TIMEOUT_SECS",
+      "description": "seconds each request the SDK makes may take in all (connection, answer and body); a positive number, default 10; the timeout= argument wins"
+    },
+    {
+      "name": "BRUTOR_TENANT_ID",
+      "description": "sent as X-Tenant-ID"
+    },
+    {
+      "name": "BRUTOR_RESOURCE_GROUP",
+      "description": "sent as X-Resource-Group"
+    },
+    {
+      "name": "BRUTOR_WORKLOAD_TOKEN_FILE",
+      "description": "a projected token file (Kubernetes service account token)"
+    },
+    {
+      "name": "BRUTOR_ENTRA_RESOURCE",
+      "description": "the App ID URI the Entra issuer's audience names"
+    },
+    {
+      "name": "BRUTOR_AWS_SERVER_ID",
+      "description": "the AWS IAM issuer's server id, sent signed as X-Brutor-Server-Id"
+    },
+    {
+      "name": "SPIFFE_ENDPOINT_SOCKET",
+      "description": "the SPIFFE Workload API socket"
+    },
+    {
+      "name": "ACTIONS_ID_TOKEN_REQUEST_URL",
+      "description": "GitHub Actions' OIDC token endpoint"
+    },
+    {
+      "name": "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "description": "GitHub Actions' bearer for that endpoint"
+    },
+    {
+      "name": "IDENTITY_ENDPOINT",
+      "description": "Azure App Service and Functions' managed identity endpoint"
+    },
+    {
+      "name": "IDENTITY_HEADER",
+      "description": "Azure App Service and Functions' managed identity header"
+    },
+    {
+      "name": "AWS_REGION",
+      "description": "the STS region; unset means the global endpoint"
+    },
+    {
+      "name": "BRUTOR_AWS_STS_FIPS_ENABLED",
+      "description": "true to sign for the region's FIPS STS endpoint (the US regions and GovCloud only; refused elsewhere and without AWS_REGION); false or unset for the standard one"
+    }
+  ]
+}

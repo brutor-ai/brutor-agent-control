@@ -287,4 +287,4 @@ cd brutor-demo-mcp && docker build -t brutor-demo-mcp . && \
 Run with `PRESIDIO_URL=http://brutor-presidio-analyzer:3000` exported so the
 demo setup scripts wire Presidio (without it they fall back to the built-in
 regex detector). `test_ui.py` needs Node ≥ 20 (`BRUTOR_NODE`) and
-`brutor-video-gen` with its Playwright install as a sibling checkout.
+`brutor-video-gen` with its Playwright install, checked out beside the repository.

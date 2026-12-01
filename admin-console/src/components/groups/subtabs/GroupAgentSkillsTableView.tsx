@@ -13,7 +13,9 @@ import {
     Sparkles,
     Play,
     ShieldCheck,
-    Gauge
+    Gauge,
+    Pin,
+    PinOff
 } from 'lucide-react';
 import { AgentSkillInfo } from '../../../lib/groupTypes';
 import {
@@ -29,6 +31,17 @@ interface GroupAgentSkillsTableViewProps {
     onConfigureGovernance?: (skill: AgentSkillInfo) => void;
     onConfigureLimits?: (skill: AgentSkillInfo) => void;
     removingId: string | null;
+    /**
+     * Version pins of this group, by skill id: a skill that is here is pinned
+     * by the group; `servable: false` leaves the name unavailable to it. The
+     * column is shown when `onPin` and `onUnpin` are given.
+     */
+    pins?: Record<string, { servable: boolean }>;
+    /** The caller holds agent_skill:publish: without it a pin is shown, not changed. */
+    canPin?: boolean;
+    onPin?: (skill: AgentSkillInfo) => void;
+    onUnpin?: (skill: AgentSkillInfo) => void;
+    pinningId?: string | null;
 }
 
 const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
@@ -36,8 +49,14 @@ const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
                                                                                  onRemove,
                                                                                  onConfigureGovernance,
                                                                                  onConfigureLimits,
-                                                                                 removingId
+                                                                                 removingId,
+                                                                                 pins,
+                                                                                 canPin = false,
+                                                                                 onPin,
+                                                                                 onUnpin,
+                                                                                 pinningId = null
                                                                              }) => {
+    const showPins = onPin !== undefined && onUnpin !== undefined;
     // Render status badge
     const renderStatusBadge = (status: string) => {
         const config = SKILL_STATUS_CONFIG[status as SkillStatus];
@@ -108,6 +127,11 @@ const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
                         <th scope="col" className={`${TABLE_TH_TYPE} px-4 py-3 text-left`}>
                             Status
                         </th>
+                        {showPins && (
+                            <th scope="col" className={`${TABLE_TH_TYPE} px-4 py-3 text-left`}>
+                                Version pin
+                            </th>
+                        )}
                         <th scope="col" className={`${TABLE_TH_TYPE} px-4 py-3 text-left`}>
                             Enabled
                         </th>
@@ -183,6 +207,55 @@ const GroupAgentSkillsTableView: React.FC<GroupAgentSkillsTableViewProps> = ({
                                 <td className="px-4 py-4 whitespace-nowrap">
                                     {renderStatusBadge(skill.status)}
                                 </td>
+
+                                {/* Version pin */}
+                                {showPins && (
+                                    <td className="px-4 py-4 whitespace-nowrap" data-testid={`pin-cell-${skill.id}`}>
+                                        {(() => {
+                                            const pin = pins?.[skill.id];
+                                            if (pin) {
+                                                return (
+                                                    <div className="flex flex-col items-start space-y-1">
+                                                        <span className="inline-flex items-center space-x-1 px-2 py-1 bg-primary-pale rounded-full text-xs font-medium text-primary">
+                                                            <Pin className="w-3 h-3" /><span>Pinned</span>
+                                                        </span>
+                                                        {!pin.servable && (
+                                                            <span className="text-xs text-red-700" data-testid={`pin-unservable-${skill.id}`}>
+                                                                Not published or enabled: the name is unavailable to this group
+                                                            </span>
+                                                        )}
+                                                        {canPin && (
+                                                            <button
+                                                                onClick={() => onUnpin?.(skill)}
+                                                                disabled={pinningId === skill.id}
+                                                                className="text-xs text-secondary hover:underline flex items-center space-x-1 disabled:opacity-50"
+                                                                data-testid={`unpin-${skill.id}`}
+                                                            >
+                                                                <PinOff className="w-3 h-3" /><span>Remove pin</span>
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                );
+                                            }
+                                            if (isInherited) return <span className="text-xs text-muted">Pinned in the group that assigns it</span>;
+                                            const pinnable = skill.status === 'published' && skill.enabled;
+                                            if (canPin && pinnable) {
+                                                return (
+                                                    <button
+                                                        onClick={() => onPin?.(skill)}
+                                                        disabled={pinningId === skill.id}
+                                                        className="text-xs text-primary-700 hover:underline flex items-center space-x-1 disabled:opacity-50"
+                                                        title="Callers in this group reach this name as exactly this version, before any selection"
+                                                        data-testid={`pin-${skill.id}`}
+                                                    >
+                                                        <Pin className="w-3 h-3" /><span>Pin this version</span>
+                                                    </button>
+                                                );
+                                            }
+                                            return <span className="text-xs text-muted">{pinnable ? 'Not pinned' : 'Only a published, enabled version is pinned'}</span>;
+                                        })()}
+                                    </td>
+                                )}
 
                                 {/* Enabled */}
                                 <td className="px-4 py-4 whitespace-nowrap">

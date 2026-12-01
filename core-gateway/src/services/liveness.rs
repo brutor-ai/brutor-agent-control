@@ -54,7 +54,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::{FromRow, PgPool};
 
 use crate::services::drift::exclusion;
@@ -127,7 +127,7 @@ pub struct LivenessCandidate {
     pub grace_seconds: i32,
     pub enabled: bool,
     /// Start of the most recent run, ever — not just in the window.
-    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<UtcDateTime>,
     /// Whether this system has *ever* produced a run.
     pub has_ever_run: bool,
     /// Every run in the window — what `volume_collapse` counts: a run inside
@@ -140,7 +140,7 @@ pub struct LivenessCandidate {
     pub abandoned_in_window: i64,
     /// Judged runs only (outside every incident window).
     pub errored_in_window: i64,
-    pub last_alert_at: Option<DateTime<Utc>>,
+    pub last_alert_at: Option<UtcDateTime>,
 }
 
 /// What a detector concluded.
@@ -161,7 +161,7 @@ pub struct LivenessFinding {
 /// Ordered most-severe-first and returns at most one finding: a system
 /// that is silent is not *also* volume-collapsed, and reporting both would
 /// double-page for one outage.
-pub fn evaluate(candidate: &LivenessCandidate, now: DateTime<Utc>) -> Option<LivenessFinding> {
+pub fn evaluate(candidate: &LivenessCandidate, now: UtcDateTime) -> Option<LivenessFinding> {
     if !candidate.enabled || candidate.mode == mode::ON_DEMAND {
         return None;
     }
@@ -185,7 +185,7 @@ pub fn evaluate(candidate: &LivenessCandidate, now: DateTime<Utc>) -> Option<Liv
             let deadline = i64::from(candidate.window_seconds) + i64::from(candidate.grace_seconds);
             let quiet_for = candidate
                 .last_run_at
-                .map(|t| (now - t).num_seconds())
+                .map(|t| (now - t).as_secs())
                 .unwrap_or(i64::MAX);
 
             if quiet_for > deadline {
@@ -304,10 +304,10 @@ pub fn evaluate(candidate: &LivenessCandidate, now: DateTime<Utc>) -> Option<Liv
 ///
 /// One alert per outage, not one per tick. A system silent for a week
 /// should not produce 336 alerts.
-pub fn cooldown_elapsed(last_alert_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+pub fn cooldown_elapsed(last_alert_at: Option<UtcDateTime>, now: UtcDateTime) -> bool {
     match last_alert_at {
         None => true,
-        Some(t) => (now - t).num_seconds() >= ALERT_COOLDOWN_SECONDS,
+        Some(t) => (now - t).as_secs() >= ALERT_COOLDOWN_SECONDS,
     }
 }
 
@@ -362,7 +362,6 @@ LEFT JOIN LATERAL (
       FROM ai_system_runs r
      WHERE r.tenant_id = e.tenant_id
        AND r.ai_system_id = e.ai_system_id
-       AND NOT r.is_replay
 ) ever ON TRUE
 LEFT JOIN LATERAL (
     SELECT COUNT(*) AS runs,
@@ -372,7 +371,6 @@ LEFT JOIN LATERAL (
       FROM ai_system_runs r
      WHERE r.tenant_id = e.tenant_id
        AND r.ai_system_id = e.ai_system_id
-       AND NOT r.is_replay
        AND r.started_at > NOW() - MAKE_INTERVAL(secs => e.window_seconds)
 ) win ON TRUE
 WHERE e.enabled = true
@@ -433,7 +431,7 @@ pub struct SweepOutcome {
 
 /// Check every watched AI System and raise alerts for what is wrong.
 pub async fn sweep(db: &PgPool) -> SweepOutcome {
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let candidates = load_candidates(db).await;
     let mut outcome = SweepOutcome {
         checked: candidates.len(),
@@ -542,12 +540,12 @@ pub async fn sweep(db: &PgPool) -> SweepOutcome {
 /// Best-effort like the rest of the sweep: a failed stamp means an operator
 /// sees a stale "last checked" timestamp for a minute, which is strictly
 /// less harmful than a sweep that aborts partway and raises nothing.
-async fn stamp_checked(db: &PgPool, candidates: &[LivenessCandidate], now: DateTime<Utc>) {
+async fn stamp_checked(db: &PgPool, candidates: &[LivenessCandidate], now: UtcDateTime) {
     if candidates.is_empty() {
         return;
     }
     let ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
-    let seen: Vec<Option<DateTime<Utc>>> = candidates.iter().map(|c| c.last_run_at).collect();
+    let seen: Vec<Option<UtcDateTime>> = candidates.iter().map(|c| c.last_run_at).collect();
 
     if let Err(e) = sqlx::query(
         "UPDATE ai_system_liveness_expectations e \
@@ -636,12 +634,10 @@ pub async fn run_liveness_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use brutor_time::{SignedDuration, UtcDateTime};
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-07-27T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> UtcDateTime {
+        UtcDateTime::parse_rfc3339("2026-07-27T12:00:00Z").unwrap()
     }
 
     fn candidate(mode_str: &str) -> LivenessCandidate {
@@ -656,7 +652,7 @@ mod tests {
             window_seconds: 3600,
             grace_seconds: 300,
             enabled: true,
-            last_run_at: Some(now() - Duration::minutes(5)),
+            last_run_at: Some(now() - SignedDuration::from_mins(5)),
             has_ever_run: true,
             runs_in_window: 10,
             excluded_in_window: 0,
@@ -676,7 +672,7 @@ mod tests {
     #[test]
     fn silence_fires_past_window_plus_grace() {
         let mut c = candidate(mode::CONTINUOUS);
-        c.last_run_at = Some(now() - Duration::hours(3));
+        c.last_run_at = Some(now() - SignedDuration::from_hours(3));
         c.runs_in_window = 0;
         let f = evaluate(&c, now()).expect("should fire");
         assert_eq!(f.detector, detector::SILENCE);
@@ -686,7 +682,7 @@ mod tests {
     fn silence_does_not_fire_inside_the_grace_period() {
         let mut c = candidate(mode::CONTINUOUS);
         // 3600 window + 300 grace = 3900s; 3800s quiet is still fine.
-        c.last_run_at = Some(now() - Duration::seconds(3800));
+        c.last_run_at = Some(now() - SignedDuration::from_secs(3800));
         c.runs_in_window = 0;
         assert!(
             evaluate(&c, now()).is_none(),
@@ -697,7 +693,7 @@ mod tests {
     #[test]
     fn scheduled_silence_is_a_missed_schedule_and_ranks_higher() {
         let mut c = candidate(mode::SCHEDULED);
-        c.last_run_at = Some(now() - Duration::hours(5));
+        c.last_run_at = Some(now() - SignedDuration::from_hours(5));
         c.runs_in_window = 0;
         let f = evaluate(&c, now()).expect("should fire");
         assert_eq!(f.detector, detector::MISSED_SCHEDULE);
@@ -711,7 +707,7 @@ mod tests {
     #[test]
     fn sporadic_systems_are_never_silence_alerted() {
         let mut c = candidate(mode::SPORADIC);
-        c.last_run_at = Some(now() - Duration::days(40));
+        c.last_run_at = Some(now() - brutor_time::days(40));
         c.runs_in_window = 0;
         assert!(
             evaluate(&c, now()).is_none(),
@@ -723,7 +719,7 @@ mod tests {
     #[test]
     fn on_demand_systems_are_not_evaluated_at_all() {
         let mut c = candidate(mode::ON_DEMAND);
-        c.last_run_at = Some(now() - Duration::days(400));
+        c.last_run_at = Some(now() - brutor_time::days(400));
         c.runs_in_window = 0;
         c.errored_in_window = 0;
         assert!(evaluate(&c, now()).is_none());
@@ -733,7 +729,7 @@ mod tests {
     fn disabled_expectation_is_not_evaluated() {
         let mut c = candidate(mode::CONTINUOUS);
         c.enabled = false;
-        c.last_run_at = Some(now() - Duration::days(10));
+        c.last_run_at = Some(now() - brutor_time::days(10));
         assert!(evaluate(&c, now()).is_none());
     }
 
@@ -885,7 +881,7 @@ mod tests {
         let mut c = candidate(mode::CONTINUOUS);
         c.expected_min_runs = 100;
         c.runs_in_window = 0;
-        c.last_run_at = Some(now() - Duration::hours(5));
+        c.last_run_at = Some(now() - SignedDuration::from_hours(5));
         assert_eq!(
             evaluate(&c, now()).unwrap().detector,
             detector::SILENCE,
@@ -898,8 +894,14 @@ mod tests {
     #[test]
     fn cooldown_blocks_re_alerting_while_a_system_stays_silent() {
         assert!(cooldown_elapsed(None, now()));
-        assert!(!cooldown_elapsed(Some(now() - Duration::minutes(5)), now()));
-        assert!(cooldown_elapsed(Some(now() - Duration::hours(2)), now()));
+        assert!(!cooldown_elapsed(
+            Some(now() - SignedDuration::from_mins(5)),
+            now()
+        ));
+        assert!(cooldown_elapsed(
+            Some(now() - SignedDuration::from_hours(2)),
+            now()
+        ));
     }
 
     // -- wire contract -----------------------------------------------------

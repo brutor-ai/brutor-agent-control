@@ -5,7 +5,8 @@
 // `agent_authz::decide_for_agent` loads an agent's default_deny + live grants
 // from Postgres and decides (combined strictest-wins with the RG decision).
 
-use brutor_gateway_core::services::agent_authz::{Decision, decide_for_agent};
+use brutor_gateway_core::services::agent_approval::RequestApprovals;
+use brutor_gateway_core::services::agent_authz::{Counters, Decision, ToolRisk, decide_for_agent};
 use sqlx::PgPool;
 
 use crate::common;
@@ -104,9 +105,9 @@ async fn an_agent_with_no_identity_in_the_acting_tenant_is_denied(pool: PgPool) 
                 "llm_call",
                 "gpt-5.2",
                 None,
-                None,
-                None,
-                &[],
+                0,
+                Counters::Preview,
+                &ToolRisk::NotATool,
             )
             .await
             .unwrap()
@@ -137,9 +138,9 @@ async fn default_deny_with_no_grant(pool: PgPool) {
         "llm_call",
         "gpt-5.2",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -158,9 +159,9 @@ async fn allow_grant_permits(pool: PgPool) {
         "llm_call",
         "gpt-5.2",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -172,17 +173,25 @@ async fn allow_grant_permits(pool: PgPool) {
 async fn deny_grant_wins_over_rg_allow(pool: PgPool) {
     common::seed_tenant(&pool, TENANT).await;
     seed_agent(&pool, "agent-d", false, true, "active").await;
-    seed_grant(&pool, "g-deny", "agent-d", "mcp_tool", "shell.*", "deny").await;
+    seed_grant(
+        &pool,
+        "g-deny",
+        "agent-d",
+        "mcp_tool",
+        "srv/shell.*",
+        "deny",
+    )
+    .await;
     let out = decide_for_agent(
         &pool,
         TENANT,
         "agent-d",
         "mcp_tool",
-        "shell.exec",
+        "srv/shell.exec",
         Some(Decision::Allow),
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(Vec::new()),
     )
     .await
     .unwrap();
@@ -202,9 +211,9 @@ async fn rg_deny_overrides_agent_allow(pool: PgPool) {
         "llm_call",
         "gpt-5.2",
         Some(Decision::Deny),
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -238,9 +247,9 @@ async fn action_types_are_scoped_per_surface(pool: PgPool) {
         "a2a_call",
         "card-billing",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -255,9 +264,9 @@ async fn action_types_are_scoped_per_surface(pool: PgPool) {
         "a2a_call",
         "card-payroll",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -271,9 +280,9 @@ async fn action_types_are_scoped_per_surface(pool: PgPool) {
         "skill_exec",
         "skill-123",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -285,11 +294,11 @@ async fn action_types_are_scoped_per_surface(pool: PgPool) {
         TENANT,
         "agent-multi",
         "mcp_tool",
-        "card-billing",
+        "srv/card-billing",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(Vec::new()),
     )
     .await
     .unwrap();
@@ -308,9 +317,9 @@ async fn revoked_agent_hard_denies(pool: PgPool) {
         "llm_call",
         "gpt-5.2",
         None,
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -342,7 +351,13 @@ async fn rate_constraint_denies_after_limit(pool: PgPool) {
 
     // In-memory counter (no Redis) — the fallback path the test env uses.
     let us = UsageState::new(None);
-    let decide = || {
+    // Each call a request of its own (no approval, a fresh logical call).
+    let none = [
+        RequestApprovals::none(),
+        RequestApprovals::none(),
+        RequestApprovals::none(),
+    ];
+    let decide = |n: usize| {
         decide_for_agent(
             &pool,
             TENANT,
@@ -350,15 +365,15 @@ async fn rate_constraint_denies_after_limit(pool: PgPool) {
             "llm_call",
             "gpt-5.2",
             None,
-            None,
-            Some(&us),
-            &[],
+            0,
+            Counters::Live(&us, Some(&none[n])),
+            &ToolRisk::NotATool,
         )
     };
 
-    let o1 = decide().await.unwrap();
-    let o2 = decide().await.unwrap();
-    let o3 = decide().await.unwrap();
+    let o1 = decide(0).await.unwrap();
+    let o2 = decide(1).await.unwrap();
+    let o3 = decide(2).await.unwrap();
     assert_eq!(o1.decision, Decision::Allow, "1st under limit");
     assert_eq!(o2.decision, Decision::Allow, "2nd at limit");
     assert_eq!(o3.decision, Decision::Deny, "3rd over limit → denied");
@@ -393,9 +408,9 @@ async fn max_delegation_depth_constraint_denies_when_too_deep(pool: PgPool) {
         "a2a_call",
         "card-x",
         None,
-        Some(1),
-        None,
-        &[],
+        1,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -408,9 +423,9 @@ async fn max_delegation_depth_constraint_denies_when_too_deep(pool: PgPool) {
         "a2a_call",
         "card-x",
         None,
-        Some(3),
-        None,
-        &[],
+        3,
+        Counters::Preview,
+        &ToolRisk::NotATool,
     )
     .await
     .unwrap();
@@ -432,7 +447,7 @@ async fn deny_tool_risk_constraint_blocks_destructive_tools(pool: PgPool) {
         "g-risk",
         "agent-risk",
         "mcp_tool",
-        "*",
+        "*/*",
         "allow",
         serde_json::json!({"deny_tool_risk": ["destructive"]}),
     )
@@ -444,11 +459,11 @@ async fn deny_tool_risk_constraint_blocks_destructive_tools(pool: PgPool) {
         TENANT,
         "agent-risk",
         "mcp_tool",
-        "delete_repo",
+        "srv/delete_repo",
         None,
-        None,
-        None,
-        &["destructive".to_string(), "open_world".to_string()],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(vec!["destructive".to_string(), "open_world".to_string()]),
     )
     .await
     .unwrap();
@@ -465,11 +480,11 @@ async fn deny_tool_risk_constraint_blocks_destructive_tools(pool: PgPool) {
         TENANT,
         "agent-risk",
         "mcp_tool",
-        "list_repos",
+        "srv/list_repos",
         None,
-        None,
-        None,
-        &["read_only".to_string(), "idempotent".to_string()],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(vec!["read_only".to_string(), "idempotent".to_string()]),
     )
     .await
     .unwrap();
@@ -488,7 +503,7 @@ async fn a_grant_with_an_unknown_effect_denies(pool: PgPool) {
         "g-unknown-effect",
         "agent-unknown-effect",
         "mcp_tool",
-        "shell.*",
+        "srv/shell.*",
         "deny_all",
     )
     .await;
@@ -497,11 +512,11 @@ async fn a_grant_with_an_unknown_effect_denies(pool: PgPool) {
         TENANT,
         "agent-unknown-effect",
         "mcp_tool",
-        "shell.exec",
+        "srv/shell.exec",
         Some(Decision::Allow),
-        None,
-        None,
-        &[],
+        0,
+        Counters::Preview,
+        &ToolRisk::Classes(Vec::new()),
     )
     .await
     .unwrap();

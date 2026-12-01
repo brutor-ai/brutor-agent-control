@@ -5,7 +5,7 @@ The repository holds two cargo workspaces: the root (the Community gateway, with
 members) and `enterprise/` (separate workspace, own `Cargo.lock`; the root excludes it). Every
 command below is run once per workspace, from that workspace's directory.
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.97.1). Builds use `--locked`.
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0). Builds use `--locked`.
 
 ## What exists
 
@@ -30,7 +30,13 @@ Criterion 0.5 with `html_reports`; each bench is a `[[bench]]` entry with `harne
 | `stream_normalizer` | `stream_normalizer` | `AnthropicStreamNormalizer`: `anthropic_message_start`, `anthropic_text_delta_short`, `anthropic_text_delta_long`, `anthropic_tool_call_delta`, `anthropic_message_delta`, `anthropic_message_stop`, `anthropic_full_stream_50_tokens` |
 | `anthropic_adapter` | `anthropic_client_detection`, `anthropic_input_extraction`, `anthropic_beta_filter`, `anthropic_backend_transform`, `anthropic_eventstream`, `anthropic_full_pipeline` | The Anthropic Messages adapter: client detection, header extraction and preprocessing; input text extraction (small request, 20 turns); beta filter (allow-all, strip-all, allowlist); request transform and URL construction for Anthropic direct, Bedrock and Vertex; EventStream frame parsing (single frame, 50 frames, partial frame); and `pipeline_anthropic`, `pipeline_bedrock`, `pipeline_vertex_ai`, which chain detect, extract headers, preprocess, transform, filter beta headers, extract input text |
 | `jsonrpc_body` | none (ids `tools_call_300B/*`, `tools_call_8KB/*`) | The MCP proxy's one reading of a request body (`jsonrpc_body::read`, `after_one_read`) beside three plain `serde_json` parses of the same `tools/call` (`before_three_parses`), at two body sizes |
+| `audit_admission` | `custody`, `layer`, `intent` | What audit admission adds to a governed call: `custody/admit_release` (take an audit slot and give it back), `custody/admit_hand_off` (take one, hand it to a row inside the call's scope, release the row's unit), and `layer/without` against `layer/with`: one `POST` to a trivial handler on a governed path through a router without and with `AuditAdmissionLayer` (admission, task-local scope, the body wrapper that holds the slot); `intent/one` (one call's intent written and flushed to the device, alone) and `intent/burst_64` (64 calls admitted at once, until every intent is on the device: group commit shares the flushes). The intent figures are the temporary directory's device |
 | `argument_analysis` | `argument_analysis` | What one JSON argument policy costs per call: `analyze/<leaves>` (the analysis alone) and `analyze_and_evaluate/<leaves>` (with a guard and a two-step band) on a flat argument of 16 to `AnalysisLimits::CEILING.max_leaves` leaves; `shape/default_limits` and `shape/every_ceiling` for arguments that also reach the depth and array-width limits. The hard ceilings of the per-policy analysis limits are chosen from it |
+| `run_identity` | `run_identity` | What the run step's identity work costs per request: resolving the run, verifying a run handle (the XChaCha20-Poly1305 open included) for a valid and a tampered handle, and issuing one (the seal). The budget for resolving plus verifying is 0.05 ms at p99 |
+| `cel_profile` | none (ids `compile/4KiB`, `scope/step`, `rule/*`, `matcher/1024_cheap`) | What a run-policy condition costs: compiling a 4 KiB condition (author time, budget 5 ms), building one decision's step context, one rule condition (`rule/simple`, `rule/matches` with the cached engine beside `rule/startsWith`), and one matcher over 1,024 candidate events. It then prints each expression's estimated cost and the measured nanoseconds per cost unit, and the worst case of one decision's conditions at the published budgets against the 1 ms budget of `judge_step`; the cost model of `services::cel_profile` is calibrated from it |
+| `guardrail_annotate` | none (ids `annotate/4KiB_clean`, `annotate/4KiB_hits`, `run/4KiB_clean`, `annotate/4KiB_clean/<check>`) | `GuardrailOrchestrator::annotate` over 4 KiB with every built-in detector, beside `run` on the same configuration and each detector alone; prints the p99 of `annotate/4KiB_hits` over 10,000 calls (budget 1 ms) |
+| `mtls_handshake` | none (its own harness; ids `request_check/*`, `handshake/<alg>/<n>`, `memory/*`) | What the TLS listeners cost: the per-request check of a direct certificate on an established connection, cached and uncached (budget: cached p99 < 0.05 ms); one full mTLS handshake plus its first response on loopback for ECDSA P-256 and RSA-2048 client chains of 1, 3 and 5 certificates, the server on one core (p50, p99, p99.9, handshakes per second; budget: ECDSA P-256, one certificate, p99 < 5 ms); the server's resident memory per handshake left in progress (512 and 4096 clients stalled after their ClientHello) and per idle established connection, each with the server and the client in fresh processes of their own. It then judges the rules that fix the `BRUTOR_GATEWAY_MTLS_*` defaults (below). `cargo bench --bench mtls_handshake -- --bench` |
+| `guardrail_detectors` | `jailbreak/<shape>`, `prompt_injection/<shape>`, `pii/<shape>`, `canonicalise` | What one built-in guardrail check costs on the request path: `BuiltInJailbreakDetector`, `BuiltInPromptInjectionDetector` (default sensitivity) and `PiiDetector` (every category, with a placeholder key) `detect` on 4, 16 and 64 KiB of text, shape `prose` (ordinary chat and tool output, no finding) and `adversarial` (jailbreak and injection phrasing, and PII every few hundred bytes); `canonicalise` is the shared pre-processing alone. The budget is 1 ms per check at 4 KiB |
 
 ### Enterprise workspace (`enterprise/Cargo.toml`)
 
@@ -63,9 +69,8 @@ sitting.
 cargo bench --no-run --locked
 ```
 
-Compiles every bench without running it. CI runs it in the root workspace as the last step of
-the `Tests` job (`.github/workflows/ci.yml`, step "Compile benchmarks"), also when the tests
-failed. The `enterprise` CI job does not build the Enterprise benches. No CI job runs a bench or
+Compiles every bench without running it. CI runs it in the root workspace in the
+`Benchmarks compile` job (`.github/workflows/core-gateway.yml`, step "Compile benchmarks"). The Enterprise CI job does not build the Enterprise benches. No CI job runs a bench or
 compares timings.
 
 ## Hot-path latency measurement
@@ -106,16 +111,23 @@ cargo nextest run --locked --features db-tests --test integration \
 Each run prints one JSON line (p50, p90, p99, mean, min, max in microseconds; requests per
 second) and appends it to `BRUTOR_BENCH_OUT`. `BRUTOR_BENCH_WARMUP` (default 200) and
 `BRUTOR_BENCH_REQUESTS` (default 2,000) change the sizes; the protocol uses the defaults.
-`BRUTOR_BENCH_ENVELOPE` (a JSON object, both tests) declares the group's operating envelope, to
-measure the path with the run ceilings and the limit on new runs armed (for example
-`{"max_actions_per_run": 1000000, "max_new_runs_per_window": 1000000}`: every measured request
-is a run of its own, so neither may be reached); the protocol does not use it.
+Every measured model call is a run of its own, and the principal ceilings are always on (50 open
+runs and 200 new runs an hour per caller when the group's envelope declares none), so
+`llm_hot_path_latency` declares an operating envelope on its group itself:
+`max_open_runs_per_principal` and `max_new_runs_per_window` at the number of calls the run makes
+(2,200 with the default sizes; `common::bench_envelope`). No variable is needed for the protocol,
+and a run larger than a group may hold open (100,000) refuses to start. The calls of
+`mcp_hot_path_latency` continue one run, so it declares none. `BRUTOR_BENCH_ENVELOPE` (a JSON
+object, both tests) adds terms to that envelope or overrides its two (in the MCP test it is the
+whole envelope), to measure the path with other run ceilings armed (for example
+`{"max_actions_per_run": 1000000}`); the protocol does not use it.
 `BRUTOR_BENCH_MCP_LIMITS` (a JSON object, the MCP test) is written to the group's
 `mcp_global_limits`, to measure the MCP path with limits armed: for example
 `{"execution": {"max_concurrency_per_group": 1000000, "max_concurrency_per_user": 1000000}}`
 holds the concurrency slots of every `tools/call` (the held path) without ever refusing one. The
 protocol does not use it; the held path's cost is reported beside the comparison, not against
 its thresholds.
+`BRUTOR_BENCH_AUDIT_WAL=<dir>` (both tests) gives the measured gateway an audit spill and intent log in a directory of its own under `<dir>`, as a served gateway has: every measured call then writes its intent, group-committed and flushed to the device, before it is sent. Compare runs with and without it, interleaved, for what intents cost a call; the protocol does not use it.
 `BRUTOR_BENCH_EDITION=1` assembles the extensions of the edition running the suite on the
 measured gateway (none in the Community workspace; the Enterprise distribution's in
 `enterprise/`, with no policy bound); the protocol does not use it, it exists to explain a
@@ -203,8 +215,7 @@ without the flag). [`tests/integration/README.md`](../tests/integration/README.m
 complete setup with throwaway containers on non-default ports.
 
 Environment the suite reads: `DATABASE_URL` (the throwaway server) and `TEST_REDIS_URL`
-(default `redis://127.0.0.1:6379/15`). CI also sets `JWT_SECRET` and
-`ENCRYPTION_KEY`.
+(default `redis://127.0.0.1:6379/15`). CI also sets `ENCRYPTION_KEY`.
 
 ### What the command covers
 
@@ -229,13 +240,13 @@ crate's. `enterprise/tests/migrations` is a link to the root `tests/migrations`.
   `target/nextest/ci/`).
 - Test group `shared-db-serial` (`max-threads = 1`) serialises tests that share one database or
   Redis database. Root: the `system_alerts_resolver_tests` binary, `usage_spool::*` and
-  `audit_spool::*`. Enterprise: the `group_inheritance_tests` and `enterprise_route_tests`
-  binaries, and the two spool filters also under the `community::` prefix.
+  `audit_spool::*`. Enterprise: the `enterprise_route_tests`
+  binary, and the two spool filters also under the `community::` prefix.
 
 ### CI
 
-`.github/workflows/ci.yml` runs the suite command with `--profile ci` in the `Tests` job (root)
-and in the `enterprise` job (`working-directory: enterprise`), each against `postgres:16` and
+`.github/workflows/core-gateway.yml` runs the suite command with `--profile ci` in the `Tests` job (root)
+and `.github/workflows/core-gateway-enterprise.yml` runs it in `enterprise/`, each against `postgres:16` and
 `redis:7.4-alpine` service containers, with `cargo-nextest` 0.9.145, after raising
 `max_locks_per_transaction` to 512 and stamping `template1`. Each uploads its JUnit report as
 an artefact. The job `community-alone` removes `enterprise/` from its checkout and runs
@@ -275,3 +286,45 @@ Notes:
   calls must be `pub`, and `#[cfg(test)]` items are not visible to it.
 - `LlmModel` derives `Default`, so `enabled` is `false` unless set. The existing benches build
   it with `enabled: true, ..Default::default()`.
+
+## The TLS listeners' handshake limits (`mtls_handshake`)
+
+The defaults of `BRUTOR_GATEWAY_MTLS_*` are fixed by these rules on the figures of
+`benches/mtls_handshake.rs`, which prints each rule with its verdict:
+
+| Limit | Default | Rule |
+|---|---|---|
+| `HANDSHAKE_TIMEOUT_MS` | 10000 | at least 20 × the p99.9 handshake of a 5-certificate RSA-2048 chain, and at least 10 s (a slow WAN client) |
+| `MAX_HANDSHAKES_IN_FLIGHT` | 512 | × the memory of one handshake in progress ≤ 64 MiB |
+| `MAX_CONNECTIONS` | 10000 | × the memory of one idle established connection ≤ 512 MiB |
+| `MAX_CHAIN_CERTIFICATES`, `MAX_CERTIFICATE_BYTES`, `MAX_CHAIN_BYTES` | 5, 16384, 49152 | the shared X.509-SVID cases' limits (`tests/x509_svid_fixture.rs` and `tests/env_registry.rs` assert they are equal) |
+
+This section records one run because the defaults are chosen from it; the warning above
+about comparing figures still applies. The recorded run: Apple M-series laptop, 18 cores,
+macOS, release profile, **with the machine loaded** (load average 44 to 48 from parallel
+builds during the run):
+
+| Figure | p50 | p99 | p99.9 | Per second, one core |
+|---|---|---|---|---|
+| `request_check/cached` | 0.0004 ms | 0.0005 ms | | |
+| `request_check/uncached` (chain built) | 0.067 ms | 0.14 ms | | |
+| `handshake/ecdsa_p256/1` | 1.48 ms | 13.97 ms | 26.2 ms | 2480 |
+| `handshake/ecdsa_p256/3` | 2.56 ms | 15.57 ms | 30.1 ms | 1691 |
+| `handshake/ecdsa_p256/5` | 2.52 ms | 13.92 ms | 31.2 ms | 1281 |
+| `handshake/rsa2048/1` | 2.61 ms | 36.26 ms | 83.5 ms | 1373 |
+| `handshake/rsa2048/3` | 1.40 ms | 9.75 ms | 19.1 ms | 1940 |
+| `handshake/rsa2048/5` | 2.17 ms | 19.64 ms | 47.6 ms | 1280 |
+
+| Memory (server process, resident) | Per item | At the default |
+|---|---|---|
+| a handshake in progress (512 stalled) | 2.3 KiB | 512 × 2.3 KiB = 1.2 MiB (≤ 64 MiB) |
+| a handshake in progress (4096 stalled) | 0.8 KiB | |
+| an idle established connection (2000) | 2.2 KiB | 10000 × 2.2 KiB = 21 MiB (≤ 512 MiB) |
+
+Verdicts: the timeout rule holds (20 × 47.6 ms = 0.95 s, below the 10 s floor), both memory
+rules hold with more than an order of magnitude to spare, and the cached per-request check
+is two orders of magnitude inside its budget. The ECDSA P-256 handshake budget (p99 < 5 ms)
+could not be judged on this run: its p50 is 1.5 ms and its tail is the load of the machine
+(the RSA rows, measured after it, have tails as long). macOS resident memory is a lower
+bound: idle pages may be compressed. Re-run on an idle Linux host before a figure is quoted
+elsewhere.

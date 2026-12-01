@@ -17,9 +17,18 @@
 //! * **One engine.** The control plane never evaluates CEL — it calls this
 //!   process (`/v1/assurance/checks/compile|backtest`) so author-time
 //!   validation and runtime evaluation can never disagree.
-//! * **Fail-open toward the ledger.** A check failure (bad spec, DB error)
-//!   logs and moves on; finalization never breaks. Per the error taxonomy
-//!   an operator-authored expression failing is WARN, not ERROR.
+//! * **Bounded.** Comprehensions do not nest, a `matches` pattern is a
+//!   literal, and an expression whose estimated worst case exceeds
+//!   [`cel_profile::LEDGER_MAX_COST`] is refused when it is saved and
+//!   skipped when it is loaded. A run fact larger than the profile presents
+//!   is absent from the context, so the estimate bounds the evaluation; the
+//!   checks of one run share [`cel_profile::LEDGER_RUN_COST_BUDGET`] and a
+//!   backtest [`BACKTEST_COST_BUDGET`]. Evaluation runs on the blocking
+//!   pool, never on a request's worker thread.
+//! * **Fail-open toward the ledger.** A check failure (bad spec, DB error,
+//!   the run's budget spent) logs and moves on, with no result for that
+//!   run; finalization never breaks. Per the error taxonomy an
+//!   operator-authored expression failing is WARN, not ERROR.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -29,10 +38,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
-use crate::services::run_ledger;
+use crate::services::{cel_profile, run_ledger};
 
 /// Max expression source length (bytes).
-pub const MAX_EXPRESSION_BYTES: usize = 4096;
+pub use crate::services::cel_profile::MAX_EXPRESSION_BYTES;
 
 /// How long a tenant's compiled spec set is served before reloading.
 /// Checks change rarely; ≤30 s propagation is the documented contract.
@@ -41,29 +50,12 @@ const SPEC_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Backtest bounds: window and per-run sample rows persisted.
 pub const BACKTEST_MAX_RUNS: i64 = 10_000;
 pub const BACKTEST_SAMPLE_ROWS: usize = 50;
+/// What one backtest may spend on evaluation, in cost units: the runs past
+/// it are not evaluated (`unevaluated` in the summary).
+pub const BACKTEST_COST_BUDGET: u64 = 64 * cel_profile::LEDGER_RUN_COST_BUDGET;
 
-/// The function whitelist (ledger profile). Comprehension
-/// macros (`exists`, `all`, …) surface as function references in the cel
-/// AST, so they are listed alongside plain functions. Everything else —
-/// including any future stdlib addition in the `cel` crate — is refused
-/// at compile time, never discovered at runtime.
-pub const ALLOWED_FUNCTIONS: &[&str] = &[
-    "has",
-    "size",
-    "exists",
-    "exists_one",
-    "all",
-    "filter",
-    "map",
-    "contains",
-    "matches",
-    "startsWith",
-    "endsWith",
-    "string",
-    "int",
-    "double",
-    "uint",
-];
+/// The function list of the profile (`services::cel_profile`).
+pub use crate::services::cel_profile::ALLOWED_FUNCTIONS;
 
 /// The only variable an expression may reference.
 pub const CONTEXT_VARIABLE: &str = "run";
@@ -77,116 +69,13 @@ pub const OUTPUT_COUNT: &str = "count";
 // Compile (profile enforcement)
 // ---------------------------------------------------------------------------
 
-/// Compile an expression under the bounded profile.
+/// Compile an expression under the bounded profile (`cel_profile::LEDGER`).
 ///
 /// Errors are operator-facing sentences — they end up verbatim in the
 /// authoring UI.
-pub fn compile_expression(expression: &str) -> Result<cel::Program, Vec<String>> {
-    if expression.trim().is_empty() {
-        return Err(vec!["expression is empty".to_string()]);
-    }
-    if expression.len() > MAX_EXPRESSION_BYTES {
-        return Err(vec![format!(
-            "expression is {} bytes; the profile caps source at {} bytes",
-            expression.len(),
-            MAX_EXPRESSION_BYTES
-        )]);
-    }
-    let program = match cel::Program::compile(expression) {
-        Ok(p) => p,
-        Err(e) => return Err(vec![format!("parse error: {e}")]),
-    };
-
-    let mut errors = Vec::new();
-    // Comprehension-bound identifiers (`m` in `all(m, ...)`, plus the
-    // internal accumulator) are lexically scoped, not context variables —
-    // the crate's `references()` reports them as free, so subtract them.
-    let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
-    collect_bound_vars(program.expression(), &mut bound);
-    let refs = program.references();
-    for var in refs.variables() {
-        if var != CONTEXT_VARIABLE && !bound.contains(var) && !var.starts_with("__") {
-            errors.push(format!(
-                "unknown variable '{var}' — only '{CONTEXT_VARIABLE}' is \
-                 available at the ledger evaluation point"
-            ));
-        }
-    }
-    for func in refs.functions() {
-        // Operators surface as function references with mangled names
-        // (`_&&_`, `_>_`, `!_`, `-_`, `_?_:_`, `_[_]`, `@in`). Comparison
-        // and logic are part of the profile; only *named* functions go
-        // through the whitelist.
-        let is_operator = func.starts_with('_')
-            || func.starts_with('!')
-            || func.starts_with('-')
-            || func.starts_with('@')
-            || func == "in";
-        if !is_operator && !ALLOWED_FUNCTIONS.contains(&func) {
-            errors.push(format!("function '{func}' is outside the bounded profile"));
-        }
-    }
-    if errors.is_empty() {
-        Ok(program)
-    } else {
-        Err(errors)
-    }
-}
-
-/// Walk the AST collecting every comprehension-bound identifier.
-fn collect_bound_vars(expr: &cel::IdedExpr, out: &mut std::collections::HashSet<String>) {
-    use cel::common::ast::{EntryExpr, Expr};
-    match &expr.expr {
-        Expr::Call(c) => {
-            if let Some(target) = &c.target {
-                collect_bound_vars(target, out);
-            }
-            for arg in &c.args {
-                collect_bound_vars(arg, out);
-            }
-        }
-        Expr::Comprehension(c) => {
-            out.insert(c.iter_var.clone());
-            if let Some(v2) = &c.iter_var2 {
-                out.insert(v2.clone());
-            }
-            out.insert(c.accu_var.clone());
-            collect_bound_vars(&c.iter_range, out);
-            collect_bound_vars(&c.accu_init, out);
-            collect_bound_vars(&c.loop_cond, out);
-            collect_bound_vars(&c.loop_step, out);
-            collect_bound_vars(&c.result, out);
-        }
-        Expr::List(l) => {
-            for e in &l.elements {
-                collect_bound_vars(e, out);
-            }
-        }
-        Expr::Map(m) => {
-            for entry in &m.entries {
-                match &entry.expr {
-                    EntryExpr::StructField(f) => collect_bound_vars(&f.value, out),
-                    EntryExpr::MapEntry(me) => {
-                        collect_bound_vars(&me.key, out);
-                        collect_bound_vars(&me.value, out);
-                    }
-                }
-            }
-        }
-        Expr::Select(s) => collect_bound_vars(&s.operand, out),
-        Expr::Struct(s) => {
-            for entry in &s.entries {
-                match &entry.expr {
-                    EntryExpr::StructField(f) => collect_bound_vars(&f.value, out),
-                    EntryExpr::MapEntry(me) => {
-                        collect_bound_vars(&me.key, out);
-                        collect_bound_vars(&me.value, out);
-                    }
-                }
-            }
-        }
-        Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => {}
-    }
+pub fn compile_expression(expression: &str) -> Result<cel_profile::Compiled, Vec<String>> {
+    cel_profile::compile(&cel_profile::LEDGER, expression)
+        .map_err(|errors| errors.into_iter().map(|e| e.message).collect())
 }
 
 /// Referenced `run.*` field check: every top-level member access on `run`
@@ -223,14 +112,9 @@ pub fn unknown_fact_fields(expression: &str) -> Vec<String> {
     unknown
 }
 
-/// Evaluate a compiled program against a facts object.
-pub fn evaluate(program: &cel::Program, facts: &Value) -> Result<Value, String> {
-    let mut ctx = cel::Context::default();
-    let cel_facts = cel::to_value(facts).map_err(|e| format!("context build failed: {e}"))?;
-    ctx.add_variable_from_value(CONTEXT_VARIABLE, cel_facts);
-    let out = program.execute(&ctx).map_err(|e| e.to_string())?;
-    out.json()
-        .map_err(|e| format!("untranslatable result: {e}"))
+/// Evaluate a compiled expression against a facts object.
+pub fn evaluate(compiled: &cel_profile::Compiled, facts: &Value) -> Result<Value, String> {
+    cel_profile::evaluate(compiled, facts)
 }
 
 /// Does a produced value match the spec's declared output type?
@@ -314,7 +198,7 @@ pub struct CompiledCheck {
     /// Empty = whole estate.
     pub scope_systems: Vec<String>,
     pub threshold: Option<ValueThreshold>,
-    pub program: cel::Program,
+    pub compiled: cel_profile::Compiled,
 }
 
 type SpecCache = RwLock<HashMap<String, (Instant, Arc<Vec<Arc<CompiledCheck>>>)>>;
@@ -370,7 +254,7 @@ fn scope_systems(scope: &Value) -> Vec<String> {
 fn compile_row(row: &CheckRow) -> Option<CompiledCheck> {
     let expression = row.evaluator.get("expression").and_then(|e| e.as_str())?;
     match compile_expression(expression) {
-        Ok(program) => Some(CompiledCheck {
+        Ok(compiled) => Some(CompiledCheck {
             id: row.id.clone(),
             name: row.name.clone(),
             version: row.version,
@@ -379,7 +263,7 @@ fn compile_row(row: &CheckRow) -> Option<CompiledCheck> {
             route_to_inbox: row.route_to_inbox,
             scope_systems: scope_systems(&row.scope),
             threshold: parse_value_threshold(row.threshold.as_ref()),
-            program,
+            compiled,
         }),
         Err(errors) => {
             // A stored spec that no longer compiles is an operator-config
@@ -409,19 +293,19 @@ fn cache_key(db: &PgPool, tenant_id: &str) -> String {
 
 async fn load_specs(db: &PgPool, tenant_id: &str) -> Arc<Vec<Arc<CompiledCheck>>> {
     let key = cache_key(db, tenant_id);
-    if let Ok(map) = spec_cache().read() {
-        if let Some((at, specs)) = map.get(&key) {
-            if at.elapsed() < SPEC_CACHE_TTL {
-                return Arc::clone(specs);
-            }
-        }
+    if let Ok(map) = spec_cache().read()
+        && let Some((at, specs)) = map.get(&key)
+        && at.elapsed() < SPEC_CACHE_TTL
+    {
+        return Arc::clone(specs);
     }
     let rows: Vec<CheckRow> = sqlx::query_as(
         "SELECT id, name, version, spec_hash, scope, evaluator, output, \
                 threshold, route_to_inbox \
            FROM assurance_checks \
           WHERE tenant_id = $1 AND enabled \
-            AND tier = 'deterministic' AND trigger = 'on_finalize'",
+            AND tier = 'deterministic' AND trigger = 'on_finalize' \
+          ORDER BY id",
     )
     .bind(tenant_id)
     .fetch_all(db)
@@ -488,6 +372,40 @@ async fn record_result(
     }
 }
 
+/// What evaluating one check over one run gave.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckOutcome {
+    Value(Value),
+    Failed(String),
+    /// The run's budget could not pay for it: not evaluated.
+    OverBudget,
+}
+
+/// Evaluate `checks`, in order, over one run's facts while the run's budget
+/// ([`cel_profile::LedgerBudget`]) pays for each; a check that does not fit
+/// is not evaluated. CPU-bound: the caller runs it on the blocking pool.
+pub fn evaluate_checks(
+    checks: Vec<Arc<CompiledCheck>>,
+    facts: &Value,
+) -> Vec<(Arc<CompiledCheck>, CheckOutcome)> {
+    let context = cel_profile::ledger_facts(facts);
+    let mut budget = cel_profile::LedgerBudget::new();
+    checks
+        .into_iter()
+        .map(|check| {
+            let outcome = match &context {
+                Err(e) => CheckOutcome::Failed(e.clone()),
+                Ok(_) if !budget.try_spend(check.compiled.cost) => CheckOutcome::OverBudget,
+                Ok(context) => match cel_profile::evaluate_ledger(&check.compiled, context) {
+                    Ok(v) => CheckOutcome::Value(v),
+                    Err(e) => CheckOutcome::Failed(e),
+                },
+            };
+            (check, outcome)
+        })
+        .collect()
+}
+
 /// Evaluate every in-scope on-finalize check for a just-finalized run.
 /// Never fails; the caller is `finalize_run`.
 pub async fn evaluate_on_finalize(
@@ -498,23 +416,42 @@ pub async fn evaluate_on_finalize(
     facts: &Value,
 ) {
     let specs = load_specs(db, tenant_id).await;
-    if specs.is_empty() {
+    // Scope filter: an estate-wide check sees everything, a scoped one only
+    // runs attributed to one of its systems.
+    let in_scope: Vec<Arc<CompiledCheck>> = specs
+        .iter()
+        .filter(|check| {
+            check.scope_systems.is_empty()
+                || ai_system_id.is_some_and(|sys| check.scope_systems.iter().any(|s| s == sys))
+        })
+        .cloned()
+        .collect();
+    if in_scope.is_empty() {
         return;
     }
-    for check in specs.iter() {
-        // Scope filter: an estate-wide check sees everything, a scoped one
-        // only runs attributed to one of its systems.
-        if !check.scope_systems.is_empty() {
-            match ai_system_id {
-                Some(sys) if check.scope_systems.iter().any(|s| s == sys) => {}
-                _ => continue,
-            }
-        }
-        let value = match evaluate(&check.program, facts) {
-            Ok(v) => v,
+    let run_facts = facts.clone();
+    let evaluated =
+        match tokio::task::spawn_blocking(move || evaluate_checks(in_scope, &run_facts)).await {
+            Ok(evaluated) => evaluated,
             Err(e) => {
+                tracing::warn!(error = %e, run_id = %run_id,
+                    "assurance check: evaluation did not finish; no results for this run");
+                return;
+            }
+        };
+    for (check, outcome) in evaluated {
+        let value = match outcome {
+            CheckOutcome::Value(v) => v,
+            CheckOutcome::Failed(e) => {
                 tracing::warn!(check_id = %check.id, run_id = %run_id, error = %e,
                     "assurance check: evaluation failed; skipping run");
+                continue;
+            }
+            CheckOutcome::OverBudget => {
+                tracing::warn!(check_id = %check.id, run_id = %run_id,
+                    cost = check.compiled.cost,
+                    budget = cel_profile::LEDGER_RUN_COST_BUDGET,
+                    "assurance check: the run's evaluation budget is spent; skipping run");
                 continue;
             }
         };
@@ -524,29 +461,28 @@ pub async fn evaluate_on_finalize(
                 "assurance check: result type does not match declared output; skipping");
             continue;
         }
-        let result_id = record_result(db, tenant_id, check, run_id, &value).await;
-        if check.route_to_inbox {
-            if let Some(t) = &check.threshold {
-                if threshold_breached(t, &value) {
-                    crate::services::assurance_inbox::raise_item(
-                        db,
-                        tenant_id,
-                        ai_system_id,
-                        "check_breach",
-                        &t.severity,
-                        &format!("check_breach:{}:v{}", check.id, check.version),
-                        &format!("Check breached: {}", check.name),
-                        json!({
-                            "check_id": check.id,
-                            "check_version": check.version,
-                            "run_id": run_id,
-                            "result_id": result_id,
-                            "value": value,
-                        }),
-                    )
-                    .await;
-                }
-            }
+        let result_id = record_result(db, tenant_id, &check, run_id, &value).await;
+        if check.route_to_inbox
+            && let Some(t) = &check.threshold
+            && threshold_breached(t, &value)
+        {
+            crate::services::assurance_inbox::raise_item(
+                db,
+                tenant_id,
+                ai_system_id,
+                "check_breach",
+                &t.severity,
+                &format!("check_breach:{}:v{}", check.id, check.version),
+                &format!("Check breached: {}", check.name),
+                json!({
+                    "check_id": check.id,
+                    "check_version": check.version,
+                    "run_id": run_id,
+                    "result_id": result_id,
+                    "value": value,
+                }),
+            )
+            .await;
         }
     }
 }
@@ -567,6 +503,8 @@ pub struct BacktestSummary {
     pub evaluated: usize,
     pub breaches: usize,
     pub errors: usize,
+    /// In-scope runs past [`BACKTEST_COST_BUDGET`], not evaluated.
+    pub unevaluated: usize,
     pub window_days: i32,
     /// Breaching runs first, capped at [`BACKTEST_SAMPLE_ROWS`].
     pub samples: Vec<BacktestSample>,
@@ -605,7 +543,7 @@ pub async fn backtest(
         .and_then(|e| e.get("expression"))
         .and_then(|e| e.as_str())
         .ok_or_else(|| "spec has no expression".to_string())?;
-    let program = compile_expression(expression)
+    let compiled = compile_expression(expression)
         .map_err(|errors| format!("expression no longer compiles: {}", errors.join("; ")))?;
     let scope = spec.get("scope").cloned().unwrap_or_else(|| json!({}));
     let systems = scope_systems(&scope);
@@ -613,7 +551,8 @@ pub async fn backtest(
     let output = spec
         .get("output")
         .and_then(|o| o.as_str())
-        .unwrap_or("boolean");
+        .unwrap_or("boolean")
+        .to_string();
     let spec_hash: String = sqlx::query_scalar(
         "SELECT spec_hash FROM assurance_check_versions \
           WHERE tenant_id = $1 AND check_id = $2 AND version = $3",
@@ -629,22 +568,47 @@ pub async fn backtest(
         .await
         .map_err(|e| format!("run window load failed: {e}"))?;
 
+    // In scope, in the window's order: evaluated on the blocking pool while
+    // the backtest's budget pays for each run.
+    let in_scope: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            systems.is_empty()
+                || row
+                    .ai_system_id
+                    .as_deref()
+                    .is_some_and(|sys| systems.iter().any(|s| s == sys))
+        })
+        .collect();
+    let in_scope_count = in_scope.len();
+    let values = tokio::task::spawn_blocking(move || {
+        let mut spent = 0u64;
+        let charge = compiled
+            .cost
+            .saturating_add(cel_profile::LEDGER_EVAL_OVERHEAD);
+        let mut values = Vec::new();
+        for row in in_scope {
+            if spent.saturating_add(charge) > BACKTEST_COST_BUDGET {
+                break;
+            }
+            spent += charge;
+            values.push((row.id.clone(), evaluate(&compiled, &row.to_facts())));
+        }
+        values
+    })
+    .await
+    .map_err(|e| format!("backtest evaluation did not finish: {e}"))?;
+    let unevaluated = in_scope_count - values.len();
+
     let mut evaluated = 0usize;
     let mut breaches = 0usize;
     let mut errors = 0usize;
     let mut breached_samples: Vec<BacktestSample> = Vec::new();
     let mut clean_samples: Vec<BacktestSample> = Vec::new();
 
-    for row in &rows {
-        if !systems.is_empty() {
-            match row.ai_system_id.as_deref() {
-                Some(sys) if systems.iter().any(|s| s == sys) => {}
-                _ => continue,
-            }
-        }
-        let facts = row.to_facts();
-        let value = match evaluate(&program, &facts) {
-            Ok(v) if value_matches_output(&v, output) => v,
+    for (run_id, result) in values {
+        let value = match result {
+            Ok(v) if value_matches_output(&v, &output) => v,
             Ok(_) | Err(_) => {
                 errors += 1;
                 continue;
@@ -658,14 +622,14 @@ pub async fn backtest(
             breaches += 1;
             if breached_samples.len() < BACKTEST_SAMPLE_ROWS {
                 breached_samples.push(BacktestSample {
-                    run_id: row.id.clone(),
+                    run_id: run_id.clone(),
                     value,
                     breached,
                 });
             }
         } else if clean_samples.len() < BACKTEST_SAMPLE_ROWS {
             clean_samples.push(BacktestSample {
-                run_id: row.id.clone(),
+                run_id,
                 value,
                 breached,
             });
@@ -715,6 +679,7 @@ pub async fn backtest(
         evaluated,
         breaches,
         errors,
+        unevaluated,
         window_days,
         samples,
     })
@@ -748,7 +713,7 @@ mod tests {
         let program = compile_expression(
             "run.agent_impl_version != \"1.0.0\" || run.agent_impl_trust != \"declared\" \
              || run.agent_impl_name == \"\" || run.agent_impl_build != \"\" \
-             || run.implementation_fingerprint != \"\"",
+             || size(run.implementation_fingerprints) != 0",
         )
         .expect("release facts compile");
         assert_eq!(
@@ -775,9 +740,86 @@ mod tests {
             "!run.models.all(m, m.startsWith(\"approved-\"))",
             // "Flag failed runs with tool errors"
             "run.terminal_state == \"errored\" && run.tool_error_count > 0",
+            // The Admin Console's function examples (`src/lib/runFacts.ts`),
+            // within the bounded profile's cost cap.
+            "size(run.models) > 1",
+            "\"gpt-5.2\" in run.models",
+            "run.models.exists(m, m.startsWith(\"claude\"))",
+            "run.rag_collections.all(c, c.startsWith(\"public-\"))",
+            "run.models.exists_one(m, m == \"gpt-5.2\")",
+            "size(run.models.filter(m, m.contains(\"mini\"))) > 0",
+            "run.models.map(m, m.size())",
+            "run.agent_impl_version.matches(\"^1\\\\.\")",
+            "has(run.models)",
+            "double(run.error_count) / double(run.action_count)",
         ] {
             compile_expression(expr).unwrap_or_else(|e| panic!("'{expr}' should compile: {e:?}"));
         }
+    }
+
+    fn check(id: &str, expression: &str) -> Arc<CompiledCheck> {
+        Arc::new(CompiledCheck {
+            id: id.into(),
+            name: id.into(),
+            version: 1,
+            spec_hash: String::new(),
+            output: OUTPUT_BOOLEAN.into(),
+            route_to_inbox: false,
+            scope_systems: Vec::new(),
+            threshold: None,
+            compiled: compile_expression(expression).unwrap(),
+        })
+    }
+
+    /// The checks of one run share its budget: they are evaluated in order
+    /// while the next fits, the rest give no result; a fact larger than the
+    /// profile presents fails only the checks that read it.
+    #[test]
+    fn the_checks_of_a_run_share_its_budget() {
+        // About a quarter of the run's budget each.
+        let costly = "run.tools.exists(t, t in run.models || t == \"x\")";
+        let cost = compile_expression(costly).unwrap().cost;
+        assert!(cost > cel_profile::LEDGER_RUN_COST_BUDGET / 16, "{cost}");
+        let fits = (cel_profile::LEDGER_RUN_COST_BUDGET
+            / (cost + cel_profile::LEDGER_EVAL_OVERHEAD)) as usize;
+        let mut checks: Vec<_> = (0..fits + 2)
+            .map(|i| check(&format!("ck-{i:02}"), costly))
+            .collect();
+        checks.push(check("ck-cheap", "run.llm_call_count > 0"));
+        let mut facts = sample_run_facts();
+        let out = evaluate_checks(checks, &facts);
+        let over: Vec<_> = out
+            .iter()
+            .filter(|(_, o)| *o == CheckOutcome::OverBudget)
+            .map(|(c, _)| c.id.as_str())
+            .collect();
+        assert_eq!(over.len(), 2, "{over:?}");
+        assert!(
+            out[..fits]
+                .iter()
+                .all(|(_, o)| *o == CheckOutcome::Value(json!(false)))
+        );
+        // What is left still pays for a cheap check.
+        assert_eq!(out.last().unwrap().1, CheckOutcome::Value(json!(true)));
+
+        facts["tools"] = json!(
+            (0..=cel_profile::LEDGER_MAX_RANGE)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+        );
+        let out = evaluate_checks(
+            vec![
+                check("ck-tools", "size(run.tools) > 0"),
+                check("ck-llm", "run.llm_call_count > 0"),
+            ],
+            &facts,
+        );
+        assert!(
+            matches!(&out[0].1, CheckOutcome::Failed(e) if e.contains("tools")),
+            "{:?}",
+            out[0].1
+        );
+        assert_eq!(out[1].1, CheckOutcome::Value(json!(true)));
     }
 
     #[test]

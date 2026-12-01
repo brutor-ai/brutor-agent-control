@@ -67,12 +67,14 @@ from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
+from app.core.admin_user import browser_session
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import get_auth_service, require_permission, require_tenant_resource_access
@@ -82,7 +84,7 @@ from app.database.models.admin_stream_ticket import (
     TICKET_LIFETIME_SECONDS,
     AdminStreamTicket,
 )
-from app.env_vars import JWT_SECRET
+from app.services import admin_audit
 
 
 # ---------------------------------------------------------------------------
@@ -340,17 +342,10 @@ def _get_auth_service_lazy() -> UnifiedAuthService:
     test-time mocking. Keep the explicit accessor + a known-good
     secret env var.
     """
-    jwt_secret = JWT_SECRET.exact()
-    if not jwt_secret:
-        raise RuntimeError(
-            "JWT_SECRET env var missing — required by the log-tail WS auth path."
-        )
-    from app.core.jwt_settings import jwt_algorithm
-
-    return UnifiedAuthService(jwt_secret=jwt_secret, jwt_algorithm=jwt_algorithm())
+    return UnifiedAuthService()
 
 
-class StreamTicketResponse(BaseModel):
+class StreamTicketResponse(BrutorModel):
     """A ticket that opens the log tail once."""
 
     ticket: str = Field(
@@ -446,14 +441,18 @@ def create_system_logs_ws_router(logger: BrutorLogger) -> APIRouter:
         # The tenant is decided as on the other routes of the system pages:
         # a tenant administrator's own, the one a system administrator names.
         admin, tenant_id, admin_type = admin_and_tenant
-        header = request.headers.get("authorization", "")
-        claims = auth_service.token_claims(header.partition(" ")[2].strip())
+        claims = auth_service.token_claims(browser_session.presented_token(request) or "", db)
         if claims is None:
             raise HTTPException(status_code=401, detail="Invalid or expired token")
         ticket = mint_stream_ticket(
             db, stream=STREAM_SYSTEM_LOGS_TAIL, admin=admin, admin_type=admin_type, tenant_id=tenant_id,
             claims=claims,
         )
+        # The record is that a ticket was issued, for what and for how long:
+        # never the ticket (it opens the stream) nor its hash.
+        admin_audit.record(request, db, admin, admin_type, action="system_logs_tail_ticket_issue",
+                           resource_type="admin_stream_ticket", resource_id=None, tenant_id=tenant_id,
+                           after={"stream": STREAM_SYSTEM_LOGS_TAIL, "expires_in": TICKET_LIFETIME_SECONDS})
         return StreamTicketResponse(ticket=ticket, expires_in=TICKET_LIFETIME_SECONDS)
 
     @router.websocket("/logs/tail")

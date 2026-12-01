@@ -1,11 +1,13 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-# The Core Gateway (core-gateway/): format, Clippy and the lint ratchet, the
-# test suite on a throwaway PostgreSQL and Redis, cargo-deny, the wasm32
-# build of the verifier, the test-schema drift check, the Community-alone
-# job, and the Community image built and started. No repository secret: the
-# jobs only read the repository. The image is built through
+# The Core Gateway's Community workspace (core-gateway/): format, Clippy and
+# the lint ratchet, the test suite on a throwaway PostgreSQL and Redis,
+# cargo-deny and the third-party licence file, the wasm32 build of the
+# verifier, the test-schema drift check, the Community-alone job (enterprise/
+# deleted first), the interop job (two upstream implementations), and the
+# Community image built and started. No repository
+# secret: the jobs only read the repository. The image is built through
 # package/docker-bake.hcl; publishing it is publish-images.yml, by hand.
 
 name: Core Gateway
@@ -16,12 +18,20 @@ on:
     paths:
       - "core-gateway/**"
       - "control-plane/tests/fixtures/**"
+      - "control-plane/app/services/install_ca.py"
+      - "control-plane/constraints.hashes.txt"
+      - "scripts/tls_test_fixture.py"
+      - "scripts/tls-test-fixture.sh"
       - ".github/workflows/core-gateway.yml"
       - "package/docker-bake.hcl"
   pull_request:
     paths:
       - "core-gateway/**"
       - "control-plane/tests/fixtures/**"
+      - "control-plane/app/services/install_ca.py"
+      - "control-plane/constraints.hashes.txt"
+      - "scripts/tls_test_fixture.py"
+      - "scripts/tls-test-fixture.sh"
       - ".github/workflows/core-gateway.yml"
       - "package/docker-bake.hcl"
   workflow_dispatch:
@@ -45,11 +55,12 @@ defaults:
 
 jobs:
   test:
-    # A cold run (no Cargo cache) builds, runs the suite (about 35 minutes) and
-    # compiles the benchmarks in the release profile.
-    timeout-minutes: 90
+    # A cold run (no Cargo cache) on the standard 2-vCPU runner builds and runs
+    # the suite (about 55 minutes of tests). The benchmarks compile in their
+    # own job.
+    timeout-minutes: 150
     name: Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -79,25 +90,36 @@ jobs:
     env:
       DATABASE_URL: postgresql://brutor:throwaway@localhost:5432/brutor_test
       TEST_REDIS_URL: redis://localhost:6379/15
-      JWT_SECRET: ci-test-jwt-secret-must-be-at-least-32-characters
       ENCRYPTION_KEY: ci-test-encryption-key-32chars!!
       # The crypto interoperability fixtures are the Control Plane's: in this
       # repository it is the sibling directory, no second checkout.
       BRUTOR_CONTROL_REPO: ${{ github.workspace }}/control-plane
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      BRUTOR_TEST_TLS: required
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Remove local Cargo overrides
         run: rm -f .cargo/config.toml
+
+      # The suite's build needs more disk than the runner image leaves free
+      # (scripts/ci-runner-disk.sh): the SDKs no job here uses go first.
+      - name: Make room on the runner's disk for the build
+        run: scripts/ci-runner-disk.sh free
+
+      # One rustc of the core's test build peaks near 8 GB beside the others cargo runs
+      # at once: past the runner's memory, the runner itself is lost mid-compile
+      # (scripts/ci-runner-disk.sh swap). The peak pages instead.
+      - name: Give the runner swap for the build's memory peak
+        run: scripts/ci-runner-disk.sh swap 16
 
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustc -V
 
       - name: Cache Cargo registry + build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core-gateway
 
@@ -112,36 +134,113 @@ jobs:
         env:
           BRUTOR_TEST_DB_IS_DISPOSABLE: "1"
         run: |
-          command -v psql >/dev/null || sudo apt-get install -y postgresql-client
+          command -v psql >/dev/null || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
           tests/schema/prepare-test-template.sh
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.145
+
+      # The extra-trust tests (BRUTOR_EXTRA_CA_FILE) run against a Valkey that
+      # speaks TLS only, its certificate signed by a CA made for this run by
+      # the product's install-ca (scripts/tls-test-fixture.sh; the image pinned
+      # by digest there). BRUTOR_TEST_TLS=required: a test that finds no
+      # fixture fails instead of skipping.
+      - name: Start the TLS-only Valkey and its CA for the extra-trust tests
+        working-directory: .
+        run: scripts/tls-test-fixture.sh up --dir "$RUNNER_TEMP/tls-fixture" --port 6380 --env-file "$GITHUB_ENV"
 
       - name: Run tests (lib + all test targets, incl. db-tests)
         run: cargo nextest run --locked --workspace --lib --tests --features db-tests --profile ci
 
+      - name: The runner's disk after the suite
+        if: ${{ always() }}
+        run: scripts/ci-runner-disk.sh report
+
       - name: Upload test results (JUnit)
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-tests
           path: core-gateway/target/nextest/ci/junit.xml
           if-no-files-found: warn
 
-      - name: Compile benchmarks
-        if: ${{ !cancelled() }}
-        run: cargo bench --locked --no-run
-
-  clippy:
-    timeout-minutes: 30
-    name: Clippy
-    runs-on: ubuntu-latest
+  # The benchmarks compiled in the release profile: a job of its own, so the
+  # release build runs beside the test suite instead of after it.
+  benches:
+    timeout-minutes: 60
+    name: Benchmarks compile
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Remove local Cargo overrides
+        run: rm -f .cargo/config.toml
+
+      # The swap file below is on the runner's only disk: without this the
+      # image's ~15 GB free cannot hold it (scripts/ci-runner-disk.sh).
+      - name: Make room on the runner's disk for the build
+        run: scripts/ci-runner-disk.sh free
+
+      # One rustc of the core's test build peaks near 8 GB beside the others cargo runs
+      # at once: past the runner's memory, the runner itself is lost mid-compile
+      # (scripts/ci-runner-disk.sh swap). The peak pages instead.
+      - name: Give the runner swap for the build's memory peak
+        run: scripts/ci-runner-disk.sh swap 16
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache Cargo registry + build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: core-gateway
+
+      - name: Compile benchmarks
+        run: cargo bench --locked --no-run
+
+  # The two cross-implementation proofs, against implementations that share
+  # no code with this workspace: the Capsule IDs of the AAC mapping against
+  # the upstream Python reference verifier (agent-action-capsule, at the
+  # commit the vendored vectors were taken from, checked against their
+  # checksums), and the evidence corpus against scitt-cose (by version and
+  # hash, interop/requirements.txt). Both tests are #[ignore] in a plain run,
+  # which has neither input.
+  interop:
+    timeout-minutes: 45
+    name: Interop (upstream implementations)
+    runs-on: ubuntu-24.04
+    env:
+      # The commit crates/brutor-aac/vectors/README.md names.
+      AAC_UPSTREAM_COMMIT: 8a4931e39d17e55975b7c0e91418a7618f0603d4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out agent-action-capsule at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: action-state-group/agent-action-capsule
+          ref: ${{ env.AAC_UPSTREAM_COMMIT }}
+          path: _agent-action-capsule
+          persist-credentials: false
+
+      - name: The upstream checkout is the commit and the vectors vendored here
+        working-directory: _agent-action-capsule
+        run: |
+          test "$(git rev-parse HEAD)" = "$AAC_UPSTREAM_COMMIT"
+          cd vectors && sha256sum --check --quiet "$GITHUB_WORKSPACE/core-gateway/crates/brutor-aac/vectors/SHA256SUMS.upstream-root"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: scitt-cose and what it pulls in, by hash
+        run: |
+          python -m venv "$RUNNER_TEMP/scitt"
+          "$RUNNER_TEMP/scitt/bin/pip" install --require-hashes --only-binary :all: -r vectors/interop/requirements.txt
 
       - name: Remove local Cargo overrides
         run: rm -f .cargo/config.toml
@@ -150,7 +249,34 @@ jobs:
         run: rustup toolchain install && rustc -V
 
       - name: Cache Cargo registry + build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: core-gateway
+
+      - name: Capsule IDs agree with the upstream Python reference verifier
+        env:
+          AAC_UPSTREAM: ${{ github.workspace }}/_agent-action-capsule
+        run: cargo test --locked -p brutor-aac --test mapping_vectors -- --ignored --exact interlock_python_reference_verifier
+
+      - name: The evidence corpus agrees with scitt-cose
+        run: SCITT_PYTHON="$RUNNER_TEMP/scitt/bin/python" cargo test --locked -p brutor-verify --test vectors -- --ignored --exact interop_scitt_cose
+
+  clippy:
+    timeout-minutes: 30
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Remove local Cargo overrides
+        run: rm -f .cargo/config.toml
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache Cargo registry + build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core-gateway
 
@@ -164,10 +290,10 @@ jobs:
   verify-wasm:
     timeout-minutes: 30
     name: brutor-verify (wasm32)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Remove local Cargo overrides
         run: rm -f .cargo/config.toml
@@ -176,7 +302,7 @@ jobs:
         run: rustup toolchain install && rustc -V
 
       - name: Cache Cargo registry + build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core-gateway
 
@@ -186,10 +312,10 @@ jobs:
   fmt:
     timeout-minutes: 30
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Remove local Cargo overrides
         run: rm -f .cargo/config.toml
@@ -203,15 +329,15 @@ jobs:
   test-schema-superset:
     timeout-minutes: 30
     name: Test schema superset drift
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Check the superset matches the fixture
         run: ./tests/schema/gen-test-superset.py --check
@@ -219,29 +345,40 @@ jobs:
   deny:
     timeout-minutes: 30
     name: Deny
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Remove local Cargo overrides
         run: rm -f .cargo/config.toml
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustc -V
       - name: Install cargo-deny
-        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
         run: cargo deny --locked check
 
-  # The Community workspace alone: one script runs every gate and the whole
-  # suite (scripts/ci-community-alone.sh), with no sibling directory, so a
-  # test that needs the Control Plane's fixtures is skipped and listed.
+      # Third-party licences (shipped in the repository): the committed
+      # THIRD_PARTY_LICENSES is the one cargo-about writes from Cargo.lock,
+      # and every licence in it is deny.toml's (about.toml accepts the same).
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: THIRD_PARTY_LICENSES is current
+        run: scripts/third-party-licenses.sh --check
+
+  # The proof that the Community Edition stands alone: `enterprise/` is
+  # removed from the checkout, and one script runs every gate and the whole
+  # suite of the Community workspace (scripts/ci-community-alone.sh: fmt,
+  # clippy, deny, the lint ratchet, the schema superset, the tests, the
+  # benches' build). It reads no repository secret; the script's summary
+  # lists every test it skipped.
   community-alone:
-    # A cold run: every gate and the suite (about 47 minutes), then the
-    # benchmarks compiled in the release profile.
-    timeout-minutes: 120
-    name: Community alone
-    runs-on: ubuntu-latest
+    # A cold run on the standard 2-vCPU runner: every gate, the suite, then
+    # the benchmarks compiled in the release profile, one after the other.
+    timeout-minutes: 180
+    name: Community alone (enterprise/ removed)
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -270,37 +407,48 @@ jobs:
     env:
       DATABASE_URL: postgresql://brutor:throwaway@localhost:5432/brutor_test
       TEST_REDIS_URL: redis://localhost:6379/15
-      JWT_SECRET: ci-test-jwt-secret-must-be-at-least-32-characters
       ENCRYPTION_KEY: ci-test-encryption-key-32chars!!
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       BRUTOR_TEST_DB_IS_DISPOSABLE: "1"
       NEXTEST_PROFILE: ci
+      BRUTOR_TEST_TLS: required
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # adapted: this repository has no Enterprise workspace to remove; the step asserts that instead of deleting it
-      - name: The Enterprise workspace is not here
-        run: test ! -e enterprise && rm -f .cargo/config.toml
+      # The point of the job. Everything below runs on what is left.
+      - name: Remove the Enterprise workspace
+        run: rm -rf enterprise && rm -f .cargo/config.toml
+
+      # The suite's build needs more disk than the runner image leaves free
+      # (scripts/ci-runner-disk.sh): the SDKs no job here uses go first.
+      - name: Make room on the runner's disk for the build
+        run: scripts/ci-runner-disk.sh free
+
+      # One rustc of the core's test build peaks near 8 GB beside the others cargo runs
+      # at once: past the runner's memory, the runner itself is lost mid-compile
+      # (scripts/ci-runner-disk.sh swap). The peak pages instead.
+      - name: Give the runner swap for the build's memory peak
+        run: scripts/ci-runner-disk.sh swap 16
 
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustc -V
 
       - name: Cache Cargo registry + build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core-gateway
 
       - name: Install cargo-nextest and cargo-deny
-        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.145,cargo-deny@0.20.2
 
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Raise Postgres lock table for parallel schema replays
         run: |
@@ -308,18 +456,30 @@ jobs:
           docker restart ${{ job.services.postgres.id }}
           for _ in $(seq 1 30); do docker exec ${{ job.services.postgres.id }} pg_isready -U brutor && break; sleep 1; done
           docker exec ${{ job.services.postgres.id }} psql -U brutor -d brutor_test -tc "SHOW max_locks_per_transaction" | grep -q 512
-          command -v psql >/dev/null || sudo apt-get install -y postgresql-client
+          command -v psql >/dev/null || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
 
-      # adapted: the licence step of the script runs cargo-about, which this job did not install
       - name: Install cargo-about
         run: cargo install --locked --features cli cargo-about@0.9.3
 
-      - name: Every gate and the suite, Community alone
+      # The extra-trust tests (BRUTOR_EXTRA_CA_FILE) run against a Valkey that
+      # speaks TLS only, its certificate signed by a CA made for this run by
+      # the product's install-ca (scripts/tls-test-fixture.sh; the image pinned
+      # by digest there). BRUTOR_TEST_TLS=required: a test that finds no
+      # fixture fails instead of skipping.
+      - name: Start the TLS-only Valkey and its CA for the extra-trust tests
+        working-directory: .
+        run: scripts/tls-test-fixture.sh up --dir "$RUNNER_TEMP/tls-fixture" --port 6380 --env-file "$GITHUB_ENV"
+
+      - name: Every gate and the suite, with enterprise/ absent
         run: scripts/ci-community-alone.sh --prepare-template
+
+      - name: The runner's disk after the suite
+        if: ${{ always() }}
+        run: scripts/ci-runner-disk.sh report
 
       - name: Upload test results (JUnit)
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-tests-community-alone
           path: core-gateway/target/nextest/ci/junit.xml
@@ -330,20 +490,20 @@ jobs:
   community-image:
     timeout-minutes: 60
     name: Community image (no secret)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # adapted: the image is built through package/docker-bake.hcl, as publish-images.yml builds it, under a local tag (the bake file is the one place the published names are written)
+      # The image is built through package/docker-bake.hcl, as publish-images.yml builds it, under a
+      # local tag (the bake file is the one place the published names are written).
       - name: Build the Community image
         working-directory: .
         run: docker buildx bake -f package/docker-bake.hcl core-gateway --load --set core-gateway.tags=core-gateway:ci
 
-      # adapted: the image under its local tag (the build step above)
       - name: Start the Community image and ask /health
         run: |
           docker network create smoke

@@ -18,7 +18,7 @@ describe('inUseRefusalOf', () => {
     it('reads what uses the row, by kind, in the order the console lists the kinds', async () => {
         const error = await thrownByClient(409, {
             detail: {
-                message: "Identity Provider 'ADFS' is in use.",
+                code: 'in_use', message: "Identity Provider 'ADFS' is in use.",
                 used_by: {
                     agent_identities: [{ id: 'a1', name: 'nightly-agent' }],
                     mcp_servers: [{ id: 'm1', name: 'Jira' }, { id: 'm2', name: 'Wiki' }],
@@ -40,20 +40,20 @@ describe('inUseRefusalOf', () => {
         ['administrators', 'Administrators'],
         ['oauth_app_clients', 'OAuth app clients'],
     ])('names the kind %s', async (kind, label) => {
-        const error = await thrownByClient(409, { detail: { message: 'in use', used_by: { [kind]: [{ id: 'x', name: 'X' }] } } });
+        const error = await thrownByClient(409, { detail: { code: 'in_use', message: 'in use', used_by: { [kind]: [{ id: 'x', name: 'X' }] } } });
         expect(inUseRefusalOf(error)?.groups).toEqual([{ kind, label, rows: [{ id: 'x', name: 'X' }] }]);
     });
 
     it('lists a kind it does not know under its own key, after the known ones', async () => {
         const error = await thrownByClient(409, {
-            detail: { message: 'in use', used_by: { widgets: [{ id: 'w', name: 'W' }], administrators: [{ id: 'u', name: 'U' }] } },
+            detail: { code: 'in_use', message: 'in use', used_by: { widgets: [{ id: 'w', name: 'W' }], administrators: [{ id: 'u', name: 'U' }] } },
         });
         expect(inUseRefusalOf(error)?.groups.map((g) => g.label)).toEqual(['Administrators', 'widgets']);
     });
 
     it('is null for any other refusal', async () => {
         expect(inUseRefusalOf(await thrownByClient(409, { detail: 'The server is being deployed.' }))).toBeNull();
-        expect(inUseRefusalOf(await thrownByClient(400, { detail: { message: 'x', used_by: {} } }))).toBeNull();
+        expect(inUseRefusalOf(await thrownByClient(400, { detail: { code: 'in_use', message: 'x', used_by: {} } }))).toBeNull();
         expect(inUseRefusalOf(new Error('boom'))).toBeNull();
     });
 });

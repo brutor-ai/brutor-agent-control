@@ -13,7 +13,9 @@ gotcha).
 from datetime import date
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
+from app.services.llm.drop_param_paths import DropParamPaths
 
 from app.database.models.llm_catalog import CATALOG_MODES
 
@@ -28,13 +30,15 @@ _MODE_DESC = f"Model interface mode. One of: {_CATALOG_MODES}"
 # =============================================================================
 
 
-class LlmCatalogImportRequest(BaseModel):
+class LlmCatalogImportRequest(BrutorModel):
     """Optional overrides applied when importing a catalog entry into a
     tenant as a configured `llm_model`.
 
     Every field is optional — an empty body imports the entry with the
     catalog's descriptive defaults, `enabled=True`, no api_key.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     name: Optional[str] = Field(
         None, max_length=200, description="Override the instance display name"
@@ -57,7 +61,7 @@ class LlmCatalogImportRequest(BaseModel):
         None,
         description=(
             "Resource group ids to assign the imported model to. Empty / "
-            "null assigns the tenant Default group (accessible to all users)."
+            "null assigns the tenant Default group (available to its members)."
         ),
     )
 
@@ -74,12 +78,14 @@ class LlmCatalogImportRequest(BaseModel):
         return v
 
 
-class LlmCatalogCreateRequest(BaseModel):
+class LlmCatalogCreateRequest(BrutorModel):
     """Create a custom global catalog entry (system-admin only).
 
     `provider_key`, `model_name`, `display_name` and `mode` are required;
     everything else is optional descriptive metadata. `(provider_key,
     model_name)` must be unique across the catalog (409 otherwise)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     provider_key: str = Field(
         ...,
@@ -121,18 +127,20 @@ class LlmCatalogCreateRequest(BaseModel):
     supported_input_formats: Optional[List[str]] = None
     supported_response_formats: Optional[List[str]] = None
     max_audio_duration_seconds: Optional[int] = Field(None, ge=1)
+    batch_cost_per_input_token: Optional[float] = Field(None, ge=0)
+    batch_cost_per_output_token: Optional[float] = Field(None, ge=0)
     cost_per_video_second: Optional[float] = Field(None, ge=0)
     supported_video_resolutions: Optional[List[str]] = None
     supported_video_durations: Optional[List[int]] = None
     max_video_duration_seconds: Optional[int] = Field(None, ge=1)
     thinking_enabled: Optional[bool] = None
-    additional_drop_params: Optional[List[str]] = None
+    additional_drop_params: Optional[DropParamPaths] = None
     parameters: Optional[float] = Field(None, ge=0)
     tags: Optional[List[str]] = None
     retire_date: Optional[date] = None
 
 
-class LlmCatalogUpdateRequest(BaseModel):
+class LlmCatalogUpdateRequest(BrutorModel):
     """Partial update of a catalog entry (system-admin only). Every field
     is optional; only the fields actually supplied are written.
 
@@ -165,12 +173,14 @@ class LlmCatalogUpdateRequest(BaseModel):
     supported_input_formats: Optional[List[str]] = None
     supported_response_formats: Optional[List[str]] = None
     max_audio_duration_seconds: Optional[int] = Field(None, ge=1)
+    batch_cost_per_input_token: Optional[float] = Field(None, ge=0)
+    batch_cost_per_output_token: Optional[float] = Field(None, ge=0)
     cost_per_video_second: Optional[float] = Field(None, ge=0)
     supported_video_resolutions: Optional[List[str]] = None
     supported_video_durations: Optional[List[int]] = None
     max_video_duration_seconds: Optional[int] = Field(None, ge=1)
     thinking_enabled: Optional[bool] = None
-    additional_drop_params: Optional[List[str]] = None
+    additional_drop_params: Optional[DropParamPaths] = None
     parameters: Optional[float] = Field(None, ge=0)
     tags: Optional[List[str]] = None
     retire_date: Optional[date] = None
@@ -181,7 +191,7 @@ class LlmCatalogUpdateRequest(BaseModel):
 # =============================================================================
 
 
-class LlmCatalogEntryResponse(BaseModel):
+class LlmCatalogEntryResponse(BrutorModel):
     """A single global catalog entry. Field names mirror
     `LlmCatalog.to_dict()`."""
 
@@ -208,6 +218,8 @@ class LlmCatalogEntryResponse(BaseModel):
     supported_input_formats: Optional[List[str]] = None
     supported_response_formats: Optional[List[str]] = None
     max_audio_duration_seconds: Optional[int] = None
+    batch_cost_per_input_token: Optional[float] = None
+    batch_cost_per_output_token: Optional[float] = None
     cost_per_video_second: Optional[float] = None
     supported_video_resolutions: Optional[List[str]] = None
     supported_video_durations: Optional[List[int]] = None
@@ -232,6 +244,6 @@ class LlmCatalogEntryResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class LlmCatalogListResponse(BaseModel):
+class LlmCatalogListResponse(BrutorModel):
     catalog: List[LlmCatalogEntryResponse]
     total: int

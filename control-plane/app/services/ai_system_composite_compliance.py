@@ -12,6 +12,10 @@ computation for every surface that shows them:
     `external` dependency, and a `shared_service` whose
     `supplier_legal_entity` is set — needs the written agreement the root
     relies on, attached to THAT edge and pinned by hash;
+  * **what a delegate's outcomes rested on** (`edge_basis_figures`): per
+    caller and delegate, how the delegate's basis was judged on the calls it
+    served the caller and how old the basis was when the gateway received
+    it. The report's composition section and the composition route read it;
   * **the dependency register**: each edge with its role, criticality,
     contribution (and the sealed separability claim), contract reference,
     assurance basis (`tested` inside Brutor, `assumed` at the boundary) and
@@ -27,8 +31,9 @@ Nothing here decides a tier: the effective tier is
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from sqlalchemy.orm import Session
 
@@ -203,6 +208,103 @@ def dependency_register(
 REPORT_SECTION_TITLE = "Composition and dependencies"
 
 
+def with_consumed_ages(
+    edges: List[Dict[str, Any]], consumed_ages: Dict[str, Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Each edge with the age of the delegate data its caller's commits
+    consumed (`consumption_figures(...)["edges"]`) as `consumed_age_seconds`
+    inside the edge's `outcome_basis`, beside the recorded age: `{count,
+    p50, p95}`, `null` percentiles when no commit relied on the edge. An
+    edge without an outcome-basis object (an external edge, or no outcome
+    in the window) is returned as it is. The input is not changed."""
+    out = []
+    for edge in edges:
+        basis = edge.get("outcome_basis")
+        if isinstance(basis, dict):
+            age = consumed_ages.get(edge.get("edge_id")) or {"count": 0, "p50": None, "p95": None}
+            edge = {**edge, "outcome_basis": {**basis, "consumed_age_seconds": dict(age)}}
+        out.append(edge)
+    return out
+
+def nearest_rank(sorted_values: Sequence[int], q: float) -> Optional[int]:
+    """The nearest-rank percentile `q` (0–1) of ascending values; None
+    for none."""
+    if not sorted_values:
+        return None
+    rank = max(1, math.ceil(q * len(sorted_values)))
+    return sorted_values[rank - 1]
+
+
+def edge_basis_figures(
+    db: Session,
+    tenant_id: str,
+    caller_system_id: str,
+    delegate_system_id: str,
+    since: datetime,
+    *,
+    window_hours: int,
+) -> Optional[Dict[str, Any]]:
+    """How a delegate's outcome basis stood on the calls it served one
+    caller since `since`: the segments of the caller's runs the delegate
+    answered over A2A, by the basis conformance the gateway re-judged at
+    finalize, and the recorded age (`received_at − as_of`, whole seconds,
+    nearest-rank percentiles). None when there is no such segment. Counts
+    and ages only: no record id, clear or hashed."""
+    from app.constants.outcomes import BASIS_CONFORMANCES
+    from app.database.models.ai_system_run_segment import AISystemRunSegment
+    from app.services.outcome_basis_read import UnreadableBasis, read_stored_basis
+
+    rows = (
+        db.query(AISystemRunSegment.outcome_basis_conformance, AISystemRunSegment.outcome_basis)
+        .filter(
+            AISystemRunSegment.tenant_id == tenant_id,
+            AISystemRunSegment.caller_system_id == caller_system_id,
+            AISystemRunSegment.segment_system_id == delegate_system_id,
+            AISystemRunSegment.first_action_at >= since,
+            AISystemRunSegment.a2a_task_state.isnot(None),
+            AISystemRunSegment.outcome_basis_conformance.isnot(None),
+        )
+        .all()
+    )
+    if not rows:
+        return None
+    by_conformance = {c: 0 for c in BASIS_CONFORMANCES}
+    ages: List[int] = []
+    for conformance, stored in rows:
+        if conformance in by_conformance:
+            by_conformance[conformance] += 1
+        try:
+            basis = read_stored_basis(stored)
+        except UnreadableBasis:
+            continue
+        age = basis.recorded_age_seconds() if basis is not None else None
+        if age is not None:
+            ages.append(age)
+    ages.sort()
+    return {
+        "window_hours": window_hours,
+        "outcomes": len(rows),
+        "by_conformance": by_conformance,
+        "recorded_age_seconds": {
+            "count": len(ages),
+            "p50": nearest_rank(ages, 0.50),
+            "p95": nearest_rank(ages, 0.95),
+        },
+    }
+
+
+def edge_outcome_basis(db: Session, tenant_id: str, caller_system_id: str, edge: Dict[str, Any],
+                       *, now: datetime, window_hours: int) -> Optional[Dict[str, Any]]:
+    """`edge_basis_figures` for one declared edge: a shared-service edge
+    only (an external agent's basis is not judged inside Brutor)."""
+    if edge.get("role") != ROLE_SHARED_SERVICE or not edge.get("depends_on_system_id"):
+        return None
+    return edge_basis_figures(
+        db, tenant_id, caller_system_id, edge["depends_on_system_id"],
+        now - timedelta(hours=window_hours), window_hours=window_hours,
+    )
+
+
 def composition_report_section(
     db: Session,
     system: Any,
@@ -242,6 +344,10 @@ def composition_report_section(
             "failing_signal": health.get("failing_signal"),
             "caps_root": bool(health.get("caps_root")),
             "boundary": health.get("boundary"),
+            # Report spec 1.14, additive: how the delegate's outcome basis
+            # stood on the calls it served this system.
+            "outcome_basis": edge_outcome_basis(
+                db, system.tenant_id, system.id, d, now=now, window_hours=index.window_hours),
         })
     observed_callers = index.observed_callers(system.id)
     accepted = index.accepted_callers(system.id)
@@ -294,6 +400,9 @@ def _report_agent_findings(db: Session, system: Any, now: datetime) -> List[Dict
 
 __all__ = [
     "REPORT_SECTION_TITLE",
+    "edge_basis_figures",
+    "edge_outcome_basis",
+    "nearest_rank",
     "composition_report_section",
     "BASIS_ASSUMED",
     "BASIS_TESTED",

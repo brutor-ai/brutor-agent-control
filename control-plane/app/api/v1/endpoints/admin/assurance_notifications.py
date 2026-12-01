@@ -14,7 +14,8 @@ keeps the stored one.
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -41,7 +42,7 @@ from app.services.assurance_notifications import NotificationDeliverer
 import json
 
 
-class ChannelConfigInput(BaseModel):
+class ChannelConfigInput(BrutorModel):
     """Accepts either kind's fields; validated per kind at the endpoint."""
 
     webhook_url: Optional[str] = Field(None, description="slack_webhook: incoming webhook URL")
@@ -49,14 +50,16 @@ class ChannelConfigInput(BaseModel):
     secret: Optional[str] = Field(None, description="webhook: HMAC-SHA256 secret")
 
 
-class ChannelCreateRequest(BaseModel):
+class ChannelCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     kind: str
     config: ChannelConfigInput
     enabled: bool = True
 
 
-class ChannelUpdateRequest(BaseModel):
+class ChannelUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = Field(None, min_length=1, max_length=255)
@@ -64,7 +67,7 @@ class ChannelUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
-class ChannelResponse(BaseModel):
+class ChannelResponse(BrutorModel):
     id: str
     tenant_id: str
     name: str
@@ -79,7 +82,9 @@ class ChannelResponse(BaseModel):
     config_summary: str
 
 
-class SubscriptionCreateRequest(BaseModel):
+class SubscriptionCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     channel_id: str
     event_class: str = "inbox_item_created"
     severity_floor: str = "warning"
@@ -89,7 +94,7 @@ class SubscriptionCreateRequest(BaseModel):
     enabled: bool = True
 
 
-class SubscriptionUpdateRequest(BaseModel):
+class SubscriptionUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     event_class: Optional[str] = None
@@ -100,7 +105,7 @@ class SubscriptionUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
-class SubscriptionResponse(BaseModel):
+class SubscriptionResponse(BrutorModel):
     id: str
     tenant_id: str
     channel_id: str
@@ -114,7 +119,7 @@ class SubscriptionResponse(BaseModel):
     created_at: Optional[str] = None
 
 
-class DeliveryResponse(BaseModel):
+class DeliveryResponse(BrutorModel):
     id: str
     subscription_id: str
     channel_id: str
@@ -127,12 +132,12 @@ class DeliveryResponse(BaseModel):
     created_at: Optional[str] = None
 
 
-class DeliveryListResponse(BaseModel):
+class DeliveryListResponse(BrutorModel):
     deliveries: List[DeliveryResponse]
     total: int
 
 
-class TestSendResponse(BaseModel):
+class TestSendResponse(BrutorModel):
     ok: bool
     error: Optional[str] = None
 
@@ -192,7 +197,7 @@ def create_assurance_notifications_router(
 
     def _channel_response(row: NotificationChannel) -> ChannelResponse:
         try:
-            cfg = json.loads(encryption_service.decrypt(row.config_encrypted))
+            cfg = json.loads(encryption_service.open_row(row.config_row(), row.config_encrypted))
             url = cfg.get("webhook_url") or cfg.get("url") or ""
             summary = _mask_url(url)
             if row.kind == "webhook" and cfg.get("secret"):
@@ -236,12 +241,15 @@ def create_assurance_notifications_router(
         if body.kind not in CHANNEL_KINDS:
             raise HTTPException(status_code=422, detail=f"Unknown kind '{body.kind}'")
         config = _validate_config(body.kind, body.config)
+        channel_id = f"nchan-{ULID()}"
         row = NotificationChannel(
-            id=f"nchan-{ULID()}",
+            id=channel_id,
             tenant_id=tenant_id,
             name=body.name,
             kind=body.kind,
-            config_encrypted=encryption_service.encrypt(json.dumps(config)),
+            config_encrypted=encryption_service.seal_row(
+                NotificationChannel.config_row_of(channel_id, tenant_id), json.dumps(config)
+            ),
             enabled=body.enabled,
             created_by=admin.username,
         )
@@ -278,7 +286,7 @@ def create_assurance_notifications_router(
                 row.consecutive_failures = 0
         if body.config is not None:
             config = _validate_config(row.kind, body.config)
-            row.config_encrypted = encryption_service.encrypt(json.dumps(config))
+            row.config_encrypted = encryption_service.seal_row(row.config_row(), json.dumps(config))
             row.consecutive_failures = 0
         audit.log(
             action="notification.channel.update", db=db, admin=admin,
@@ -323,7 +331,7 @@ def create_assurance_notifications_router(
         tenant_id = _tenant_of(admin, admin_type, tenant_id)
         row = _channel_of(db, tenant_id, channel_id)
         try:
-            config = json.loads(encryption_service.decrypt(row.config_encrypted))
+            config = json.loads(encryption_service.open_row(row.config_row(), row.config_encrypted))
         except Exception:  # noqa: BLE001
             return TestSendResponse(ok=False, error="Channel config unreadable")
 

@@ -97,7 +97,7 @@ describe('SystemConsoleTab', () => {
     });
 
     describe('tab navigation', () => {
-        it('renders all 10 sub-section tabs in canonical order', () => {
+        it('renders all 11 sub-section tabs in canonical order', () => {
             grant([PERM_READ]);
             render(
                 <SystemConsoleTab
@@ -115,6 +115,7 @@ describe('SystemConsoleTab', () => {
                 'tasks',
                 'sessions',
                 'logs',
+                'usage-dead-letters',
                 'maintenance',
             ];
             // The catalogue is the spec — the assertion guards
@@ -182,7 +183,9 @@ describe('SystemConsoleTab', () => {
         it('has a pane for every entry: the console source has no stand-in for a missing one', () => {
             const source = readFileSync(resolve(__dirname, '../SystemConsoleTab.tsx'), 'utf8');
             for (const section of SUB_SECTIONS) {
-                expect(source).toContain(`${section.id}: `);
+                // An id that is not an identifier is a quoted key.
+                const key = /^[a-z]+$/.test(section.id) ? `${section.id}: ` : `'${section.id}': `;
+                expect(source).toContain(key);
             }
             expect(source).not.toMatch(/Placeholder|Not available yet|sample/i);
         });

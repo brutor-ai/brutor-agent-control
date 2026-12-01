@@ -1,0 +1,798 @@
+{
+  "asserted_ids": [
+    {
+      "context": "asserted-ids/8:tenant-a",
+      "key_hex": "580fd2da9a1d76dc30713973d92b27d61a44e978ad5b15fb76f98a262ecd8a7f",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id",
+      "tenant": "tenant-a"
+    },
+    {
+      "context": "asserted-ids/8:tenant-b",
+      "key_hex": "be34191b7b8f7d33b2f73ab21d6eba914279b73d4f0cadabd5f897b2b7d08c43",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id",
+      "tenant": "tenant-b"
+    },
+    {
+      "context": "asserted-ids/3:a:b",
+      "key_hex": "6255ec5bbd8c970d7cecf42a9a54a4f10cd50875630ac2cf6a5d2f437727642a",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id",
+      "tenant": "a:b"
+    },
+    {
+      "context": "asserted-ids/9:tenant-é",
+      "key_hex": "91d8c519d51641222fe81ed149d87b7b40ba795a93e7ebf1f7671d73125bb056",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id",
+      "tenant": "tenant-é"
+    }
+  ],
+  "bootstrap": {
+    "kid": "boot-4f112d0d1e5",
+    "root_hex": "e0db04ba998a0bc4e70564bc884172a30015c88eb89bc9024cfeb54bbc937ea3",
+    "salt_b64": "cL5UOjd3Rp+A3rTe3p1lJOHHc3xJhoG2OgBB1UC7MRg="
+  },
+  "call_chain_window_max_secs": 86400,
+  "call_chains": [
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 0,
+      "expires_at": 1800000600,
+      "key_hex": "ca4aaca81925395672fd9539d4c8b8563371393a234daef971f42cc0c8c46c15",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "presenter": "api_key:k1",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800000600.jB2oaxwnCkjQIaPo6hpE5tqJ2_OYkvN3-yNt27F_XNs",
+      "subject": null,
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": "agent-x",
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 2,
+      "expires_at": 1800086400,
+      "key_hex": "ca4aaca81925395672fd9539d4c8b8563371393a234daef971f42cc0c8c46c15",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": "agent:caller",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800086400.1ns3DuJan_anp1aUqOQGHnR_OAKWmeAcVzsYj558j7s",
+      "subject": "user:42",
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 1,
+      "expires_at": 1800000060,
+      "key_hex": "ca4aaca81925395672fd9539d4c8b8563371393a234daef971f42cc0c8c46c15",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": null,
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800000060.gQUKO6DV_dSFfhNYEEJ6aVl5-weRoIfJExG6XUTJA5w",
+      "subject": "user:42",
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 0,
+      "expires_at": 1800000600,
+      "key_hex": "809d25bb3695149285c11cf1fc7ca9a9d2bb0959a5b6e0f7f1431739df5c3087",
+      "kid": "boot-4f112d0d1e5",
+      "parent": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "presenter": "api_key:k1",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.boot-4f112d0d1e5.1800000600.ol9RaWQ-OjG1GM2-l4ZNye-VgQfRVtuqdjAjjoHgRs8",
+      "subject": null,
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": "agent-x",
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 2,
+      "expires_at": 1800086400,
+      "key_hex": "809d25bb3695149285c11cf1fc7ca9a9d2bb0959a5b6e0f7f1431739df5c3087",
+      "kid": "boot-4f112d0d1e5",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": "agent:caller",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.boot-4f112d0d1e5.1800086400.5K34pENTKcdlc7D86PuEDKu1pZK0LCQfSF9vddM2Qls",
+      "subject": "user:42",
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-a",
+      "depth": 1,
+      "expires_at": 1800000060,
+      "key_hex": "809d25bb3695149285c11cf1fc7ca9a9d2bb0959a5b6e0f7f1431739df5c3087",
+      "kid": "boot-4f112d0d1e5",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": null,
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.boot-4f112d0d1e5.1800000060.0QdqPX9NLuhTGvNIMzAsrMQQwgjRwRQarRqigKBJeAE",
+      "subject": "user:42",
+      "tenant": "tenant-a"
+    },
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-b",
+      "depth": 0,
+      "expires_at": 1800000600,
+      "key_hex": "5cfb0cb783b36526174a54d35ac18b53bb4b6fcc28e743900a3424b752de92cb",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "presenter": "api_key:k1",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800000600.qdat96ESGh2CsDSHze7-swXWeXwYZOdc8SWtlDYPDqY",
+      "subject": null,
+      "tenant": "tenant-b"
+    },
+    {
+      "actor": "agent-x",
+      "context": "call-chain-headers/8:tenant-b",
+      "depth": 2,
+      "expires_at": 1800086400,
+      "key_hex": "5cfb0cb783b36526174a54d35ac18b53bb4b6fcc28e743900a3424b752de92cb",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": "agent:caller",
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800086400.vAUWL-xamAdPN77VHu4wC36g-r2IHeTRiHLATiqVcaU",
+      "subject": "user:42",
+      "tenant": "tenant-b"
+    },
+    {
+      "actor": null,
+      "context": "call-chain-headers/8:tenant-b",
+      "depth": 1,
+      "expires_at": 1800000060,
+      "key_hex": "5cfb0cb783b36526174a54d35ac18b53bb4b6fcc28e743900a3424b752de92cb",
+      "kid": "kr-0123456789ab",
+      "parent": "01HQJ8N3F5W2B6Y0Z7XK4M9TQR",
+      "presenter": null,
+      "purpose": "call-chain",
+      "root": "01HQJ8MYV6RYMHVY9V2YBKFQP4",
+      "signature": "v4.kr-0123456789ab.1800000060.YohcDfoRUGnqTpgcak75TMTIUqS9tqmeaF9WFAVcIwI",
+      "subject": "user:42",
+      "tenant": "tenant-b"
+    }
+  ],
+  "derived": [
+    {
+      "bootstrap_derived_hex": "934986f48d6fad500170d5d88620179733111d6ccefe62ad41f56dd8ab7deec7",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "b7b4c7d91b296174ea126b52ca346d3bdd7b1dbcdafa17cf0b8033274dd42f9b",
+      "kid": "kr-0123456789ab",
+      "purpose": "fact-hmac"
+    },
+    {
+      "bootstrap_derived_hex": "1898f42378250b50d7107576c6367ce5c50bc62539154a7c9f9d522bc029cbbf",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "b2c1866abb87d60c297e136c4ffdd553b9660ea670def0aa8fc70990dd59a1cf",
+      "kid": "kr-0123456789ab",
+      "purpose": "fact-hmac"
+    },
+    {
+      "bootstrap_derived_hex": "204b09a08d0b9d77a3eb2827949586c776942cc214c0b634514b63fc2c5d9b81",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "152b5d8dccfe11a5fc446ce13e0370ef320cf7ab81d182fb710e6793763bee85",
+      "kid": "kr-0123456789ab",
+      "purpose": "dpop-token-nonce"
+    },
+    {
+      "bootstrap_derived_hex": "6e42fe2d3b3a1a56cf7007df7b2b504ca697cae903dfc8a13bbca589fa965bff",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "9de3e68aa9c24c9814471615588b5956f5902f9e3fdd25506847c5655d389dbf",
+      "kid": "kr-0123456789ab",
+      "purpose": "dpop-token-nonce"
+    },
+    {
+      "bootstrap_derived_hex": "70fe3e710551ea5a6d0a30d3fd46b0b4fad3a01cedd1269f31278f14913bc173",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "f7a0bdd7f4ccebb7c32f982840683e17da1b099d4981bb62fa8e5b3f2df93013",
+      "kid": "kr-0123456789ab",
+      "purpose": "dpop-resource-nonce"
+    },
+    {
+      "bootstrap_derived_hex": "56a87d1e361f929869368b3e79f1d2b24f360bc86c9ba1923f7496496bc923f0",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "60720f0b11ee7571634e6d4ab663bc1a592c34be0d38b8b459cc62d6a3eb3216",
+      "kid": "kr-0123456789ab",
+      "purpose": "dpop-resource-nonce"
+    },
+    {
+      "bootstrap_derived_hex": "1eff4f14f4feca2a574bd56112d1973396b82b71f65fdf9cc08d86d771314adf",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "570fa517460170c93dc69036e34ae79f852773c95dca597603da7025f414b3b8",
+      "kid": "kr-0123456789ab",
+      "purpose": "record-ref"
+    },
+    {
+      "bootstrap_derived_hex": "a36fafac77fcee239b73d123320f6ccdb15034c6fae0ebabaa450b381d372318",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "5d76f6ab7cd3f6194f41dddc297d8ed60e40f96cc72298df8f990e11980f4d21",
+      "kid": "kr-0123456789ab",
+      "purpose": "record-ref"
+    },
+    {
+      "bootstrap_derived_hex": "d97ba2c8a9ce80e80b02f06a97bd582390489bb7e4951e8f537bc7c5da94170d",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "33d51d2b822dc17ae39bedebd2e71166eeca889af8e09e110c7fcd4d16c4682b",
+      "kid": "kr-0123456789ab",
+      "purpose": "call-chain"
+    },
+    {
+      "bootstrap_derived_hex": "6fdce039fd1f478b11d3736b82cce1a77c01029c3e6d33929cbf6e8d45a95f42",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "9da14c4266a9f1c78a6e3070e9d98c1582bd88e642367049dbb7b6a7f0473eb8",
+      "kid": "kr-0123456789ab",
+      "purpose": "call-chain"
+    },
+    {
+      "bootstrap_derived_hex": "1d790860b0db553c6798f551d8d5a968adc2a354829ad88dbfc8ad9d4561d293",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "762c8becb692080ffe2e1698d6f62ea70ce521414cdba335a911c1162955f6f0",
+      "kid": "kr-0123456789ab",
+      "purpose": "pii-placeholder"
+    },
+    {
+      "bootstrap_derived_hex": "ef0f1dcacc446d41807b1d79e7d91d84dc92a398a585494b295f7d8804e6e7bf",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "372748629862fe81989c83124af6f05fbb9b633be0201658d2c3ee9b0e3781e7",
+      "kid": "kr-0123456789ab",
+      "purpose": "pii-placeholder"
+    },
+    {
+      "bootstrap_derived_hex": "f2b503175fe553928adbfdc55a6ba2b1a3b68aca2fadce969da138e7c3e9a4db",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "4e38ccd81121bfd65b4c47a933d42933ac68fa33ce10b310578062e2514e2009",
+      "kid": "kr-0123456789ab",
+      "purpose": "run-handle"
+    },
+    {
+      "bootstrap_derived_hex": "6362df2b844ed31f11c25aae806018084322c6471a3b40b730d6e1b3046b749b",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "0db229e24dc1f539dcd2b62f5cd70bd1d11cdcaf710b3fd271a2adda47132efd",
+      "kid": "kr-0123456789ab",
+      "purpose": "run-handle"
+    },
+    {
+      "bootstrap_derived_hex": "ccaf699688e051b09de438c8f16066131d0725c61d170185c1fec84b5a912ace",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "de02d76bbc143a07850bf7f7d81cf8c1c7905528b7e379c95f0683eb755c2a2d",
+      "kid": "kr-0123456789ab",
+      "purpose": "media-link"
+    },
+    {
+      "bootstrap_derived_hex": "a944f203f03b675e91310affa7f0998de504c1adbe76c51b8731abb914e126bb",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "d8ed2ec3d82500b3fe1b279e4f51183dc66563630e409e0e6fa53f38dd5db1fa",
+      "kid": "kr-0123456789ab",
+      "purpose": "media-link"
+    },
+    {
+      "bootstrap_derived_hex": "9e28e532f0bba07eff77cecbf85167c310e132f28b817d6d00b73edf10a27030",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "787e33c7d683dd79ddd40af3aa998c61eb29cb2deed8262a487230cb39cef9c7",
+      "kid": "kr-0123456789ab",
+      "purpose": "approval-binding"
+    },
+    {
+      "bootstrap_derived_hex": "82d44ef19d328bc754522c78ad19de0937ed67de9ca1eecafae3ab7222e40896",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "113cb84f4ee595f2c20bde48eb65dd52132b6711aef04f35d17bb3d060ed3a3f",
+      "kid": "kr-0123456789ab",
+      "purpose": "approval-binding"
+    },
+    {
+      "bootstrap_derived_hex": "3746137fe016957dcd2e9d6cf00091a79ac1ea8f4abf59c4b9816f09ab03a368",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "676ba6862e5566456683b9500dc3c63ee35d2e6d9a1828119de9e2c9b12272e2",
+      "kid": "kr-0123456789ab",
+      "purpose": "portal-challenge"
+    },
+    {
+      "bootstrap_derived_hex": "3f55af2bcc4b73092a94601695bc1bf330d0ca9d1506c4f4f7826b4ccb0aab18",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "76ae83fd605a5cdea39f690e41a58a751f74e8b1ad5a468547836152f5cfda7b",
+      "kid": "kr-0123456789ab",
+      "purpose": "portal-challenge"
+    },
+    {
+      "bootstrap_derived_hex": "1eb2a1c6094e9a88a23ba38337ff2012b2058386e91362b7c0a186c01f43c393",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "731f4eaa6af5523a65d1241f7a00bd1576342b4efe1575cd0f4d455cd0acea91",
+      "kid": "kr-0123456789ab",
+      "purpose": "session-csrf"
+    },
+    {
+      "bootstrap_derived_hex": "67834638a1ef2f8273d3d3b4978a3c9ddd74a838cacd2030e4bbbb6695b9041e",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "05190fbafc96d6b7aa1fa8070e068a8fe338304b0fef818d5b2519796d6e1ec7",
+      "kid": "kr-0123456789ab",
+      "purpose": "session-csrf"
+    },
+    {
+      "bootstrap_derived_hex": "f4441dc49337c2c7fa7e70215726bf82dc452fbe7c5023e4456d37f53a5ac5d9",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "a49a38b55217dd1a4a0b4863d8afbed59a1f1acb8f40644363909940437f7da6",
+      "kid": "kr-0123456789ab",
+      "purpose": "record-id"
+    },
+    {
+      "bootstrap_derived_hex": "d9414f366e323afb8681a5d4b0a7576ff13eddfbc119a909581308296810e74f",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "602b67764365429bde412d95e5eab341b9e484c40aec1f22393b380dda4bfede",
+      "kid": "kr-0123456789ab",
+      "purpose": "record-id"
+    },
+    {
+      "bootstrap_derived_hex": "f39ac0d9fbfa4a35a8bac2864f9d85df3cc7682299404cf3299395324ae2ae14",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "44d5b40c2e35f102d23c3a77619a5df71040e82b6c5ca717fbd24d800a89f8ab",
+      "kid": "kr-0123456789ab",
+      "purpose": "forwarded-canary"
+    },
+    {
+      "bootstrap_derived_hex": "e0ce142742579c6f59120782eff9e5555b0a2ffad865c32612885d3473e60d13",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "8025ca44e42ad63dac3f0d34701e0baf163685dc57356c0d03ac70b915b4788f",
+      "kid": "kr-0123456789ab",
+      "purpose": "forwarded-canary"
+    },
+    {
+      "bootstrap_derived_hex": "fc990770d338aff6c7dc2ceabdc4ca3c9e134ecaa3f8eab5589ce0cb7049f462",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "93b83f4e1420545d38e9ef22519422276d4a6eed39823d1ee8a23c244761826b",
+      "kid": "kr-0123456789ab",
+      "purpose": "skill-activation"
+    },
+    {
+      "bootstrap_derived_hex": "97e58e139ce8268199f61c250538756ee01bcf90705267b91878117b5633a8d0",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "af30d7bc203c5fb3008c5e7d739fe1d1115a5a4c617c5a1560de6a5a71f22b03",
+      "kid": "kr-0123456789ab",
+      "purpose": "skill-activation"
+    },
+    {
+      "bootstrap_derived_hex": "7e4c909e15675202b1d8ea29a8abdaa5a97e7ab6dd0f605f612b467f9ffca052",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "4a271dc4a3dd7063bf0bc80d41254cbfb3f21e91661070e24f6855735e002794",
+      "kid": "kr-0123456789ab",
+      "purpose": "carried-continuity"
+    },
+    {
+      "bootstrap_derived_hex": "85409d808bb42b536cb78d7a54b40d3944f23cc9917a1684509564d91790371d",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "bff0205c3349a312d28a05b636ae54140c86eadb505ace2b4a4696965559c3f0",
+      "kid": "kr-0123456789ab",
+      "purpose": "carried-continuity"
+    },
+    {
+      "bootstrap_derived_hex": "da05c5b32487aeef57f296083dcd1d224fa53cb5e38124b23eb0bf82039e54a1",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "da05c5b32487aeef57f296083dcd1d224fa53cb5e38124b23eb0bf82039e54a1",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id"
+    },
+    {
+      "bootstrap_derived_hex": "fe9d8e138c52f01cfd9e8ca26c09752d7eb9f384c827900240db416610174513",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "fe9d8e138c52f01cfd9e8ca26c09752d7eb9f384c827900240db416610174513",
+      "kid": "boot-4f112d0d1e5",
+      "purpose": "asserted-id"
+    }
+  ],
+  "description": "brutor-keyring v2 vectors: reproduce every value byte for byte",
+  "document": {
+    "format": "brutor-keyring/2",
+    "versions": [
+      {
+        "check": "btb3o1O1sN/hjnANdD+L1w==",
+        "created_at": 0,
+        "kid": "boot-4f112d0d1e5",
+        "root": {
+          "key_ref": "local:c3a8bf376c7f6260",
+          "origin": "bootstrap"
+        },
+        "salt": "cL5UOjd3Rp+A3rTe3p1lJOHHc3xJhoG2OgBB1UC7MRg=",
+        "state": "decrypt_only"
+      },
+      {
+        "check": "YGFiY2RlZmdoaWprbG1ubw==",
+        "created_at": 1700000000,
+        "kid": "kr-00000000dead",
+        "retired_at": 1760000000,
+        "root": {
+          "key_ref": "local:c3a8bf376c7f6260",
+          "origin": "destroyed"
+        },
+        "salt": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm8=",
+        "state": "retired"
+      },
+      {
+        "check": "zjvpnXNhA1qNESA99Ic9iw==",
+        "created_at": 1763600000,
+        "kid": "kr-0123456789ab",
+        "root": {
+          "origin": "wrapped",
+          "wrapped": {
+            "backend": "local",
+            "blob": "AXBxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PCgoKCgoKCgoKCgoKwOkARXNQfEUDXFXKqaVy9F9MvAvG66L0IGUrHEBruS/EkPbdrRgXBfpSDXlMqTsS",
+            "key_ref": "local:c3a8bf376c7f6260"
+          }
+        },
+        "salt": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+        "state": "active"
+      }
+    ]
+  },
+  "envelopes": [
+    {
+      "code": 1,
+      "context": "table.column:1",
+      "dek_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPAEBAQEBAQEBAQEBAafts_cNdg5TC5cy-EWjK3c9QexFoDcNivNL6hkEsSPWlX2PxkKtqhzvn4NfoPUuiIGBgYGBgYGBgYGBgVHjEky3AgKCRHQ4_rQTSdWRBbHXw2_yUvrO4M5Owwt7aw",
+      "plaintext": "the at-rest value",
+      "purpose": "at-rest",
+      "value_nonce_hex": "818181818181818181818181",
+      "wrap_nonce_hex": "010101010101010101010101"
+    },
+    {
+      "code": 2,
+      "context": "table.column:2",
+      "dek_hex": "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021",
+      "envelope": "bk1.Ag9rci0wMTIzNDU2Nzg5YWIAPAICAgICAgICAgICAkXD5wWUxNEBUVE02fm3eENCE8ZBAdMHry85CkdPF0jRj3NMX7VIRY4EKizVYZ1vR4KCgoKCgoKCgoKCgjWl3YZSlzK3Mtkor4GAYaiGqr_yhFAUS7N_vjmO5nc1MCuo1OpdGPdWRRw",
+      "plaintext": "the token-signing-key value",
+      "purpose": "token-signing-key",
+      "value_nonce_hex": "828282828282828282828282",
+      "wrap_nonce_hex": "020202020202020202020202"
+    },
+    {
+      "code": 4,
+      "context": "table.column:4",
+      "dek_hex": "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+      "envelope": "bk1.BA9rci0wMTIzNDU2Nzg5YWIAPAQEBAQEBAQEBAQEBNeGBjYP7NH-UKIN01aHycr28aMU5gMGRhf4itY8v54Nh9PHTYn7JhPl005ox0SpQISEhISEhISEhISEhJT-SlW1oiCiuE1jnMqlNZnM7t-BaZO791dgIvfk9wemSwsmGd4CsQ0SLQ",
+      "plaintext": "the card-signing-key value",
+      "purpose": "card-signing-key",
+      "value_nonce_hex": "848484848484848484848484",
+      "wrap_nonce_hex": "040404040404040404040404"
+    },
+    {
+      "code": 5,
+      "context": "table.column:5",
+      "dek_hex": "05060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324",
+      "envelope": "bk1.BQ9rci0wMTIzNDU2Nzg5YWIAPAUFBQUFBQUFBQUFBay0GXkxHQUSztkgVmukmMbQ9BW9CS-j7KXtgikfNLVHLCCyL-rTnVJx4RAIEWYMvIWFhYWFhYWFhYWFhdTmZSwzjAlvAPhHbsYbYi4Am3W6lf_bkWlzHHpVzNyksxzunM8lDNkMDjDk",
+      "plaintext": "the issuer-signing-key value",
+      "purpose": "issuer-signing-key",
+      "value_nonce_hex": "858585858585858585858585",
+      "wrap_nonce_hex": "050505050505050505050505"
+    }
+  ],
+  "keying_kid": "boot-4f112d0d1e5",
+  "local_key_ref": "local:c3a8bf376c7f6260",
+  "master": "keyring-vector-master-secret-do-not-use-0001",
+  "pii_placeholders": [
+    {
+      "canonical": "jane.doe@example.com",
+      "category": "email",
+      "context": "tenant-a",
+      "placeholder": "[REDACTED-EMAIL:kr-0123456789ab:d97e2d504532514e9366]",
+      "purpose": "pii-placeholder",
+      "value": "Jane.Doe@Example.com"
+    },
+    {
+      "canonical": "jane.doe@example.com",
+      "category": "email",
+      "context": "tenant-a",
+      "placeholder": "[REDACTED-EMAIL:kr-0123456789ab:d97e2d504532514e9366]",
+      "purpose": "pii-placeholder",
+      "value": " jane.doe@example.com "
+    },
+    {
+      "canonical": "+14155550100",
+      "category": "phone",
+      "context": "tenant-a",
+      "placeholder": "[REDACTED-PHONE:kr-0123456789ab:51d00219f86941cbd759]",
+      "purpose": "pii-placeholder",
+      "value": "+1 (415) 555-0100"
+    },
+    {
+      "canonical": "123-45-6789",
+      "category": "ssn",
+      "context": "tenant-a",
+      "placeholder": "[REDACTED-SSN:kr-0123456789ab:efa40b7b29dfda38199f]",
+      "purpose": "pii-placeholder",
+      "value": "123-45-6789"
+    }
+  ],
+  "purposes": {
+    "approval-binding": {
+      "cited": false,
+      "min_decrypt_only_secs": 608460,
+      "rotates": true
+    },
+    "asserted-id": {
+      "cited": false,
+      "min_decrypt_only_secs": 0,
+      "rotates": false
+    },
+    "at-rest": {
+      "cited": false,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "call-chain": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "card-signing-key": {
+      "cited": false,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "carried-continuity": {
+      "cited": false,
+      "min_decrypt_only_secs": 120,
+      "rotates": true
+    },
+    "dpop-resource-nonce": {
+      "cited": false,
+      "min_decrypt_only_secs": 605,
+      "rotates": true
+    },
+    "dpop-token-nonce": {
+      "cited": false,
+      "min_decrypt_only_secs": 605,
+      "rotates": true
+    },
+    "fact-hmac": {
+      "cited": true,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "forwarded-canary": {
+      "cited": false,
+      "min_decrypt_only_secs": 240,
+      "rotates": true
+    },
+    "issuer-signing-key": {
+      "cited": false,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "media-link": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "pii-placeholder": {
+      "cited": true,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "portal-challenge": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "record-id": {
+      "cited": true,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "record-ref": {
+      "cited": true,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    },
+    "run-handle": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "session-csrf": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "skill-activation": {
+      "cited": false,
+      "min_decrypt_only_secs": 86460,
+      "rotates": true
+    },
+    "token-signing-key": {
+      "cited": false,
+      "min_decrypt_only_secs": 0,
+      "rotates": true
+    }
+  },
+  "retirement_wait_secs": 608460,
+  "rows": [
+    {
+      "column": "api_key",
+      "context_hex": "627275746f722d726f772f7631000000096c6c6d5f6d6f64656c000000076170695f6b65790000001d6c6c6d2d30314a303030303030303030303030303030303030303030300000000764656661756c74ffffffff",
+      "dek_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLCwsLCwsLCwsLCwsC5Xt6lTIll5rOPwh2RFcHQjqkxmBuKxWuiKQP_Mvxtlu_Gh_V5L0dIkA57Eo-oxjsDAwMDAwMDAwMDAwCSk9es1P9JnUkeEkjWTDg7b6alA4j2IV8x_zWA4uYmqQlVq_0FQANMpIvQiksv5PqtHY10SXEz61inr4bZZ_wHVbboKY9GZUmAiqWbtDiLSkg",
+      "key": "llm-01J0000000000000000000000",
+      "path": null,
+      "plaintext": "the secret of llm_model.api_key row llm-01J0000000000000000000000",
+      "table": "llm_model",
+      "tenant": "default",
+      "value_nonce_hex": "c0c0c0c0c0c0c0c0c0c0c0c0",
+      "wrap_nonce_hex": "b0b0b0b0b0b0b0b0b0b0b0b0"
+    },
+    {
+      "column": "encrypted_seed",
+      "context_hex": "627275746f722d726f772f76310000001565766964656e63655f7369676e696e675f6b6579730000000e656e637279707465645f73656564000000126b69642d776974686f75742d74656e616e74ffffffffffffffff",
+      "dek_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLGxsbGxsbGxsbGxsdDqknCN9FabAAlQae3mkyNGg_0-_dEK5OQT_rvhrwQBNz2flb1jyMrTACb8oSbQzsHBwcHBwcHBwcHBwbZx-AlZMOGV8b3OmD7Fy33cVovygKBOwWk98e9WNM9ZOS0PP-FQ-4EmCbVLr-pWlB0mXbcRy6oWfJ3IHQJ7hRrOEiNezmSuONYC6rE1WIr8KFl-Akobzy0v",
+      "key": "kid-without-tenant",
+      "path": null,
+      "plaintext": "the secret of evidence_signing_keys.encrypted_seed row kid-without-tenant",
+      "table": "evidence_signing_keys",
+      "tenant": null,
+      "value_nonce_hex": "c1c1c1c1c1c1c1c1c1c1c1c1",
+      "wrap_nonce_hex": "b1b1b1b1b1b1b1b1b1b1b1b1"
+    },
+    {
+      "column": "totp_secret",
+      "context_hex": "627275746f722d726f772f76310000000d74656e616e745f61646d696e730000000b746f74705f7365637265740000000474612d3100000000ffffffff",
+      "dek_hex": "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLKysrKysrKysrKysvI3me4khbznksWQUiZOdW4OmqA4GQFcoKRd74CUBQUJAM-TEr5bXtkSf_d5O9yVncLCwsLCwsLCwsLCwtUh-nUR2V3O9BZzmBWFbFDP0Q6FJKfydIBFBGPS9JdZ8uasGPH08l5jmpqPdoefjaxgY6pLP2HtI-PMTLY2vCQ",
+      "key": "ta-1",
+      "path": null,
+      "plaintext": "the secret of tenant_admins.totp_secret row ta-1",
+      "table": "tenant_admins",
+      "tenant": "",
+      "value_nonce_hex": "c2c2c2c2c2c2c2c2c2c2c2c2",
+      "wrap_nonce_hex": "b2b2b2b2b2b2b2b2b2b2b2b2"
+    },
+    {
+      "column": "c",
+      "context_hex": "627275746f722d726f772f7631000000026162000000016300000001310000000174ffffffff",
+      "dek_hex": "a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLOzs7Ozs7Ozs7Ozs8bDm8SouFpVLV4JmEwAaiD35pH4Y7i3y3jOmOzU1-TSkh50PTCVKTa5wYp9iGOkoMPDw8PDw8PDw8PDw1OmEMBNAhgYpULhw9yg8nKSIUbj6fc2MX4HM0qIPKycp5pVeVR9BZ4",
+      "key": "1",
+      "path": null,
+      "plaintext": "the secret of ab.c row 1",
+      "table": "ab",
+      "tenant": "t",
+      "value_nonce_hex": "c3c3c3c3c3c3c3c3c3c3c3c3",
+      "wrap_nonce_hex": "b3b3b3b3b3b3b3b3b3b3b3b3"
+    },
+    {
+      "column": "bc",
+      "context_hex": "627275746f722d726f772f7631000000016100000002626300000001310000000174ffffffff",
+      "dek_hex": "a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLS0tLS0tLS0tLS0tAVSbIPl-TIE3wcPNnaxd3_1pZ44AskkFS6sLnmCvYnQ4MJrJTwBgUzZpimz6tHkccTExMTExMTExMTExPsXOkvxpYs8IZ3CUN5-gs637SDnhd_UARA2o4Me7RJA6OlPXTFMWT4",
+      "key": "1",
+      "path": null,
+      "plaintext": "the secret of a.bc row 1",
+      "table": "a",
+      "tenant": "t",
+      "value_nonce_hex": "c4c4c4c4c4c4c4c4c4c4c4c4",
+      "wrap_nonce_hex": "b4b4b4b4b4b4b4b4b4b4b4b4"
+    },
+    {
+      "column": "providers",
+      "context_hex": "627275746f722d726f772f76310000001167756172647261696c5f636f6e666967730000000970726f7669646572730000000467632d310000000764656661756c740000000a2f302f6170695f6b6579",
+      "dek_hex": "a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLW1tbW1tbW1tbW1tSTGXpTASPpy6nYqmQNX6uvfBsbQczPLnmIZJxe9FYI3IXiTrel5ffvdk3adPEVYOMXFxcXFxcXFxcXFxVZkTkSVHZSeEqPn24zL3cwXr-sbzozTlZklfAvcQHaBjIdzGmxMBSICfr1WdlV2IPNnFuGVxXjZrvRdm3nAUyX-Iw",
+      "key": "gc-1",
+      "path": "/0/api_key",
+      "plaintext": "the secret of guardrail_configs.providers row gc-1",
+      "table": "guardrail_configs",
+      "tenant": "default",
+      "value_nonce_hex": "c5c5c5c5c5c5c5c5c5c5c5c5",
+      "wrap_nonce_hex": "b5b5b5b5b5b5b5b5b5b5b5b5"
+    },
+    {
+      "column": "providers",
+      "context_hex": "627275746f722d726f772f76310000001167756172647261696c5f636f6e666967730000000970726f7669646572730000000467632d310000000764656661756c740000000a2f312f6170695f6b6579",
+      "dek_hex": "a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLa2tra2tra2tra2tueYnfz_vgsMbPGJZlfImA6CR2TQ06nQn930918NKZ2YuReo7l368GxYrTYrdWM8D8bGxsbGxsbGxsbGxppaoL9sqrqcROuewE5L-IVnn0PwB4D6WaQmegm_zo9mk1-v-A8ApOLLYz9Uxs4WJ_tL48IurNXny0EDEG_oYOjoLw",
+      "key": "gc-1",
+      "path": "/1/api_key",
+      "plaintext": "the secret of guardrail_configs.providers row gc-1",
+      "table": "guardrail_configs",
+      "tenant": "default",
+      "value_nonce_hex": "c6c6c6c6c6c6c6c6c6c6c6c6",
+      "wrap_nonce_hex": "b6b6b6b6b6b6b6b6b6b6b6b6"
+    },
+    {
+      "column": "providers",
+      "context_hex": "627275746f722d726f772f76310000001167756172647261696c5f636f6e666967730000000970726f7669646572730000000467632d310000000764656661756c740000001f2f322f636f6e6669672f6177735f7365637265745f6163636573735f6b6579",
+      "dek_hex": "a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLe3t7e3t7e3t7e3t8IEBpB0g8Sek9GHxOckr01tMEWlmfC1BGMbMpRO3xV2HBWW--0PvNGhdltqxksjXcfHx8fHx8fHx8fHx2NWOdTtSolJT497VWCv9JezW05rrf9wRwo3WZY0CROlyLfoM3ip6WcWjE8XkATo3sMZUPJciYO7Cehrej86i3UxyQ",
+      "key": "gc-1",
+      "path": "/2/config/aws_secret_access_key",
+      "plaintext": "the secret of guardrail_configs.providers row gc-1",
+      "table": "guardrail_configs",
+      "tenant": "default",
+      "value_nonce_hex": "c7c7c7c7c7c7c7c7c7c7c7c7",
+      "wrap_nonce_hex": "b7b7b7b7b7b7b7b7b7b7b7b7"
+    },
+    {
+      "column": "yaml_content",
+      "context_hex": "627275746f722d726f772f76310000000e706f6c6963795f62756e646c65730000000c79616d6c5f636f6e74656e740000000470622d310000000764656661756c74000000222f67756172647261696c732f70726f7669646572732f617e31622f6170695f6b6579",
+      "dek_hex": "a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLi4uLi4uLi4uLi4uKFHtRzwg9GbRumQsUb-WWOd44HFDpxIEY6_u336ootXyU9RWaEUDWj1EbUjknZ-j8jIyMjIyMjIyMjIyNi6hvVpbNxfE66yOrP2AY5Sdr74gVTwc4NvzkPix2HccQvFiyEeYvplySqj2muTm8Qso6JYLVoHBYjaZxjLcGJIug",
+      "key": "pb-1",
+      "path": "/guardrails/providers/a~1b/api_key",
+      "plaintext": "the secret of policy_bundles.yaml_content row pb-1",
+      "table": "policy_bundles",
+      "tenant": "default",
+      "value_nonce_hex": "c8c8c8c8c8c8c8c8c8c8c8c8",
+      "wrap_nonce_hex": "b8b8b8b8b8b8b8b8b8b8b8b8"
+    },
+    {
+      "column": "c",
+      "context_hex": "627275746f722d726f772f7631000000017400000001630000000131ffffffff00000000",
+      "dek_hex": "a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8",
+      "envelope": "bk1.AQ9rci0wMTIzNDU2Nzg5YWIAPLm5ubm5ubm5ubm5uVtrkB5oSfRW2rc-uSDTyqpCoegETudBANgFt5_srXzltgiETsoQeI-Ll6mzxRG2_MnJycnJycnJycnJyfpFR7mnrNveEagauU-qcgTHx5ogMy2A0wd3uQ7QgM5fIIBKRWeZDg",
+      "key": "1",
+      "path": "",
+      "plaintext": "the secret of t.c row 1",
+      "table": "t",
+      "tenant": null,
+      "value_nonce_hex": "c9c9c9c9c9c9c9c9c9c9c9c9",
+      "wrap_nonce_hex": "b9b9b9b9b9b9b9b9b9b9b9b9"
+    }
+  ],
+  "version": {
+    "kid": "kr-0123456789ab",
+    "root_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "salt_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+    "wrap_nonce_hex": "0a0a0a0a0a0a0a0a0a0a0a0a",
+    "wrap_salt_hex": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f"
+  }
+}

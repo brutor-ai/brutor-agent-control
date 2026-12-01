@@ -40,6 +40,7 @@ import { useGateway } from '../../hooks/useGateway';
 import { ago } from '../../lib/relativeTime';
 import { LIVENESS_TONE_CLASSES, livenessPresentation } from '../../lib/livenessState';
 import { healthBasisTag, healthExplainer } from '../../lib/healthWindows';
+import { delegateBasisSignalText, readDelegateBasisSignal } from '../../lib/runOutcomes';
 import {
     HEALTH_STYLE,
     humanizeSeconds,
@@ -112,8 +113,18 @@ export function StatusStrip({
     const healthTone = healthStyle
         ? `${healthStyle.chip} border-transparent`
         : 'bg-surface-subtle text-secondary border-default';
+    // The opt-in delegate_basis signal: shown only when the system counts its
+    // basis deviations in its health.
+    const basisSignal = readDelegateBasisSignal(health);
+    const basisText = basisSignal?.enabled ? delegateBasisSignalText(basisSignal) : null;
     const healthTitle = health
-        ? [...(health.reasons || []), '', 'How health is calculated:', ...healthExplainer(health)].join('\n')
+        ? [
+              ...(health.reasons || []),
+              ...(basisText ? [`Delegate basis: ${basisText}`] : []),
+              '',
+              'How health is calculated:',
+              ...healthExplainer(health),
+          ].join('\n')
         : undefined;
 
     // Liveness verdict: the endpoint's ONE `state` through
@@ -171,6 +182,15 @@ export function StatusStrip({
                     as of {ago(health?.computed_at)}
                 </span>
             </button>
+            {basisText && (
+                <span
+                    data-testid="strip-delegate-basis"
+                    className="flex items-center gap-2 px-3 py-1.5 rounded-lg border text-sm bg-surface-subtle text-secondary border-default"
+                    title={`Delegate basis: ${basisText}`}
+                >
+                    Delegate basis {basisSignal?.score === null ? basisText : `${Math.round((basisSignal?.score ?? 0) * 100)}%`}
+                </span>
+            )}
             <button
                 type="button"
                 onClick={() => void load(true)}

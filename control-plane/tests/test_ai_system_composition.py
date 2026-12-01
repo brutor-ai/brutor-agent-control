@@ -29,7 +29,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -128,8 +127,7 @@ def own_run(h, sid, *, hours_ago=1.0):
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
         started_at=_now() - timedelta(hours=hours_ago), ended_at=_now() - timedelta(hours=hours_ago),
-        terminal_state="completed", finalized_by="explicit", is_replay=False,
-        action_count=3, llm_call_count=3,
+        terminal_state="completed", finalized_by="explicit", action_count=3, llm_call_count=3,
     )))
     return rid
 
@@ -156,6 +154,7 @@ def held_delegation(h, root, target, *, apr, state, expires_minutes=60, hours_ag
 
     if state is not None:
         h.seed(lambda s: s.add(ToolApprovalRequest(
+            originating_delegation_depth=0,
             id=apr, tenant_id=T1, capability_type="a2a", capability_name="card",
             requester_type="agent", requester_group_id=root, status=state,
             timeout_seconds=3600, expires_at=_now() + timedelta(minutes=expires_minutes),
@@ -217,8 +216,7 @@ class TestDependencyEdges:
         contract(h, svc, "ctr-dp-1", 1)
         body = edge(h, root, role="shared_service", depends_on_system_id=svc,
                     agent_card_id=c, contract_pin="ctr-dp-1",
-                    assumptions={"retention_at_delegate": "30d"},
-                    declared_by="mallory")  # never taken from the body
+                    assumptions={"retention_at_delegate": "30d"})
         assert set(body) == set(DependencyEdge.model_fields)
         assert body["id"].startswith("dep-")
         assert body["depends_on_system_name"] == svc
@@ -229,6 +227,10 @@ class TestDependencyEdges:
         assert body["declared_by"] == "admin_t1"
         assert body["updated_by"] == "admin_t1"
         assert body["declared_at"] and body["updated_at"]
+        # Authorship is never taken from the body: a body that names it is refused.
+        forged = h.client.post(f"/v1/admin/ai-systems/{root}/dependencies", headers=h.headers(T1), json={
+            "role": "shared_service", "depends_on_system_id": svc, "declared_by": "mallory"})
+        assert forged.status_code == 422 and "declared_by" in forged.text
 
         listing = h.client.get(f"/v1/admin/ai-systems/{root}/dependencies",
                                headers=h.headers(T1)).json()
@@ -483,7 +485,7 @@ def _provider(s):
 
     if s.get(LlmProvider, "prov-comp") is None:
         s.add(LlmProvider(id="prov-comp", tenant_id=T1, key="openai", display_name="OpenAI",
-                          enabled=True, is_system=False, import_enabled=False))
+                          enabled=True, is_system=False))
         s.flush()
     return "prov-comp"
 
@@ -858,6 +860,7 @@ def _hold(s, rid, *, rg, apr, state, expires_minutes=60, proxy_type="mcp", minut
 
     if state is not None:
         s.add(ToolApprovalRequest(
+            originating_delegation_depth=0,
             id=apr, tenant_id=T1, capability_type="tool", capability_name="x",
             requester_type="agent", requester_group_id=rg, status=state,
             timeout_seconds=3600,

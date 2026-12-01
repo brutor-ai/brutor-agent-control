@@ -30,6 +30,7 @@ import {
     FileClock,
 } from 'lucide-react';
 import InfoBanner from '../../common/InfoBanner';
+import { useConfirm } from '../../common/ConfirmationDialog';
 import type { LLModelConfig, LLModelUpdateRequest } from '../../../lib/llmTypes';
 import toast from 'react-hot-toast';
 import { useGateway } from '../../../hooks/useGateway';
@@ -56,6 +57,20 @@ import AuditInfoTab from '../../common/AuditInfoTab';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import {
     EMPTY_BEDROCK_CREDENTIAL,
+    ENTRA_AUTHORITY_HOSTS,
+    ENTRA_METHODS,
+    type BatchStagingInput,
+    type EntraInput,
+    batchStagingConfig,
+    batchStagingErrors,
+    entraErrors,
+    entraProviderConfig,
+    initialEntraInput,
+    isAzureProvider,
+    mergeConfigPatches,
+    storedBedrockBatch,
+    storedEntra,
+    storedVertexBatch,
     apiUrlRequiredMessage,
     bedrockCredentialErrors,
     bedrockProviderConfig,
@@ -70,6 +85,14 @@ import {
     vertexProviderConfig,
     EMPTY_VERTEX_CREDENTIAL,
     type VertexCredentialInput,
+    gcsBucketNameError,
+    googleSttCredentialErrors,
+    googleSttProviderConfig,
+    isGoogleSttModel,
+    metadataTextWithoutStagingBucket,
+    metadataWithStagingBucket,
+    offersServiceAccount,
+    storedStagingBucket,
     apiUrlRefusal,
     catalogRequiresApiUrl,
     type BedrockCredentialInput,
@@ -104,6 +127,19 @@ interface LLModelFormProps {
      * and the values shown are the IMPORT DEFAULTS.
      */
     variant?: 'instance' | 'catalog';
+}
+
+/**
+ * What is wrong with a batch price as entered, or undefined: empty (batch
+ * jobs are then costed at the standard price) or a number of 0 or more, as
+ * the Control Plane takes it.
+ */
+function batchPriceProblem(value: string): string | undefined {
+    const v = value.trim();
+    if (!v) return undefined;
+    const price = Number(v);
+    if (!Number.isFinite(price) || price < 0) return 'A batch price is a number of USD per 1M tokens, 0 or more.';
+    return undefined;
 }
 
 /**
@@ -361,13 +397,83 @@ const ProviderIconAndUpload: React.FC<{
 };
 
 /** Whether a secret of the stored credential is set. Says so; never shows it. */
+/**
+ * Where the batch jobs of a Bedrock (`s3`) or Vertex AI (`gs`) model are
+ * staged: the customer's own buckets. Needed only to run batch jobs.
+ */
+const BatchStagingFields: React.FC<{
+    scheme: 's3' | 'gs';
+    value: BatchStagingInput;
+    onChange: (field: keyof BatchStagingInput, value: string) => void;
+    errors: ValidationErrors;
+}> = ({ scheme, value, onChange, errors }) => {
+    const input = 'w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm';
+    const aws = scheme === 's3';
+    return (
+        <div className="space-y-3 pt-2 border-t border-default" data-testid={`batch-staging-${scheme}`}>
+            <p className="text-xs text-secondary">
+                <strong>Batch jobs (optional)</strong> — {aws ? 'Amazon Bedrock batch inference' : 'Vertex AI batch prediction'} reads a job&apos;s input from, and writes its output to, your own {aws ? 'S3' : 'Cloud Storage'} buckets. The gateway writes the input and reads the output with the credential above, and deletes both once the results are stored. Leave empty if the model runs no batch jobs.
+            </p>
+            {aws && (
+                <div>
+                    <label htmlFor="batchRoleArn" className="block text-sm font-medium text-secondary mb-1">Service role ARN</label>
+                    <input id="batchRoleArn" type="text" autoComplete="off" value={value.roleArn} onChange={(e) => onChange('roleArn', e.target.value)} className={input} placeholder="arn:aws:iam::123456789012:role/bedrock-batch" />
+                    <p className="mt-1 text-xs text-muted">The IAM role Bedrock assumes to read the input and write the output.</p>
+                    <FieldError error={errors.batch_roleArn} />
+                </div>
+            )}
+            <div>
+                <label htmlFor="batchInputUri" className="block text-sm font-medium text-secondary mb-1">Input location</label>
+                <input id="batchInputUri" type="text" autoComplete="off" value={value.inputUri} onChange={(e) => onChange('inputUri', e.target.value)} className={input} placeholder={`${scheme}://bucket/prefix`} />
+                <FieldError error={errors.batch_inputUri} />
+            </div>
+            <div>
+                <label htmlFor="batchOutputUri" className="block text-sm font-medium text-secondary mb-1">Output location</label>
+                <input id="batchOutputUri" type="text" autoComplete="off" value={value.outputUri} onChange={(e) => onChange('outputUri', e.target.value)} className={input} placeholder={`${scheme}://bucket/prefix`} />
+                <FieldError error={errors.batch_outputUri} />
+            </div>
+            {aws && (
+                <div>
+                    <label htmlFor="batchKmsKeyId" className="block text-sm font-medium text-secondary mb-1">Output KMS key (optional)</label>
+                    <input id="batchKmsKeyId" type="text" autoComplete="off" value={value.kmsKeyId} onChange={(e) => onChange('kmsKeyId', e.target.value)} className={input} />
+                </div>
+            )}
+        </div>
+    );
+};
+
 const StoredMark: React.FC<{ testId: string; stored: boolean }> = ({ testId, stored }) => (
     <p data-testid={testId} className={`mb-1 text-xs ${stored ? 'text-green-700' : 'text-muted'}`}>
         {stored ? 'Stored' : 'Not stored'}
     </p>
 );
 
+/**
+ * The Google service-account key of a model (Vertex AI, Google
+ * Speech-to-Text). Write-only: never filled in from the server, sent only
+ * when typed; what is stored is what `provider_config_keys` says.
+ */
+const ServiceAccountKeyField: React.FC<{
+    value: string;
+    onChange: (value: string) => void;
+    stored: boolean;
+    required: boolean;
+    showStored: boolean;
+    error?: string;
+}> = ({ value, onChange, stored, required, showStored, error }) => (
+    <div>
+        <label htmlFor="gcpCredentialsJson" className="block text-sm font-medium text-secondary mb-1">Service account JSON key{required && !stored && ' *'}</label>
+        {showStored && <StoredMark testId="gcp-stored-credentialsJson" stored={stored} />}
+        <textarea id="gcpCredentialsJson" autoComplete="off" spellCheck={false} value={value} onChange={(e) => onChange(e.target.value)} rows={6} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-xs" placeholder={stored ? 'Stored. Leave empty to keep it.' : '{"type": "service_account", "project_id": "...", ...}'} />
+        <FieldError error={error} />
+    </div>
+);
+
+const GOOGLE_KEY_DELETE_WARNING =
+    'The stored service account key will be deleted when you save this model with another way to sign in. It cannot be recovered; to use a service account again, paste the key again.';
+
 const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, variant = 'instance' }) => {
+    const confirm = useConfirm();
     const isCatalog = variant === 'catalog';
     const gateway = useGateway();
     // Providers come from `/v1/admin/providers`. The
@@ -600,6 +706,15 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
         location: gcpStored.location,
     });
     const gcpCredentialStored = gcpStored.credentialsJson;
+    // The Microsoft Entra ID sign-in of an Azure model (`auth_type`
+    // `azure_ad`). The client secret and the certificate are write-only.
+    const entraStored = storedEntra(model);
+    const [entra, setEntra] = useState<EntraInput>(initialEntraInput(entraStored));
+    // Where a batch job of a Bedrock or Vertex AI model is staged.
+    const bedrockBatchStored = storedBedrockBatch(model);
+    const [bedrockBatch, setBedrockBatch] = useState<BatchStagingInput>(bedrockBatchStored);
+    const vertexBatchStored = storedVertexBatch(model);
+    const [vertexBatch, setVertexBatch] = useState<BatchStagingInput>(vertexBatchStored);
     const [extraHeaders, setExtraHeaders] = useState<string>(
         model?.extra_headers ? JSON.stringify(model.extra_headers, null, 2) : ''
     );
@@ -641,8 +756,17 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
 
     // Monitoring
     const [userIdentifier, setUserIdentifier] = useState(model?.user_identifier || '');
+    // A Google Speech-to-Text model's staging bucket has a field of its own
+    // (API tab), and the metadata JSON field shows the rest of the metadata;
+    // the two are merged when the model is saved.
+    const loadedAsGoogleStt = isGoogleSttModel(model?.provider, model?.mode);
     const [modelMetadata, setModelMetadata] = useState<string>(
-        model?.model_metadata ? JSON.stringify(model.model_metadata, null, 2) : ''
+        loadedAsGoogleStt
+            ? metadataTextWithoutStagingBucket(model?.model_metadata)
+            : model?.model_metadata ? JSON.stringify(model.model_metadata, null, 2) : ''
+    );
+    const [stagingBucket, setStagingBucket] = useState<string>(
+        loadedAsGoogleStt ? storedStagingBucket(model?.model_metadata) : ''
     );
     // Whether the provider's dropped-parameters list applies to this model.
     // A model that states nothing gets it: that is how the gateway reads it.
@@ -708,6 +832,8 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     // Per-model circuit breaker. Empty string = inherit default.
     const [costPerInputToken, setCostPerInputToken] = useState(model?.cost_per_input_token?.toString() || '');
     const [costPerOutputToken, setCostPerOutputToken] = useState(model?.cost_per_output_token?.toString() || '');
+    const [batchCostPerInputToken, setBatchCostPerInputToken] = useState(model?.batch_cost_per_input_token?.toString() ?? '');
+    const [batchCostPerOutputToken, setBatchCostPerOutputToken] = useState(model?.batch_cost_per_output_token?.toString() ?? '');
     // Image-mode — only meaningful when mode === 'image_generation'.
     // Whitelists are stored as JSON arrays in the DB; the form
     // surfaces them as comma-separated strings for ergonomics.
@@ -790,9 +916,8 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
 
     // Connection
     const [timeout, setTimeout] = useState(model?.timeout?.toString() || '60');
-    // Empty string → unbounded (NULL in the DB). The proxy's resilience
-    // gate skips the semaphore acquisition entirely when this is null,
-    // so the hot path cost is a single Option::is_none() check.
+    // Empty string → unbounded (NULL in the DB): the gateway then takes no
+    // slot for the model's own allowance.
     const [maxConcurrentRequests, setMaxConcurrentRequests] = useState(
         model?.max_concurrent_requests?.toString() || '',
     );
@@ -906,6 +1031,10 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
     const awsErrors = isBedrock
         ? bedrockCredentialErrors(awsCredential, { stored: awsStored, enabled, apiUrl: autoDiscoverUrl ? '' : apiUrl, metadata: cloudMetadata })
         : {};
+    // A Google Speech-to-Text model may authenticate with its own service
+    // account instead of the API key: it needs one for audio over about a
+    // minute or 10 MB, which goes through its Cloud Storage staging bucket.
+    const isGoogleStt = !isCatalog && isGoogleSttModel(provider, mode);
     const gcpErrors = isVertex
         ? vertexCredentialErrors(gcpCredential, {
               stored: gcpStored,
@@ -914,7 +1043,30 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
               // A Claude model with an API URL is sent to that address.
               addressGiven: !autoDiscoverUrl && apiUrl.trim() !== '' && modelName.toLowerCase().includes('claude'),
           })
-        : {};
+        : isGoogleStt
+            ? googleSttCredentialErrors(gcpCredential, { stored: gcpStored, enabled, authType: effectiveAuthType })
+            : {};
+    const googleSttMetadata = isGoogleStt ? metadataWithStagingBucket(modelMetadata, stagingBucket) : undefined;
+    const stagingBucketError = isGoogleStt ? (gcsBucketNameError(stagingBucket) ?? googleSttMetadata?.error) : undefined;
+    // A stored Google Speech-to-Text service account key is deleted when the
+    // model is saved with another way to sign in.
+    const deletesStoredGoogleKey =
+        !isCatalog && !!model && isGoogleStt && gcpCredentialStored && effectiveAuthType !== 'gcp_service_account';
+    const isEntra = !isCatalog && effectiveAuthType === 'azure_ad' && isAzureProvider(provider);
+    const entraFieldErrors = isEntra ? entraErrors(entra, entraStored) : {};
+    const batchErrors = isBedrock
+        ? batchStagingErrors(bedrockBatch, 's3')
+        : isVertex
+            ? batchStagingErrors(vertexBatch, 'gs')
+            : {};
+    const setEntraField = (field: keyof EntraInput, value: string) => {
+        setEntra(prev => ({ ...prev, [field]: value }));
+        setErrors(prev => ({ ...prev, [`entra_${field}`]: undefined }));
+    };
+    const setBatchField = (field: keyof BatchStagingInput, value: string) => {
+        (isBedrock ? setBedrockBatch : setVertexBatch)(prev => ({ ...prev, [field]: value }));
+        setErrors(prev => ({ ...prev, [`batch_${field}`]: undefined }));
+    };
     const setGcpField = (field: keyof VertexCredentialInput, value: string) => {
         setGcpCredential(prev => ({ ...prev, [field]: value }));
         setErrors(prev => ({ ...prev, gcpProjectId: undefined, gcpLocation: undefined, gcpCredentialsJson: undefined }));
@@ -989,7 +1141,14 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
         newErrors.gcpProjectId = gcpErrors.projectId;
         newErrors.gcpLocation = gcpErrors.location;
         newErrors.gcpCredentialsJson = gcpErrors.credentialsJson;
+        newErrors.gcsStagingBucket = stagingBucketError;
+        for (const [field, message] of Object.entries(entraFieldErrors)) newErrors[`entra_${field}`] = message;
+        for (const [field, message] of Object.entries(batchErrors)) newErrors[`batch_${field}`] = message;
         newErrors.circuitBreaker = circuitBreakerProblem(allowedFails, breakerCooldown);
+        if (isTokenPriced) {
+            newErrors.batchCostInput = batchPriceProblem(batchCostPerInputToken);
+            newErrors.batchCostOutput = batchPriceProblem(batchCostPerOutputToken);
+        }
 
         setErrors(newErrors);
         setTouched(new Set(Object.keys(newErrors)));
@@ -1048,6 +1207,18 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
             return;
         }
 
+        // Going back to another sign-in deletes the stored Google service
+        // account key (googleSttProviderConfig): only an explicit yes saves.
+        if (deletesStoredGoogleKey) {
+            const confirmed = await confirm({
+                title: 'Delete the stored service account key?',
+                message: GOOGLE_KEY_DELETE_WARNING,
+                variant: 'danger',
+                confirmLabel: 'Delete the key and save',
+            });
+            if (!confirmed) return;
+        }
+
         setIsSubmitting(true);
         setServerError(null);
 
@@ -1083,6 +1254,8 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                 auth_type: effectiveAuthType,
                 // A cloud model has no API key: none is sent, and the one a
                 // stored model carries from another provider is cleared.
+                // An Entra model is sent with its access token, never with an
+                // API key: none is sent.
                 api_key:
                     effectiveAuthType === 'api_key' && apiKey
                         ? apiKey.trim()
@@ -1095,10 +1268,20 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                 // model the Google Cloud fields that were typed, and a model
                 // of any other provider nothing.
                 provider_config: isBedrock
-                    ? bedrockProviderConfig(awsCredential, awsStored, { removeSessionToken: removeAwsSessionToken })
+                    ? mergeConfigPatches(
+                          bedrockProviderConfig(awsCredential, awsStored, { removeSessionToken: removeAwsSessionToken }),
+                          batchStagingConfig(bedrockBatch, bedrockBatchStored, 's3'),
+                      )
                     : isVertex
-                        ? vertexProviderConfig(gcpCredential, gcpStored)
-                        : undefined,
+                        ? mergeConfigPatches(
+                              vertexProviderConfig(gcpCredential, gcpStored),
+                              batchStagingConfig(vertexBatch, vertexBatchStored, 'gs'),
+                          )
+                        : isGoogleStt
+                            ? googleSttProviderConfig(gcpCredential, gcpStored, effectiveAuthType)
+                            : isEntra
+                                ? entraProviderConfig(entra, entraStored)
+                                : undefined,
                 api_version: apiVersion.trim(),
                 extra_headers: parseJSON(extraHeaders),
                 default_temperature: parseFloat(temperature),
@@ -1119,7 +1302,9 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                 tool_choice: toolChoice !== 'auto' ? toolChoice : undefined,
                 parallel_tool_calls: parallelToolCalls,
                 user_identifier: userIdentifier.trim(),
-                model_metadata: parseJSON(modelMetadata),
+                // A Google Speech-to-Text model: the metadata JSON field
+                // with the staging bucket merged in (or removed).
+                model_metadata: googleSttMetadata ? googleSttMetadata.metadata : parseJSON(modelMetadata),
                 drop_params: dropParams,
                 additional_drop_params: additionalDropParams ? additionalDropParams.split(',').map(s => s.trim()).filter(Boolean) : undefined,
                 thinking_enabled: thinkingEnabled,
@@ -1156,6 +1341,9 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                 })(),
                 cost_per_input_token: costPerInputToken ? parseFloat(costPerInputToken) : undefined,
                 cost_per_output_token: costPerOutputToken ? parseFloat(costPerOutputToken) : undefined,
+                // A blank is null, so a stored batch price can be removed.
+                batch_cost_per_input_token: batchCostPerInputToken.trim() ? Number(batchCostPerInputToken) : null,
+                batch_cost_per_output_token: batchCostPerOutputToken.trim() ? Number(batchCostPerOutputToken) : null,
                 // Image-mode columns. Sent only when image-mode;
                 // sending them on chat models is harmless but a tidy
                 // payload survives review better.
@@ -1962,6 +2150,55 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                             </div>
                                         )}
 
+                                        {/* The provider's batch prices: what a batch job of the model is
+                                            costed at. Blank → the standard price above. */}
+                                        {isTokenPriced && (
+                                            <div data-testid="batch-prices" className="space-y-2">
+                                                <div className="grid grid-cols-2 gap-4">
+                                                    <div>
+                                                        <label htmlFor="batch_cost_per_input_token" className="block text-sm font-medium text-secondary mb-2">
+                                                            Batch input cost (USD per 1M tokens)
+                                                        </label>
+                                                        <input
+                                                            id="batch_cost_per_input_token"
+                                                            type="number"
+                                                            value={batchCostPerInputToken}
+                                                            onChange={(e) => setBatchCostPerInputToken(e.target.value)}
+                                                            step="0.01"
+                                                            min="0"
+                                                            className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500"
+                                                            placeholder="Standard price"
+                                                        />
+                                                        {errors.batchCostInput && (
+                                                            <p data-testid="batch-price-error-input" className="text-sm text-red-600 mt-1">{errors.batchCostInput}</p>
+                                                        )}
+                                                    </div>
+                                                    <div>
+                                                        <label htmlFor="batch_cost_per_output_token" className="block text-sm font-medium text-secondary mb-2">
+                                                            Batch output cost (USD per 1M tokens)
+                                                        </label>
+                                                        <input
+                                                            id="batch_cost_per_output_token"
+                                                            type="number"
+                                                            value={batchCostPerOutputToken}
+                                                            onChange={(e) => setBatchCostPerOutputToken(e.target.value)}
+                                                            step="0.01"
+                                                            min="0"
+                                                            className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500"
+                                                            placeholder="Standard price"
+                                                        />
+                                                        {errors.batchCostOutput && (
+                                                            <p data-testid="batch-price-error-output" className="text-sm text-red-600 mt-1">{errors.batchCostOutput}</p>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                <p className="text-xs text-muted">
+                                                    The provider&apos;s price for the model&apos;s batch jobs, which many providers charge
+                                                    at a discount. Left empty, a batch job is costed at the model&apos;s standard price.
+                                                </p>
+                                            </div>
+                                        )}
+
                                         {MEDIA_MODES.includes(mode) && (
                                             <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-start space-x-3">
                                                 <Info className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
@@ -2513,6 +2750,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 id="authType"
                                                 value={authType}
                                                 onChange={(e) => setAuthType(e.target.value)}
+                                                aria-describedby={deletesStoredGoogleKey ? 'gcp-key-delete-warning' : undefined}
                                                 className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500"
                                             >
                                                 <option value="api_key">API Key</option>
@@ -2520,10 +2758,15 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 {/* Offered to no model; shown only so a model
                                                     stored with it is not shown as something else. */}
                                                 {authType === 'aws_iam' && <option value="aws_iam">AWS IAM</option>}
-                                                {authType === 'azure_ad' && <option value="azure_ad">Azure AD</option>}
-                                                {authType === 'gcp_service_account' && <option value="gcp_service_account">GCP Service Account</option>}
+                                                {(authType === 'azure_ad' || isAzureProvider(provider)) && <option value="azure_ad">Microsoft Entra ID</option>}
+                                                {(authType === 'gcp_service_account' || isGoogleStt) && <option value="gcp_service_account">GCP Service Account</option>}
                                                 <option value="none">None</option>
                                             </select>
+                                            {deletesStoredGoogleKey && (
+                                                <p id="gcp-key-delete-warning" data-testid="gcp-key-delete-warning" role="status" className="mt-1 text-xs text-red-700">
+                                                    {GOOGLE_KEY_DELETE_WARNING}
+                                                </p>
+                                            )}
                                         </div>
                                         )}
 
@@ -2590,6 +2833,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                     <p className="mt-1 text-xs text-muted">The AWS region the model is used in. The gateway has no default region.</p>
                                                     <FieldError error={errors.awsRegion} />
                                                 </div>
+                                                <BatchStagingFields scheme="s3" value={bedrockBatch} onChange={setBatchField} errors={errors} />
                                             </div>
                                         )}
 
@@ -2601,19 +2845,111 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                             </div>
                                         )}
 
-                                        {/* A model stored with Azure AD: the gateway has no
-                                            sign-in with client credentials. */}
-                                        {effectiveAuthType === 'azure_ad' && (
-                                            <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-secondary">
-                                                The gateway does not sign in to Azure with client credentials (Azure AD). Choose API Key and enter the API key of your Azure OpenAI resource.
+                                        {/* Microsoft Entra ID: how the gateway signs in for an
+                                            Azure OpenAI or Azure AI Foundry model. The secret and
+                                            the certificate are write-only. */}
+                                        {isEntra && (
+                                            <div className="space-y-3" data-testid="entra-sign-in">
+                                                <div className="p-3 bg-sky-500/10 border border-sky-500/20 rounded-lg text-xs text-secondary">
+                                                    <strong>Microsoft Entra ID</strong> — the gateway asks Entra ID for an access token and sends it in place of an API key, renewing it before it expires. The application (or the identity) needs the <code>Cognitive Services OpenAI User</code> role on the resource. A secret or certificate is stored encrypted and is never shown again. The gateway&apos;s own managed or workload identity is used only for tenants its operator has granted it to (<code>BRUTOR_AZURE_AMBIENT_IDENTITY_TENANTS</code>).
+                                                </div>
+                                                <div>
+                                                    <label htmlFor="entraMethod" className="block text-sm font-medium text-secondary mb-1">Sign in with *</label>
+                                                    <select id="entraMethod" value={entra.method} onChange={(e) => setEntraField('method', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 text-sm">
+                                                        <option value="">Choose…</option>
+                                                        {ENTRA_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                                                    </select>
+                                                    <FieldError error={errors.entra_method} />
+                                                </div>
+                                                {entra.method !== 'managed_identity' && (
+                                                    <div>
+                                                        <label htmlFor="entraTenantId" className="block text-sm font-medium text-secondary mb-1">Tenant ID{entra.method === 'workload_identity' ? ' (optional: the pod\'s AZURE_TENANT_ID)' : ' *'}</label>
+                                                        <input id="entraTenantId" type="text" autoComplete="off" value={entra.tenantId} onChange={(e) => setEntraField('tenantId', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm" />
+                                                        <FieldError error={errors.entra_tenantId} />
+                                                    </div>
+                                                )}
+                                                <div>
+                                                    <label htmlFor="entraClientId" className="block text-sm font-medium text-secondary mb-1">
+                                                        {entra.method === 'managed_identity' ? 'Client ID of a user-assigned identity (optional)' : entra.method === 'workload_identity' ? "Client ID (optional: the pod's AZURE_CLIENT_ID)" : 'Client ID *'}
+                                                    </label>
+                                                    <input id="entraClientId" type="text" autoComplete="off" value={entra.clientId} onChange={(e) => setEntraField('clientId', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm" />
+                                                    <FieldError error={errors.entra_clientId} />
+                                                </div>
+                                                {entra.method === 'client_secret' && (
+                                                    <div>
+                                                        <label htmlFor="entraClientSecret" className="block text-sm font-medium text-secondary mb-1">Client secret{!entraStored.clientSecret && ' *'}</label>
+                                                        {model && <StoredMark testId="entra-stored-clientSecret" stored={entraStored.clientSecret} />}
+                                                        <input id="entraClientSecret" type="password" autoComplete="new-password" value={entra.clientSecret} onChange={(e) => setEntraField('clientSecret', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm" placeholder={entraStored.clientSecret ? 'Stored. Leave empty to keep it.' : ''} />
+                                                        <FieldError error={errors.entra_clientSecret} />
+                                                    </div>
+                                                )}
+                                                {entra.method === 'client_certificate' && (
+                                                    <div>
+                                                        <label htmlFor="entraCertificate" className="block text-sm font-medium text-secondary mb-1">Certificate and private key (PEM){!entraStored.certificate && ' *'}</label>
+                                                        {model && <StoredMark testId="entra-stored-certificate" stored={entraStored.certificate} />}
+                                                        <textarea id="entraCertificate" autoComplete="off" spellCheck={false} rows={6} value={entra.certificate} onChange={(e) => setEntraField('certificate', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-xs" placeholder={entraStored.certificate ? 'Stored. Leave empty to keep it.' : '-----BEGIN CERTIFICATE-----\n…\n-----BEGIN PRIVATE KEY-----\n…'} />
+                                                        <FieldError error={errors.entra_certificate} />
+                                                    </div>
+                                                )}
+                                                <div>
+                                                    <label htmlFor="entraAuthorityHost" className="block text-sm font-medium text-secondary mb-1">Cloud</label>
+                                                    <select id="entraAuthorityHost" value={entra.authorityHost} onChange={(e) => setEntraField('authorityHost', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 text-sm">
+                                                        <option value="">Global (login.microsoftonline.com)</option>
+                                                        {ENTRA_AUTHORITY_HOSTS.slice(1).map(h => <option key={h} value={h}>{h}</option>)}
+                                                    </select>
+                                                    <FieldError error={errors.entra_authorityHost} />
+                                                </div>
+                                                <div>
+                                                    <label htmlFor="entraScope" className="block text-sm font-medium text-secondary mb-1">Scope (optional)</label>
+                                                    <input id="entraScope" type="text" autoComplete="off" value={entra.scope} onChange={(e) => setEntraField('scope', e.target.value)} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm" placeholder="https://cognitiveservices.azure.com/.default" />
+                                                    <FieldError error={errors.entra_scope} />
+                                                </div>
                                             </div>
                                         )}
 
-                                        {/* A model of another provider stored with a GCP
-                                            service account: the gateway uses one for Vertex AI only. */}
-                                        {!isVertex && authType === 'gcp_service_account' && (
+                                        {/* Entra ID is a sign-in of Azure models only. */}
+                                        {effectiveAuthType === 'azure_ad' && !isEntra && !isCatalog && (
                                             <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-secondary">
-                                                The gateway signs in with a Google Cloud service account for Vertex AI only. Choose another authentication type for provider &quot;{provider}&quot;.
+                                                The gateway signs in with Microsoft Entra ID for Azure OpenAI and Azure AI Foundry models only. Choose another authentication type for provider &quot;{provider}&quot;.
+                                            </div>
+                                        )}
+
+                                        {/* A model stored with a GCP service account where the
+                                            gateway cannot use one. */}
+                                        {!isCatalog && !offersServiceAccount(provider, mode) && authType === 'gcp_service_account' && (
+                                            <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-secondary">
+                                                The gateway signs in with a Google Cloud service account for Vertex AI models and Google Cloud Speech-to-Text (Audio Transcription) models only. Choose another authentication type for provider &quot;{provider}&quot; in this mode.
+                                            </div>
+                                        )}
+
+                                        {/* Google Cloud Speech-to-Text: the API key, or the
+                                            model's own service account (handled as Vertex
+                                            AI's), and where long audio is staged. */}
+                                        {isGoogleStt && (
+                                            <div className="space-y-3" data-testid="google-stt-credential">
+                                                <div data-testid="google-stt-long-audio" className="p-3 bg-sky-500/10 border border-sky-500/20 rounded-lg text-xs text-secondary">
+                                                    <strong>Google Cloud Speech-to-Text</strong> — audio of up to about one minute and 10 MB is recognised directly, with the API key or with the service account. Longer or larger audio is uploaded to the staging bucket below, recognised from there and then deleted: that needs both the staging bucket and the GCP Service Account authentication (Cloud Storage takes no API key). With an API key alone, long audio is refused and short audio works. The service account needs <code>Cloud Speech Client</code> and, on the bucket, <code>Storage Object Admin</code>.
+                                                </div>
+                                                {effectiveAuthType === 'gcp_service_account' && (
+                                                    <>
+                                                        {gcpCredentialStored ? (
+                                                            <p className="text-xs text-secondary">
+                                                                A service account key is stored for this model. Leave the key field empty to keep it: only what you change is saved.
+                                                            </p>
+                                                        ) : model ? (
+                                                            <p className="text-xs text-amber-700">
+                                                                No service account key is stored for this model. It can be saved disabled without one; to enable it, enter the key.
+                                                            </p>
+                                                        ) : null}
+                                                        <ServiceAccountKeyField value={gcpCredential.credentialsJson} onChange={(value) => setGcpField('credentialsJson', value)} stored={gcpCredentialStored} required={enabled} showStored={!!model} error={errors.gcpCredentialsJson} />
+                                                    </>
+                                                )}
+                                                <div>
+                                                    <label htmlFor="gcsStagingBucket" className="block text-sm font-medium text-secondary mb-1">Speech-to-Text staging bucket</label>
+                                                    <input id="gcsStagingBucket" type="text" autoComplete="off" value={stagingBucket} onChange={(e) => { setStagingBucket(e.target.value); setErrors(prev => ({ ...prev, gcsStagingBucket: undefined })); }} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 text-sm" placeholder="my-stt-staging" />
+                                                    <p className="mt-1 text-xs text-muted">The name of a Cloud Storage bucket (not a gs:// URL), saved as <code>gcs_staging_bucket</code> in the model metadata. Needed only for audio over about one minute or 10 MB; leave empty otherwise.</p>
+                                                    <FieldError error={errors.gcsStagingBucket} />
+                                                </div>
                                             </div>
                                         )}
 
@@ -2646,12 +2982,8 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                     <p className="mt-1 text-xs text-muted">A region such as europe-west4, or global, us or eu. The gateway has no default location.</p>
                                                     <FieldError error={errors.gcpLocation} />
                                                 </div>
-                                                <div>
-                                                    <label htmlFor="gcpCredentialsJson" className="block text-sm font-medium text-secondary mb-1">Service account JSON key{enabled && !gcpCredentialStored && ' *'}</label>
-                                                    {model && <StoredMark testId="gcp-stored-credentialsJson" stored={gcpCredentialStored} />}
-                                                    <textarea id="gcpCredentialsJson" autoComplete="off" spellCheck={false} value={gcpCredential.credentialsJson} onChange={(e) => setGcpField('credentialsJson', e.target.value)} rows={6} className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-xs" placeholder={gcpCredentialStored ? 'Stored. Leave empty to keep it.' : '{"type": "service_account", "project_id": "...", ...}'} />
-                                                    <FieldError error={errors.gcpCredentialsJson} />
-                                                </div>
+                                                <ServiceAccountKeyField value={gcpCredential.credentialsJson} onChange={(value) => setGcpField('credentialsJson', value)} stored={gcpCredentialStored} required={enabled} showStored={!!model} error={errors.gcpCredentialsJson} />
+                                                <BatchStagingFields scheme="gs" value={vertexBatch} onChange={setBatchField} errors={errors} />
                                             </div>
                                         )}
 
@@ -2789,7 +3121,7 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm"
                                                 placeholder={'{\n  "team": "platform"\n}'}
                                             />
-                                            <p className="text-xs text-muted mt-1">JSON object of custom metadata attached to logs for this model.</p>
+                                            <p className="text-xs text-muted mt-1">JSON object of custom metadata attached to logs for this model.{isGoogleStt && ' The Speech-to-Text staging bucket is set in its own field above, not here.'}</p>
                                         </div>
                                     </div>
                                 )}
@@ -3279,10 +3611,16 @@ const LLModelForm: React.FC<LLModelFormProps> = ({ model, onClose, onSave, varia
                                                 className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 font-mono text-sm"
                                                 placeholder="temperature, top_p, presence_penalty, frequency_penalty"
                                             />
-                                            <p className="text-xs text-muted mt-1">
-                                                Parameters the gateway removes from every request to this model, comma-separated. The list
-                                                always applies. Supports nested fields like{' '}
-                                                <code className="bg-surface-raised px-1 rounded">tools[*].input_examples</code>.
+                                            <p className="text-xs text-muted mt-1" data-testid="model-drop-list-help">
+                                                Fields the gateway removes from every request to this model, comma-separated. The list
+                                                always applies. Each entry is a parameter (
+                                                <code className="bg-surface-raised px-1 rounded">logit_bias</code>), a field of a
+                                                nested object (<code className="bg-surface-raised px-1 rounded">metadata.trace</code>)
+                                                or a field of every element of an array (
+                                                <code className="bg-surface-raised px-1 rounded">tools[*].input_examples</code>):
+                                                keys of letters, digits, <code className="bg-surface-raised px-1 rounded">_</code> and{' '}
+                                                <code className="bg-surface-raised px-1 rounded">-</code>, joined by dots. Any other form
+                                                is refused on save.
                                             </p>
                                         </div>
 

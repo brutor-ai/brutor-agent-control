@@ -90,8 +90,8 @@ pub enum Selector {
     },
     Window {
         ai_system_id: String,
-        from: chrono::DateTime<chrono::Utc>,
-        to: chrono::DateTime<chrono::Utc>,
+        from: brutor_time::UtcDateTime,
+        to: brutor_time::UtcDateTime,
     },
 }
 
@@ -112,8 +112,8 @@ impl Selector {
                 to,
             } => json!({
                 "ai_system_id": ai_system_id,
-                "from": from.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                "to": to.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "from": from.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
+                "to": to.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
             }),
         }
     }
@@ -226,19 +226,21 @@ async fn select(pool: &PgPool, tenant: &str, sel: &Selector) -> Result<Vec<Row>,
     let cap = MAX_BUNDLE_RECORDS as i64 + 1;
     let rows: Vec<Row> = match sel {
         Selector::RecordIds { record_ids } => {
-            sqlx::query_as(&format!(
+            // The text is built from constants only; every value is bound.
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLS} FROM action_records WHERE tenant_id = $1 AND record_id = ANY($2) ORDER BY seq"
-            ))
+            )))
             .bind(tenant)
             .bind(record_ids)
             .fetch_all(pool)
             .await?
         }
         Selector::Run { root_task_id } => {
-            sqlx::query_as(&format!(
+            // The text is built from constants only; every value is bound.
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLS} FROM action_records WHERE tenant_id = $1 AND root_task_id = $2 \
                  ORDER BY seq LIMIT $3"
-            ))
+            )))
             .bind(tenant)
             .bind(root_task_id)
             .bind(cap)
@@ -250,10 +252,11 @@ async fn select(pool: &PgPool, tenant: &str, sel: &Selector) -> Result<Vec<Row>,
             from,
             to,
         } => {
-            sqlx::query_as(&format!(
+            // The text is built from constants only; every value is bound.
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLS} FROM action_records WHERE tenant_id = $1 AND ai_system_id = $2 \
                  AND timestamp >= $3 AND timestamp < $4 ORDER BY seq LIMIT $5"
-            ))
+            )))
             .bind(tenant)
             .bind(ai_system_id)
             .bind(from)
@@ -293,9 +296,10 @@ async fn close(
         if frontier.is_empty() {
             break;
         }
-        let found: Vec<Row> = sqlx::query_as(&format!(
+        // The text is built from constants only; every value is bound.
+        let found: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ROW_COLS} FROM action_records WHERE tenant_id = $1 AND record_id = ANY($2)"
-        ))
+        )))
         .bind(tenant)
         .bind(&frontier)
         .fetch_all(pool)
@@ -500,7 +504,8 @@ pub async fn build(pool: &PgPool, req: &BundleRequest) -> Result<BuiltBundle, Bu
         bundle_id: bundle_id.clone(),
         root_record_id,
         selector: req.selector.to_json(),
-        produced_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        produced_at: brutor_time::UtcDateTime::now()
+            .to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
         issuer: key::issuer(),
         log_id: log_id.clone(),
         framework_id: req.framework_id.clone(),
@@ -608,9 +613,10 @@ pub async fn build(pool: &PgPool, req: &BundleRequest) -> Result<BuiltBundle, Bu
             minted: m,
             entry_kind: "disclosure",
             ref_id: Some(id.clone()),
+            once_per_action: false,
         });
     }
-    let sealed = store::seal_items(pool, tenant, &items, &signing).await?;
+    let sealed = store::seal_items(pool, tenant, &items, signing.as_ref()).await?;
     let bundle_sealed = &sealed[0];
 
     if let (Some(aud), Some(id), Some(ds)) = (&req.audience, &disclosure_id, sealed.get(1)) {
@@ -701,11 +707,11 @@ fn fyi_record(
     catalog_version: &Option<String>,
     refs: Vec<Reference>,
 ) -> Result<Minted, BundleApiError> {
-    let now = chrono::Utc::now();
+    let now = brutor_time::UtcDateTime::now();
     let mut b = RecordBuilder::new(
         format!("{record_type}/{bundle_id}"),
         tenant,
-        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        now.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
     );
     b.kind = kind::FYI.into();
     b.verdict = verdict::RECORDED.into();

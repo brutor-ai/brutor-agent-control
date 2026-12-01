@@ -33,6 +33,7 @@ signal; deliberately not a weighted score).
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -46,6 +47,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from app.constants.integrations import ITEM_SOURCE_PATTERN
 from app.database import Base
 
 # ── Vocabulary ──────────────────────────────────────────────────────────
@@ -83,6 +85,32 @@ INBOX_CATEGORIES = (
     # the ledger observed (undeclared dependency, unaccepted caller,
     # grant/edge mismatch, role mismatch, stale contract pin, …).
     "composition",
+    # Identity findings: a gate exception about to expire, or lapsed; a
+    # credential below its policy, a key in production, a credential seen
+    # from a new network or client or from two networks at once.
+    "identity",
+    # A finding a partner posted through an integration credential.
+    "external_finding",
+    # An integration credential about to expire, expired, or suspended
+    # for abuse.
+    "integration",
+    # A delegate returned outcomes to a caller without a valid basis (the
+    # basis its contract asks for was missing or invalid), per caller and
+    # delegate per UTC day; raised whether or not the delegate counts basis
+    # deviations in its health.
+    "delegate_basis_nonconforming",
+    # Run policies: an audit-mode policy that would have refused steps (one
+    # item per policy per day), and a run at or near its history limit or
+    # whose history lost rows.
+    "run_policy",
+    # The daily cost roll-up of the audit log: a day not closed 48 hours
+    # after it ended, a closed day that gained rows late, and the audit
+    # prune held back by a day not rolled up.
+    "cost_rollup",
+    # A knowledge source whose permissions are read incompletely: a read
+    # the source refused for a missing OAuth scope or permission (raised and
+    # resolved by the KB Connector Sync).
+    "source_access",
     # Agent implementation checks: an unapproved release, a
     # declared name that does not match, a run with no release when one is
     # required, and the same release behaving like different software.
@@ -100,12 +128,17 @@ DISPOSITION_TRUE_POSITIVE = "true_positive"
 DISPOSITION_FALSE_POSITIVE = "false_positive"
 DISPOSITION_EXPECTED = "expected"
 DISPOSITION_FIXED = "fixed"
+#: What an administrator records when resolving an item.
 INBOX_DISPOSITIONS = (
     DISPOSITION_TRUE_POSITIVE,
     DISPOSITION_FALSE_POSITIVE,
     DISPOSITION_EXPECTED,
     DISPOSITION_FIXED,
 )
+#: What only Brutor records: the reminder of an integration credential that
+#: ran out before anyone rotated or renewed it is resolved as `expired`.
+DISPOSITION_EXPIRED = "expired"
+SYSTEM_DISPOSITIONS = (DISPOSITION_EXPIRED,)
 
 EVENT_CREATED = "created"
 EVENT_REOCCURRED = "reoccurred"
@@ -175,6 +208,23 @@ class AssuranceInboxItem(Base):
     resolved_at = Column(DateTime(timezone=True), nullable=True)
     resolved_by = Column(String(255), nullable=True)
 
+    #: Who raised the item: NULL = Brutor; `external:<source_name>` = a
+    #: partner, through its integration credential.
+    source = Column(
+        String(64),
+        nullable=True,
+        comment="NULL = raised by Brutor; external:<source_name> = posted by a partner",
+    )
+    #: A partner item of a source whose policy does not affect health: shown
+    #: and notified, never counted in health or review debt.
+    health_exempt = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="TRUE = never counts toward health or review debt (a partner source's policy)",
+    )
+
     __table_args__ = (
         CheckConstraint(
             "severity IN ('info','warning','critical')",
@@ -186,7 +236,7 @@ class AssuranceInboxItem(Base):
         ),
         CheckConstraint(
             "disposition IS NULL OR disposition IN "
-            "('true_positive','false_positive','expected','fixed')",
+            "('true_positive','false_positive','expected','fixed','expired')",
             name="ck_inbox_disposition",
         ),
         # The dedup upsert target lives in the migration as a PARTIAL
@@ -206,14 +256,33 @@ class AssuranceInboxItem(Base):
         ),
         Index("ix_inbox_triage", "tenant_id", "state", "severity", "last_seen_at"),
         Index("ix_inbox_system", "tenant_id", "ai_system_id", "state"),
+        CheckConstraint(
+            f"source IS NULL OR source ~ '{ITEM_SOURCE_PATTERN}'", name="ck_inbox_source"
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "NOT health_exempt OR source IS NOT NULL", name="ck_inbox_health_exempt_external"
+        ),
+        # The per-source open-item quota.
+        Index(
+            "ix_inbox_source_open",
+            "tenant_id",
+            "source",
+            postgresql_where=text("source IS NOT NULL AND state <> 'resolved'"),
+            sqlite_where=text("source IS NOT NULL AND state <> 'resolved'"),
+        ),
     )
 
     def to_dict(self) -> dict:
+        from app.composition.inbox import INBOX_CATEGORY_REGISTRY
+
+        registered = INBOX_CATEGORY_REGISTRY.get(self.category)
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
             "ai_system_id": self.ai_system_id,
             "category": self.category,
+            # The title of an extension category; None for a built-in one.
+            "category_title": registered.title if registered else None,
             "severity": self.severity,
             "fingerprint": self.fingerprint,
             "title": self.title,
@@ -229,6 +298,8 @@ class AssuranceInboxItem(Base):
             "resolution_note": self.resolution_note,
             "resolved_at": _iso(self.resolved_at),
             "resolved_by": self.resolved_by,
+            "source": self.source,
+            "health_exempt": bool(self.health_exempt),
         }
 
 

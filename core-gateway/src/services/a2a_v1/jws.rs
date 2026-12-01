@@ -112,6 +112,10 @@ pub enum JwsError {
     SignatureMismatch,
     /// Signing key is malformed.
     BadSigningKey(String),
+    /// The signature is refused before any key is tried, or no trusted key
+    /// may verify it (a forbidden header, no or an unknown `kid`, a key of
+    /// the wrong type or curve, a weak RSA key).
+    Refused(String),
 }
 
 impl std::fmt::Display for JwsError {
@@ -128,7 +132,7 @@ impl std::fmt::Display for JwsError {
                 write!(f, "Ed25519 public key must be 32 bytes, got {n}")
             }
             JwsError::UnsupportedAlgorithm(alg) => {
-                write!(f, "Unsupported JWS alg {alg:?}; A2A requires EdDSA")
+                write!(f, "Unsupported JWS alg {alg:?} for an Agent Card signature")
             }
             JwsError::UnexpectedTyp(typ) => {
                 write!(
@@ -143,6 +147,7 @@ impl std::fmt::Display for JwsError {
                 )
             }
             JwsError::BadSigningKey(s) => write!(f, "Bad signing key: {s}"),
+            JwsError::Refused(s) => write!(f, "Signature refused: {s}"),
         }
     }
 }
@@ -233,10 +238,10 @@ pub fn verify_card(
     if protected.alg != ALG_ED25519 {
         return Err(JwsError::UnsupportedAlgorithm(protected.alg.to_string()));
     }
-    if let Some(typ) = protected.typ.as_deref() {
-        if typ != TYP_HEADER {
-            return Err(JwsError::UnexpectedTyp(typ.to_string()));
-        }
+    if let Some(typ) = protected.typ.as_deref()
+        && typ != TYP_HEADER
+    {
+        return Err(JwsError::UnexpectedTyp(typ.to_string()));
     }
 
     let payload = canonical_payload(card)?;
@@ -260,6 +265,193 @@ pub fn verify_card(
     verifying_key
         .verify_strict(&signing_input, &sig)
         .map_err(|_| JwsError::SignatureMismatch)
+}
+
+// =============================================================================
+// Verification of any card, with a trusted key set
+// =============================================================================
+
+/// The algorithms an Agent Card signature may use, and the key type (and
+/// curve) each needs: the A2A specification names ES256 and RS256; a
+/// partner may sign with any of these. The control plane verifies the same
+/// set with the same rules (`app/services/a2a/card_signing.py`).
+pub const CARD_ALGORITHMS: [(&str, &str, Option<&str>); 9] = [
+    ("EdDSA", "OKP", Some("Ed25519")),
+    ("ES256", "EC", Some("P-256")),
+    ("ES384", "EC", Some("P-384")),
+    ("RS256", "RSA", None),
+    ("RS384", "RSA", None),
+    ("RS512", "RSA", None),
+    ("PS256", "RSA", None),
+    ("PS384", "RSA", None),
+    ("PS512", "RSA", None),
+];
+
+/// The least size of an RSA key, in bits.
+pub const MIN_RSA_BITS: usize = 2048;
+
+/// Header parameters that bring a key, a key reference other than `jku`, or
+/// a critical extension: refused before any key is tried.
+const FORBIDDEN_HEADERS: [&str; 5] = ["jwk", "x5c", "x5u", "crit", "b64"];
+
+fn refused(reason: impl Into<String>) -> JwsError {
+    JwsError::Refused(reason.into())
+}
+
+/// The RFC 8785 bytes a signature over `document` covers: the document
+/// without its `signatures` member.
+pub fn document_payload(document: &serde_json::Value) -> Result<Vec<u8>, JwsError> {
+    let mut value = document.clone();
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("signatures");
+    }
+    canonicalize(&value).map_err(|e| JwsError::Canonicalize(e.to_string()))
+}
+
+/// Check that `jwk` is a public signing key that may verify `alg`.
+fn key_for(jwk: &serde_json::Value, alg: &str) -> Result<jsonwebtoken::DecodingKey, JwsError> {
+    let kid = jwk.get("kid").and_then(|k| k.as_str()).unwrap_or_default();
+    let (_, kty, crv) = CARD_ALGORITHMS
+        .iter()
+        .find(|(a, _, _)| *a == alg)
+        .ok_or_else(|| JwsError::UnsupportedAlgorithm(alg.to_string()))?;
+    if jwk.get("kty").and_then(|v| v.as_str()) != Some(kty) {
+        return Err(refused(format!(
+            "the key {kid:?} is not {kty}, and {alg} needs {kty}"
+        )));
+    }
+    if let Some(crv) = crv
+        && jwk.get("crv").and_then(|v| v.as_str()) != Some(crv)
+    {
+        return Err(refused(format!(
+            "the key {kid:?} is not on {crv}, and {alg} needs it"
+        )));
+    }
+    if let Some(key_alg) = jwk.get("alg")
+        && key_alg.as_str() != Some(alg)
+    {
+        return Err(refused(format!(
+            "the key {kid:?} is for {key_alg}, not {alg}"
+        )));
+    }
+    if jwk.get("use").is_some_and(|u| u.as_str() != Some("sig")) {
+        return Err(refused(format!("the key {kid:?} is not a signing key")));
+    }
+    if let Some(ops) = jwk.get("key_ops")
+        && !ops
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(|o| o.as_str() == Some("verify")))
+    {
+        return Err(refused(format!("the key {kid:?} may not verify")));
+    }
+    if ["d", "p", "q", "dp", "dq", "qi", "k"]
+        .iter()
+        .any(|m| jwk.get(m).is_some())
+    {
+        return Err(refused(format!("the key {kid:?} is not a public key")));
+    }
+    if *kty == "RSA" {
+        let n = jwk
+            .get("n")
+            .and_then(|n| n.as_str())
+            .and_then(|n| B64URL.decode(n).ok())
+            .ok_or_else(|| refused(format!("the key {kid:?} has no RSA modulus")))?;
+        let bits = n
+            .iter()
+            .position(|b| *b != 0)
+            .map_or(0, |i| (n.len() - i) * 8 - n[i].leading_zeros() as usize);
+        if bits < MIN_RSA_BITS {
+            return Err(refused(format!(
+                "the key {kid:?} is RSA of {bits} bits; at least {MIN_RSA_BITS} are required"
+            )));
+        }
+    }
+    let parsed: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk.clone())
+        .map_err(|e| refused(format!("the key {kid:?} is not a valid JWK: {e}")))?;
+    jsonwebtoken::DecodingKey::from_jwk(&parsed)
+        .map_err(|e| refused(format!("the key {kid:?} is not usable: {e}")))
+}
+
+/// Verify one signature over `document` (the card as served: JSON, its
+/// `signatures` member left out of the payload) with one of `keys`, the
+/// public JWKs of a key set the verifier trusts. Returns the key id it
+/// verified with.
+///
+/// The algorithm is the protected header's and must be the key's own: an
+/// EC key verifies only the ES algorithm of its curve, an RSA key of at
+/// least 2048 bits only RS or PS, an OKP key only EdDSA. `none`, an HMAC
+/// algorithm, a header that brings a key (`jwk`, `x5c`) or a key reference
+/// other than `jku` (`x5u`), a critical header, an unprotected header that
+/// repeats a protected parameter, and a missing or unknown `kid` are refused.
+pub fn verify_document(
+    document: &serde_json::Value,
+    signature: &AgentCardSignature,
+    keys: &[serde_json::Value],
+) -> Result<String, JwsError> {
+    let header_bytes = B64URL
+        .decode(signature.protected.as_bytes())
+        .map_err(|e| JwsError::BadProtectedHeader(format!("base64url: {e}")))?;
+    let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+        .map_err(|e| JwsError::BadProtectedHeader(format!("json: {e}")))?;
+    let alg = header
+        .get("alg")
+        .and_then(|a| a.as_str())
+        .unwrap_or_default();
+    let Some((_, _, _)) = CARD_ALGORITHMS.iter().find(|(a, _, _)| *a == alg) else {
+        return Err(JwsError::UnsupportedAlgorithm(alg.to_string()));
+    };
+    if let Some(bad) = FORBIDDEN_HEADERS.iter().find(|h| header.contains_key(**h)) {
+        return Err(refused(format!("the header carries {bad}")));
+    }
+    if let Some(unprotected) = &signature.header {
+        let repeats = unprotected.keys().any(|k| {
+            header.contains_key(k)
+                || ["alg", "kid", "jku", "typ"].contains(&k.as_str())
+                || FORBIDDEN_HEADERS.contains(&k.as_str())
+        });
+        if repeats {
+            return Err(refused(
+                "the unprotected header repeats or carries a protected parameter",
+            ));
+        }
+    }
+    let kid = header
+        .get("kid")
+        .and_then(|k| k.as_str())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| refused("the header names no key id (kid)"))?;
+    let matching: Vec<&serde_json::Value> = keys
+        .iter()
+        .filter(|k| k.get("kid").and_then(|v| v.as_str()) == Some(kid))
+        .collect();
+    let jwk = match matching.as_slice() {
+        [one] => *one,
+        [] => return Err(refused(format!("no trusted key has the id {kid:?}"))),
+        _ => {
+            return Err(refused(format!(
+                "the trusted key set has more than one key {kid:?}"
+            )));
+        }
+    };
+    let key = key_for(jwk, alg)?;
+    let algorithm: jsonwebtoken::Algorithm = alg
+        .parse()
+        .map_err(|_| JwsError::UnsupportedAlgorithm(alg.to_string()))?;
+    let payload_b64 = B64URL.encode(document_payload(document)?);
+    let signing_input = format!("{}.{payload_b64}", signature.protected);
+    B64URL
+        .decode(signature.signature.as_bytes())
+        .map_err(|e| JwsError::BadSignatureEncoding(e.to_string()))?;
+    match jsonwebtoken::crypto::verify(
+        &signature.signature,
+        signing_input.as_bytes(),
+        &key,
+        algorithm,
+    ) {
+        Ok(true) => Ok(kid.to_string()),
+        Ok(false) => Err(JwsError::SignatureMismatch),
+        Err(e) => Err(refused(format!("the signature does not verify: {e}"))),
+    }
 }
 
 /// Extract the `kid` value from a signature's protected header.
@@ -583,5 +775,104 @@ mod tests {
         let sig_2 = sign_card(&card, &sk, "tenant-1").expect("sign 2");
         assert_eq!(sig_1.signature, sig_2.signature);
         assert_eq!(sig_1.protected, sig_2.protected);
+    }
+
+    /// The cross-language vector the control plane writes
+    /// (`tests/test_a2a_card_signing.py`): its tenant-signed card (ES256,
+    /// RFC 8785 payload, JWS per published key) and partner cards of every
+    /// algorithm family verify here with the same key sets, and each forgery
+    /// (a tampered body, `none`, a wrong key, an RSA header on an EC key) is
+    /// refused here as it is there.
+    #[test]
+    fn a2a_card_signature_vector() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/a2a_card_signatures.json");
+        let vector: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("vector")).expect("json");
+        let cases = vector["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 12);
+        for case in cases {
+            let card = &case["card"];
+            let keys = case["keys"].as_array().expect("keys");
+            let signatures: Vec<AgentCardSignature> =
+                serde_json::from_value(card["signatures"].clone()).expect("signatures");
+            let verified = signatures
+                .iter()
+                .any(|sig| verify_document(card, sig, keys).is_ok());
+            assert_eq!(
+                verified,
+                case["verifies"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    fn signed_value(
+        alg_header: serde_json::Value,
+        key_jwk: serde_json::Value,
+    ) -> (
+        serde_json::Value,
+        AgentCardSignature,
+        Vec<serde_json::Value>,
+    ) {
+        let card = serde_json::json!({"name": "c", "description": "d", "version": "1"});
+        let sig = AgentCardSignature {
+            protected: B64URL.encode(serde_json::to_vec(&alg_header).unwrap()),
+            signature: B64URL.encode([0u8; 64]),
+            header: None,
+        };
+        (card, sig, vec![key_jwk])
+    }
+
+    #[test]
+    fn verify_document_refuses_before_any_key_is_tried() {
+        let ec = serde_json::json!({"kty": "EC", "crv": "P-256", "x": "AA", "y": "AA", "kid": "k"});
+        for (header, want) in [
+            (
+                serde_json::json!({"alg": "none", "kid": "k"}),
+                "Unsupported",
+            ),
+            (
+                serde_json::json!({"alg": "HS256", "kid": "k"}),
+                "Unsupported",
+            ),
+            (
+                serde_json::json!({"alg": "ES256", "kid": "k", "jwk": {}}),
+                "jwk",
+            ),
+            (
+                serde_json::json!({"alg": "ES256", "kid": "k", "x5u": "https://x"}),
+                "x5u",
+            ),
+            (
+                serde_json::json!({"alg": "ES256", "kid": "k", "crit": ["b64"]}),
+                "crit",
+            ),
+            (serde_json::json!({"alg": "ES256"}), "no key id"),
+            (
+                serde_json::json!({"alg": "ES256", "kid": "other"}),
+                "no trusted key",
+            ),
+            (serde_json::json!({"alg": "RS256", "kid": "k"}), "needs RSA"),
+            (serde_json::json!({"alg": "ES384", "kid": "k"}), "P-384"),
+        ] {
+            let (card, sig, keys) = signed_value(header.clone(), ec.clone());
+            let err = verify_document(&card, &sig, &keys).expect_err("refused");
+            assert!(err.to_string().contains(want), "{header}: {err}");
+        }
+    }
+
+    #[test]
+    fn verify_document_refuses_a_weak_or_private_key() {
+        let weak = serde_json::json!({"kty": "RSA", "n": B64URL.encode([0xffu8; 128]), "e": "AQAB", "kid": "k"});
+        let (card, sig, keys) = signed_value(serde_json::json!({"alg": "RS256", "kid": "k"}), weak);
+        let err = verify_document(&card, &sig, &keys).expect_err("weak");
+        assert!(err.to_string().contains("1024 bits"), "{err}");
+        let private = serde_json::json!({"kty": "EC", "crv": "P-256", "x": "AA", "y": "AA", "d": "AA", "kid": "k"});
+        let (card, sig, keys) =
+            signed_value(serde_json::json!({"alg": "ES256", "kid": "k"}), private);
+        let err = verify_document(&card, &sig, &keys).expect_err("private");
+        assert!(err.to_string().contains("not a public key"), "{err}");
     }
 }

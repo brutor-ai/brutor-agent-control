@@ -25,7 +25,6 @@ use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::call_chain::{asserted_root, derive_tenant_key};
 
 use crate::common;
 
@@ -88,17 +87,8 @@ pub(crate) async fn banned_tool_args(pool: &PgPool, t: &str, rg: &str) {
 }
 
 /// The `root_task_id` the gateway derives for this key's asserted run.
-pub(crate) fn run_root(state: &SharedState, t: &str, key: &str) -> String {
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), t);
-    let auth = format!("Bearer {key}");
-    let get = |n: &str| match n {
-        "authorization" => Some(auth.clone()),
-        "x-brutor-run-id" => Some(RUN.to_string()),
-        _ => None,
-    };
-    asserted_root(&get, &tenant_key)
-        .expect("an authenticated caller may assert its run")
-        .to_string()
+pub(crate) async fn run_root(state: &SharedState, t: &str, key: &str) -> String {
+    common::bearer_run_root(state, t, key, RUN).await
 }
 
 /// POST `body` to the chat route inside the asserted run; the response body.
@@ -110,8 +100,10 @@ pub(crate) async fn chat(
 ) -> (StatusCode, String) {
     let mut req =
         common::build_post_request("/v1/proxy/llm/chat/completions", body, Some(key), Some(t));
-    req.headers_mut()
-        .insert("x-brutor-run-id", RUN.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(RUN).parse().expect("run header"),
+    );
     let resp = common::build_llm_app(state.clone())
         .oneshot(req)
         .await
@@ -134,11 +126,15 @@ pub(crate) async fn sealed_block_row(
     );
     for _ in 0..160 {
         if let Some((root, current, Some(record))) =
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(&sql)
-                .bind(t)
-                .fetch_optional(pool)
-                .await
-                .expect("proxy_logs query")
+            // The test's own SQL text.
+            sqlx::query_as::<
+                _,
+                (Option<String>, Option<String>, Option<String>),
+            >(sqlx::AssertSqlSafe(&*sql))
+            .bind(t)
+            .fetch_optional(pool)
+            .await
+            .expect("proxy_logs query")
         {
             return (root, current, record);
         }
@@ -227,7 +223,7 @@ async fn an_input_guardrail_block_lands_on_its_run(pool: PgPool) {
     let key = topology(&pool, t, "rg-blk-in", 9871, &mock.uri()).await;
     banned_words_on(&pool, t, "rg-blk-in", true, false).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (status, _) = chat(
         &state,
@@ -254,7 +250,7 @@ async fn an_output_guardrail_block_lands_on_its_run(pool: PgPool) {
     let key = topology(&pool, t, "rg-blk-out", 9872, &mock.uri()).await;
     banned_words_on(&pool, t, "rg-blk-out", false, true).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (status, body) = chat(
         &state,
@@ -295,7 +291,7 @@ async fn a_streamed_output_guardrail_block_lands_on_its_run(pool: PgPool) {
     let key = topology(&pool, t, "rg-blk-stream", 9873, &mock.uri()).await;
     banned_words_on(&pool, t, "rg-blk-stream", false, true).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (status, body) = chat(
         &state,
@@ -336,7 +332,7 @@ async fn a_post_response_governance_block_lands_on_its_run(pool: PgPool) {
     let key = topology(&pool, t, "rg-blk-gov", 9874, &mock.uri()).await;
     banned_tool_args(&pool, t, "rg-blk-gov").await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (status, body) = chat(
         &state,
@@ -369,7 +365,7 @@ async fn a_streamed_post_response_governance_block_lands_on_its_run(pool: PgPool
     let key = topology(&pool, t, "rg-blk-sgov", 9875, &mock.uri()).await;
     banned_tool_args(&pool, t, "rg-blk-sgov").await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (status, body) = chat(
         &state,

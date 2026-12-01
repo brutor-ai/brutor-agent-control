@@ -7,16 +7,45 @@
 //! own customer, all opened by one requester. No per-run control can object.
 //! The count across runs can.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sqlx::PgPool;
 
+use brutor_gateway_core::services::encryption::EncryptionService;
+use brutor_gateway_core::services::encryption::keyring::{
+    self, Backends, Keyring, LocalBackend, MemorySink, rotation,
+};
 use brutor_gateway_core::services::{data_scope, record_reach};
 
 use crate::common;
 
 const T: &str = "tenant-reach";
 const SYS: &str = "sys-reach";
+const MASTER: &str = "record-reach-test-master-secret";
+
+fn enc() -> &'static EncryptionService {
+    static E: std::sync::LazyLock<EncryptionService> =
+        std::sync::LazyLock::new(|| EncryptionService::new(MASTER));
+    &E
+}
+
+/// Rotate `enc`'s keyring (it runs on `MASTER`'s bootstrap version): a
+/// second version becomes the encrypting one, the first still decrypts.
+/// Returns `(first, second)`.
+async fn rotate(enc: &EncryptionService) -> (String, String) {
+    let local = LocalBackend::new(MASTER.as_bytes()).unwrap();
+    let sink = MemorySink::new();
+    let now = keyring::now();
+    let mut doc = rotation::init_from_bootstrap(&local, &local, local.key_ref(), now, 0, &sink)
+        .await
+        .unwrap();
+    let first = doc.versions[0].kid.clone();
+    let second = rotation::activate(&mut doc, now, &sink).unwrap().unwrap();
+    let backends = Backends::new().with(std::sync::Arc::new(local));
+    let ring = Keyring::load(&doc, &backends, "test", &sink).await.unwrap();
+    enc.keyring().install(ring, now).unwrap();
+    (first, second)
+}
 
 async fn system(pool: &PgPool) {
     common::seed_tenant(pool, T).await;
@@ -55,7 +84,20 @@ async fn run(
     requester: Option<&str>,
     customer: &str,
     verdict: &str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
+) {
+    run_keyed(pool, enc(), run, requester, customer, verdict, at).await
+}
+
+/// [`run`], its reference made under `enc`'s keyring.
+async fn run_keyed(
+    pool: &PgPool,
+    enc: &EncryptionService,
+    run: &str,
+    requester: Option<&str>,
+    customer: &str,
+    verdict: &str,
+    at: UtcDateTime,
 ) {
     if let Some(r) = requester {
         sqlx::query(
@@ -71,16 +113,32 @@ async fn run(
         .await
         .unwrap();
     }
+    access(pool, enc, run, customer, verdict, at).await;
+}
+
+/// One access of run `run` to `customer`, its reference made under `enc`.
+async fn access(
+    pool: &PgPool,
+    enc: &EncryptionService,
+    run: &str,
+    customer: &str,
+    verdict: &str,
+    at: UtcDateTime,
+) {
+    let r = data_scope::record_ref(enc, T, "customer", customer).unwrap();
     sqlx::query(
         "INSERT INTO ai_system_record_access \
-            (id, tenant_id, ai_system_id, root_task_id, tool, scope_key, record_ref, verdict, mode, accessed_at) \
-         VALUES ($1, $2, $3, $4, 'crm_get_customer', 'customer', $5, $6, 'audit', $7)",
+            (id, tenant_id, ai_system_id, root_task_id, tool, scope_key, record_ref, \
+             record_ref_kid, record_refs, verdict, mode, accessed_at) \
+         VALUES ($1, $2, $3, $4, 'crm_get_customer', 'customer', $5, $6, $7, $8, 'audit', $9)",
     )
-    .bind(format!("ra-{run}"))
+    .bind(format!("ra-{}", ulid::Ulid::new()))
     .bind(T)
     .bind(SYS)
     .bind(run)
-    .bind(data_scope::record_ref(T, "customer", customer))
+    .bind(&r.hmac)
+    .bind(&r.kid)
+    .bind(json!(r.by_kid))
     .bind(verdict)
     .bind(at)
     .execute(pool)
@@ -112,7 +170,7 @@ async fn twenty_five_in_scope_runs_by_one_requester_are_one_finding(pool: PgPool
             Some("S7"),
             &format!("C{i:04}"),
             "in_scope",
-            now - Duration::minutes(20 * i),
+            now - SignedDuration::from_mins(20 * i),
         )
         .await;
     }
@@ -123,7 +181,7 @@ async fn twenty_five_in_scope_runs_by_one_requester_are_one_finding(pool: PgPool
             Some("S8"),
             &format!("C{i:04}"),
             "in_scope",
-            now - Duration::minutes(i),
+            now - SignedDuration::from_mins(i),
         )
         .await;
     }
@@ -156,7 +214,7 @@ async fn refused_attempts_count_and_leaving_out_the_requester_does_not_escape(po
             None,
             &format!("C{i:04}"),
             "out_of_scope",
-            now - Duration::minutes(i),
+            now - SignedDuration::from_mins(i),
         )
         .await;
     }
@@ -178,7 +236,7 @@ async fn accesses_outside_the_window_do_not_count_and_old_ones_are_pruned(pool: 
             None,
             &format!("C{i:04}"),
             "in_scope",
-            now - Duration::days(40),
+            now - brutor_time::days(40),
         )
         .await;
     }
@@ -188,7 +246,7 @@ async fn accesses_outside_the_window_do_not_count_and_old_ones_are_pruned(pool: 
         None,
         "C0100",
         "in_scope",
-        now - Duration::hours(1),
+        now - SignedDuration::from_hours(1),
     )
     .await;
     let (_, found) = record_reach::sweep(&pool, now).await;
@@ -200,4 +258,128 @@ async fn accesses_outside_the_window_do_not_count_and_old_ones_are_pruned(pool: 
             .await
             .unwrap();
     assert_eq!(left, 1, "only rows past retention are pruned");
+}
+
+/// Retention removes every row past it in the sweep, not one batch: a
+/// single batch per sweep left the rest behind for as long as accesses
+/// came in faster than a batch a sweep.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_prune_removes_every_row_past_retention_not_one_batch(pool: PgPool) {
+    system(&pool).await;
+    let now = crate::common::db_now();
+    sqlx::query(
+        "INSERT INTO ai_system_record_access \
+         (id, tenant_id, ai_system_id, root_task_id, tool, scope_key, verdict, mode, accessed_at) \
+         SELECT 'old-' || g, $1, $3, 'run-' || g, 't', 'customer', 'in_scope', 'audit', $2 \
+         FROM generate_series(1, 10001) g",
+    )
+    .bind(T)
+    .bind(now - brutor_time::days(40))
+    .bind(SYS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    record_reach::prune(&pool, now).await;
+    let (left,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ai_system_record_access WHERE tenant_id = $1")
+            .bind(T)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "every row past retention is pruned in the sweep");
+}
+
+/// A rotation inside a window: a record reached before it and again after
+/// it is one record, both for the cross-run reach and for a run's own
+/// `records_touched`; a new record still counts.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_record_reached_on_both_sides_of_a_rotation_is_one_record(pool: PgPool) {
+    system(&pool).await;
+    rule(&pool, "rrl-rot", "system", 2).await;
+    let now = crate::common::db_now();
+    let enc = EncryptionService::new(MASTER);
+    for (i, c) in ["C0001", "C0002"].iter().enumerate() {
+        run_keyed(
+            &pool,
+            &enc,
+            &format!("pre-{i}"),
+            None,
+            c,
+            "in_scope",
+            now - SignedDuration::from_hours(3 - i as i64),
+        )
+        .await;
+    }
+    access(
+        &pool,
+        &enc,
+        "spanning",
+        "C0001",
+        "in_scope",
+        now - SignedDuration::from_hours(3),
+    )
+    .await;
+    let (first, second) = rotate(&enc).await;
+    assert_ne!(first, second);
+    for (i, c) in ["C0001", "C0002"].iter().enumerate() {
+        run_keyed(
+            &pool,
+            &enc,
+            &format!("post-{i}"),
+            None,
+            c,
+            "in_scope",
+            now - SignedDuration::from_mins(30 - i as i64),
+        )
+        .await;
+    }
+    access(
+        &pool,
+        &enc,
+        "spanning",
+        "C0001",
+        "in_scope",
+        now - SignedDuration::from_mins(10),
+    )
+    .await;
+
+    let kids: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT record_ref_kid FROM ai_system_record_access WHERE tenant_id = $1 ORDER BY 1",
+    )
+    .bind(T)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kids.len(),
+        2,
+        "each row cites the version that made it: {kids:?}"
+    );
+
+    let (_, found) = record_reach::sweep(&pool, now).await;
+    assert_eq!(
+        found, 0,
+        "two records, reached on both sides of the rotation"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let facts = data_scope::load_run_facts(&mut conn, T, "spanning")
+        .await
+        .unwrap();
+    assert_eq!(facts.records_touched, 1);
+    drop(conn);
+
+    run_keyed(
+        &pool,
+        &enc,
+        "post-new",
+        None,
+        "C0003",
+        "in_scope",
+        now - SignedDuration::from_mins(5),
+    )
+    .await;
+    let (_, found) = record_reach::sweep(&pool, now).await;
+    assert_eq!(found, 1);
+    let events = reach_events(&pool).await;
+    assert_eq!(events[0].2["distinct_records"], 3);
 }

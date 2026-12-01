@@ -1,0 +1,98 @@
+# NVIDIA SkillSpector 2.13.7 (Apache-2.0, https://github.com/NVIDIA/SkillSpector,
+# tag v2.13.7, commit c323ad4c43e3c8f2de051572cc25b2711d11e648) and every
+# package it installs on Linux (amd64 and arm64, Python 3.14), exactly: the
+# resolution of `pip install skillspector==2.13.7` for the runner's Python
+# (3.14.10, python:3.14-slim-bookworm), binary wheels only, recorded name by
+# name, pip itself left out. The image installs it with --no-deps
+# --require-hashes --only-binary=:all: from constraints.hashes.txt (python3
+# scripts/hash_pins.py write skill-runner/scanners/skillspector/constraints.txt)
+# into a virtual environment of its own, /opt/scanners/skillspector/venv.
+#
+# One dependency is not here: yara-python 4.5.4 (Apache-2.0), which PyPI
+# publishes for Python 3.14 as a source distribution only. It is pinned with
+# its hash in sdist.txt and built into a wheel in the image's build stage
+# `scanner-wheels` (skill-runner/Dockerfile), then installed with --no-deps
+# --no-index.
+#
+# Only the static analysers run (skill-runner/src/scan.rs): always --no-llm,
+# never --inspect-dependencies, --transitive, --mcp-registry, --baseline or
+# --use-shipped-baseline. The LLM client packages below (anthropic, openai,
+# langchain-*, boto3, google-auth) are the scanner's declared dependencies and
+# are installed, never called: the scan's sandbox has no network, and its
+# SC4 lookup of OSV.dev is given no time (SKILLSPECTOR_OSV_TIMEOUT=0), so it
+# never sends a request and reports the analysis as partial (incomplete).
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anthropic==2.14.0
+anyio==4.16.0
+boto3==1.44.11
+botocore==1.44.11
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+click==8.5.1
+cryptography==50.0.2
+distro==1.9.0
+docstring_parser==0.18.0
+google-auth==2.63.1
+h11==0.16.0
+httpcore2==2.16.2
+httpcore==1.0.9
+httpx2==2.16.2
+httpx==0.28.1
+idna==3.20
+jiter==0.19.0
+jmespath==1.1.0
+jsonpatch==1.48
+jsonpointer==3.12
+langchain-anthropic==1.7.12
+langchain-aws==1.10.0
+langchain-core==1.8.4
+langchain-openai==1.8.5
+langchain-protocol==0.0.22
+langgraph-checkpoint==4.3.2
+langgraph-prebuilt==1.1.3
+langgraph-sdk==0.4.14
+langgraph==1.2.24
+langsmith==0.16.2
+markdown-it-py==4.3.0
+mdurl==0.1.2
+numpy==2.5.5
+openai==3.59.0
+opentelemetry-api==1.45.2
+orjson==3.13.0
+ormsgpack==1.13.1
+packaging==26.4
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pycparser==3.12
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+python-dateutil==2.9.0.post0
+pywhatwgurl==0.1.1
+PyYAML==6.0.4
+regex==2026.5.9
+requests-toolbelt==1.0.0
+requests==2.34.2
+rich==15.0.0
+s3transfer==0.19.3
+shellingham==1.5.4
+six==1.17.0
+skillspector==2.13.7
+sniffio==1.3.1
+tenacity==9.2.1
+tiktoken==0.14.0
+tree-sitter-bash==0.25.1
+tree-sitter-javascript==0.25.0
+tree-sitter-typescript==0.23.2
+tree-sitter==0.25.2
+truststore==0.10.5
+typer==0.23.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+urllib3==2.8.0
+uuid_utils==0.19.0
+websockets==17.4
+xxhash==4.1.0
+zstandard==0.25.0

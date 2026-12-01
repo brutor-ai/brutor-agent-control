@@ -27,6 +27,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import GuardrailForm from '../components/guardrails/GuardrailForm';
+import { COMMUNITY_CHECK_SURFACES } from '../test/guardrails/checkSurfaces';
 
 const mockCreate = vi.fn().mockResolvedValue({ config: { id: 'gr-new' } });
 const mockUpdate = vi.fn().mockResolvedValue({ config: { id: 'gr-existing' } });
@@ -92,6 +93,7 @@ function renderForm(config: unknown = null) {
         <GuardrailForm
             config={config as never}
             providers={[]}
+            checkSurfaces={COMMUNITY_CHECK_SURFACES}
             onClose={vi.fn()}
             onSave={vi.fn().mockResolvedValue(undefined)}
         />,

@@ -33,7 +33,7 @@
  */
 
 import { ANALYSIS_LIMITS } from './argumentPolicyTypes';
-import { getRecord, getString } from './narrow';
+import { refusalCode } from './serverRefusal';
 
 const NOTHING_SENT = 'Nothing was sent.';
 
@@ -58,18 +58,12 @@ export function explainGatewayRefusal(text: string | null | undefined): string |
     return null;
 }
 
-/** The `error` of the Control Plane's answer (and of the gateway's) when a tenant's own signing key cannot be read. */
+/** The code of the Control Plane's refusal when a tenant's own signing key cannot be read. */
 export const TENANT_KEY_UNAVAILABLE = 'tenant_key_unavailable';
 
-/** Whether a response body says the tenant's own signing key cannot be read. */
-export function isTenantKeyUnavailableBody(body: unknown): boolean {
-    const detail = getRecord(body, 'detail') ?? body;
-    return getString(detail, 'error') === TENANT_KEY_UNAVAILABLE;
-}
-
-/** Whether a caught value (what the API client threw) says the tenant's own signing key cannot be read. */
-export function isTenantKeyUnavailable(error: unknown): boolean {
-    return isTenantKeyUnavailableBody(getRecord(error, 'details'));
+/** Whether a response body, or a caught value (what the API client threw), says the tenant's own signing key cannot be read. */
+export function isTenantKeyUnavailable(value: unknown): boolean {
+    return refusalCode(value) === TENANT_KEY_UNAVAILABLE;
 }
 
 export const TENANT_KEY_UNAVAILABLE_TEXT =

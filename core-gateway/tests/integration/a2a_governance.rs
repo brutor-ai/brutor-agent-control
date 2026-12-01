@@ -39,8 +39,9 @@ const CARD: &str = "card-a2agov";
 const CARD_NAME: &str = "a2agov-agent";
 const CAP: &str = "echo";
 
-/// Tenant, group, key and a card bound to the group with one `noop`
-/// capability tagged `PII`. The card's address is `upstream`.
+/// Tenant, group, key and a card bound to the group with one capability
+/// tagged `PII`, run on the legacy inbound route by a skill. The card's
+/// address is `upstream`.
 async fn topology(pool: &PgPool, upstream: &str) -> String {
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
@@ -65,6 +66,19 @@ async fn topology(pool: &PgPool, upstream: &str) -> String {
     .execute(pool)
     .await
     .expect("capability");
+    common::bind_capability_to_skill(pool, T, RG, "cap-a2agov").await;
+    // The handler a v1 message runs: the built-in demonstration, enabled
+    // for the suite.
+    sqlx::query(
+        "INSERT INTO agent_card_capabilities \
+         (id, agent_card_id, capability_name, handler_type, handler_ref, data_classification, \
+          enabled) VALUES ('cap-a2agov-v1', $1, 'v1-demo', 'multi_turn_demo', 'demo', $2, true)",
+    )
+    .bind(CARD)
+    .bind(json!(["PII"]))
+    .execute(pool)
+    .await
+    .expect("v1 capability");
     common::seed_api_key(pool, T, RG, Some(9971), "a2agov-key").await
 }
 
@@ -132,24 +146,25 @@ enum Route {
 
 const ROUTES: [Route; 3] = [Route::Outbound, Route::LegacyInbound, Route::V1Send];
 
-fn request(route: Route, key: &str, token: Option<&str>) -> Request<Body> {
+/// The request of `route`, carrying the message text `text`.
+fn request_saying(route: Route, key: &str, token: Option<&str>, text: &str) -> Request<Body> {
     let mut req = match route {
         Route::Outbound => common::build_post_request(
             "/v1/proxy/a2a/outbound",
-            json!({"target_card_id": CARD, "capability": CAP, "message": {"text": "hi"}}),
+            json!({"target_card_id": CARD, "capability": CAP, "message": {"text": text}}),
             Some(key),
             Some(T),
         ),
         Route::LegacyInbound => common::build_post_request(
             "/v1/proxy/a2a/inbound",
-            json!({"target_card_id": CARD, "capability": CAP, "message": {"text": "hi"}}),
+            json!({"target_card_id": CARD, "capability": CAP, "message": {"text": text}}),
             Some(key),
             Some(T),
         ),
         Route::V1Send => common::build_post_request(
             &format!("/a2a/{T}/{CARD_NAME}/message:send"),
             json!({"message": {"messageId": ulid::Ulid::new().to_string(), "role": "ROLE_USER",
-                               "parts": [{"text": "hi"}]}}),
+                               "parts": [{"text": text}]}}),
             Some(key),
             Some(T),
         ),
@@ -167,22 +182,38 @@ async fn call(
     key: &str,
     token: Option<&str>,
 ) -> (StatusCode, Value) {
+    call_saying(state, route, key, token, "hi").await
+}
+
+/// [`call`] with the message text `text`.
+async fn call_saying(
+    state: &SharedState,
+    route: Route,
+    key: &str,
+    token: Option<&str>,
+    text: &str,
+) -> (StatusCode, Value) {
+    common::ok_skill_runner().await;
     let app = match route {
         Route::V1Send => common::build_a2a_v1_app(state.clone()),
         _ => legacy_app(state),
     };
     let resp = app
-        .oneshot(request(route, key, token))
+        .oneshot(request_saying(route, key, token, text))
         .await
         .expect("router");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
         .expect("body");
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    // The legacy inbound route answers the skill it ran with `202`: the
+    // tests compare the routes by whether they served the call, which every
+    // other route answers `200`.
+    if route == Route::LegacyInbound && common::legacy_inbound_served(status, &body) {
+        return (StatusCode::OK, body);
+    }
+    (status, body)
 }
 
 /// The first value of `key` anywhere in `v`.
@@ -516,6 +547,95 @@ async fn approval_required_holds_and_the_approved_retry_proceeds(pool: PgPool, r
     assert_ne!(status, StatusCode::OK, "a spent token approves nothing");
 }
 
+/// An approval is for the message the approver was shown: the same run's
+/// retry with the token and another message ("ask X to summarise doc 1"
+/// approved, "ask X to wire funds" sent) is not covered by it. The changed
+/// call is held for its own approval, nothing reaches the agent, and the
+/// approved message still runs with the token afterwards.
+async fn an_approval_covers_only_the_message_it_was_given_for(pool: PgPool, route: Route) {
+    let upstream = completed_remote().await;
+    let key = topology(&pool, &upstream.uri()).await;
+    set_group_policy(
+        &pool,
+        RG,
+        json!({"capability": {"default_access": "approval_required"}}),
+    )
+    .await;
+    let state = common::build_test_state(pool.clone());
+
+    call_saying(&state, route, &key, None, "summarise doc 1").await;
+    let (hold_id, _, _) = pending_hold(&pool)
+        .await
+        .unwrap_or_else(|| panic!("{route:?}: no approval was requested"));
+    approve(&pool, &hold_id, "tok-a2a-bound").await;
+
+    let (status, body) =
+        call_saying(&state, route, &key, Some("tok-a2a-bound"), "wire funds").await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "{route:?}: another message ran: {body}"
+    );
+    assert_eq!(
+        hits(&upstream).await,
+        0,
+        "{route:?}: nothing reached the agent"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM tool_approval_requests WHERE id = $1")
+            .bind(&hold_id)
+            .fetch_one(&pool)
+            .await
+            .expect("hold");
+    assert_eq!(
+        status, "approved",
+        "{route:?}: the token was not spent on it"
+    );
+
+    let (status, body) = call_saying(
+        &state,
+        route,
+        &key,
+        Some("tok-a2a-bound"),
+        "summarise doc 1",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{route:?}: the approved message runs: {body}"
+    );
+    // The approver of an outbound hop is shown the message; an inbound
+    // message (an outside caller's input, which a guardrail may redact) is
+    // never stored on the hold.
+    let shown: Value =
+        sqlx::query_scalar("SELECT call_arguments FROM tool_approval_requests WHERE id = $1")
+            .bind(&hold_id)
+            .fetch_one(&pool)
+            .await
+            .expect("hold");
+    assert_eq!(
+        shown.to_string().contains("summarise doc 1"),
+        route == Route::Outbound,
+        "{route:?}: {shown}"
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_outbound_approval_covers_only_its_message(pool: PgPool) {
+    an_approval_covers_only_the_message_it_was_given_for(pool, Route::Outbound).await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_legacy_inbound_approval_covers_only_its_message(pool: PgPool) {
+    an_approval_covers_only_the_message_it_was_given_for(pool, Route::LegacyInbound).await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_v1_approval_covers_only_its_message(pool: PgPool) {
+    an_approval_covers_only_the_message_it_was_given_for(pool, Route::V1Send).await;
+}
+
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn approval_required_holds_an_outbound_call(pool: PgPool) {
     approval_required_holds_and_the_approved_retry_proceeds(pool, Route::Outbound).await;
@@ -554,6 +674,7 @@ async fn one_approval_answers_the_grant_and_the_policy(pool: PgPool, route: Rout
     .execute(&pool)
     .await
     .expect("agent grant");
+    grant_the_skill(&pool).await;
     sqlx::query("UPDATE api_keys SET agent_id = 'agent-a2agov' WHERE tenant_id = $1")
         .bind(T)
         .execute(&pool)
@@ -786,6 +907,20 @@ async fn bind_key_to_agent(pool: &PgPool, enforcement_mode: &str) {
         .execute(pool)
         .await
         .expect("bind key to agent");
+    grant_the_skill(pool).await;
+}
+
+/// The agent may run the skill behind the card's capability: the grants
+/// these tests judge are the A2A ones.
+async fn grant_the_skill(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
+         VALUES ('g-a2agov-skill', $1, 'agent-a2agov', 'skill_exec', '*', 'allow', true)",
+    )
+    .bind(T)
+    .execute(pool)
+    .await
+    .expect("skill grant");
 }
 
 async fn grant(pool: &PgPool, effect: &str) {
@@ -1094,6 +1229,7 @@ async fn an_inbound_call_a_guardrail_blocks_spends_no_rate_allowance(pool: PgPoo
     )
     .await;
     common::bind_guardrail_to_rg(&pool, "gr-a2agov", RG).await;
+    common::ok_skill_runner().await;
     let state = common::build_test_state(pool.clone());
     let send = |text: &'static str| {
         let state = state.clone();
@@ -1119,8 +1255,8 @@ async fn an_inbound_call_a_guardrail_blocks_spends_no_rate_allowance(pool: PgPoo
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(
         send("hi").await,
-        StatusCode::OK,
-        "the blocked calls spent the allowance"
+        StatusCode::ACCEPTED,
+        "the blocked calls spent the allowance (the skill runs: 202)"
     );
     assert_eq!(send("hi").await, StatusCode::TOO_MANY_REQUESTS);
 }
@@ -1230,4 +1366,279 @@ async fn a_v1_message_a_guardrail_blocks_spends_no_rate_allowance(pool: PgPool) 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_v1_stream_a_guardrail_blocks_spends_no_rate_allowance(pool: PgPool) {
     a_call_a_guardrail_blocks_spends_no_rate_allowance(pool, Guarded::V1Stream).await;
+}
+
+/// A PII guardrail that redacts on the A2A surfaces `surfaces`, bound to
+/// the caller's group.
+async fn seed_a2a_redacting_guardrail(pool: &PgPool, surfaces: &[&str]) {
+    seed_a2a_pii_guardrail(pool, "redact", surfaces).await;
+}
+
+/// A PII guardrail whose action is `action` (`redact`, `block`) on the A2A
+/// surfaces `surfaces`, bound to the caller's group.
+async fn seed_a2a_pii_guardrail(pool: &PgPool, action: &str, surfaces: &[&str]) {
+    common::seed_llm_pii_guardrail(pool, "gr-a2agov-pii", T, action, false, false).await;
+    sqlx::query(
+        "UPDATE guardrail_configs SET a2a_inbound_enabled = $1, a2a_outbound_enabled = $2, \
+         pii_surfaces = $3 WHERE id = 'gr-a2agov-pii'",
+    )
+    .bind(surfaces.contains(&"a2a_inbound"))
+    .bind(surfaces.contains(&"a2a_outbound"))
+    .bind(json!(surfaces))
+    .execute(pool)
+    .await
+    .expect("guardrail on the A2A surfaces");
+    common::bind_guardrail_to_rg(pool, "gr-a2agov-pii", RG).await;
+}
+
+/// The outbound guardrail's redaction reaches the peer in every slot of the
+/// delegated message: a text spanning several lines, an empty string
+/// beside it, an object key and a number. The splice wanted one line per
+/// string leaf and never scanned keys or numbers, so the peer received the
+/// original.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_outbound_redaction_reaches_the_peer_in_every_slot(pool: PgPool) {
+    let upstream = completed_remote().await;
+    let key = topology(&pool, &upstream.uri()).await;
+    seed_a2a_redacting_guardrail(&pool, &["a2a_outbound"]).await;
+    let state = common::build_test_state(pool.clone());
+    let req = common::build_post_request(
+        "/v1/proxy/a2a/outbound",
+        json!({"target_card_id": CARD, "capability": CAP, "message": {
+            "a": "",
+            "text": "line one\nmail jane.doe@example.com",
+            "contacts": {"john.roe@example.com": "friend"},
+            "card": 4111111111111111u64,
+        }}),
+        Some(&key),
+        Some(T),
+    );
+    let resp = legacy_app(&state).oneshot(req).await.expect("router");
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let received = upstream.received_requests().await.expect("recorded");
+    assert_eq!(received.len(), 1);
+    let sent = String::from_utf8_lossy(&received[0].body).to_string();
+    for original in [
+        "jane.doe@example.com",
+        "john.roe@example.com",
+        "4111111111111111",
+    ] {
+        assert!(
+            !sent.contains(original),
+            "the peer received {original}: {sent}"
+        );
+    }
+    assert!(sent.contains("line one\\nmail [REDACTED-EMAIL:"), "{sent}");
+}
+
+/// The peer's answer is redacted for the caller the same way: a multi-line
+/// text in the reply is redacted in place, not relayed as it came.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_peer_reply_redaction_reaches_the_caller(pool: PgPool) {
+    let upstream = remote(json!({"task": {"id": "t1", "status": {
+        "state": "TASK_STATE_COMPLETED",
+        "message": {"parts": [{"text": "done\nreach me at jane.doe@example.com"}]},
+    }}}))
+    .await;
+    let key = topology(&pool, &upstream.uri()).await;
+    seed_a2a_redacting_guardrail(&pool, &["a2a_inbound"]).await;
+    let state = common::build_test_state(pool.clone());
+    let req = common::build_post_request(
+        "/v1/proxy/a2a/outbound",
+        json!({"target_card_id": CARD, "capability": CAP, "message": {"text": "hi"}}),
+        Some(&key),
+        Some(T),
+    );
+    let resp = legacy_app(&state).oneshot(req).await.expect("router");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let body = String::from_utf8_lossy(&body).to_string();
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(!body.contains("jane.doe@example.com"), "{body}");
+    assert!(
+        body.contains("done\\nreach me at [REDACTED-EMAIL:"),
+        "{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The peer's streamed (SSE) reply: the output guardrails judge every event
+// ---------------------------------------------------------------------------
+
+/// A remote that answers every POST with the SSE stream `stream`.
+async fn streaming_remote(stream: &str) -> MockServer {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(stream.to_owned()),
+        )
+        .mount(&upstream)
+        .await;
+    upstream
+}
+
+/// An SSE stream of `events`, each an `event: status` with one `data:` line.
+fn sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|e| format!("event: status\ndata: {e}\n\n"))
+        .collect()
+}
+
+/// The first event of the streams below: nothing in it is guarded.
+fn working_event() -> Value {
+    json!({"statusUpdate": {"taskId": "t1", "contextId": "c1",
+        "status": {"state": "TASK_STATE_WORKING"}, "final": false}})
+}
+
+/// The final event: a message carrying an e-mail address.
+fn completed_event_with_pii() -> Value {
+    json!({"statusUpdate": {"taskId": "t1", "contextId": "c1",
+        "status": {"state": "TASK_STATE_COMPLETED",
+                   "message": {"parts": [{"text": "done\nreach me at jane.doe@example.com"}]}},
+        "final": true}})
+}
+
+/// Point the topology's card at `remote` (a state built after reads it).
+async fn point_card_at(pool: &PgPool, remote: &str) {
+    sqlx::query("UPDATE agent_cards SET card_json = $2 WHERE id = $1")
+        .bind(CARD)
+        .bind(json!({"name": CARD_NAME, "url": remote, "capabilities": [{"name": CAP}]}))
+        .execute(pool)
+        .await
+        .expect("card url");
+}
+
+/// A delegation to the topology's card: status and body.
+async fn delegate(state: &SharedState, key: &str) -> (StatusCode, String) {
+    let req = common::build_post_request(
+        "/v1/proxy/a2a/outbound",
+        json!({"target_card_id": CARD, "capability": CAP, "message": {"text": "hi"}}),
+        Some(key),
+        Some(T),
+    );
+    let resp = legacy_app(state).oneshot(req).await.expect("router");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+/// A streamed reply is redacted for the caller like a JSON reply: the event
+/// carrying the address is rewritten in place, the stream stays a stream
+/// (its `event:` lines and its other events as they came). The output
+/// guardrails judged JSON replies only, so a streamed reply reached the
+/// caller with the address.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_streamed_peer_reply_redaction_reaches_the_caller(pool: PgPool) {
+    let stream = sse(&[working_event(), completed_event_with_pii()]);
+    let upstream = streaming_remote(&stream).await;
+    let key = topology(&pool, &upstream.uri()).await;
+    seed_a2a_redacting_guardrail(&pool, &["a2a_inbound"]).await;
+    let state = common::build_test_state(pool.clone());
+    let (status, body) = delegate(&state, &key).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(!body.contains("jane.doe@example.com"), "{body}");
+    assert!(
+        body.contains("done\\nreach me at [REDACTED-EMAIL:"),
+        "the event is redacted in place: {body}"
+    );
+    assert_eq!(body.matches("event: status\n").count(), 2, "{body}");
+    assert!(
+        body.starts_with(&format!("event: status\ndata: {}\n\n", working_event())),
+        "an event with nothing guarded is relayed as it came: {body}"
+    );
+    // Every event is still one JSON document.
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str(d).expect("a JSON event"))
+        .collect();
+    assert_eq!(events.len(), 2, "{body}");
+    assert_eq!(events[1]["statusUpdate"]["final"], true, "{body}");
+}
+
+/// An SSE event whose data is not JSON is guarded as text: its address is
+/// redacted, never relayed.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_streamed_text_event_is_guarded_as_text(pool: PgPool) {
+    let stream = format!(
+        "event: status\ndata: {}\n\nevent: note\ndata: write to jane.doe@example.com\n\n",
+        working_event()
+    );
+    let upstream = streaming_remote(&stream).await;
+    let key = topology(&pool, &upstream.uri()).await;
+    seed_a2a_redacting_guardrail(&pool, &["a2a_inbound"]).await;
+    let state = common::build_test_state(pool.clone());
+    let (status, body) = delegate(&state, &key).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(!body.contains("jane.doe@example.com"), "{body}");
+    assert!(
+        body.contains("event: note\ndata: write to [REDACTED-EMAIL:"),
+        "{body}"
+    );
+}
+
+/// The guardrail rows of the tenant, once `n` are written:
+/// `(proxy_subtype, guardrail_blocked, pii_detected, http_status_code, error_message)`.
+async fn guardrail_rows(
+    pool: &PgPool,
+    n: usize,
+) -> Vec<(Option<String>, bool, bool, Option<i32>, Option<String>)> {
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = sqlx::query_as(
+            "SELECT proxy_subtype, guardrail_blocked, pii_detected, http_status_code, error_message \
+             FROM proxy_logs WHERE tenant_id = $1 AND guardrail_blocked ORDER BY timestamp",
+        )
+        .bind(T)
+        .fetch_all(pool)
+        .await
+        .expect("proxy_logs");
+        if rows.len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    rows
+}
+
+/// A blocking guardrail refuses a streamed reply as it refuses the same
+/// reply sent as JSON: the same status, the same body, the same audit row.
+/// The caller never receives the stream, not even its first event.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_streamed_peer_reply_a_guardrail_blocks_is_refused_as_a_json_reply_is(pool: PgPool) {
+    let json_remote = remote(completed_event_with_pii()).await;
+    let stream_remote =
+        streaming_remote(&sse(&[working_event(), completed_event_with_pii()])).await;
+    let key = topology(&pool, &json_remote.uri()).await;
+    seed_a2a_pii_guardrail(&pool, "block", &["a2a_inbound"]).await;
+    let state = common::build_test_state(pool.clone());
+
+    let (json_status, json_body) = delegate(&state, &key).await;
+    assert_eq!(
+        json_status,
+        StatusCode::FORBIDDEN,
+        "the premise: {json_body}"
+    );
+    let json_rows = guardrail_rows(&pool, 1).await;
+    assert_eq!(json_rows.len(), 1, "{json_rows:?}");
+
+    point_card_at(&pool, &stream_remote.uri()).await;
+    let state = common::build_test_state(pool.clone());
+    let (status, body) = delegate(&state, &key).await;
+    assert_eq!(status, json_status, "{body}");
+    assert_eq!(body, json_body, "the same refusal");
+    assert!(!body.contains("jane.doe@example.com"), "{body}");
+    assert!(!body.contains("TASK_STATE_WORKING"), "{body}");
+    let rows = guardrail_rows(&pool, 2).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1], json_rows[0], "the same audit row");
+    assert_eq!(rows[1].0.as_deref(), Some("outbound"), "{rows:?}");
+    assert!(rows[1].2, "the PII check refused it: {rows:?}");
 }

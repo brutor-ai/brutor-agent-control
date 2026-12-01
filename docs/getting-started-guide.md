@@ -87,10 +87,13 @@ password. Both values are read once, when the database is created. To change
 the password afterwards, change it in the Admin Console. This administrator is
 the only account the installation starts with.
 
-Five wrong passwords lock the account for 15 minutes. If the only administrator
-is locked out, the operator command `python main.py admin-unlock USERNAME`,
-run where the Control Plane runs, ends the lock: see
-[Administrator sign-in lock](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
+Wrong passwords never lock the account: after a few in a row the sign-in
+waits, and then asks the console for a second or two of proof of work. An
+administrator can clear an account's failed sign-ins in the Admin Console. If
+the only administrator loses the second factor and its recovery codes, the
+operator's break glass `python main.py admin-2fa-reset USERNAME --reason TEXT --witness NAME`,
+run where the Control Plane runs, removes it: see
+[Administrator sign-in protection](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
 
 Keep `.env`: it holds the keys this installation encrypts and signs with. A
 stack started with a different `.env` cannot read the data of this one.

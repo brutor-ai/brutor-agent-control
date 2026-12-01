@@ -24,9 +24,10 @@ from app.services.outbound_http import OutboundRefused, error_text, find_refusal
 from app.services.outbound_policy import ALLOW_SETTING, refusal_message
 from app.constants.server import ServerStatusType
 from app.constants.system_server import is_system_server
-from app.database.models.mcp_server import MCPServer
+from app.database.models.mcp_server import MCPServer, SERVICE_TOKEN_AUTH_TYPE
 from app.core.logging_system import BrutorLogger
 from app.services.mcp.server import server_token
+from app.services.pricing import mcp_pricing
 from app.services.mcp.server.oauth_discovery_helper import OAuthDiscoveryHelper
 from app.services.mcp.tool_snapshot import normalize_mcp_capabilities, normalize_tools
 
@@ -814,6 +815,12 @@ class MCPServerManager:
                 "Complete OAuth authentication flow first",
                 "Check if OAuth token has expired and needs refresh"
             ])
+        elif server.auth_type == SERVICE_TOKEN_AUTH_TYPE:
+            suggestions.extend([
+                "Check the OAuth App Client the gateway obtains the service token with: its secret, "
+                "scopes and token audience",
+                "Check the gateway's audit for the client credentials acquisitions and their failures"
+            ])
 
         suggestions.extend(self._get_service_specific_suggestions(server.mcp_url))
         return suggestions
@@ -843,14 +850,25 @@ class MCPServerManager:
             "172.17.0.1 instead."
         ]
 
+    @staticmethod
+    def _host_is_within(url: str, domain: str) -> bool:
+        """Whether `url`'s host, parsed, is `domain` or one of its
+        subdomains: never a substring of the whole URL (a look-alike host,
+        or the name in a path or a query, is not the service)."""
+        try:
+            host = (urlparse(url).hostname or "").rstrip(".").lower()
+        except ValueError:
+            return False
+        return host == domain or host.endswith("." + domain)
+
     def _get_service_specific_suggestions(self, url: str) -> List[str]:
         """Get service-specific authentication suggestions"""
-        if "githubcopilot.com" in url:
+        if self._host_is_within(url, "githubcopilot.com"):
             return [
                 "Requires GitHub account with active Copilot subscription",
                 "Generate GitHub personal access token with appropriate scopes"
             ]
-        elif "openai.com" in url:
+        if self._host_is_within(url, "openai.com"):
             return ["Requires valid OpenAI API key"]
         return []
 
@@ -926,6 +944,28 @@ class MCPServerManager:
     # Capability Discovery
     # ========================================================================
 
+    def _enforce_metadata(self, server, db, capabilities, metadata_review, reviewer,
+                          out_poison_findings, out_review) -> None:
+        """The baseline decision on a discovered catalog, before it is
+        stored. Raises `ToolMetadataRefused`; the stored catalog is then
+        left as it was."""
+        from app.services.guardrails.metadata_review import enforce
+
+        outcome = enforce(
+            db,
+            tenant_id=server.tenant_id,
+            resource_type="mcp_server",
+            resource_id=server.id,
+            resource_name=server.name,
+            capabilities=capabilities,
+            review=metadata_review,
+            reviewer=reviewer,
+        )
+        if out_poison_findings is not None:
+            out_poison_findings.extend(outcome.hits)
+        if out_review is not None:
+            out_review["outcome"] = outcome
+
     async def discover_capabilities(
         self,
         server: MCPServer,
@@ -933,18 +973,22 @@ class MCPServerManager:
         access_token: Optional[str] = None,
         out_poison_findings: Optional[list] = None,
         out_diff_summary: Optional[dict] = None,
+        metadata_review=None,
+        reviewer: Optional[str] = None,
+        out_review: Optional[dict] = None,
     ) -> bool:
         """Discover server capabilities and update database.
 
-        `out_poison_findings`: optional list the caller can pass in to
-        receive THREAT-01 scan results. When the registration-time
-        prompt-injection scanner finds tool descriptions matching the
-        detector, the resulting `PoisonHit` records are appended to
-        this list so the caller (e.g. the Create-MCP-Server endpoint)
-        can include them in its synchronous response payload — the
-        admin UI uses that to pop up an immediate warning rather than
-        waiting for the operator to discover the async system_alert
-        on their next visit to Mission Control.
+        The discovered catalog is checked against the built-in tool-metadata
+        injection baseline before it is stored
+        (`app.services.guardrails.metadata_review.enforce`): metadata that
+        breaks it is stored only when an administrator reviewed exactly that
+        metadata, before or with this call (`metadata_review`, a
+        `MetadataReview`, by `reviewer`); otherwise
+        `ToolMetadataRefused` is raised and the stored catalog is left as it
+        was. `out_poison_findings` receives the hits of a stored catalog;
+        `out_review["outcome"]` the decision, for the caller to audit an
+        acceptance.
 
         `out_diff_summary`: optional dict the caller can pass in to
         receive a Sprint-3.1 capability-drift summary keyed
@@ -983,6 +1027,15 @@ class MCPServerManager:
                 )
                 return True
 
+            # A service-token server is called with the token only the
+            # gateway obtains and holds: never from here.
+            if server.auth_type == SERVICE_TOKEN_AUTH_TYPE:
+                self.logger.info(
+                    "Skipping capability discovery - the gateway holds this server's service token",
+                    context={"server_id": server.id}
+                )
+                return False
+
             # For OAuth servers, skip if no token available
             if server.auth_type == "oauth" and not access_token:
                 self.logger.warning(
@@ -996,7 +1049,7 @@ class MCPServerManager:
             # a token: the server is not called at all.
             if not access_token and server.auth_token:
                 try:
-                    access_token = server_token.open_token(self.encryption_service, server.auth_token)
+                    access_token = server_token.open_token(self.encryption_service, server)
                 except server_token.TokenUnreadable:
                     self.logger.warning(
                         "Skipping capability discovery - the server's stored token cannot be decrypted",
@@ -1059,6 +1112,8 @@ class MCPServerManager:
                     enhanced_capabilities["extensions"] = extensions
 
                 enhanced_capabilities = normalize_mcp_capabilities(enhanced_capabilities)
+                self._enforce_metadata(server, db, enhanced_capabilities, metadata_review, reviewer,
+                                       out_poison_findings, out_review)
                 server.update_capabilities(enhanced_capabilities, server_info_dict)
                 # Modern servers have no GET listener channel (405).
                 server.wants_listener = False
@@ -1197,6 +1252,8 @@ class MCPServerManager:
                     }
 
                     enhanced_capabilities = normalize_mcp_capabilities(enhanced_capabilities)
+                    self._enforce_metadata(server, db, enhanced_capabilities, metadata_review, reviewer,
+                                           out_poison_findings, out_review)
                     server.update_capabilities(enhanced_capabilities, server_info_dict)
                     server.wants_listener = wants_listener
                     # Record the legacy wire contract too.
@@ -1241,51 +1298,6 @@ class MCPServerManager:
                     except Exception as e:  # noqa: BLE001
                         self.logger.error(
                             "Capability diff/alert failed (continuing)",
-                            context={
-                                "server_id": server.id,
-                                "error": str(e),
-                            },
-                            exc_info=True,
-                        )
-
-                    # THREAT-01 — scan tool descriptions for
-                    # prompt-injection payloads. Same defensive
-                    # try/except convention as capability_diff: a
-                    # scanner exception must not abort the discovery
-                    # transaction. Gated inside the scanner by
-                    # GuardrailConfig.mcp_registration_enabled +
-                    # prompt_injection_enabled, so this call is a
-                    # no-op for tenants that haven't opted in.
-                    try:
-                        from app.services.mcp.tool_description_scanner import (
-                            scan_for_poisoned_descriptions,
-                        )
-                        poison_hits = scan_for_poisoned_descriptions(
-                            db, server, enhanced_capabilities,
-                        )
-                        if poison_hits:
-                            self.logger.warning(
-                                "MCP tool description poisoning detected",
-                                context={
-                                    "server_id": server.id,
-                                    "poisoned_tool_count": len(poison_hits),
-                                    "poisoned_tools": [
-                                        h.tool_name for h in poison_hits
-                                    ],
-                                },
-                            )
-                            # Surface findings to the caller (e.g.
-                            # the Create-MCP-Server endpoint) so it
-                            # can return them inline and the admin
-                            # UI shows a modal at click time. Async
-                            # system_alert rows are already written
-                            # by the scanner — this is the
-                            # synchronous side-channel.
-                            if out_poison_findings is not None:
-                                out_poison_findings.extend(poison_hits)
-                    except Exception as e:  # noqa: BLE001
-                        self.logger.error(
-                            "Tool-description poison scan failed (continuing)",
                             context={
                                 "server_id": server.id,
                                 "error": str(e),
@@ -1652,12 +1664,15 @@ class MCPServerManager:
             "has_auth_token": bool(server.auth_token),
             "idp_id": server.idp_id,
             "idp_name": idp_name,
+            "service_oauth_client_id": server.service_oauth_client_id,
             # Whether the gateway would exchange a code for this server
             # (None for a server that is not OAuth-protected).
             "oauth_pairing": self._oauth_pairing(server),
             "timeout": server.timeout,
             "max_concurrent_requests": server.max_concurrent_requests,
             "enabled": server.enabled,
+            # The column default (True) before the row is flushed.
+            "mcp_apps_enabled": True if server.mcp_apps_enabled is None else bool(server.mcp_apps_enabled),
             "capabilities": server.capabilities,
             "discovered_at": server.discovered_at.isoformat() if server.discovered_at else None,
             # Negotiated MCP wire contract, written by the
@@ -1682,6 +1697,16 @@ class MCPServerManager:
             # ServerResponse, so it must be named here or every read
             # comes back NULL over a correctly-stamped row.
             "region": server.region,
+            # Whether run policies may rely on its results as facts, and the
+            # per-tool overrides.
+            "trusted_fact_source": bool(server.trusted_fact_source),
+            "tool_fact_trust": server.tool_fact_trust(),
+            # Declared prices and what they name that discovery has not
+            # found (the table is kept as it is; the lists are advice).
+            **server.tool_pricing_fields(),
+            **mcp_pricing.unknown(
+                server.tool_pricing, mcp_pricing.Discovered.of(server.capabilities)
+            ).as_response(),
             # AI Resource version + authorship, and the timestamps
             # that go with them. Same rule as the note at the top of this
             # builder: declared on ServerResponse is not enough, it has to

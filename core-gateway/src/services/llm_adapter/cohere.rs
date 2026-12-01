@@ -17,49 +17,64 @@ impl LlmAdapter for CohereAdapter {
         "cohere"
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("n", &["/num_generations"]),
+            ("top_p", &["/p"]),
+            ("stop", &["/stop_sequences"]),
+        ]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // n → num_generations
-        if let Some(n) = obj.remove("n") {
-            if !obj.contains_key("num_generations") {
-                obj.insert("num_generations".into(), n);
-            }
+        if let Some(n) = obj.remove("n")
+            && !obj.contains_key("num_generations")
+        {
+            obj.insert("num_generations".into(), n);
         }
 
         // top_p → p
-        if let Some(tp) = obj.remove("top_p") {
-            if !obj.contains_key("p") {
-                obj.insert("p".into(), tp);
-            }
+        if let Some(tp) = obj.remove("top_p")
+            && !obj.contains_key("p")
+        {
+            obj.insert("p".into(), tp);
         }
 
         // stop → stop_sequences
-        if let Some(stop) = obj.remove("stop") {
-            if !obj.contains_key("stop_sequences") {
-                let sequences = match stop {
-                    Value::Array(_) => stop,
-                    Value::String(s) => Value::Array(vec![Value::String(s)]),
-                    _ => Value::Array(vec![]),
-                };
-                if let Some(arr) = sequences.as_array() {
-                    if !arr.is_empty() {
-                        obj.insert("stop_sequences".into(), sequences);
-                    }
-                }
+        if let Some(stop) = obj.remove("stop")
+            && !obj.contains_key("stop_sequences")
+        {
+            let sequences = match stop {
+                Value::Array(_) => stop,
+                Value::String(s) => Value::Array(vec![Value::String(s)]),
+                _ => Value::Array(vec![]),
+            };
+            if let Some(arr) = sequences.as_array()
+                && !arr.is_empty()
+            {
+                obj.insert("stop_sequences".into(), sequences);
             }
         }
 
-        // Remove unsupported params
-        for param in [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "user",
-            "stream_options",
+        // Parameters this API has no field for: left out where their value
+        // has no effect, refused where the caller chose one.
+        use super::{drop_or_refuse, inert};
+        for (param, is_inert) in [
+            ("logprobs", inert::is_false as fn(&Value) -> bool),
+            ("top_logprobs", inert::is_zero),
+            ("logit_bias", inert::is_empty),
+            ("parallel_tool_calls", inert::is_true),
+            ("suffix", inert::is_empty),
+            ("user", inert::never),
+            ("stream_options", inert::never),
         ] {
-            obj.remove(param);
+            drop_or_refuse(obj, param, is_inert, model, "this API has no such field")?;
         }
+        Ok(())
     }
 }
 
@@ -80,7 +95,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("n".into(), json!(2));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("num_generations"), Some(&json!(2)));
         assert!(!obj.contains_key("n"));
@@ -93,7 +108,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("top_p".into(), json!(0.9));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("p"), Some(&json!(0.9)));
         assert!(!obj.contains_key("top_p"));
@@ -106,7 +121,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("stop".into(), json!(["DONE"]));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("stop_sequences"), Some(&json!(["DONE"])));
         assert!(!obj.contains_key("stop"));

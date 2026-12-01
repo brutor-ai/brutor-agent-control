@@ -6,7 +6,8 @@
 /**
  * Admin Users & Roles shell: each tab reaches its own screen, and the signed-in
  * admin reaches the user list, which uses it to guard self-edits. Panels are
- * stubbed because each has its own tests.
+ * stubbed because each has its own tests. Service Accounts is there for a
+ * viewer who holds `service_account:read`, and for nobody else.
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -19,11 +20,20 @@ vi.mock('../AdminUserManagement', () => ({
 }));
 vi.mock('../RoleManagement', () => ({ default: () => <div>panel: roles</div> }));
 vi.mock('../TenantAdminSessions', () => ({ default: () => <div>panel: sessions</div> }));
+vi.mock('../ServiceAccounts', () => ({
+    default: () => <div>panel: service accounts</div>,
+    SERVICE_ACCOUNT_READ: 'service_account:read',
+}));
+const granted = new Set<string>();
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (p: string) => granted.has(p) }) }));
 
 import AdminUserAndRoleManagement from '../AdminUserAndRoleManagement';
 
 describe('AdminUserAndRoleManagement', () => {
-    afterEach(cleanup);
+    afterEach(() => {
+        cleanup();
+        granted.clear();
+    });
 
     it('opens on admin users and passes the signed-in admin through', () => {
         render(<AdminUserAndRoleManagement currentUser={{ username: 'ada' }} />);
@@ -46,5 +56,16 @@ describe('AdminUserAndRoleManagement', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Roles & Permissions' }));
         fireEvent.click(screen.getByRole('button', { name: 'Admin Users' }));
         expect(screen.getByText('panel: admins for nobody')).toBeInTheDocument();
+    });
+
+    it('Service Accounts: for a viewer who may read them, and nobody else', () => {
+        render(<AdminUserAndRoleManagement />);
+        expect(screen.queryByRole('button', { name: 'Service Accounts' })).toBeNull();
+        cleanup();
+
+        granted.add('service_account:read');
+        render(<AdminUserAndRoleManagement />);
+        fireEvent.click(screen.getByRole('button', { name: 'Service Accounts' }));
+        expect(screen.getByText('panel: service accounts')).toBeInTheDocument();
     });
 });

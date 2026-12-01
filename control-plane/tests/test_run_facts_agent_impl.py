@@ -35,7 +35,7 @@ RELEASE_FACTS = (
     "agent_impl_version",
     "agent_impl_build",
     "agent_impl_trust",
-    "implementation_fingerprint",
+    "implementation_fingerprints",
     "client_label",
 )
 

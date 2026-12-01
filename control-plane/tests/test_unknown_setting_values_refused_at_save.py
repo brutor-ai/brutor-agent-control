@@ -126,6 +126,24 @@ class TestMcpServerTenantGovernance:
         assert ServerCreateRequest(name="s", base_url="https://x", tenant_governance=gov).tenant_governance == gov
         assert ServerUpdateRequest(tenant_governance=gov).tenant_governance == gov
 
+    # The gateway honours the server's `approval_timeout_seconds` as a ceiling
+    # on every hold window of the server's capabilities
+    # (`usage::server_window_ceiling`), so it takes the bounds every other
+    # approval timeout has: a whole number of seconds, 1 ..= 7 days.
+    @pytest.mark.parametrize("value", [0, -1, 604_801, 10**12, True, False, 3600.0, 1.5, "3600", [], {}])
+    def test_an_out_of_range_approval_timeout_is_refused(self, value):
+        gov = {"approval_timeout_seconds": value}
+        with pytest.raises(ValidationError, match="approval_timeout_seconds"):
+            ServerCreateRequest(name="s", base_url="https://x", tenant_governance=gov)
+        with pytest.raises(ValidationError, match="approval_timeout_seconds"):
+            ServerUpdateRequest(tenant_governance=gov)
+
+    @pytest.mark.parametrize("value", [1, 60, 3600, 604_800, None])
+    def test_an_approval_timeout_in_range_is_accepted(self, value):
+        gov = {"default_tool_access": "approval_required", "approval_timeout_seconds": value}
+        assert ServerCreateRequest(name="s", base_url="https://x", tenant_governance=gov).tenant_governance == gov
+        assert ServerUpdateRequest(tenant_governance=gov).tenant_governance == gov
+
 
 class TestLlmModelTenantGovernance:
     """The gateway folds a model's tenant governance into the same merge as

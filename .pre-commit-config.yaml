@@ -1,0 +1,55 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# pre-commit reads only this file, the one at the root of the repository:
+# every hook names the component it is for in `files:`.
+# core-gateway/tests/licence_header_hook_guard.rs holds the header entries to
+# the rule below.
+repos:
+  # The Core Gateway's workspace (core-gateway/).
+  - repo: local
+    hooks:
+      - id: core-gateway-fmt
+        name: cargo fmt (core-gateway)
+        language: system
+        entry: cargo fmt --manifest-path core-gateway/Cargo.toml --all --
+        files: ^core-gateway/.*\.rs$
+        pass_filenames: false
+      - id: core-gateway-clippy
+        name: cargo clippy (core-gateway)
+        language: system
+        entry: cargo clippy --manifest-path core-gateway/Cargo.toml --all-targets -- -D warnings
+        files: ^core-gateway/.*\.rs$
+        pass_filenames: false
+
+  # The source header of a new Rust file: the Apache-2.0 header
+  # (core-gateway/license-header.txt), one entry per component. A file whose
+  # first lines already name the company is skipped, whatever header it
+  # carries: the hook never inserts a second header above an existing one.
+  - repo: https://github.com/Lucas-C/pre-commit-hooks
+    rev: v1.5.5
+    hooks:
+      - id: insert-license
+        name: insert the header (core-gateway)
+        files: ^core-gateway/.*\.rs$
+        args:
+          - --license-filepath
+          - core-gateway/license-header.txt
+          - --comment-style
+          - //
+          - --detect-license-in-X-top-lines
+          - "10"
+          - --skip-license-insertion-comment
+          - Brutor AI Ltd.
+      - id: insert-license
+        name: insert the header (skill-runner)
+        files: ^skill-runner/.*\.rs$
+        args:
+          - --license-filepath
+          - core-gateway/license-header.txt
+          - --comment-style
+          - //
+          - --detect-license-in-X-top-lines
+          - "10"
+          - --skip-license-insertion-comment
+          - Brutor AI Ltd.

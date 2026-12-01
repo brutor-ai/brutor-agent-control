@@ -52,7 +52,96 @@
       "additionalProperties": true
     },
     "health": {
-      "type": "object"
+      "type": "object",
+      "description": "The health verdict and its components. 1.14: the opt-in delegate_basis signal (delegate_basis_score, its level among signal_levels, and the delegate_basis object): not_applicable when the system has not opted in.",
+      "properties": {
+        "delegate_basis_score": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "enum": [
+            0.0,
+            0.5,
+            1.0,
+            null
+          ]
+        },
+        "delegate_basis": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "measured_segments": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "deviations": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "deviation_share": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "score": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "enum": [
+                0.0,
+                0.5,
+                1.0,
+                null
+              ]
+            }
+          }
+        },
+        "signal_levels": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "delegate_basis": {
+              "type": "object",
+              "additionalProperties": true,
+              "required": [
+                "level"
+              ],
+              "properties": {
+                "score": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "level": {
+                  "type": "string",
+                  "enum": [
+                    "enforced",
+                    "not_applicable"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "verdict": {
       "type": "object",
@@ -98,7 +187,66 @@
           "type": [
             "object",
             "null"
-          ]
+          ],
+          "description": "The signed envelope's terms graded over the period. A cost term met on measured spend in runs with unpriced calls reads met_partial; one whose calls ran unpriced under a price requirement is insufficient_evidence with reason unpriced_under_requirement.",
+          "additionalProperties": true,
+          "properties": {
+            "terms": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "met",
+                      "met_partial",
+                      "breached",
+                      "insufficient_evidence",
+                      "not_graded"
+                    ]
+                  },
+                  "claim_status": {
+                    "enum": [
+                      "within",
+                      "within_partial",
+                      "withheld",
+                      "breached",
+                      null
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "unpriced_under_requirement"
+                    ]
+                  },
+                  "unpriced_calls": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unpriced_under_requirement": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unpriced_row_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 20
+                  }
+                }
+              }
+            },
+            "partial": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "withheld": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         },
         "config_drifted": {
           "type": "boolean"
@@ -152,7 +300,7 @@
         },
         "level": {
           "type": "object",
-          "description": "Cumulative EVIDENCE maturity (level.scale = Evidence maturity), deliberately not named assurance level: the number measures how much evidence exists, not how trustworthy the system is."
+          "description": "Cumulative EVIDENCE maturity (level.scale = Evidence maturity), deliberately not named assurance level: the number measures how much evidence exists, not how trustworthy the system is. 1.13: a report section may cap the level (extension_sections[].level_cap). The level is then the lower of the level the dimensions earn and every cap; a cap never raises it. With a cap, uncapped_level is the level the dimensions earned, caps lists every cap (section, title, rule, max_level, reason, applied), and capped_by names the cap that lowered the level; every rung above a cap is held false and names it in blocked_by {section, rule, reason}, and next names its reason as the blocker (status capped). Absent without caps."
         },
         "dimensions": {
           "type": "object"
@@ -379,7 +527,7 @@
     },
     "composition": {
       "type": "object",
-      "description": "1.6 — Composition and dependencies: each declared dependency edge with its role, current status, evidence basis (tested | assumed), contract version, supplier and separability claim, plus the system's callers and open composition findings. 1.7 — each member agent's current release (name, version, build), its trust (verified | declared) and approval, and the agent implementation findings on the system.",
+      "description": "1.6 — Composition and dependencies: each declared dependency edge with its role, current status, evidence basis (tested | assumed), contract version, supplier and separability claim, plus the system's callers and open composition findings. 1.7 — each member agent's current release (name, version, build), its trust (verified | declared) and approval, and the agent implementation findings on the system. 1.14 — each shared-service edge's outcome_basis.",
       "additionalProperties": true,
       "required": [
         "title",
@@ -484,6 +632,90 @@
                   "string",
                   "null"
                 ]
+              },
+              "outcome_basis": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "Spec 1.14. Shared-service edges: how the delegate's outcome basis was judged on the calls it served this system in the composition window, and its recorded age (received_at − as_of, whole seconds, nearest-rank percentiles). Null on an external edge or with no such call.",
+                "additionalProperties": false,
+                "required": [
+                  "window_hours",
+                  "outcomes",
+                  "by_conformance",
+                  "recorded_age_seconds"
+                ],
+                "properties": {
+                  "window_hours": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "outcomes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "by_conformance": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "none",
+                      "ok",
+                      "capped",
+                      "missing",
+                      "invalid"
+                    ],
+                    "properties": {
+                      "none": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "ok": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "capped": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "missing": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "invalid": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  "recorded_age_seconds": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "count",
+                      "p50",
+                      "p95"
+                    ],
+                    "properties": {
+                      "count": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "p50": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "p95": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -913,6 +1145,1068 @@
           "type": "integer",
           "minimum": 0,
           "description": "1.10 — Approval holds raised inside a declared incident window of this system (or tenant-wide): recorded and listed, not judged by the oversight rate. Holds raised outside every window always count, however they ended. Optional: reports before 1.10 lack it."
+        }
+      }
+    },
+    "identity_assurance": {
+      "type": "object",
+      "description": "1.11 — Identity assurance: the effective identity policy and where each value comes from, the period's calls by credential level and the share attributed by network (bound_key), the gate exceptions in force during the period, and the tenant setting \"network-bound keys accepted in production\" with its changes during the period, the system's network findings of API keys (first seen network, concurrent networks, first seen client) and whether the guardrail that keeps them on applied. 1.13 adds the five identity findings (below policy, key in production and the three network findings), the networks the period's calls came from, and the findings partners posted. Optional: reports before 1.11 lack it; `networks` and `external_findings` are absent before 1.13.",
+      "required": [
+        "available",
+        "statement"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "effective": {
+          "type": "object"
+        },
+        "sources": {
+          "type": "object"
+        },
+        "lowered_by": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "gate_exception",
+              "tenant_setting"
+            ]
+          }
+        },
+        "calls_by_level": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "outcomes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "network_attributed_share": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "exceptions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "network_bound_keys_in_production": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "network_bound_keys_in_production_changes": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "statement": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "object",
+          "description": "Identity findings of the system's credentials (below policy, key in production, first seen network, concurrent networks, first seen client): per finding, the items raised during the period, open now, and resolved during the period by disposition; and the open items (at most 20, most recent first).",
+          "required": [
+            "by_finding",
+            "open"
+          ],
+          "properties": {
+            "by_finding": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "raised",
+                  "open",
+                  "resolved"
+                ],
+                "properties": {
+                  "raised": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "open": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "resolved": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            },
+            "open": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "object",
+                "required": [
+                  "inbox_item_id",
+                  "finding",
+                  "severity",
+                  "guarded_key"
+                ],
+                "properties": {
+                  "inbox_item_id": {
+                    "type": "string"
+                  },
+                  "finding": {
+                    "type": "string"
+                  },
+                  "credential_ref": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "severity": {
+                    "enum": [
+                      "info",
+                      "warning",
+                      "critical"
+                    ]
+                  },
+                  "last_seen_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "guarded_key": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "network_findings_guardrail": {
+          "type": "object",
+          "description": "Whether a lowered production floor (a gate exception or the tenant setting) was in force during the period, in which case the network findings of the system's bound keys ran with nothing able to switch them off.",
+          "required": [
+            "applies",
+            "statement"
+          ],
+          "properties": {
+            "applies": {
+              "type": "boolean"
+            },
+            "statement": {
+              "type": "string"
+            }
+          }
+        },
+        "networks": {
+          "type": "object",
+          "description": "1.13 — Where the period's calls of the system's subtree came from: calls by the client network's class (unknown: no client address), distinct networks (/24 or /48), the cloud labels with the most calls (at most 5), the runs' distinct networks (lower median and most), and what the core classified with (null with the reason when the core did not answer). Never a full address.",
+          "required": [
+            "calls_by_class",
+            "distinct_source_networks",
+            "top_cloud_labels",
+            "runs_source_network_count",
+            "classification"
+          ],
+          "properties": {
+            "calls_by_class": {
+              "type": "object",
+              "properties": {
+                "loopback": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "private": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cgnat": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "link_local": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cloud": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "other": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unknown": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "loopback",
+                "private",
+                "cgnat",
+                "link_local",
+                "cloud",
+                "other",
+                "unknown"
+              ],
+              "additionalProperties": false
+            },
+            "distinct_source_networks": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "top_cloud_labels": {
+              "type": "array",
+              "maxItems": 5,
+              "items": {
+                "type": "object",
+                "required": [
+                  "label",
+                  "calls"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "calls": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "runs_source_network_count": {
+              "type": "object",
+              "required": [
+                "p50",
+                "max"
+              ],
+              "properties": {
+                "p50": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "max": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            },
+            "classification": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "required": [
+                "cloud_ranges",
+                "mmdb_configured"
+              ],
+              "properties": {
+                "cloud_ranges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "provider",
+                      "fetched_at",
+                      "loaded",
+                      "stale",
+                      "level"
+                    ],
+                    "properties": {
+                      "provider": {
+                        "enum": [
+                          "aws",
+                          "gcp",
+                          "azure"
+                        ]
+                      },
+                      "fetched_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "loaded": {
+                        "type": "boolean"
+                      },
+                      "stale": {
+                        "type": "boolean"
+                      },
+                      "level": {
+                        "enum": [
+                          "fresh",
+                          "warning",
+                          "critical",
+                          "stale",
+                          null
+                        ]
+                      }
+                    }
+                  }
+                },
+                "stale": {
+                  "type": "boolean"
+                },
+                "mmdb_configured": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "classification_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "external_findings": {
+          "type": "object",
+          "description": "1.13 — Findings partners posted about the system, per source (external:<source_name>): raised during the period, open now, whether the source's policy lets them affect health, its severity cap, and how many of the period's were capped; and the statement that they are not verified by Brutor and never change enforcement.",
+          "required": [
+            "by_source",
+            "statement"
+          ],
+          "properties": {
+            "by_source": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "raised",
+                  "open",
+                  "affects_health",
+                  "max_severity",
+                  "capped"
+                ],
+                "properties": {
+                  "raised": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "open": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "affects_health": {
+                    "type": "boolean"
+                  },
+                  "max_severity": {
+                    "enum": [
+                      "info",
+                      "warning",
+                      "critical",
+                      null
+                    ]
+                  },
+                  "capped": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "statement": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "tool_spend": {
+      "type": "object",
+      "description": "Spec 1.12. Model spend and declared tool spend of the system's parts of runs in the period (attribution follows the agent), the priced and unpriced calls per kind, the unpriced calls per item, the price requirements of the active contract, and the per-run cost ceiling claim when the contract declares one. A declared price is the operator's statement, not an invoice; calls an agent makes outside the gateway are not priced and not counted.",
+      "required": [
+        "period_hours",
+        "model_cost_usd",
+        "tool_cost_usd",
+        "priced_tool_calls",
+        "priced_by_kind",
+        "unpriced_tool_calls",
+        "unpriced_by_kind",
+        "unpriced_by_item",
+        "require_tool_prices",
+        "require_resource_prices"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "period_hours": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model_cost_usd": {
+          "type": "number"
+        },
+        "tool_cost_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "priced_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "priced_by_kind": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "propertyNames": {
+            "enum": [
+              "tool",
+              "resource",
+              "prompt",
+              "skill",
+              "a2a_task"
+            ]
+          }
+        },
+        "unpriced_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unpriced_by_kind": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "propertyNames": {
+            "enum": [
+              "tool",
+              "resource",
+              "prompt",
+              "skill",
+              "a2a_task"
+            ]
+          }
+        },
+        "unpriced_by_item": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "target_id",
+              "target_name",
+              "item",
+              "calls"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "tool",
+                  "resource",
+                  "prompt",
+                  "skill",
+                  "a2a_task"
+                ]
+              },
+              "target_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "calls": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "require_tool_prices": {
+          "type": "boolean"
+        },
+        "require_resource_prices": {
+          "type": "boolean"
+        },
+        "ceiling_claim": {
+          "type": "object",
+          "required": [
+            "max_cost_per_run_usd",
+            "runs",
+            "runs_within",
+            "rests_on_unpriced_calls",
+            "status",
+            "statement"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "max_cost_per_run_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "runs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "runs_within": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rests_on_unpriced_calls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "status": {
+              "enum": [
+                "within",
+                "within_partial",
+                "withheld",
+                "breached"
+              ]
+            },
+            "statement": {
+              "type": "string"
+            },
+            "requirements": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "require_tool_prices",
+                  "require_resource_prices"
+                ]
+              }
+            },
+            "unpriced_row_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 20
+            }
+          }
+        }
+      }
+    },
+    "delegate_outcome_basis": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Spec 1.14. The outcomes this system returned as a delegate in the period (its served segments entered by A2A, judged, with a declared outcome), by how the gateway judged the basis the delegate reported (what the outcome rests on) against the basis its contract asks for. Deviations are a basis missing or invalid; key_unavailable counts the invalid ones the gateway could not seal (its record-id key was unavailable), counted as deviations here and left out of the health dimension and the Inbox finding. Counts only: no record id, clear or hashed. Null without a judged served outcome.",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "statement",
+        "segments_judged",
+        "requiring_basis",
+        "by_conformance",
+        "deviations",
+        "key_unavailable",
+        "by_outcome",
+        "health_dimension",
+        "inbox_findings"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "statement": {
+          "type": "string"
+        },
+        "segments_judged": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requiring_basis": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_conformance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "none",
+            "ok",
+            "capped",
+            "missing",
+            "invalid"
+          ],
+          "properties": {
+            "none": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "ok": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "capped": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "invalid": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "deviations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "key_unavailable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_outcome": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "outcome_id",
+              "ok",
+              "capped",
+              "missing",
+              "invalid"
+            ],
+            "properties": {
+              "outcome_id": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "capped": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "missing": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "invalid": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "health_dimension": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "measured_segments",
+            "deviation_share",
+            "score"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "measured_segments": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "deviation_share": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "score": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "enum": [
+                0.0,
+                0.5,
+                1.0,
+                null
+              ]
+            }
+          }
+        },
+        "inbox_findings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "open",
+            "raised_in_period"
+          ],
+          "properties": {
+            "open": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "raised_in_period": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "run_policies": {
+      "type": "object",
+      "description": "Spec 1.15. What the system's run policies decided over the period: per policy its kind, mode and effect as they are now (a policy deleted since is marked deleted) and its verdicts in the period (enforce denials, holds and warns; audit-mode verdicts other than pass); and the runs of the period that reached the published history limit, reached 80 % of it, or lost rows of their history. Present only for a system with run policies or with decisions in the period.",
+      "required": [
+        "period_hours",
+        "policies",
+        "runs_at_history_limit",
+        "runs_at_history_warning",
+        "runs_history_incomplete",
+        "history_limit_events"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "period_hours": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "policy_id",
+              "kind",
+              "mode",
+              "effect",
+              "enabled",
+              "deleted",
+              "denials",
+              "holds",
+              "warns",
+              "audit_hits"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "policy_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "audit",
+                  "enforce",
+                  null
+                ]
+              },
+              "effect": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "deny",
+                  "approval_required",
+                  "warn",
+                  null
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "deleted": {
+                "type": "boolean"
+              },
+              "denials": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "holds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "warns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audit_hits": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "runs_at_history_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "runs_at_history_warning": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "runs_history_incomplete": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "history_limit_events": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "consumptions": {
+      "type": "array",
+      "description": "1.16 — Commits that relied on a delegate's verdict: one entry per `consumes` run policy of the system (and per such policy deleted after deciding in the period), from its decisions in the period. `consumed` counts the commits that passed on the delegate's outcome; refusals and holds by reason in enforce mode; what the policy in audit mode would have refused or held, by reason; and the age of the delegate's data when a commit relied on it (the decision's time minus the outcome's as_of, whole seconds, nearest-rank percentiles, null when there is no sample). Brutor checks the record, version, ruleset and age the delegate reported; the system of record keeps its own version check. Optional: present only when the system has such a policy; reports before 1.12 lack it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "policy_id",
+          "action",
+          "dependency_id",
+          "outcome_id",
+          "mode",
+          "effect",
+          "consumed",
+          "refused_by_reason",
+          "held_by_reason",
+          "audit_would_refuse_by_reason",
+          "consumed_age_seconds"
+        ],
+        "properties": {
+          "policy_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dependency_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "audit",
+              "enforce",
+              null
+            ]
+          },
+          "effect": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "deny",
+              "approval_required",
+              null
+            ]
+          },
+          "consumed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "refused_by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "held_by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "audit_would_refuse_by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "consumed_age_seconds": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "count",
+              "p50",
+              "p95"
+            ],
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p50": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "p95": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "extension_sections": {
+      "type": "array",
+      "maxItems": 16,
+      "description": "1.13 — Sections an extension adds to the report, sorted by key. Each has a key, a title, the feature that measures it, a one-sentence summary, facts for a table, the lines of what it does not cover (also appended to the report's own not_covered, after the report's lines), a body whose schema body_schema names, and optionally a level_cap: the section's rule caps the assurance level at max_level, and the reason says why. A section that could not be produced says so in its summary, with body {\"available\": false}, a not_covered line and no level cap. Optional: absent when no extension adds a section; reports before 1.13 lack it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "title",
+          "feature",
+          "summary",
+          "body"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z_]{1,63}$"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "feature": {
+            "type": "string",
+            "pattern": "^[a-z][a-z_]{1,63}$"
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "facts": {
+            "type": "array",
+            "maxItems": 24,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "label",
+                "value"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "value": {},
+                "unit": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "not_covered": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "body": {
+            "type": "object"
+          },
+          "body_schema": {
+            "type": "string"
+          },
+          "level_cap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "max_level",
+              "rule",
+              "reason"
+            ],
+            "description": "The section's rule caps the assurance level at max_level (-1 Not observable to 3 Evidence-backed). A cap only lowers the level.",
+            "properties": {
+              "max_level": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 3
+              },
+              "rule": {
+                "type": "string",
+                "pattern": "^[a-z][a-z_]{1,63}/[0-9]+$"
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 300
+              }
+            }
+          }
         }
       }
     }

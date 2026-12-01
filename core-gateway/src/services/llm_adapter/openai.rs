@@ -17,12 +17,21 @@ impl LlmAdapter for OpenAiAdapter {
         "openai"
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("max_tokens", &["/max_completion_tokens"])]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // Which model takes `max_completion_tokens`, refuses sampling
         // parameters or needs `reasoning_effort: "none"` with tools is one
         // definition, shared with Azure OpenAI and read from the catalog row
         // first (`openai_family`).
-        super::openai_family::apply(obj, model);
+        super::openai_family::apply(obj, model)?;
+        Ok(())
     }
 }
 
@@ -43,7 +52,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(1000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(1000)));
         assert!(!obj.contains_key("max_tokens"));
@@ -56,7 +65,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(2000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(2000)));
         assert!(!obj.contains_key("max_tokens"));
@@ -69,7 +78,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(500));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(500)));
     }
@@ -81,7 +90,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(800));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(800)));
     }
@@ -93,7 +102,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(1000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(1000)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -107,21 +116,22 @@ mod tests {
         obj.insert("max_tokens".into(), json!(1000));
         obj.insert("max_completion_tokens".into(), json!(500));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(500)));
     }
 
     #[test]
-    fn openai_gpt5_drops_temperature_and_top_p() {
+    fn openai_gpt5_drops_default_temperature_and_top_p() {
         let model = make_test_model("openai", "gpt-5-mini");
         let adapter = OpenAiAdapter;
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.7));
         obj.insert("top_p".into(), json!(0.9));
         obj.insert("max_tokens".into(), json!(100));
+        crate::services::llm_adapter::mark_injected(&mut obj, &["temperature", "top_p"]);
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert!(!obj.contains_key("temperature"));
         assert!(!obj.contains_key("top_p"));
@@ -129,15 +139,29 @@ mod tests {
     }
 
     #[test]
-    fn openai_o1_drops_temperature_and_top_p() {
+    fn openai_o1_refuses_a_callers_sampling_and_drops_the_default_value() {
         let model = make_test_model("openai", "o1-preview");
         let adapter = OpenAiAdapter;
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.5));
+        let err = adapter.transform_request(&mut obj, &model).unwrap_err();
+        assert_eq!(err.param, "temperature");
+
+        let mut obj = serde_json::Map::new();
         obj.insert("top_p".into(), json!(0.8));
+        assert_eq!(
+            adapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "top_p"
+        );
 
-        adapter.transform_request(&mut obj, &model);
-
+        // The default value (1) has no effect and is left out.
+        let mut obj = serde_json::Map::new();
+        obj.insert("temperature".into(), json!(1));
+        obj.insert("top_p".into(), json!(1.0));
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(!obj.contains_key("temperature"));
         assert!(!obj.contains_key("top_p"));
     }
@@ -149,7 +173,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.7));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("temperature"), Some(&json!(0.7)));
     }
@@ -169,7 +193,8 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.5));
         obj.insert("top_p".into(), json!(0.9));
-        adapter.transform_request(&mut obj, &model);
+        crate::services::llm_adapter::mark_injected(&mut obj, &["temperature", "top_p"]);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("medium")));
         assert!(!obj.contains_key("temperature"));
         assert!(!obj.contains_key("top_p"));
@@ -184,7 +209,7 @@ mod tests {
         let adapter = OpenAiAdapter;
         let mut obj = serde_json::Map::new();
         obj.insert("reasoning_effort".into(), json!("high"));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
     }
 
@@ -196,7 +221,7 @@ mod tests {
         let adapter = OpenAiAdapter;
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.5));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(obj.get("temperature"), Some(&json!(0.5)));
         assert!(!obj.contains_key("reasoning_effort"));
     }
@@ -213,7 +238,8 @@ mod tests {
         let adapter = OpenAiAdapter;
         let mut obj = serde_json::Map::new();
         obj.insert("temperature".into(), json!(0.5));
-        adapter.transform_request(&mut obj, &model);
+        crate::services::llm_adapter::mark_injected(&mut obj, &["temperature"]);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(!obj.contains_key("reasoning_effort"));
         assert!(!obj.contains_key("temperature"));
     }
@@ -234,7 +260,8 @@ mod tests {
             "tools".into(),
             json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]),
         );
-        adapter.transform_request(&mut obj, &model);
+        crate::services::llm_adapter::mark_injected(&mut obj, &["temperature"]);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(!obj.contains_key("reasoning_effort"), "{obj:?}");
         assert!(!obj.contains_key("temperature"));
     }
@@ -251,7 +278,8 @@ mod tests {
             obj.insert("temperature".into(), json!(0.7));
             obj.insert("top_p".into(), json!(0.9));
             obj.insert("max_tokens".into(), json!(100));
-            OpenAiAdapter.transform_request(&mut obj, &model);
+            crate::services::llm_adapter::mark_injected(&mut obj, &["temperature", "top_p"]);
+            OpenAiAdapter.transform_request(&mut obj, &model).unwrap();
             assert_eq!(
                 obj.get("max_completion_tokens"),
                 Some(&json!(100)),
@@ -271,7 +299,7 @@ mod tests {
             let model = make_test_model("openai", name);
             let mut obj = serde_json::Map::new();
             obj.insert("tools".into(), tools.clone());
-            OpenAiAdapter.transform_request(&mut obj, &model);
+            OpenAiAdapter.transform_request(&mut obj, &model).unwrap();
             assert_eq!(obj.get("reasoning_effort"), Some(&json!("none")), "{name}");
         }
         // No `none` level on these two: nothing is invented.
@@ -279,7 +307,7 @@ mod tests {
             let model = make_test_model("openai", name);
             let mut obj = serde_json::Map::new();
             obj.insert("tools".into(), tools.clone());
-            OpenAiAdapter.transform_request(&mut obj, &model);
+            OpenAiAdapter.transform_request(&mut obj, &model).unwrap();
             assert!(!obj.contains_key("reasoning_effort"), "{name}");
         }
     }

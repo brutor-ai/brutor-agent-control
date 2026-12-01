@@ -11,8 +11,8 @@ Both editions are in this repository, and what it says reaches the reader in
 more places than its comments: the OpenAPI documents the Admin Console is
 generated from, the database column comments, the CLI's output and the error
 messages. The rules, the public standards that may be cited and the scanner's
-own examples are in `tests/private_references.py`, which is the same file in
-every Python repository of the product.
+own examples are in `scripts/private_references.py` at the repository root:
+the one scanner, which every component's test imports.
 
 A migration is named by its full revision id (`a193_approval_window_epochs`),
 which is the name of a file under `alembic/versions/`; the short number on
@@ -21,20 +21,22 @@ its own is the nickname of a build and is reported.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
-import pytest
-
-from tests import private_references, siblings
-from tests.private_references import Declared
+from tests import siblings
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Tracked files the scan does not read: the scanner and this file spell out
-# what they look for; the seed icons are base64 image data, in which any
-# letter and number can stand together.
+# The one scanner, at the repository root.
+SCANNER = "scripts/private_references.py"
+private_references = siblings.repository_module(SCANNER, ROOT)
+Declared = private_references.Declared
+
+# Tracked files the scan does not read: this file spells out what it looks
+# for; the seed icons are base64 image data, in which any letter and number
+# can stand together.
 NOT_SCANNED = (
-    "tests/private_references.py",
     "tests/test_private_references.py",
     "app/database/seed_icons.py",
 )
@@ -45,7 +47,11 @@ DECLARED = Declared(
         1123: "Requirements for Internet Hosts -- Application and Support",
         3161: "Internet X.509 Public Key Infrastructure Time-Stamp Protocol (TSP)",
         4180: "Common Format and MIME Type for Comma-Separated Values (CSV) Files",
+        4193: "Unique Local IPv6 Unicast Addresses",
+        4514: "Lightweight Directory Access Protocol (LDAP): String Representation of Distinguished Names",
         5322: "Internet Message Format",
+        5952: "A Recommendation for IPv6 Address Text Representation",
+        6598: "IANA-Reserved IPv4 Prefix for Shared Address Space",
         6962: "Certificate Transparency",
         9111: "HTTP Caching",
         9942: "CBOR Object Signing and Encryption (COSE) Receipts",
@@ -141,9 +147,9 @@ def test_every_known_reference_is_still_there():
 
 
 def test_every_name_the_enterprise_package_may_carry_is_needed():
-    report, _ = private_references.scan(str(ROOT), NOT_SCANNED, DECLARED)
     if not (ROOT / "enterprise").is_dir():
-        pytest.skip("no enterprise/ in this checkout")
+        siblings.absent(f"the Enterprise package is not in this tree: {ROOT / 'enterprise'} does not exist")
+    report, _ = private_references.scan(str(ROOT), NOT_SCANNED, DECLARED)
     named = {line.rsplit(": ", 1)[1].lower() for line in report if _named_by_the_enterprise_package(line)}
     for name, reason in NAMED_BY_THE_ENTERPRISE_PACKAGE.items():
         assert name in private_references.PRIVATE_REPOSITORIES, name
@@ -155,31 +161,26 @@ def test_the_reference_scan_finds_each_kind_and_leaves_public_standards_alone():
     private_references.check_the_scanner()
 
 
-# The root workflow of the public repository runs this scanner over the whole
-# repository: there, it is the only copy.
-PUBLIC_SCAN = f"python3 {siblings.THIS[1]}/tests/private_references.py . "
+# The root workflow runs the one scanner over the repository root; each
+# component's suite scans its own directory with it.
+ROOT_SCAN = f"python3 {SCANNER} . "
 
 
-def test_the_scanner_is_the_same_file_as_the_trial_services():
-    """Beside the trial service's repository, its copy is this file. In the
-    public repository the trial service is `deploy/compose/` and `witness/`,
-    which carry no copy and no tests; the root workflow scans the repository
-    with this file, which is then the one scanner."""
-    mine = (ROOT / "tests" / "private_references.py").read_text(encoding="utf-8")
-    theirs = ROOT.parent / "brutor-trial-service" / "tests" / "private_references.py"
-    if theirs.is_file():
-        assert mine == theirs.read_text(encoding="utf-8"), (
-            "tests/private_references.py differs from brutor-trial-service/tests/private_references.py"
-        )
-        return
-    public = siblings.public_root(ROOT)
-    if public is None:
-        pytest.skip(
-            f"the trial service's copy is not at {theirs}, and this checkout is not the public repository's "
-            f"{siblings.THIS[1]}/ (whose root workflow runs this scanner): nothing to compare it with"
-        )
-    workflow = public / ".github" / "workflows" / "repository.yml"
-    assert workflow.is_file(), f"{workflow} does not exist: nothing scans the public repository"
-    assert PUBLIC_SCAN in workflow.read_text(encoding="utf-8"), f"{workflow} does not run {PUBLIC_SCAN.strip()}"
-    for part in ("deploy/compose", "witness"):
-        assert not (public / part / "tests" / "private_references.py").exists(), part
+def test_the_scanner_is_the_one_at_the_repository_root():
+    """No component carries a copy of the scanner: there is one file, and the
+    root workflow runs it."""
+    root = siblings.monorepo_root(ROOT)
+    if root is None:
+        siblings.absent(f"{ROOT} is not the {siblings.THIS}/ directory of a git repository: no root to look at")
+    copies = [
+        path
+        for path in subprocess.run(
+            ["git", "-C", str(root), "ls-files", "*private_references.py"], capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        if path.rsplit("/", 1)[-1] == "private_references.py" and path != SCANNER
+    ]
+    assert copies == [], f"copies of {SCANNER}; import the one at the root instead"
+    workflow = root / ".github" / "workflows" / "repository.yml"
+    if not workflow.is_file():
+        siblings.absent(f"{workflow} does not exist: nothing runs the scanner over the repository root")
+    assert ROOT_SCAN in workflow.read_text(encoding="utf-8"), f"{workflow} does not run {ROOT_SCAN.strip()}"

@@ -19,7 +19,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test_brutor")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.services.trace_service import (
@@ -98,6 +97,7 @@ class TestKnownSets:
         telling the other side is what this pair exists to prevent.
         """
         assert KNOWN_CONTINUITY == {
+            "handle",
             "minted",
             "verified",
             "client_dropped",

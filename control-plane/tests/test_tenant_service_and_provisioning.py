@@ -19,7 +19,6 @@ Run: pytest tests/test_tenant_service_and_provisioning.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -255,7 +254,6 @@ class TestCheckQuota:
                 email="first@t1",
                 password_hash="x",
                 is_active=True,
-                is_locked=False,
                 failed_login_attempts=0,
             )
         )
@@ -266,7 +264,7 @@ class TestCheckQuota:
         assert exc.value.status_code == 429
         # The answer is structured; the sentence is its `message`.
         assert "admin users" in exc.value.detail["message"].lower()
-        assert exc.value.detail["error"] == "tenant_quota_reached"
+        assert exc.value.detail["code"] == "tenant_quota_reached"
 
     def test_unlimited_quota_allows_any_count(self, db: Session):
         t = _mk_tenant(db, max_admin_users=None)
@@ -284,8 +282,7 @@ class TestCheckQuota:
                     email=f"u{i}@t1",
                     password_hash="x",
                     is_active=True,
-                    is_locked=False,
-                    failed_login_attempts=0,
+                        failed_login_attempts=0,
                 )
             )
         db.commit()

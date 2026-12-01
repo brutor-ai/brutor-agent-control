@@ -5,24 +5,32 @@
 //! of this repository that opens a file outside its own crate's `src/`.
 //!
 //! A test never spells the layout itself (`"enterprise/src"`,
-//! `"../brutor-gateway-control"`): the layout changes, and a guard that walks
-//! a directory "if it is there" then passes without reading one file. Each
-//! tree is named by an environment variable. A tree of this repository, or
-//! of a repository checked out beside it, has today's layout as its default;
-//! a tree kept anywhere else has none. A sibling's default is two places
-//! beside the Community root, looked at in this order: the directory named
-//! after its own repository, then its directory in the public monorepo
-//! (the export's layout: `core-gateway/` beside `control-plane/` and
-//! `skill-runner/`); the first that is there is the tree:
+//! `"../control-plane"`): the layout changes, and a guard that walks a
+//! directory "if it is there" then passes without reading one file. Each
+//! tree is named by an environment variable. A tree of this repository has
+//! its directory in the repository as its default: the Community root is
+//! `core-gateway/`, and the other components are its sibling directories
+//! (`control-plane/`, `skill-runner/`, `kb-uploader/`, `kb-connectors/`), and
+//! the edition records are `release/edition-records/` of the repository. A
+//! tree kept in another repository has no default.
 //!
 //! | `tree(..)` | Variable | Default | When it is not there |
 //! |---|---|---|---|
 //! | `"community"` | `BRUTOR_COMMUNITY_ROOT` | the directory that holds this file's `tests/support/`, found from the crate being compiled | (always there) |
-//! | `"enterprise"` | `BRUTOR_ENTERPRISE_ROOT` | the crate being compiled when that is the Enterprise crate; else `enterprise/` under the Community root, when it is there | `None`: a Community tree alone. **A root that was given and holds no source file is a failure**, never `None` |
-//! | `"control-plane"` | `BRUTOR_CONTROL_REPO` | `../brutor-gateway-control`, else `../control-plane`, beside the Community root | a failure, unless `BRUTOR_TEST_SIBLINGS=optional`: then `None`, and the skip is recorded |
-//! | `"edition-records"` | `BRUTOR_EDITION_RECORDS_DIR` | none: the directory that holds `editions.yaml` and the edition-install contract is kept outside this repository, and only the variable says where | not given: `None`, and the skip is recorded. **Given and not a directory: a failure** |
-//! | `"skill-runner"` | `BRUTOR_SKILL_RUNNER_REPO` | `../brutor-skill-runner`, else `../skill-runner`, beside the Community root | `None`, and the skip is recorded |
-//! | `"kb-uploader"`, `"kb-connector-sync"`, `"licence-library"` | `BRUTOR_KB_UPLOADER_REPO`, `BRUTOR_KB_CONNECTOR_SYNC_REPO`, `BRUTOR_LICENSE_REPO` | none: these are private repositories, which this one does not name; only the variable says where | not given: `None`, and the skip is recorded. **Given and not a directory: a failure** |
+//! | `"enterprise"` | `BRUTOR_ENTERPRISE_ROOT` | the crate being compiled when that is the Enterprise crate; else `enterprise/` under the Community root, when it is there | `None`: a Community tree alone (not recorded as a skip: a guard reads the Enterprise tree as well when it is there). **A root that was given and holds no source file is a failure**, never `None`; so is an absent one under `BRUTOR_TEST_SIBLINGS=required` |
+//! | `"repository"` | none | the directory above the Community root, when it holds `editions.yaml` (the edition boundary file) | absent |
+//! | `"control-plane"` | `BRUTOR_CONTROL_REPO` | `../control-plane` beside the Community root | a failure, unless `BRUTOR_TEST_SIBLINGS=optional`: then absent |
+//! | `"skill-runner"` | `BRUTOR_SKILL_RUNNER_REPO` | `../skill-runner` | absent |
+//! | `"kb-uploader"`, `"kb-connectors"` | `BRUTOR_KB_UPLOADER_REPO`, `BRUTOR_KB_CONNECTOR_SYNC_REPO` | `../kb-uploader`, `../kb-connectors` (Enterprise only: not in the public repository) | absent |
+//! | `"edition-records"` | `BRUTOR_EDITION_RECORDS_DIR` | `../release/edition-records` beside the Community root (the Enterprise repository keeps the edition-install contract there; the public one has no `release/`) | absent. **Given and not a directory: a failure** |
+//! | `"licence-library"` | `BRUTOR_LICENSE_REPO` | none: a separate private repository | absent. **Given and not a directory: a failure** |
+//!
+//! "Absent" is `None` and a recorded skip, except where the run says every
+//! tree is required: `BRUTOR_TEST_SIBLINGS=required` (the private
+//! repository's CI, where every tree is there) turns every absent tree into
+//! a failure, so no guard reads nothing and passes. `optional` makes the
+//! control plane skippable too (a Community crate on its own); unset, only
+//! the control plane is required. Any other value is a failure.
 //!
 //! A recorded skip is a line on stderr that starts with `SKIPPED:` and, when
 //! `BRUTOR_TEST_SKIP_LOG` names a file, a line appended to it
@@ -42,21 +50,21 @@ pub fn tree(name: &str) -> Option<PathBuf> {
     match name {
         "community" => Some(community()),
         "enterprise" => enterprise(),
-        "control-plane" => sibling(
+        "repository" => repository(),
+        "control-plane" => sibling(name, "BRUTOR_CONTROL_REPO", "control-plane", true),
+        "skill-runner" => sibling(name, "BRUTOR_SKILL_RUNNER_REPO", "skill-runner", false),
+        "kb-uploader" => sibling(name, "BRUTOR_KB_UPLOADER_REPO", "kb-uploader", false),
+        "kb-connectors" => sibling(
             name,
-            "BRUTOR_CONTROL_REPO",
-            ["brutor-gateway-control", "control-plane"],
-            true,
-        ),
-        "edition-records" => named_only(name, "BRUTOR_EDITION_RECORDS_DIR"),
-        "skill-runner" => sibling(
-            name,
-            "BRUTOR_SKILL_RUNNER_REPO",
-            ["brutor-skill-runner", "skill-runner"],
+            "BRUTOR_KB_CONNECTOR_SYNC_REPO",
+            "kb-connectors",
             false,
         ),
-        "kb-uploader" => named_only(name, "BRUTOR_KB_UPLOADER_REPO"),
-        "kb-connector-sync" => named_only(name, "BRUTOR_KB_CONNECTOR_SYNC_REPO"),
+        "edition-records" => in_repository(
+            name,
+            "BRUTOR_EDITION_RECORDS_DIR",
+            "release/edition-records",
+        ),
         "licence-library" => named_only(name, "BRUTOR_LICENSE_REPO"),
         other => panic!("roots::tree: no tree is called {other:?}"),
     }
@@ -124,6 +132,16 @@ fn enterprise() -> Option<PathBuf> {
     } else {
         let nested = community.join("enterprise");
         if !nested.is_dir() {
+            // A Community tree alone, unless the run says every tree is
+            // there: then its absence is a failure, not a smaller scan.
+            if matches!(siblings(), Siblings::Required) {
+                panic!(
+                    "it reads the Enterprise tree, which is not at {} (set BRUTOR_ENTERPRISE_ROOT \
+                     to where it is); BRUTOR_TEST_SIBLINGS=required: every tree a test reads must \
+                     be there",
+                    nested.display()
+                );
+            }
             return None;
         }
         assert!(
@@ -143,55 +161,95 @@ fn enterprise() -> Option<PathBuf> {
     }
 }
 
-/// `directories`: the sibling's directory beside the Community root, under
-/// its repository's name and then under its name in the public monorepo.
-fn sibling(name: &str, variable: &str, directories: [&str; 2], required: bool) -> Option<PathBuf> {
-    let places = match given(variable) {
-        Some(root) => vec![root],
-        None => {
-            let community = community();
-            let community = community.canonicalize().unwrap_or(community);
-            let beside = community.parent().expect("the Community root has a parent");
-            directories.iter().map(|d| beside.join(d)).collect()
-        }
-    };
-    if let Some(root) = places.iter().find(|place| place.is_dir()) {
-        return Some(root.clone());
+/// The directory above the Community root: the repository's root.
+fn beside_community() -> PathBuf {
+    let community = community();
+    let community = community.canonicalize().unwrap_or(community);
+    community
+        .parent()
+        .expect("the Community root has a parent")
+        .to_path_buf()
+}
+
+/// The repository root, recognised by the edition boundary file at it.
+fn repository() -> Option<PathBuf> {
+    let root = beside_community();
+    let boundary = root.join("editions.yaml");
+    if boundary.is_file() {
+        return Some(root);
     }
-    let root = places
-        .iter()
-        .map(|place| place.display().to_string())
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let optional = std::env::var("BRUTOR_TEST_SIBLINGS").is_ok_and(|v| v == "optional");
-    assert!(
-        optional || !required,
-        "this test needs the {name} repository and it is not at {root}: check it out beside this \
-         one or set {variable} to where it is (BRUTOR_TEST_SIBLINGS=optional skips the test, \
-         and says so)"
-    );
-    skipped(
+    absent(
+        "repository",
+        false,
+        &format!(
+            "it reads the repository root, and {} is not there",
+            boundary.display()
+        ),
+        &boundary.display().to_string(),
+    )
+}
+
+/// The sibling `directory` beside the Community root, or where `variable`
+/// says. `needed`: absent, it fails the test unless the run made siblings
+/// optional.
+fn sibling(name: &str, variable: &str, directory: &str, needed: bool) -> Option<PathBuf> {
+    let place = given(variable).unwrap_or_else(|| beside_community().join(directory));
+    if place.is_dir() {
+        return Some(place);
+    }
+    absent(
         name,
-        &format!("it needs the {name} repository, which is not at {root} (set {variable})"),
-        &root,
-    );
-    None
+        needed,
+        &format!(
+            "it needs the {name} tree, which is not at {} (set {variable} to where it is)",
+            place.display()
+        ),
+        &place.display().to_string(),
+    )
+}
+
+/// A tree of the repository that is not a component: `directory` of the
+/// repository root, or where `variable` says. Absent: the rule of an absent
+/// tree that is not needed, with the place named. Given and not a directory:
+/// a failure, since a run that names the tree means to read it.
+fn in_repository(name: &str, variable: &str, directory: &str) -> Option<PathBuf> {
+    if let Some(root) = given(variable) {
+        assert!(
+            root.is_dir(),
+            "{variable}={} is not a directory: the {name} tree is not there, and a test that \
+             reads it would pass without reading a file",
+            root.display()
+        );
+        return Some(root);
+    }
+    let place = beside_community().join(directory);
+    if place.is_dir() {
+        return Some(place);
+    }
+    absent(
+        name,
+        false,
+        &format!(
+            "it reads the {name} tree, which is not at {} (set {variable} to where it is)",
+            place.display()
+        ),
+        &place.display().to_string(),
+    )
 }
 
 /// A tree that has no default place: it is where `variable` says, and
-/// nowhere else. Not given: the test is skipped and the skip is recorded
-/// with the variable to set. Given and not a directory: a failure, since a
-/// run that names the tree means to read it.
+/// nowhere else. Not given: absent, with the variable to set. Given and not
+/// a directory: a failure, since a run that names the tree means to read it.
 fn named_only(name: &str, variable: &str) -> Option<PathBuf> {
     let Some(root) = given(variable) else {
-        skipped(
+        return absent(
             name,
+            false,
             &format!(
                 "it reads the {name} tree, and {variable} is not set (set {variable} to the directory that holds it)"
             ),
             &format!("{variable} is not set"),
         );
-        return None;
     };
     assert!(
         root.is_dir(),
@@ -200,6 +258,47 @@ fn named_only(name: &str, variable: &str) -> Option<PathBuf> {
         root.display()
     );
     Some(root)
+}
+
+/// What `BRUTOR_TEST_SIBLINGS` says about a tree that is not there.
+enum Siblings {
+    /// Unset: a needed tree fails, any other is skipped.
+    Default,
+    /// `optional`: every absent tree is skipped.
+    Optional,
+    /// `required`: every absent tree fails.
+    Required,
+}
+
+fn siblings() -> Siblings {
+    match given("BRUTOR_TEST_SIBLINGS") {
+        None => Siblings::Default,
+        Some(value) => match value.to_str() {
+            Some("optional") => Siblings::Optional,
+            Some("required") => Siblings::Required,
+            _ => panic!(
+                "BRUTOR_TEST_SIBLINGS={} is neither optional nor required",
+                value.display()
+            ),
+        },
+    }
+}
+
+/// The tree `name` is not there: a failure where the run requires it,
+/// else `None` and a recorded skip.
+fn absent(name: &str, needed: bool, why: &str, looked_for: &str) -> Option<PathBuf> {
+    match siblings() {
+        Siblings::Required => {
+            panic!("{why}; BRUTOR_TEST_SIBLINGS=required: every tree a test reads must be there")
+        }
+        Siblings::Default if needed => panic!(
+            "{why}; this test needs it (BRUTOR_TEST_SIBLINGS=optional skips the test, and says so)"
+        ),
+        _ => {
+            skipped(name, why, looked_for);
+            None
+        }
+    }
 }
 
 /// Record that the running test is skipped: a `SKIPPED:` line on stderr

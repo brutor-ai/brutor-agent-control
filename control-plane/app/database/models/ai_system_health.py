@@ -53,6 +53,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import (
+    CheckConstraint,
     Column,
     DateTime,
     Float,
@@ -130,6 +131,10 @@ COMPONENTS = (
     # not a failure); 0.5 while an open critical item is past the review
     # SLA; 1.0 otherwise.
     "review",
+    # Opt-in per AI System: its outcomes as a delegate returned without a
+    # valid basis. `None` when off or under the minimum of measured
+    # outcomes, which degrades nothing.
+    "delegate_basis",
 )
 
 
@@ -167,6 +172,11 @@ class AISystemHealth(Base):
     #: NULL means "never had an inbox item"; 0.5 = review debt
     #: (open critical past SLA). See services/assurance_inbox.py.
     review_score = Column(Float, nullable=True)
+    #: The opt-in delegate_basis signal: NULL when the AI System has not
+    #: opted in, or nothing was measured.
+    delegate_basis_score = Column(
+        Float, nullable=True, comment="The delegate_basis signal; NULL when off or not measured"
+    )
 
     chain_integrity_pct = Column(
         Float,
@@ -243,6 +253,10 @@ class AISystemHealth(Base):
         ),
         UniqueConstraint("tenant_id", "ai_system_id", name="uq_ai_system_health_key"),
         Index("ix_ai_system_health_state", "tenant_id", "health_state"),
+        CheckConstraint(
+            "delegate_basis_score IS NULL OR (delegate_basis_score >= 0 AND delegate_basis_score <= 1)",
+            name="ck_ai_system_health_delegate_basis_score",
+        ),
         {
             "comment": (
                 "Materialised health for one AI System. "
@@ -284,6 +298,7 @@ class AISystemHealth(Base):
             "conformance_score": self.conformance_score,
             "oversight_score": self.oversight_score,
             "review_score": self.review_score,
+            "delegate_basis_score": self.delegate_basis_score,
             "chain_integrity_pct": self.chain_integrity_pct,
             "baseline_state": self.baseline_state,
             "verdict_status": self.verdict_status,
@@ -431,6 +446,8 @@ def score_health(
     conformance: Optional[float] = None,
     oversight: Optional[float] = None,
     review: Optional[float] = None,
+    delegate_basis: Optional[float] = None,
+    delegate_basis_reason: Optional[str] = None,
     chain_integrity_pct: Optional[float] = None,
     is_suspended: bool = False,
     is_silent: bool = False,
@@ -459,6 +476,8 @@ def score_health(
         # Review debt; None when unmeasured, degrades under
         # worst-of exactly like any other component.
         "review": review,
+        # Opt-in: None when off or not measured; joins the worst-of.
+        "delegate_basis": delegate_basis,
     }
     known = [v for v in components.values() if v is not None]
     # Worst-of. A system that is cheap, fast and dead is not 80% healthy.
@@ -484,6 +503,11 @@ def score_health(
             HEALTH_UNKNOWN, None, components, chain_integrity_pct,
             ["No signals have enough data yet."],
         )
+
+    if delegate_basis is not None and delegate_basis < 1.0 and delegate_basis_reason:
+        # Said whatever the state below: a basis deviation share over the
+        # warn share is worth knowing even when a worse state wins.
+        reasons.append(delegate_basis_reason)
 
     if is_silent:
         reasons.append("This system has stopped calling through the gateway.")

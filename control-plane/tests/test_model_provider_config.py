@@ -28,8 +28,6 @@ import re
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin.llm_models import create_llm_models_router
@@ -48,6 +46,17 @@ KEY_ID = "AKIAEXAMPLEKEYID"
 
 class Cipher:
     """Stands for the encryption service: what it returns is what is stored."""
+
+    # The row-bound surface of the service: the row is not part of this
+    # stand-in's output (the row binding is tested on the service itself).
+    def seal_row(self, row, value):
+        return self.encrypt(value)
+
+    def open_row(self, row, value):
+        return self.decrypt(value)
+
+    def reseal_row(self, source, destination, value):
+        return self.encrypt(self.decrypt(value))
 
     def encrypt(self, value: str) -> str:
         return "enc:" + value[::-1]
@@ -212,7 +221,8 @@ def test_the_merged_result_is_what_is_validated(h):
 
 def test_moving_a_row_to_bedrock_validates_what_it_already_holds(h):
     r = _create(h, provider="azure", api_url="https://x.openai.azure.com", auth_type="azure_ad",
-                provider_config={"azure_client_id": "c", "azure_client_secret": "s", "azure_tenant_id": "t"})
+                provider_config={"azure_auth_method": "client_secret", "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                                 "azure_client_secret": "s", "azure_tenant_id": "11111111-2222-3333-4444-555555555555"})
     assert r.status_code == 201, r.text
     mid = r.json()["model"]["id"]
     r = _patch(h, mid, provider_id="prov-bedrock")
@@ -220,14 +230,32 @@ def test_moving_a_row_to_bedrock_validates_what_it_already_holds(h):
     assert "azure_client_id" in r.json()["detail"]
 
 
-def test_other_providers_configs_are_stored_as_given(h):
-    # Vertex AI is no longer one of them
-    # (`tests/test_cloud_model_save_rules.py`); Azure is.
-    config = {"azure_client_id": "c", "azure_client_secret": "s", "azure_tenant_id": "t", "anything": "else"}
+def test_an_azure_config_is_the_entra_sign_in_the_gateway_reads(h):
+    # An Azure row's config is its Microsoft Entra ID sign-in
+    # (`services::azure_entra` of the gateway): stored as given when the
+    # gateway can use it, refused otherwise.
+    config = {"azure_auth_method": "client_secret", "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+              "azure_client_secret": "s", "azure_tenant_id": "11111111-2222-3333-4444-555555555555"}
     r = _create(h, provider="azure", api_url="https://x.openai.azure.com", auth_type="azure_ad",
                 provider_config=config)
     assert r.status_code == 201, r.text
     assert _stored(h, r.json()["model"]["id"]) == config
+    for bad, why in (
+        ({**config, "anything": "else"}, "'anything'"),
+        ({k: v for k, v in config.items() if k != "azure_auth_method"}, "azure_auth_method"),
+        ({**config, "azure_auth_method": "password"}, "azure_auth_method"),
+        ({**config, "azure_client_id": "c"}, "azure_client_id"),
+        ({**config, "azure_authority_host": "login.example.com"}, "azure_authority_host"),
+        ({k: v for k, v in config.items() if k != "azure_client_secret"}, "azure_client_secret"),
+        ({"azure_auth_method": "managed_identity", "azure_client_secret": "s"}, "no secret"),
+        ({"azure_auth_method": "client_certificate", "azure_tenant_id": "11111111-2222-3333-4444-555555555555", "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "azure_client_certificate": "not a pem"}, "PEM"),
+    ):
+        r = _create(h, name=f"az-{len(why)}-{hash(why) % 997}", provider="azure",
+                    api_url="https://x.openai.azure.com", auth_type="azure_ad", provider_config=bad)
+        assert r.status_code == 422, (bad, r.text)
+        assert why in r.json()["detail"], r.text
+        assert '"s"' not in r.text
 
 
 # --- what the response says --------------------------------------------------
@@ -256,6 +284,8 @@ def test_the_response_gives_the_region_and_which_keys_are_stored_and_no_secret(h
             "aws_secret_access_key": True,
             "aws_session_token": True,
             "gcp_credentials_json": False,
+            "azure_client_secret": False,
+            "azure_client_certificate": False,
         }
     r = _patch(h, mid, provider_config={"aws_session_token": None, "aws_region": "us-east-1"})
     model = r.json()["model"]
@@ -265,6 +295,8 @@ def test_the_response_gives_the_region_and_which_keys_are_stored_and_no_secret(h
         "aws_secret_access_key": True,
         "aws_session_token": False,
         "gcp_credentials_json": False,
+        "azure_client_secret": False,
+        "azure_client_certificate": False,
     }
 
 

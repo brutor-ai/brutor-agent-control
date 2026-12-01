@@ -46,6 +46,7 @@ fn here(file: &str) -> bool {
 const PORTAL_FILES: &[&str] = &[
     "enterprise/src/portal.rs",
     "enterprise/src/portal_session.rs",
+    "enterprise/src/portal_browser_session.rs",
     "enterprise/src/routes/portal_auth.rs",
     "enterprise/src/routes/portal_alerts.rs",
     "enterprise/src/routes/portal_notifications.rs",
@@ -277,7 +278,8 @@ fn nothing_builds_or_changes_a_registry_but_the_state_and_the_portal() {
         let code = production(&text);
         for (line, l) in code_lines(code) {
             let builds = l.contains("CredentialVerifiers::community(")
-                || l.contains("CredentialVerifiers {");
+                || l.contains("CredentialVerifiers {")
+                || l.contains(".with_session_keys(");
             let registers = l.contains("credential_verifiers") && l.contains(".register(")
                 || l.contains(".credential_verifiers =")
                 || l.trim_start().starts_with(".register(TOKEN_TYPE_")
@@ -348,9 +350,10 @@ fn the_state_starts_with_the_community_registry_and_the_portal_extension_install
     assert!(
         compact.contains(
             "credential_verifiers:credential_verifier::CredentialVerifiers::community(\
-             credential_verifier::RefuseUnregistered,),"
+             credential_verifier::RefuseUnregistered,).with_session_keys(session_keys),"
         ),
-        "AppState::new starts with the Community registry and RefuseUnregistered"
+        "AppState::new starts with the Community registry and RefuseUnregistered, with the \
+         session keys"
     );
 
     let hook =
@@ -358,9 +361,8 @@ fn the_state_starts_with_the_community_registry_and_the_portal_extension_install
     let community = &hook[hook.find("pub fn community(").expect("community()")..];
     let community = &community[..community.find("\n    }\n").expect("end of community()")];
     assert!(
-        registers_exactly_admin_and_gateway(community),
-        "CredentialVerifiers::community registers administrators' sessions and service \
-         tokens and nothing else:\n{community}"
+        registers_exactly_admin(community),
+        "CredentialVerifiers::community registers administrators' sessions and nothing else:\n{community}"
     );
     // The hook's module does not know the portal's implementation.
     assert!(
@@ -464,17 +466,28 @@ fn system_admin_names(text: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn registers_exactly_admin_and_gateway(community_fn: &str) -> bool {
-    let entries: Vec<&str> = community_fn
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("(TOKEN_TYPE_") || l.starts_with("(\""))
+fn registers_exactly_admin(community_fn: &str) -> bool {
+    // Every `(<type>, Arc::new(<verifier>))` of the `registered` list,
+    // however rustfmt lays it out.
+    let registered = community_fn
+        .find("registered: vec![")
+        .map(|at| &community_fn[at..])
+        .map(|rest| &rest[..rest.find("],").unwrap_or(rest.len())])
+        .unwrap_or_default();
+    let entries: Vec<&str> = registered
+        .match_indices("(TOKEN_TYPE_")
+        .chain(registered.match_indices("(\""))
+        .map(|(at, _)| registered[at..].trim_start())
         .collect();
-    entries.len() == 2
+    // An administrator's session alone: no portal session, and no
+    // `gateway` service token (no issuer mints one, and it was exempt from
+    // identity judgement).
+    entries.len() == 1
         && entries[0].starts_with("(TOKEN_TYPE_ADMIN, Arc::new(AdminSessionVerifier))")
-        && entries[1].starts_with("(TOKEN_TYPE_GATEWAY, Arc::new(GatewayTokenVerifier))")
         && !community_fn.contains("PORTAL")
         && !community_fn.contains("\"portal\"")
+        && !community_fn.contains("GATEWAY")
+        && !community_fn.contains("\"gateway\"")
 }
 
 // ---------------------------------------------------------------------------
@@ -508,10 +521,9 @@ fn the_scans_see_the_shapes_they_forbid() {
         let auth_ctx = auth::authenticate_request(
             &headers,
             &tenant_id,
-            &state.config.jwt_secret,
             &state.db,
             &CredentialVerifiers::community(RefuseUnregistered),
-            client_ip,
+            &client_addr,
             true,
         )
         .await;
@@ -535,22 +547,32 @@ fn the_scans_see_the_shapes_they_forbid() {
     );
     assert!(authenticate_calls("    // see authenticate_request(...)").is_empty());
 
-    // 3. Community registering the portal's type
+    // 3. Community registering the portal's type, or the `gateway` type
+    //    back (the shape this file held), in either spelling
     let with_portal = r#"pub fn community(unregistered: RefuseUnregistered) -> Self {
         Self {
             registered: vec![
                 (TOKEN_TYPE_ADMIN, Arc::new(AdminSessionVerifier)),
-                (TOKEN_TYPE_GATEWAY, Arc::new(GatewayTokenVerifier)),
-                (TOKEN_TYPE_PORTAL, Arc::new(GatewayTokenVerifier)),
+                (TOKEN_TYPE_PORTAL, Arc::new(PortalVerifier)),
             ],
             unregistered,
         }"#;
-    assert!(!registers_exactly_admin_and_gateway(with_portal));
+    assert!(!registers_exactly_admin(with_portal));
     let as_built = with_portal.replace(
-        "                (TOKEN_TYPE_PORTAL, Arc::new(GatewayTokenVerifier)),\n",
+        "                (TOKEN_TYPE_PORTAL, Arc::new(PortalVerifier)),\n",
         "",
     );
-    assert!(registers_exactly_admin_and_gateway(&as_built));
+    assert!(registers_exactly_admin(&as_built));
+    for gateway in [
+        "                (TOKEN_TYPE_GATEWAY, Arc::new(GatewayTokenVerifier)),\n",
+        "                (\"gateway\", Arc::new(GatewayTokenVerifier)),\n",
+    ] {
+        let with_gateway = with_portal.replace(
+            "                (TOKEN_TYPE_PORTAL, Arc::new(PortalVerifier)),\n",
+            gateway,
+        );
+        assert!(!registers_exactly_admin(&with_gateway), "{gateway}");
+    }
 
     // 4. production code is what is scanned, not a file's unit tests
     let file =

@@ -7,7 +7,8 @@ For router status, routing groups, and testing
 """
 
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
+from pydantic import Field, field_validator, model_validator, ConfigDict
+from app.core.model_base import BrutorModel
 from enum import Enum
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
 from app.api.v1.models.admin.resource_fields import ResourceMetaFields
@@ -125,7 +126,7 @@ class ComplexityTier(str, Enum):
     REASONING = "reasoning"
 
 
-class RoutingGroupTierAssignment(BaseModel):
+class RoutingGroupTierAssignment(BrutorModel):
     """One tier -> model mapping."""
     tier: ComplexityTier = Field(..., description="Complexity tier")
     llm_model_id: str = Field(..., description="Model to serve this tier")
@@ -137,7 +138,7 @@ class RoutingGroupTierAssignment(BaseModel):
     )
 
 
-class RoutingGroupTiersUpdate(BaseModel):
+class RoutingGroupTiersUpdate(BrutorModel):
     """PUT-replace the whole tier map for a group."""
 
     model_config = ConfigDict(extra="forbid")
@@ -148,7 +149,7 @@ class RoutingGroupTiersUpdate(BaseModel):
     )
 
 
-class RoutingGroupTierItem(BaseModel):
+class RoutingGroupTierItem(BrutorModel):
     id: str
     routing_group_id: str
     tier: str
@@ -156,7 +157,7 @@ class RoutingGroupTierItem(BaseModel):
     position: int
 
 
-class RoutingGroupTiersResponse(BaseModel):
+class RoutingGroupTiersResponse(BrutorModel):
     routing_group_id: str
     tiers: List[RoutingGroupTierItem]
     total: int
@@ -172,6 +173,9 @@ class RoutingGroupCreate(ResourceVersionField):
     Request model for creating a new routing group
     POST /v1/admin/llm-router/routing-groups
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(..., min_length=1, max_length=100, description="Unique routing group ID")
     name: str = Field(..., min_length=1, max_length=200, description="Display name")
     description: Optional[str] = Field(None, description="Description of routing group purpose")
@@ -388,7 +392,7 @@ class RoutingGroupResponse(ResourceMetaFields):
         from_attributes = True
 
 
-class RoutingGroupListItem(BaseModel):
+class RoutingGroupListItem(BrutorModel):
     """
     Routing group info for list view — includes configuration indicators
     """
@@ -429,7 +433,7 @@ class RoutingGroupListItem(BaseModel):
         from_attributes = True
 
 
-class RoutingGroupListResponse(BaseModel):
+class RoutingGroupListResponse(BrutorModel):
     """
     Response for listing routing groups
     GET /v1/admin/llm-router/routing-groups
@@ -438,7 +442,7 @@ class RoutingGroupListResponse(BaseModel):
     total: int
 
 
-class RoutingGroupDeleteResponse(BaseModel):
+class RoutingGroupDeleteResponse(BrutorModel):
     """
     Response after deleting routing group
     DELETE /v1/admin/llm-router/routing-groups/{group_id}
@@ -452,7 +456,7 @@ class RoutingGroupDeleteResponse(BaseModel):
 # Model Deployment Information
 # =============================================================================
 
-class ModelDeployment(BaseModel):
+class ModelDeployment(BrutorModel):
     """
     Information about a deployed model in the router
     Represents a model that can be routed to
@@ -480,7 +484,7 @@ class ModelDeployment(BaseModel):
 # Router Status Models (Enhanced)
 # =============================================================================
 
-class RoutingGroupModelSummary(BaseModel):
+class RoutingGroupModelSummary(BrutorModel):
     """Summary of a single enabled model within a routing group status"""
     model_id: str
     model_name: str
@@ -493,7 +497,7 @@ class RoutingGroupModelSummary(BaseModel):
     error_rate: float = 0.0
 
 
-class RoutingGroupStatusSummary(BaseModel):
+class RoutingGroupStatusSummary(BrutorModel):
     """Per-routing-group status summary (enabled groups only)"""
     id: str = Field(..., description="Routing group ID")
     name: str = Field(..., description="Display name")
@@ -517,7 +521,7 @@ class RoutingGroupStatusSummary(BaseModel):
     models: List[RoutingGroupModelSummary] = Field(default=[], description="Per-model breakdown")
 
 
-class RouterCacheStatus(BaseModel):
+class RouterCacheStatus(BrutorModel):
     """Router instance cache statistics"""
     cached_routers: int = Field(default=0, description="Currently cached router instances")
     max_cached_routers: int = Field(default=100, description="Max cache capacity")
@@ -529,7 +533,7 @@ class RouterCacheStatus(BaseModel):
     router_ttl_seconds: int = Field(default=3600, description="TTL for cached routers")
 
 
-class RouterStatusResponse(BaseModel):
+class RouterStatusResponse(BrutorModel):
     """
     Router status information
     GET /v1/admin/llm-router/status
@@ -586,7 +590,7 @@ class RouterStatusResponse(BaseModel):
 # Router Testing Models
 # =============================================================================
 
-class RouterTestRequest(BaseModel):
+class RouterTestRequest(BrutorModel):
     """
     Request body for `POST /v1/admin/llm-router/test`.
 
@@ -598,6 +602,9 @@ class RouterTestRequest(BaseModel):
     whether their routing config worked. Targeting a specific
     model directly is what the LLM Models page already does.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     routing_group_id: str = Field(
         ...,
         min_length=1,
@@ -617,7 +624,7 @@ class RouterTestRequest(BaseModel):
     )
 
 
-class RouterTestResponse(BaseModel):
+class RouterTestResponse(BrutorModel):
     """
     Result of a single router test. Returned from
     `POST /v1/admin/llm-router/test` and surfaced as a list by
@@ -658,20 +665,22 @@ class RouterTestResponse(BaseModel):
     )
 
 
-class RouterTestHistoryResponse(BaseModel):
+class RouterTestHistoryResponse(BrutorModel):
     """
     Wrapped list payload for `GET /v1/admin/llm-router/test-
     history`. Empty list when the tenant has no recorded tests.
     """
     items: List[RouterTestResponse]
-    total: int
+    total: int = Field(description="Every result the history holds for the filter, not only this page's.")
+    limit: int
+    offset: int
 
 
 # =============================================================================
 # Deployment List Models
 # =============================================================================
 
-class DeploymentListRequest(BaseModel):
+class DeploymentListRequest(BrutorModel):
     """
     Optional filters for deployment list
     """
@@ -693,7 +702,7 @@ class DeploymentListRequest(BaseModel):
     )
 
 
-class DeploymentListResponse(BaseModel):
+class DeploymentListResponse(BrutorModel):
     """
     Response containing list of model deployments
     """
@@ -707,7 +716,7 @@ class DeploymentListResponse(BaseModel):
 # Router Health Check Models
 # =============================================================================
 
-class RouterHealthCheckResponse(BaseModel):
+class RouterHealthCheckResponse(BrutorModel):
     """
     Quick health check response for router
     """
@@ -723,7 +732,7 @@ class RouterHealthCheckResponse(BaseModel):
 # Router Statistics Models
 # =============================================================================
 
-class RouterStatistics(BaseModel):
+class RouterStatistics(BrutorModel):
     """
     Aggregated router statistics
     """
@@ -761,7 +770,7 @@ class RouterStatistics(BaseModel):
     period_end: str = Field(..., description="Statistics period end (ISO 8601)")
 
 
-class RouterStatisticsRequest(BaseModel):
+class RouterStatisticsRequest(BrutorModel):
     """
     Request for router statistics
     Optional time range
@@ -788,7 +797,7 @@ class RouterStatisticsRequest(BaseModel):
 # Error Response Models
 # =============================================================================
 
-class RouterErrorResponse(BaseModel):
+class RouterErrorResponse(BrutorModel):
     """
     Standard error response for router operations
     """
@@ -807,7 +816,7 @@ class RouterErrorResponse(BaseModel):
 # distinction.
 # =============================================================================
 
-class RouterCacheConfigResponse(BaseModel):
+class RouterCacheConfigResponse(BrutorModel):
     """GET /v1/admin/llm-router/cache-config response shape."""
 
     enabled: bool = Field(
@@ -838,7 +847,7 @@ class RouterCacheConfigResponse(BaseModel):
         from_attributes = True
 
 
-class RouterCacheConfigUpdate(BaseModel):
+class RouterCacheConfigUpdate(BrutorModel):
     """PATCH body — both fields optional, only provided fields update."""
 
     model_config = ConfigDict(extra="forbid")

@@ -7,14 +7,32 @@
 //! of the logic lives in the library crate so integration tests can
 //! mount the same app without going through a real network.
 
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use brutor_skill_runner::env_registry::{self, Env};
-use brutor_skill_runner::{api, config::Config, env_vars, logging};
+use brutor_skill_runner::{api, config::Config, env_vars, logging, sandbox};
 use tower_http::trace::TraceLayer;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// How often the sandbox self-test runs again (also on SIGHUP).
+const SELF_TEST_INTERVAL: Duration = Duration::from_secs(600);
+
+fn main() -> anyhow::Result<()> {
+    // `--sandbox-init <spec>`: this process is a script's sandbox. It must
+    // stay single-threaded (user namespaces need it), so it is decided
+    // before any runtime starts.
+    let mut args = std::env::args();
+    if args.nth(1).as_deref() == Some(sandbox::INIT_FLAG) {
+        let spec = args.next().unwrap_or_default();
+        sandbox::init_main(&spec);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     // `--print-env`: the registry of environment variables as JSON, for the
     // packages' contract test and the documentation. Reads no variable.
     if env_registry::print_requested() {
@@ -43,24 +61,81 @@ async fn main() -> anyhow::Result<()> {
         trusted_timeout_secs = config.trusted_timeout_secs,
         "starting brutor-skill-runner"
     );
+    if !config.egress_private_networks.is_empty() {
+        tracing::warn!(
+            destinations = ?config.egress_private_networks.to_strings(),
+            "skills may reach these private destinations (BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS)"
+        );
+        if !config.egress_private_networks.has_networks() {
+            tracing::warn!(
+                "BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS declares names and no network: a name \
+                 reaches a private address only inside a declared network, so these reach none"
+            );
+        }
+    }
 
-    let state = api::AppState::new(config);
+    // Run directories a previous process left (it was killed mid-run): no
+    // run of this process owns them.
+    brutor_skill_runner::workspace::remove_leftover_runs(&config.workspace_root);
+    let init_program = std::env::current_exe()?;
+    let state = api::AppState::new(config, init_program);
+    // Fail closed: the self-test runs before the first request, and the
+    // runner refuses executions (503) while any check fails.
+    state.self_test().await;
+    tokio::spawn(self_test_loop(state.clone()));
     let app = api::build_router(state).layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
+}
+
+/// Run the self-test again every [`SELF_TEST_INTERVAL`] and on SIGHUP.
+async fn self_test_loop(state: api::AppState) {
+    let mut every = tokio::time::interval(SELF_TEST_INTERVAL);
+    every.tick().await;
+    #[cfg(unix)]
+    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::error!(error = %e, "no SIGHUP handler: the self-test runs on its interval only");
+            None
+        }
+    };
+    loop {
+        #[cfg(unix)]
+        {
+            let on_hup = async {
+                match hup.as_mut() {
+                    Some(h) => {
+                        h.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = every.tick() => {}
+                _ = on_hup => tracing::info!("SIGHUP: running the sandbox self-test"),
+            }
+        }
+        #[cfg(not(unix))]
+        every.tick().await;
+        state.self_test().await;
+    }
 }
 
 /// Make this process non-dumpable before any skill runs.
 ///
 /// Skill subprocesses run as the runner's own UID, so without this a skill
 /// could read `/proc/1/environ` (the runner's environment, which holds
-/// `BRUTOR_SKILL_RUNNER_JWT_SECRET` and, on Fargate, the path to the task's role
-/// credentials) or ptrace the runner. A non-dumpable process's `/proc`
+/// `BRUTOR_SKILL_RUNNER_JWT_SECRET` and any cloud credential reference the
+/// platform puts there) or ptrace the runner. A non-dumpable process's `/proc`
 /// entries belong to root and it cannot be ptraced by its UID. The flag is
 /// not inherited across `execve`, so skills are unaffected. Clearing the
 /// child's environment does not cover this: the runner's own stays readable.
@@ -105,6 +180,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => tracing::info!("shutting down (ctrl-c)"),
         _ = terminate => tracing::info!("shutting down (SIGTERM)"),
     }
-    // Drop Arc to satisfy unused-binding lints in some toolchains.
-    let _ = Arc::new(());
 }

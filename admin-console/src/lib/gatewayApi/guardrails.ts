@@ -15,13 +15,11 @@ import { EffectiveGuardrailsResponse } from '../groupTypes';
 import type {
     GuardrailConfigDetailResponse,
     GuardrailConfigListResponse,
-    GuardrailConfigCreateRequest,
-    GuardrailTestRequest,
     GuardrailTestResponse,
     GuardrailProviderListResponse,
 } from '../guardrailTypes';
 import { GatewayApiBase } from './base';
-import type { ApiBodyExactly } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
 
 export class GuardrailsApi extends GatewayApiBase {
 
@@ -65,7 +63,7 @@ export class GuardrailsApi extends GatewayApiBase {
      * @param data - Content and surface/direction to test
      * @returns Test results including violations and final action
      */
-    async testGuardrails(data: GuardrailTestRequest): Promise<GuardrailTestResponse> {
+    async testGuardrails<Sent>(data: ApiBodyExactly<'/v1/admin/guardrails/test', 'post', Sent>): Promise<GuardrailTestResponse> {
         return this.request<GuardrailTestResponse>('/v1/admin/guardrails/test', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -79,13 +77,7 @@ export class GuardrailsApi extends GatewayApiBase {
      * for (configId, provider) — the key is never returned to the client,
      * so an unchanged provider has none to send.
      */
-    async testGuardrailProviderConnection(data: {
-        provider: string;
-        endpoint?: string | null;
-        api_key?: string | null;
-        config?: Record<string, unknown> | null;
-        config_id?: string | null;
-    }): Promise<{
+    async testGuardrailProviderConnection<Sent>(data: ApiBodyExactly<'/v1/admin/guardrails/providers/test', 'post', Sent>): Promise<{
         provider: string;
         status: 'healthy' | 'unhealthy' | 'timeout';
         ok: boolean;
@@ -139,7 +131,7 @@ export class GuardrailsApi extends GatewayApiBase {
     ): Promise<import('../guardrailTypes').BreakGlassWindow> {
         return await this.request('/v1/admin/guardrails/break-glass', {
             method: 'POST',
-            body: JSON.stringify({ reason, duration_minutes: durationMinutes }),
+            body: JSON.stringify({ reason, duration_minutes: durationMinutes } satisfies ApiRequestBody<'/v1/admin/guardrails/break-glass', 'post'>),
         });
     }
 
@@ -151,7 +143,7 @@ export class GuardrailsApi extends GatewayApiBase {
     /**
      * Create a new guardrail configuration.
      */
-    async createGuardrailConfig(data: GuardrailConfigCreateRequest): Promise<GuardrailConfigDetailResponse> {
+    async createGuardrailConfig<Sent>(data: ApiBodyExactly<'/v1/admin/guardrails/configs', 'post', Sent>): Promise<GuardrailConfigDetailResponse> {
         return this.request<GuardrailConfigDetailResponse>('/v1/admin/guardrails/configs', {
             method: 'POST',
             body: JSON.stringify(data)
@@ -205,15 +197,19 @@ export class GuardrailsApi extends GatewayApiBase {
      */
     async applyRecommendedModeDefaults(
         configId: string,
-        dryRun: boolean = false,
+        dryRun: boolean,
+        revision: number,
     ): Promise<{
         config_id: string;
         applied: boolean;
         changed: string[];
         delta: Record<string, { before: string[]; after: string[]; added: string[]; removed: string[] }>;
         message?: string;
+        revision?: number;
     }> {
-        const qs = dryRun ? '?dry_run=true' : '';
+        // The apply states the revision it was made against (409
+        // stale_revision when the configuration changed since).
+        const qs = dryRun ? '?dry_run=true' : `?revision=${revision}`;
         // No `/configs` segment here: the Control Plane registers this one as
         // `/v1/admin/guardrails/{config_id}/apply-recommended-mode-defaults`,
         // unlike its sibling config routes. Matching the convention instead of

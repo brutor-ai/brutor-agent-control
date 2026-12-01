@@ -1,0 +1,79 @@
+# CI ONLY (the spire-pop job, deploy/e2e/spire-pop.sh): the same Envoy as
+# ci/envoy.sanitize-set.yaml, misconfigured on purpose: it passes a client's
+# own X-Forwarded-Client-Cert through (forward_client_cert_details:
+# FORWARD_ONLY), so a client could forge a forwarded certificate. The
+# gateway's forwarded-certificate self-test must find that out, take the
+# replica out of readiness and refuse every forwarded certificate. Every other
+# line is ci/envoy.sanitize-set.yaml's (deploy/tests holds it).
+#
+# Downstream (agents): TLS 1.3 on 10443 with a certificate of the
+# installation's CA for the name envoy, a client certificate required. Envoy
+# accepts any client certificate here: the gateway verifies the forwarded one
+# against the tenant's trust bundle itself, and that is the check under test.
+# Upstream (the gateway's proxy listener, core:8445): TLS 1.3 with Envoy's own
+# client certificate (the gateway pins dns:envoy), the gateway's certificate
+# verified against the installation's CA for the name core.
+static_resources:
+  listeners:
+    - name: agents
+      address:
+        socket_address: {address: 0.0.0.0, port_value: 10443}
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              common_tls_context:
+                tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+                alpn_protocols: ["http/1.1"]
+                tls_certificates:
+                  - certificate_chain: {filename: /etc/envoy/tls/server.crt}
+                    private_key: {filename: /etc/envoy/tls/server.key}
+                validation_context:
+                  trust_chain_verification: ACCEPT_UNTRUSTED
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: agents
+                use_remote_address: true
+                forward_client_cert_details: FORWARD_ONLY
+                set_current_client_cert_details: {subject: true, uri: true, dns: true, cert: true, chain: true}
+                route_config:
+                  virtual_hosts:
+                    - name: gateway
+                      domains: ["*"]
+                      routes:
+                        - match: {prefix: "/"}
+                          route: {cluster: gateway_proxy_listener, timeout: 120s}
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: gateway_proxy_listener
+      type: STRICT_DNS
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: gateway_proxy_listener
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: core, port_value: 8445}
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: core
+          common_tls_context:
+            tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+            tls_certificates:
+              - certificate_chain: {filename: /etc/envoy/tls/client.crt}
+                private_key: {filename: /etc/envoy/tls/client.key}
+            validation_context:
+              trusted_ca: {filename: /etc/envoy/tls/ca.crt}
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: {exact: core}

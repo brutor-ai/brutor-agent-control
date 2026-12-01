@@ -78,7 +78,6 @@ impl ComplianceProfile {
     /// public so downstream callers (e.g. a future cache layer)
     /// can ask the question without re-implementing the linear
     /// scan.
-    #[allow(dead_code)]
     pub fn has(&self, framework: &str) -> bool {
         self.frameworks.iter().any(|f| f == framework)
     }
@@ -289,7 +288,7 @@ pub struct RgComplianceFields {
 /// (tenant, RG) pairs used to pay 40-80 sequential round trips,
 /// because the writer's memo was rebuilt for every batch. The
 /// sibling lookup one block below it in the same function
-/// (`data_retention::load_store_bodies`) has had a process-wide
+/// (`data_retention::load_body_policy`) has had a process-wide
 /// moka cache with exactly this TTL; this brings the
 /// two into line rather than leaving adjacent code with two
 /// different caching stories.
@@ -702,7 +701,7 @@ mod tests {
             step_name: None,
             id: "test-log".into(),
             tenant_id: "test-tenant".into(),
-            timestamp: chrono::Utc::now(),
+            timestamp: brutor_time::UtcDateTime::now(),
             proxy_type: "llm".into(),
             proxy_subtype: None,
             skill_id: None,
@@ -814,6 +813,7 @@ mod tests {
             guardrail_action: None,
             guardrails_skipped: None,
             guardrails_degraded: None,
+            pii_placeholder_kids: None,
             autonomy_level: None,
             autonomy_provenance: None,
             consumed_approval_request_id: None,
@@ -839,6 +839,24 @@ mod tests {
             credential_assurance: None,
             credential_ref: None,
             credential_policy_outcome: None,
+            tool_cost_usd: None,
+            tool_unpriced: None,
+            priced_kind: None,
+            tool_charge_waived: None,
+            tool_list_currency: None,
+            tool_list_price: None,
+            tool_fx_rate: None,
+            network: Default::default(),
+            outcome_basis: None,
+            outcome_basis_clear: None,
+            outcome_basis_conformance: None,
+            run_policy_decisions: None,
+            run_policy_decision_records: Vec::new(),
+            run_events: Vec::new(),
+            delegate_event: None,
+            run_history_level: None,
+            run_history_events: None,
+            run_history_incomplete: false,
             custom_metadata: None,
             tags: None,
         };

@@ -42,8 +42,7 @@ interface CapabilityMapping {
     server_id: string;
     capability_name: string;
     capability_type: 'tools' | 'resources' | 'prompts';
-    // Operator overrides. Apply only to tools today;
-    // resources/prompts can adopt the same shape in a later sprint.
+    // Operator overrides, for every kind. A resource's exposed name is a URI.
     exposed_name?: string;
     description_override?: string;
 }
@@ -155,8 +154,8 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
 
             const mappings: CapabilityMapping[] = [];
             if (virtualServer.capabilities && typeof virtualServer.capabilities === 'object') {
-                // Preload tool_name_prefix from the normalized blob.
-                const prefix = (virtualServer.capabilities as Record<string, unknown>).tool_name_prefix;
+                // Preload name_prefix from the normalized blob.
+                const prefix = (virtualServer.capabilities as Record<string, unknown>).name_prefix;
                 if (typeof prefix === 'string') {
                     setToolNamePrefix(prefix);
                 } else {
@@ -164,8 +163,8 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
                 }
 
                 // Walk known capability types ONLY — the normalized
-                // blob also carries source_mapping / reverse_name_mapping
-                // / tool_name_prefix, which aren't capability lists.
+                // blob also carries mappings / name_prefix, which aren't
+                // capability lists.
                 (['tools', 'resources', 'prompts'] as const).forEach(type => {
                     const capabilities = (virtualServer.capabilities as Record<string, unknown>)[type];
                     if (Array.isArray(capabilities)) {
@@ -244,49 +243,40 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
         setIsSubmitting(true);
         try {
             // Build the capabilities payload including the
-            // tool overrides. The backend normalizer handles the
-            // computed source_mapping / reverse_name_mapping;
-            // we ship intent only.
-            type ToolEntry = {
+            // overrides of every kind. The backend normalizer computes the
+            // routing maps; we ship intent only.
+            type Entry = {
                 server_id: string;
                 capability_name: string;
                 exposed_name?: string;
                 description_override?: string;
             };
-            type BasicEntry = { server_id: string; capability_name: string };
             const capabilitiesPayload: {
-                tools: ToolEntry[];
-                resources: BasicEntry[];
-                prompts: BasicEntry[];
-                tool_name_prefix?: string;
+                tools: Entry[];
+                resources: Entry[];
+                prompts: Entry[];
+                name_prefix?: string;
             } = { tools: [], resources: [], prompts: [] };
 
             capabilityMappings.forEach(mapping => {
-                if (mapping.capability_type === 'tools') {
-                    const entry: ToolEntry = {
-                        server_id: mapping.server_id,
-                        capability_name: mapping.capability_name,
-                    };
-                    const exposed = (mapping.exposed_name ?? '').trim();
-                    if (exposed && exposed !== mapping.capability_name) {
-                        entry.exposed_name = exposed;
-                    }
-                    const desc = (mapping.description_override ?? '').trim();
-                    if (desc) {
-                        entry.description_override = desc;
-                    }
-                    capabilitiesPayload.tools.push(entry);
-                } else {
-                    capabilitiesPayload[mapping.capability_type].push({
-                        server_id: mapping.server_id,
-                        capability_name: mapping.capability_name,
-                    });
+                const entry: Entry = {
+                    server_id: mapping.server_id,
+                    capability_name: mapping.capability_name,
+                };
+                const exposed = (mapping.exposed_name ?? '').trim();
+                if (exposed && exposed !== mapping.capability_name) {
+                    entry.exposed_name = exposed;
                 }
+                const desc = (mapping.description_override ?? '').trim();
+                if (desc) {
+                    entry.description_override = desc;
+                }
+                capabilitiesPayload[mapping.capability_type].push(entry);
             });
 
             const trimmedPrefix = toolNamePrefix.trim();
             if (trimmedPrefix) {
-                capabilitiesPayload.tool_name_prefix = trimmedPrefix;
+                capabilitiesPayload.name_prefix = trimmedPrefix;
             }
 
             // Don't include ID for new servers (auto-generated by backend)
@@ -391,28 +381,28 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
     };
 
     // Compute the effective exposed name a tool will get after the
-    // backend normalizer runs — explicit > prefix+name > name.
+    // backend normalizer runs — explicit > prefix+name > name. The prefix
+    // names tools and prompts; a resource is named by its URI.
     // Surfaced live in the UI so operators see name collisions
     // before they save.
     const effectiveExposedName = (mapping: CapabilityMapping): string => {
         const explicit = (mapping.exposed_name ?? '').trim();
         if (explicit) return explicit;
         const prefix = toolNamePrefix.trim();
-        if (mapping.capability_type === 'tools' && prefix) {
+        if (mapping.capability_type !== 'resources' && prefix) {
             return `${prefix}${mapping.capability_name}`;
         }
         return mapping.capability_name;
     };
 
-    // Pre-compute exposed-name collisions for tools so we can flag
+    // Pre-compute exposed-name collisions, per kind, so we can flag
     // them inline (the backend normalizer rejects on save; this
     // catches it earlier).
     const exposedNameCollisions: Set<string> = (() => {
         const seen = new Map<string, number>();
         const collisions = new Set<string>();
         capabilityMappings.forEach(m => {
-            if (m.capability_type !== 'tools') return;
-            const name = effectiveExposedName(m);
+            const name = `${m.capability_type}\u0000${effectiveExposedName(m)}`;
             const count = (seen.get(name) ?? 0) + 1;
             seen.set(name, count);
             if (count > 1) collisions.add(name);
@@ -573,18 +563,19 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
 
                                         <div>
                                             <label className="block text-sm font-medium text-secondary mb-2">
-                                                Tool name prefix
+                                                Name prefix (tools and prompts)
                                             </label>
                                             <input
                                                 type="text"
                                                 value={toolNamePrefix}
                                                 onChange={(e) => setToolNamePrefix(e.target.value)}
                                                 className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm font-mono"
-                                                placeholder="e.g., acme_   (applied to every tool without an explicit rename)"
+                                                placeholder="e.g., acme_   (applied to every tool and prompt without an explicit rename)"
                                             />
                                             <p className="mt-1 text-xs text-muted">
-                                                Helps avoid name collisions when stitching tools from multiple upstreams.
-                                                Explicit per-tool renames below override this prefix.
+                                                Helps avoid name collisions when stitching tools and prompts from multiple upstreams.
+                                                Explicit renames below override this prefix. Resources keep their URIs
+                                                unless you give one an exposed URI.
                                             </p>
                                         </div>
 
@@ -747,8 +738,7 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
                                                                         exposed !== cap.capability_name ||
                                                                         !!cap.description_override;
                                                                     const isCollision =
-                                                                        cap.capability_type === 'tools' &&
-                                                                        exposedNameCollisions.has(exposed);
+                                                                        exposedNameCollisions.has(`${cap.capability_type}\u0000${exposed}`);
                                                                     return (
                                                                         <div key={globalIdx} className={`bg-surface px-2 py-1 rounded text-sm border ${isCollision ? 'border-red-300' : 'border-transparent'}`}>
                                                                             <div className="flex items-center justify-between">
@@ -770,13 +760,13 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
                                                                                         </span>
                                                                                     )}
                                                                                     {isCollision && (
-                                                                                        <span className="text-[10px] uppercase tracking-wider px-1 py-0.5 bg-red-100 text-red-700 rounded" title="Two tools resolve to the same exposed name — save will be rejected">
+                                                                                        <span className="text-[10px] uppercase tracking-wider px-1 py-0.5 bg-red-100 text-red-700 rounded" title="Two entries of this kind resolve to the same exposed name — save will be rejected">
                                                                                             collision
                                                                                         </span>
                                                                                     )}
                                                                                 </div>
                                                                                 <div className="flex items-center space-x-1">
-                                                                                    {cap.capability_type === 'tools' && (
+                                                                                    {(
                                                                                         <button
                                                                                             type="button"
                                                                                             onClick={() => setEditingMappingIdx(isEditing ? null : globalIdx)}
@@ -795,18 +785,18 @@ const VirtualServerForm: React.FC<VirtualServerFormProps> = ({
                                                                                     </button>
                                                                                 </div>
                                                                             </div>
-                                                                            {isEditing && cap.capability_type === 'tools' && (
+                                                                            {isEditing && (
                                                                                 <div className="mt-2 pt-2 border-t border-default space-y-2">
                                                                                     <div>
                                                                                         <label className="block text-xs font-medium text-secondary mb-1">
-                                                                                            Exposed name (override)
+                                                                                            {cap.capability_type === 'resources' ? 'Exposed URI (override)' : 'Exposed name (override)'}
                                                                                         </label>
                                                                                         <input
                                                                                             type="text"
                                                                                             value={cap.exposed_name ?? ''}
                                                                                             onChange={(e) => updateMapping(globalIdx, { exposed_name: e.target.value })}
                                                                                             className="w-full px-2 py-1 border border-strong rounded text-xs font-mono"
-                                                                                            placeholder={`Default: ${toolNamePrefix.trim() ? `${toolNamePrefix.trim()}${cap.capability_name}` : cap.capability_name}`}
+                                                                                            placeholder={`Default: ${cap.capability_type !== 'resources' && toolNamePrefix.trim() ? `${toolNamePrefix.trim()}${cap.capability_name}` : cap.capability_name}`}
                                                                                         />
                                                                                     </div>
                                                                                     <div>

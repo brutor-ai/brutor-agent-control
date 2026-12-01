@@ -6,10 +6,8 @@ System Operations Console regressions — runtime log-level reload.
 
 What's enforced:
 
-  1. `set_log_level` mutates the in-memory logger AND persists a row
-     keyed by `logger:<module>`. The dual-write guarantees a restart
-     doesn't lose the override; without it the on-call fix doesn't
-     survive the next deploy.
+  1. `set_log_level` mutates the in-memory logger; the stored row
+     (`runtime_log_levels`) is covered by `test_runtime_log_levels.py`.
 
   2. `set_log_level` accepts canonical levels AND the aliases the
      wire surface advertises (warning/warn, fatal/critical/error).
@@ -35,11 +33,8 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-# Use Postgres-shaped engine here because the upsert path uses
-# `pg_insert(...).on_conflict_do_update(...)` which is dialect-bound.
-# We can't run the live mutation against SQLite — so for the persisted
-# behaviour we use a recorder, and for the in-memory behaviour we use
-# a fake Session that captures the executed statements.
+# The in-memory behaviour, with a fake Session that records what is
+# executed (nothing, for a level that is not stored).
 
 
 class _RecordingSession:
@@ -92,23 +87,24 @@ def test_set_log_level_mutates_in_memory_logger():
     logging.getLogger(target).setLevel(logging.NOTSET)
 
     result = logs_mod.set_log_level(
-        sess, module=target, level="debug", actor_id="admin-1",
+        sess, module=target, level="debug", actor_id="admin-1", persist=False,
     )
     assert logging.getLogger(target).level == logging.DEBUG
     assert result["module"] == target
     assert result["level"] == "debug"
     assert result["effective_level_int"] == logging.DEBUG
     assert "applied_at" in result
-    # Persisted: one execute (the upsert) + commit.
-    assert len(sess.executed) == 1
-    assert sess.committed == 1
+    # This replica only: nothing is stored (`test_runtime_log_levels.py`
+    # covers the stored row).
+    assert sess.executed == []
+    assert sess.committed == 0
 
 
 def test_set_log_level_accepts_warning_alias_collapsed_to_warn():
     from app.services.system_ops import logs as logs_mod
 
     sess = _RecordingSession()
-    result = logs_mod.set_log_level(sess, module="alias-target", level="warning")
+    result = logs_mod.set_log_level(sess, module="alias-target", level="warning", persist=False)
     assert result["level"] == "warn"
     assert result["effective_level_int"] == logging.WARNING
 
@@ -117,7 +113,7 @@ def test_set_log_level_collapses_critical_onto_error():
     from app.services.system_ops import logs as logs_mod
 
     sess = _RecordingSession()
-    result = logs_mod.set_log_level(sess, module="alias-target-2", level="critical")
+    result = logs_mod.set_log_level(sess, module="alias-target-2", level="critical", persist=False)
     # `critical` is accepted by the alias table but the display name
     # is `error` — the slider doesn't expose a CRITICAL rung.
     assert result["level"] == "error"

@@ -7,8 +7,8 @@
  * The control plane's refusals that come from the license or from a tenant's
  * quota, in words an administrator can act on.
  *
- * An Enterprise control plane answers 403 with an object `detail` in four
- * cases (`error` is the code):
+ * An Enterprise control plane answers 403 with a coded refusal in four
+ * cases (read by `serverRefusal`):
  *
  *   feature_not_licensed            the license does not include `feature`
  *   feature_not_enabled_for_tenant  the tenant has `feature` switched off
@@ -16,13 +16,13 @@
  *   licence_not_valid               the installation has no license in force
  *
  * and both editions answer 429 when a tenant's own quota is full, with the
- * same fields: `error: tenant_quota_reached`, `limit` (the quota's name, which
+ * same fields: the code `tenant_quota_reached`, `limit` (the quota's name, which
  * is the name the license gives the same limit), `maximum` and `current`. A
  * path that creates on behalf of someone else (provisioning, an import) can
  * refuse with either shape under its own status, so neither is tied to one.
  *
  * The API client (`gatewayApi/base.ts`) is the one place an error answer
- * becomes text: it asks `licenceRefusalOfBody` and `quotaRefusalText` there,
+ * becomes text: it asks `licenceRefusal` and `quotaRefusalText` there,
  * so every page that shows the error's message shows these sentences. A page
  * that wants the facts and not the sentence reads `licenceRefusal(error)`.
  *
@@ -30,7 +30,8 @@
  * the text shown says "license", as the rest of the console does.
  */
 
-import { getNumber, getRecord, getString, isRecord } from './narrow';
+import { getNumber, getString } from './narrow';
+import { serverRefusal } from './serverRefusal';
 
 export const LICENCE_REFUSAL_CODES = [
     'feature_not_licensed',
@@ -95,11 +96,12 @@ export const licenceLimitNoun = (limit: string): string => LICENCE_LIMIT_NOUNS[l
 const isCode = (value: string | undefined): value is LicenceRefusalCode =>
     value !== undefined && (LICENCE_REFUSAL_CODES as readonly string[]).includes(value);
 
-/** The license refusal in a response body (`{detail: {error, ...}}`); null when it is none. */
-export function licenceRefusalOfBody(body: unknown): LicenceRefusal | null {
-    const detail = getRecord(body, 'detail');
-    const code = getString(detail, 'error');
-    if (!isCode(code)) return null;
+/** The license refusal in a response body or a caught value; null when it is none. */
+export function licenceRefusal(value: unknown): LicenceRefusal | null {
+    const coded = serverRefusal(value);
+    const code = coded?.code;
+    if (!coded || !isCode(code)) return null;
+    const detail = coded.context;
     const refusal: LicenceRefusal = { code };
     const feature = getString(detail, 'feature');
     const limit = getString(detail, 'limit');
@@ -110,12 +112,6 @@ export function licenceRefusalOfBody(body: unknown): LicenceRefusal | null {
     if (maximum !== undefined) refusal.maximum = maximum;
     if (current !== undefined) refusal.current = current;
     return refusal;
-}
-
-/** The license refusal a caught value carries: on the API client's error (`details`) or a body. */
-export function licenceRefusal(value: unknown): LicenceRefusal | null {
-    if (!isRecord(value)) return null;
-    return licenceRefusalOfBody(getRecord(value, 'details')) ?? licenceRefusalOfBody(value);
 }
 
 /**
@@ -145,17 +141,18 @@ export function licenceRefusalText(refusal: LicenceRefusal, featureName?: string
     }
 }
 
-/** The `error` of the answer to a tenant at its own quota. */
+/** The code of the answer to a tenant at its own quota. */
 export const TENANT_QUOTA_REACHED = 'tenant_quota_reached';
 
 /**
- * The sentence for a tenant quota that is full (`detail.error` is
+ * The sentence for a tenant quota that is full (the code
  * `tenant_quota_reached`); null for any other answer. The facts are read
  * from the fields; the server's sentence is not taken apart.
  */
 export function quotaRefusalText(body: unknown): string | null {
-    const detail = getRecord(body, 'detail');
-    if (getString(detail, 'error') !== TENANT_QUOTA_REACHED) return null;
+    const coded = serverRefusal(body);
+    if (coded?.code !== TENANT_QUOTA_REACHED) return null;
+    const detail = coded.context;
     const limit = getString(detail, 'limit');
     const maximum = getNumber(detail, 'maximum');
     const current = getNumber(detail, 'current');

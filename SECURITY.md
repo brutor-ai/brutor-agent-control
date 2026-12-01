@@ -53,8 +53,8 @@ Out of scope:
 - Findings that need an administrator account of the installation, or access to its host,
   its database, its Redis or its `.env` file. Those are trusted.
 - An installation that was changed to be less safe than the package: for example a weak
-  `JWT_SECRET` or `ENCRYPTION_KEY`, the services opened to a network without TLS in front
-  of them, or a guardrail switched off.
+  `ENCRYPTION_KEY`, the services opened to a network without TLS in front of them, or a
+  guardrail switched off.
 - Vulnerabilities in third-party software that this repository only starts or depends on
   (PostgreSQL, Valkey, base images, libraries) when our use of it is not what makes it
   exploitable. Report those to their maintainers. Tell us if we ship an affected version.

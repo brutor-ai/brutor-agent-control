@@ -1,0 +1,67 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# derived-from: none
+#
+# When a maintainer's sync pull request (a branch `sync/...` of this repository) merges into main,
+# every pull request it carries (a whole `Closes #N` line of its description, read by
+# .github/scripts/contribution.py carried) gets the label `merged-upstream`, a comment that credits
+# its author, and is closed. pull_request_target runs this from main, with the right to comment
+# and close; it never checks out or runs anything of a pull request, and acts only on a merged pull
+# request from a sync branch of this repository: a pull request from a fork never triggers it.
+
+name: Merged upstream
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  close-carried:
+    if: >-
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'sync/') &&
+      github.event.pull_request.base.ref == 'main'
+    timeout-minutes: 10
+    name: Close the pull requests the sync carried
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main (never a pull request)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      # adapted: new; the numbers come from the sync's description, each checked to be a pull request
+      - name: Label, credit and close each carried pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SYNC: ${{ github.event.pull_request.number }}
+          MERGED: ${{ github.event.pull_request.merge_commit_sha }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/sync-body.md"
+          numbers=$(python3 .github/scripts/contribution.py carried --body-file "$RUNNER_TEMP/sync-body.md")
+          if [ -z "$numbers" ]; then
+            echo "the sync carries no pull request"
+            exit 0
+          fi
+          gh label create merged-upstream --repo "$REPO" --color 5319e7 --force \
+            --description "Imported by the maintainers and carried out to main by a sync"
+          for n in $numbers; do
+            state=$(gh pr view "$n" --repo "$REPO" --json state --jq .state)
+            author=$(gh pr view "$n" --repo "$REPO" --json author --jq .author.login)
+            gh pr edit "$n" --repo "$REPO" --add-label merged-upstream
+            gh pr comment "$n" --repo "$REPO" --body "Merged upstream: the maintainers imported this pull request with you as the author of its commits, and the sync #$SYNC carried it out to main ($MERGED). Thank you, @$author."
+            if [ "$state" = "OPEN" ]; then
+              gh pr close "$n" --repo "$REPO"
+            fi
+          done

@@ -29,8 +29,30 @@ services:
       context: ../../control-plane
       dockerfile: Dockerfile
 
+  # The installation's CA job runs the Control Plane's image: the same
+  # source and Dockerfile, so the build is the Control Plane's, from cache.
+  # A tag of its own: Compose labels each build with its service, and two
+  # services building one tag would flip it at every build and recreate the
+  # running Control Plane.
+  install-ca:
+    image: brutor-agent-control-local/control-plane-install-ca:source
+    pull_policy: build
+    build:
+      context: ../../control-plane
+      dockerfile: Dockerfile
+
   core:
     image: brutor-agent-control-local/core-gateway:source
+    pull_policy: build
+    build:
+      context: ../../core-gateway
+      dockerfile: Dockerfile
+
+  # The download of the cloud IP ranges runs the core gateway's image (its
+  # fetch subcommand): the same build, from cache, under a tag of its own
+  # for the reason install-ca has one.
+  cloud-ip-ranges:
+    image: brutor-agent-control-local/core-gateway-cloud-ip-ranges:source
     pull_policy: build
     build:
       context: ../../core-gateway
@@ -50,9 +72,11 @@ services:
       context: ../../witness
       dockerfile: Dockerfile
 
+  # The console is built from the repository root, the npm workspace root its
+  # install reads (the @brutor/ui-style package is a workspace beside it).
   admin-console:
     image: brutor-agent-control-local/admin-console:source
     pull_policy: build
     build:
-      context: ../../admin-console
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: admin-console/Dockerfile

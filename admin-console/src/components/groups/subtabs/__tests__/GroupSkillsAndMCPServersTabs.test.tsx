@@ -22,10 +22,13 @@ const gateway = {
     updateSkillGlobalGovernance: vi.fn(),
     fetchEffectiveServerConfigs: vi.fn(),
     removeServerFromGroup: vi.fn(),
+    // The skills tab reads the versions of each name it assigns, for the group's pins.
+    gatewayClient: { getSkillVersions: vi.fn(), pinSkillVersion: vi.fn(), unpinSkillVersion: vi.fn() },
 };
 const toast = { success: vi.fn(), error: vi.fn() };
 
 vi.mock('../../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
+vi.mock('../../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
 vi.mock('../../../common/Toast', () => ({ useToast: () => toast }));
 
 type Item = { id: string; name: string };
@@ -126,7 +129,11 @@ const surfaces = [
 beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    for (const fn of Object.values(gateway)) fn.mockReset();
+    for (const fn of Object.values(gateway)) {
+        if (typeof fn === 'function') fn.mockReset();
+    }
+    for (const fn of Object.values(gateway.gatewayClient)) fn.mockReset();
+    gateway.gatewayClient.getSkillVersions.mockResolvedValue({ name: 'x', versions: [], active: null, pins: [] });
 });
 
 afterEach(() => {
@@ -193,7 +200,8 @@ describe.each(surfaces)('Group $noun tab', (s) => {
         await waitFor(() => expect(toast.success).toHaveBeenCalledWith(s.removedToast));
         expect(onUpdate).toHaveBeenCalledTimes(1);
         expect(s.load).toHaveBeenCalledTimes(2);
-        expect(screen.queryByPlaceholderText(`Enter "${s.confirmWord}"`)).toBeNull();
+        // The toast fires before the modal's state is cleared and rendered.
+        await waitFor(() => expect(screen.queryByPlaceholderText(`Enter "${s.confirmWord}"`)).toBeNull());
     });
 
     it('a refused removal stays open and shows why', async () => {

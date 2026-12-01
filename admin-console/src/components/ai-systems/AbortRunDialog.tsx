@@ -17,17 +17,29 @@
  * provider call already in flight completes. Saying so plainly here is the
  * difference between a control an operator can reason about during an
  * incident and one they discover the limits of during it.
+ *
+ * Holding the run's principal is offered beside the stop, off by default,
+ * with what it does to every other run of that principal stated where the
+ * choice is made: it outlasts this run until a person restores it.
  */
 
 import React, { useState } from 'react';
 import { AlertTriangle, Loader, X } from 'lucide-react';
 import { asyncHandler } from '../../lib/asyncSafe';
+import { errorMessage } from '../../lib/narrow';
+import { principalHoldRefusal } from '../../lib/runContinuity';
+
+/** What the operator chose besides the reason. */
+export interface AbortRunOptions {
+    /** Also hold the run's principal until a person restores it. */
+    holdPrincipal: boolean;
+}
 
 interface AbortRunDialogProps {
     rootTaskId: string;
     /** Shown so the operator can confirm they are stopping the right run. */
     aiSystemName?: string | null;
-    onConfirm: (reason: string) => Promise<void>;
+    onConfirm: (reason: string, options: AbortRunOptions) => Promise<void>;
     onCancel: () => void;
 }
 
@@ -38,6 +50,7 @@ export const AbortRunDialog: React.FC<AbortRunDialogProps> = ({
     onCancel,
 }) => {
     const [reason, setReason] = useState('');
+    const [holdPrincipal, setHoldPrincipal] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
@@ -49,9 +62,9 @@ export const AbortRunDialog: React.FC<AbortRunDialogProps> = ({
         setSubmitting(true);
         setError(null);
         try {
-            await onConfirm(trimmed);
-        } catch (e) {
-            setError(e instanceof Error ? e.message : 'Failed to stop the run');
+            await onConfirm(trimmed, { holdPrincipal });
+        } catch (e: unknown) {
+            setError(principalHoldRefusal(e) ?? errorMessage(e, 'Failed to stop the run'));
             setSubmitting(false);
         }
     };
@@ -90,8 +103,17 @@ export const AbortRunDialog: React.FC<AbortRunDialogProps> = ({
 
                 <div className="space-y-4 p-4">
                     <p className="text-sm text-secondary" data-testid="abort-scope-note">
-                        This stops <strong>only this run</strong>. Other runs of the same AI
-                        System keep working.
+                        {holdPrincipal ? (
+                            <>
+                                This stops this run and holds its principal in{' '}
+                                <strong>every run</strong> it makes, in any AI System.
+                            </>
+                        ) : (
+                            <>
+                                This stops <strong>only this run</strong>. Other runs of the same AI
+                                System keep working.
+                            </>
+                        )}
                     </p>
 
                     {/* The honest limit, stated where the decision is made. */}
@@ -127,6 +149,25 @@ export const AbortRunDialog: React.FC<AbortRunDialogProps> = ({
                         </p>
                     </div>
 
+                    <div className="rounded-md border border-default p-3">
+                        <label className="flex items-start gap-2 text-sm text-default">
+                            <input
+                                type="checkbox"
+                                checked={holdPrincipal}
+                                onChange={(e) => setHoldPrincipal(e.target.checked)}
+                                className="mt-0.5"
+                                data-testid="abort-hold-principal"
+                            />
+                            <span className="font-medium">Also hold the principal that made this run</span>
+                        </label>
+                        <p className="mt-1 pl-6 text-xs text-secondary" data-testid="abort-hold-principal-note">
+                            The agent identity, API key or signed-in person that made this run is refused every side-effecting
+                            action (tool calls, skills, delegations to other agents) in <strong>all</strong> its runs, until a person
+                            restores it from this run&apos;s details. Read-only steps, model calls included, still work, and its
+                            approvals waiting in this run expire.
+                        </p>
+                    </div>
+
                     {error && (
                         <p className="text-sm text-red-600" data-testid="abort-error">
                             {error}
@@ -152,7 +193,7 @@ export const AbortRunDialog: React.FC<AbortRunDialogProps> = ({
                         className="flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                         {submitting && <Loader className="h-4 w-4 animate-spin" />}
-                        Stop run
+                        {holdPrincipal ? 'Stop run and hold principal' : 'Stop run'}
                     </button>
                 </div>
             </div>

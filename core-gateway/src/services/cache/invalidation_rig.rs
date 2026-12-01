@@ -230,6 +230,12 @@ pub async fn send(rig: &Rig, resource_type: &str, id: &str) {
         .await;
 }
 
+/// Deliver `payload` to the rig's invalidator exactly as the channel
+/// subscriber does: the raw message, parsed and dispatched.
+pub async fn deliver(rig: &Rig, payload: &str) {
+    rig.inv.handle_payload(payload).await;
+}
+
 /// What one message for `tenant-a` evicted from the Community caches of
 /// this rig. Panics if anything of `tenant-b` is gone: no message crosses
 /// tenants.
@@ -269,20 +275,29 @@ pub const RECORDED_HANDLERS: &[&str] = &[
     "model_or_routing_group: -: model routing_group",
     "llm_provider: -: llm_provider provider",
     "mcp_server: -: mcp_server server_config",
-    "agent_skill: -: skill agent_skill",
+    "agent_skill: -: skill agent_skill skill_version",
     "resource_group: -: resource_group",
     "ai_system_dependency: -: ai_system_dependency",
+    "run_policy: -: run_policy",
     "argument_policy: -: argument_policy",
     "guardrail: -: guardrail guardrail_config",
     "agent_card: -: agent_card",
     "semantic_policy: -: semantic_policy",
     "membership: -: membership assign",
+    "agent_identity: -: agent_identity",
+    "idp_server: -: idp_server",
+    "agent_certificate_denial: -: agent_certificate_denial",
+    "issuer_signing_key: -: issuer_signing_key",
+    "integration_credential: -: integration_credential",
 ];
 
 /// `(resource type, evicted when the id matches, evicted when it does not)`
 /// for every type a built-in handler answers, and one nobody registered.
 ///
-/// One row is recorded as found: `semantic_policy` reaches through `state`
+/// Four rows evict nothing this table observes: `agent_identity` and
+/// `idp_server` evict verified tokens and key sets, `run_policy` the
+/// run-policy sets. One is recorded as
+/// found: `semantic_policy` reaches through `state`
 /// and evicts nothing this table observes (the state's semantic-policy
 /// cache, which is not the fixture's); it is covered by its own tests.
 pub const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
@@ -294,6 +309,9 @@ pub const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("server_config", "group mcp", "group"),
     ("skill", "group skill", "group"),
     ("agent_skill", "group skill", "group"),
+    // Which version a name reaches (a pin, the active version): the id is
+    // the name, every skill entry of the tenant goes.
+    ("skill_version", "group skill", "group skill"),
     ("resource_group", "group", "group"),
     ("ai_system_dependency", "group", "group"),
     (
@@ -311,6 +329,20 @@ pub const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
         "model group mcp skill",
     ),
     ("assign", "model group mcp skill", "model group mcp skill"),
+    // The verified-token cache and the key sets only, which this table does
+    // not observe (`token_cache_events.rs` and the cache's own tests do):
+    // an agent's or a provider's change is no change of a configuration.
+    ("agent_identity", "", ""),
+    ("idp_server", "", ""),
+    // The run-policy sets only (`run_policy::sets`, process-wide), which
+    // this table does not observe (`tests/integration/run_policies.rs` does).
+    ("run_policy", "", ""),
+    // The certificate deny list and the session issuer keys: no cache this
+    // table observes (their loaders take the notification).
+    ("agent_certificate_denial", "", ""),
+    ("issuer_signing_key", "", ""),
+    // The mTLS partner route's credential lookups (not observed here).
+    ("integration_credential", "", ""),
     // Not a type the dispatcher names: everything of the tenant's that
     // the catch-all knows goes.
     ("a_type_nobody_registered", BROAD_EVICTION, BROAD_EVICTION),

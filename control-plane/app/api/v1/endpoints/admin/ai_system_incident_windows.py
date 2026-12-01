@@ -22,7 +22,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import load_ai_system, seal_status
@@ -41,6 +41,7 @@ from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.ai_system_drift_resolution import AISystemIncidentWindow
 from app.database.models.resource_group import ResourceGroup
+from app.services import admin_audit
 from app.services import drift_resolution
 from app.services.ai_system_judgement_exclusion import (
     window_findings,
@@ -99,7 +100,7 @@ def _load_window(db: Session, tenant_id: str, window_id: str) -> AISystemInciden
 def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(tags=["AI System Incident Windows"])
 
-    def _declare(db, admin, tenant_id: str, ai_system_id: Optional[str],
+    def _declare(request: Request, db, admin, admin_type, tenant_id: str, ai_system_id: Optional[str],
                  payload: IncidentWindowCreate) -> IncidentWindowWriteResponse:
         if ai_system_id is not None:
             load_ai_system(db, tenant_id, ai_system_id)
@@ -118,6 +119,8 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
             )
         except drift_resolution.ResolutionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        admin_audit.record(request, db, admin, admin_type, action="incident_window_create",
+                           resource_type="incident_window", after=window)
         logger.info(
             "Incident window declared",
             context={"tenant_id": tenant_id, "window_id": window.id, "ai_system_id": ai_system_id},
@@ -155,6 +158,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         summary="Declare an incident window (tenant-wide unless ai_system_id is given)",
     )
     def create_window(
+        request: Request,
         payload: IncidentWindowCreate,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -163,7 +167,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
     ) -> IncidentWindowWriteResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        return _declare(db, admin, resolved, payload.ai_system_id, payload)
+        return _declare(request, db, admin, admin_type, resolved, payload.ai_system_id, payload)
 
     @router.get(
         "/admin/ai-systems/{ai_system_id}/incident-windows",
@@ -193,6 +197,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         summary="Declare an incident window for this AI System",
     )
     def create_system_window(
+        request: Request,
         ai_system_id: str,
         payload: IncidentWindowCreate,
         tenant_id: Optional[str] = Query(None),
@@ -206,7 +211,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(
                 status_code=422, detail="ai_system_id in the body must match the path"
             )
-        return _declare(db, admin, resolved, ai_system_id, payload)
+        return _declare(request, db, admin, admin_type, resolved, ai_system_id, payload)
 
     @router.patch(
         "/admin/incident-windows/{window_id}",
@@ -214,6 +219,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         summary="Edit an incident window (a new sealed declaration)",
     )
     def update_window(
+        request: Request,
         window_id: str,
         payload: IncidentWindowUpdate,
         tenant_id: Optional[str] = Query(None),
@@ -227,6 +233,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         changes = payload.model_dump(exclude_unset=True)
         if not changes:
             raise HTTPException(status_code=422, detail="nothing to change")
+        before = admin_audit.snapshot(window)
         try:
             window, outcome = drift_resolution.update_window(
                 db, window, changes=changes, by=getattr(admin, "username", None)
@@ -234,6 +241,8 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         except drift_resolution.ResolutionError as exc:
             db.rollback()
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        admin_audit.record(request, db, admin, admin_type, action="incident_window_update",
+                           resource_type="incident_window", before=before, after=window)
         return _write_response(db, window, outcome)
 
     @router.delete(
@@ -242,6 +251,7 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         summary="Withdraw an incident window (sealed); its samples count again",
     )
     def delete_window(
+        request: Request,
         window_id: str,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -251,7 +261,10 @@ def create_ai_system_incident_windows_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         window = _load_window(db, resolved, window_id)
+        before = admin_audit.snapshot(window)
         outcome = drift_resolution.withdraw_window(db, window)
+        admin_audit.record(request, db, admin, admin_type, action="incident_window_delete",
+                           resource_type="incident_window", before=before)
         return IncidentWindowDeleteResponse(id=window_id, seal=seal_status(outcome))
 
     return router

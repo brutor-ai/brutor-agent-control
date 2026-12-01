@@ -27,14 +27,14 @@
 //! Off by default and safe to re-run: a run already closed live is never
 //! overwritten, so an interrupted pass can simply be started again.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::postgres::PgPoolOptions;
 
 use brutor_gateway_core::services::run_ledger;
 
 struct Args {
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: UtcDateTime,
+    to: UtcDateTime,
     batch_size: i64,
     dry_run: bool,
 }
@@ -63,8 +63,8 @@ DATABASE_URL must be set."#
 }
 
 fn parse_args() -> Args {
-    let mut from: Option<DateTime<Utc>> = None;
-    let mut to: Option<DateTime<Utc>> = None;
+    let mut from: Option<UtcDateTime> = None;
+    let mut to: Option<UtcDateTime> = None;
     let mut days: Option<i64> = None;
     let mut batch_size: i64 = 500;
     let mut dry_run = false;
@@ -82,8 +82,8 @@ fn parse_args() -> Args {
                 };
                 match argv[i].as_str() {
                     "--from" | "--to" => {
-                        let parsed = match DateTime::parse_from_rfc3339(v) {
-                            Ok(d) => d.with_timezone(&Utc),
+                        let parsed = match UtcDateTime::parse_rfc3339(v) {
+                            Ok(d) => d,
                             Err(e) => {
                                 eprintln!("error: {} is not RFC3339 ({e})", v);
                                 usage();
@@ -124,8 +124,8 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let to = to.unwrap_or_else(Utc::now);
-    let from = from.unwrap_or_else(|| to - Duration::days(days.unwrap_or(30)));
+    let to = to.unwrap_or_else(brutor_time::UtcDateTime::now);
+    let from = from.unwrap_or_else(|| to - brutor_time::days(days.unwrap_or(30)));
 
     if from >= to {
         eprintln!("error: --from must be before --to");

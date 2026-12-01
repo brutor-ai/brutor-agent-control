@@ -75,7 +75,7 @@ fn openai_chat_completion_fixture(content: &str) -> Value {
 /// non-Option<bool> required fields. If we leave them NULL, sqlx
 /// silently fails to deserialise the row and the guardrail never runs.
 /// So this helper sets EVERY required bool to a safe default.
-async fn seed_banned_words_guardrail(
+pub(crate) async fn seed_banned_words_guardrail(
     pool: &PgPool,
     id: &str,
     tenant_id: &str,
@@ -96,7 +96,6 @@ async fn seed_banned_words_guardrail(
               batch_input_enabled, batch_output_enabled,
               moderation_input_enabled,
               mcp_input_enabled, mcp_output_enabled,
-              mcp_registration_enabled,
               skill_input_enabled, skill_output_enabled,
               a2a_inbound_enabled, a2a_outbound_enabled,
               pii_detection_enabled, prompt_injection_enabled,
@@ -115,7 +114,6 @@ async fn seed_banned_words_guardrail(
               false, false,
               false,
               $6, $7,
-              false,
               false, false,
               false, false,
               false, false,
@@ -138,7 +136,7 @@ async fn seed_banned_words_guardrail(
     .expect("seed_banned_words_guardrail");
 }
 
-struct GuardrailSurfaces {
+pub(crate) struct GuardrailSurfaces {
     chat_input: bool,
     chat_output: bool,
     mcp_input: bool,
@@ -162,7 +160,7 @@ impl GuardrailSurfaces {
             mcp_output: false,
         }
     }
-    fn mcp_output() -> Self {
+    pub(crate) fn mcp_output() -> Self {
         Self {
             chat_input: false,
             chat_output: false,
@@ -172,7 +170,7 @@ impl GuardrailSurfaces {
     }
 }
 
-async fn bind_guardrail_to_rg(pool: &PgPool, guardrail_id: &str, rg_id: &str) {
+pub(crate) async fn bind_guardrail_to_rg(pool: &PgPool, guardrail_id: &str, rg_id: &str) {
     sqlx::query(
         "INSERT INTO resource_group_guardrails \
          (resource_group_id, guardrail_config_id) \
@@ -609,7 +607,7 @@ async fn s4_argument_policy_denies_destructive_sql(pool: PgPool) {
         "ap-s4",
         "tenant-s4",
         "mcp_input",
-        "query_sales_db",
+        "mcp-s4/query_sales_db",
         "sql",
         "sql",
         // `rules` is a JSON ARRAY of Rule objects per the Rust shape.

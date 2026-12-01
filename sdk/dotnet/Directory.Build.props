@@ -1,0 +1,49 @@
+<Project>
+  <!-- Every project of the .NET identity helper: the language level, the analysers, warnings as
+       errors, locked restores and deterministic builds. -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <!-- The packages: one version for the three, Apache-2.0, the README and NOTICE inside. -->
+  <PropertyGroup>
+    <Version>0.2.0</Version>
+    <Authors>Brutor AI Ltd</Authors>
+    <Company>Brutor AI Ltd</Company>
+    <Copyright>Copyright 2026 Brutor AI Ltd.</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://docs.brutor.ai/build-an-agent/identity/sdk-dotnet/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/brutor-ai/brutor-agent-control</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>workload identity;spiffe;oauth;token exchange;agents;dpop;mtls</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <IncludeSymbols>false</IncludeSymbols>
+    <EnablePackageValidation>true</EnablePackageValidation>
+  </PropertyGroup>
+
+  <!-- A packed assembly names no build machine path: source paths are mapped to /_/ in every
+       configuration (as a CI build does), and Release carries no debug information at all, so
+       there is no PDB path. scripts/scan_nupkg.py checks the packed result. -->
+  <PropertyGroup>
+    <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(IsTestProject)' != 'true'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+</Project>

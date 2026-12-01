@@ -7,17 +7,14 @@
 // Writes scripts/control-plane-permissions.json: the values of every
 // administrator permission the Control Plane registers, per edition.
 //
-//   node scripts/gen-control-plane-permissions.mjs            # the Control Plane repository beside this one, at its HEAD
-//                                                             # (../brutor-gateway-control, or ../control-plane in the public repository)
-//   node scripts/gen-control-plane-permissions.mjs <commit>   # at that commit
-//   BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR=<dir> node scripts/gen-control-plane-permissions.mjs --documents-dir
-//                                                             # the two modules in <dir>, at their Control Plane paths
+//   node scripts/gen-control-plane-permissions.mjs
 //
 // The console shows an action to an administrator who holds a permission and
 // hides it from one who does not. A permission string the Control Plane does
 // not register is held by nobody, so what it guards is never shown.
 // src/__tests__/permissionStrings.test.ts holds every permission string the
-// console checks to this list.
+// console checks to this list, and the list to the Control Plane of the same
+// tree.
 //
 // The two files are read as source text, never by running anything of the
 // Control Plane:
@@ -25,26 +22,27 @@
 //   app/core/admin_user/permissions.py           class Permission
 //   enterprise/brutor_enterprise/permissions.py  class EnterprisePermission
 //
-// From the repository they are read with `git show`, never from its working
-// tree. With `--documents-dir` they are read from the directory of documents
-// (the one the contract scripts read the OpenAPI documents from), where each
-// sits at the path above: the way to generate from modules that are in no
-// commit yet. Nothing is written outside this repository in either case.
+// They are read from the Control Plane beside the console (`../control-plane`,
+// scripts/sibling-repositories.mjs), as they are on disk: the console and the
+// Control Plane are directories of one repository, and the list must equal
+// what the Control Plane next to it registers. Where
+// BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR is set, they are read from that
+// directory instead, each at the path above.
 //
-// The file written records the commit it was read at (null for a directory)
-// and the SHA-256 of each module's source. Run this again after a permission
-// is added to or renamed in the Control Plane.
+// A tree without the Enterprise Control Plane (the Community repository)
+// cannot change the Enterprise list: there the Enterprise list and its hash
+// are kept as the file holds them.
+//
+// The file records the SHA-256 of each module's source. Run this again after
+// a permission is added to or renamed in the Control Plane.
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { missingSibling, siblingRepository } from './sibling-repositories.mjs';
+import { siblingRepository } from './sibling-repositories.mjs';
 import { REPO_ROOT, toolEnv } from './tool-env.mjs';
 
-/** The sibling Control Plane (scripts/sibling-repositories.mjs): its root, or null where it is not beside this repository. */
-export const CONTROL_PLANE = siblingRepository('control-plane').root;
 export const PERMISSIONS_FILE = 'scripts/control-plane-permissions.json';
 
 /** Where each edition's permissions are defined: the file, and the enum class in it. */
@@ -76,24 +74,6 @@ export function enumValues(source, name) {
 }
 
 /**
- * @param {string[]} args
- * @returns {string}
- */
-const git = (args) => {
-  if (CONTROL_PLANE === null) throw new Error(`${missingSibling('control-plane')}: check it out beside this one, or read the modules from a directory with --documents-dir.`);
-  return execFileSync('git', ['-C', CONTROL_PLANE, ...args], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-};
-
-/**
- * `<commit>:./<file>`: a file of the Control Plane at a commit, named from the Control Plane's
- * directory, which is the root of its own repository or a directory of the public one.
- * @param {string} commit
- * @param {string} file
- * @returns {string}
- */
-export const atCommit = (commit, file) => `${commit}:./${file}`;
-
-/**
  * The SHA-256 of a module's source text, in hex.
  * @param {string} source
  * @returns {string}
@@ -103,35 +83,88 @@ export function sourceHash(source) {
 }
 
 /**
- * The document written to scripts/control-plane-permissions.json.
- * @param {{ community: string, enterprise: string }} sources The source text of each edition's permission module.
- * @param {string | null} commit The commit the modules were read at; null when they were read from a directory.
+ * Where the two permission modules are read from: the directory
+ * BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR names, else the Control Plane beside the
+ * console. `root` is null where that is not there; `place` says where it is
+ * looked for, for a message.
+ * @param {Record<string, string | undefined>} [environment] The build tools' environment by default.
+ * @returns {{ root: string | null, place: string }}
  */
-export function permissionsDocument(sources, commit) {
+export function permissionModulesRoot(environment) {
+  const documentsDir = environment === undefined ? toolEnv('BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR') : toolEnv('BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR', environment);
+  if (documentsDir) {
+    const root = resolve(documentsDir);
+    return { root: existsSync(root) ? root : null, place: `BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR (${root})` };
+  }
+  const { root, place } = siblingRepository('control-plane');
+  return { root, place: `the Control Plane beside the console (${place})` };
+}
+
+/**
+ * The source text of each edition's permission module, from `root`; null for one that is not there.
+ * @param {string | null} root
+ * @returns {{ community: string | null, enterprise: string | null }}
+ */
+export function readPermissionModules(root) {
+  /** @param {string} file */
+  const read = (file) => {
+    const full = root === null ? null : resolve(root, file);
+    return full !== null && existsSync(full) ? readFileSync(full, 'utf8') : null;
+  };
+  return { community: read(SOURCES.community.file), enterprise: read(SOURCES.enterprise.file) };
+}
+
+/**
+ * The part of the document one edition's module gives: its values, and the hash of its source.
+ * @param {string} source
+ * @param {'community' | 'enterprise'} edition
+ */
+export function editionEntry(source, edition) {
+  return { values: enumValues(source, SOURCES[edition].enum), sha256: sourceHash(source) };
+}
+
+/**
+ * The document written to scripts/control-plane-permissions.json.
+ * @param {{ community: { values: string[], sha256: string }, enterprise: { values: string[], sha256: string } }} entries
+ */
+export function permissionsDocument(entries) {
   return {
     $comment:
-      'The administrator permissions the Control Plane registers, per edition. Generated by scripts/gen-control-plane-permissions.mjs from the two permission modules of the Control Plane: at the commit named here, or (control_plane_commit null) from a directory of documents. source_sha256 is the SHA-256 of each module read. Do not edit it by hand. src/__tests__/permissionStrings.test.ts holds every permission string the console checks to it.',
-    control_plane_commit: commit,
+      'The administrator permissions the Control Plane registers, per edition. Generated by scripts/gen-control-plane-permissions.mjs from the two permission modules of the Control Plane beside the console (../control-plane) or of BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR. source_sha256 is the SHA-256 of each module read. Do not edit it by hand. src/__tests__/permissionStrings.test.ts holds every permission string the console checks to it, and it to the Control Plane of the same tree.',
     sources: Object.fromEntries(Object.entries(SOURCES).map(([edition, { file, enum: name }]) => [edition, `${file} (class ${name})`])),
-    source_sha256: { community: sourceHash(sources.community), enterprise: sourceHash(sources.enterprise) },
-    community: enumValues(sources.community, SOURCES.community.enum),
-    enterprise: enumValues(sources.enterprise, SOURCES.enterprise.enum),
+    source_sha256: { community: entries.community.sha256, enterprise: entries.enterprise.sha256 },
+    community: entries.community.values,
+    enterprise: entries.enterprise.values,
   };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const fromDirectory = process.argv[2] === '--documents-dir';
-  const documentsDir = toolEnv('BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR');
-  if (fromDirectory && !documentsDir) {
-    console.error('--documents-dir reads the two permission modules from BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR, which is not set.');
+  if (process.argv.length > 2) {
+    console.error('gen-control-plane-permissions.mjs takes no argument: it reads the Control Plane beside the console, or BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR.');
     process.exit(2);
   }
-  const commit = fromDirectory ? null : git(['rev-parse', '--verify', `${process.argv[2] ?? 'HEAD'}^{commit}`]).trim();
-  /** @param {string} file */
-  const read = (file) => (commit === null ? readFileSync(resolve(documentsDir ?? '', file), 'utf8') : git(['show', atCommit(commit, file)]));
-  const document = permissionsDocument({ community: read(SOURCES.community.file), enterprise: read(SOURCES.enterprise.file) }, commit);
-  writeFileSync(resolve(REPO_ROOT, PERMISSIONS_FILE), `${JSON.stringify(document, null, 2)}\n`);
-  console.log(
-    `Wrote ${PERMISSIONS_FILE}: ${document.community.length} Community and ${document.enterprise.length} Enterprise permissions, from ${commit === null ? `the modules in ${documentsDir}` : `the Control Plane at ${commit}`}`,
-  );
+  const { root, place } = permissionModulesRoot();
+  const modules = readPermissionModules(root);
+  if (modules.community === null) {
+    console.error(`No ${SOURCES.community.file} in ${place}.`);
+    process.exit(1);
+  }
+  const target = resolve(REPO_ROOT, PERMISSIONS_FILE);
+  /** @type {{ values: string[], sha256: string }} */
+  let enterprise;
+  if (modules.enterprise !== null) {
+    enterprise = editionEntry(modules.enterprise, 'enterprise');
+  } else {
+    // A tree without the Enterprise Control Plane keeps the Enterprise list it was given.
+    const kept = existsSync(target) ? /** @type {{ enterprise?: string[], source_sha256?: { enterprise?: string } }} */ (JSON.parse(readFileSync(target, 'utf8'))) : {};
+    if (!kept.enterprise || !kept.source_sha256?.enterprise) {
+      console.error(`No ${SOURCES.enterprise.file} in ${place}, and ${PERMISSIONS_FILE} holds no Enterprise list to keep.`);
+      process.exit(1);
+    }
+    enterprise = { values: kept.enterprise, sha256: kept.source_sha256.enterprise };
+    console.log(`No ${SOURCES.enterprise.file} in ${place}: the Enterprise list is kept as ${PERMISSIONS_FILE} holds it.`);
+  }
+  const document = permissionsDocument({ community: editionEntry(modules.community, 'community'), enterprise });
+  writeFileSync(target, `${JSON.stringify(document, null, 2)}\n`);
+  console.log(`Wrote ${PERMISSIONS_FILE}: ${document.community.length} Community and ${document.enterprise.length} Enterprise permissions, from ${place}`);
 }

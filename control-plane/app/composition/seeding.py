@@ -124,12 +124,13 @@ def _require_tenant_admin_password(ctx: SeedContext) -> None:
     from app.core.initial_credentials import initial_password
     from app.database.models.admin import TenantAdmin
     from app.database.models.tenant import Tenant
+    from app.database.names import same_name
 
     username = _tenant_admin_username()
     default_tenants = select(Tenant.id).where(Tenant.is_default.is_(True))
     exists = (
         ctx.db.query(TenantAdmin)
-        .filter(TenantAdmin.username == username, TenantAdmin.tenant_id.in_(default_tenants))
+        .filter(same_name(TenantAdmin.username, username), TenantAdmin.tenant_id.in_(default_tenants))
         .count()
         > 0
     )
@@ -150,6 +151,7 @@ def _provision_default_tenant(ctx: SeedContext) -> None:
     # via the Admin API, ensuring consistent initialization.
     from app.services.tenant.tenant_provisioning import TenantProvisioner
     from app.database.models.admin import TenantAdmin
+    from app.database.names import same_name
 
     tenant_admin_count = db.query(TenantAdmin).filter(
         TenantAdmin.tenant_id == default_tenant.id
@@ -166,7 +168,7 @@ def _provision_default_tenant(ctx: SeedContext) -> None:
 
     administrator_exists = db.query(TenantAdmin).filter(
         TenantAdmin.tenant_id == default_tenant.id,
-        TenantAdmin.username == tenant_admin_username,
+        same_name(TenantAdmin.username, tenant_admin_username),
     ).count() > 0
     if administrator_exists:
         tenant_admin_password = configured_password(TENANT_ADMIN_PASSWORD_VARIABLE)
@@ -305,6 +307,23 @@ def _compliance_frameworks(ctx: SeedContext) -> None:
         db.rollback()
 
 
+def _skill_distribution_pins(ctx: SeedContext) -> None:
+    """Forget the distribution clearances decided with other scanner versions.
+
+    A release that pins other scanner versions makes the evidence of the old
+    ones stale, so a clearance decided with them no longer holds. Must
+    succeed: a clearance that outlived its pins would let the gateway
+    distribute a version admission no longer clears."""
+    from app.services.agent_skill_distribution import forget_other_scanner_pins
+
+    forgotten = forget_other_scanner_pins(ctx.db)
+    ctx.db.commit()
+    if forgotten:
+        ctx.logger.info("Forgot distribution clearances of other scanner versions", context={
+            "clearances": forgotten,
+        })
+
+
 def _local_witness(ctx: SeedContext) -> None:
     """The deployment's own witness."""
     logger = ctx.logger
@@ -332,4 +351,5 @@ INSTALL_SEED: Sequence[SeedStep] = (
     SeedStep("iso42001_controls", _iso42001_controls),
     SeedStep("compliance_frameworks", _compliance_frameworks),
     SeedStep("local_witness", _local_witness),
+    SeedStep("skill_distribution_pins", _skill_distribution_pins),
 )

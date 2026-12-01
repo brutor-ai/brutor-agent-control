@@ -23,28 +23,32 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
-import pyotp
 import pytest
 from fastapi import HTTPException
 
 from app.composition.principals import HUMAN_SESSION, PRINCIPALS, PrincipalSpec
 from app.database.models.admin import SystemAdmin, SystemAdminSession, TenantAdmin, TenantAdminSession
+from tests.issuer_tokens import read_session, read_sign_in, sign_in_token
 from tests.principal_matrix import community_principals
 from app.composition.principals import PRINCIPALS
-from tests.test_admin_self_service import JWT_SECRET, _enrol_2fa, harness  # noqa: F401
+from tests.test_admin_self_service import _enrol_2fa, harness  # noqa: F401
+from tests.totp_codes import next_code, totp_steps  # noqa: F401 (totp_steps: an autouse fixture)
 
 APP = Path(__file__).resolve().parent.parent / "app"
 
 
-def _reissue(token, **claims):
-    """The token's claims, changed, signed with the real secret. `None` drops a claim."""
-    payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+def _reissue(harness, token, **claims):
+    """The challenge's claims, changed, signed again by the sign-in issuer
+    with its real key. `None` drops a claim."""
+    payload = read_sign_in(harness.SessionFactory, token)
+    for name in ("iss", "aud", "iat", "exp"):
+        payload.pop(name)
     for name, value in claims.items():
         if value is None:
             payload.pop(name, None)
         else:
             payload[name] = value
-    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+    return sign_in_token(harness.SessionFactory, payload, minutes=5)
 
 
 def _challenge(harness, kind):  # noqa: F811
@@ -65,8 +69,8 @@ def _state(harness):  # noqa: F811
         return (
             s.query(SystemAdminSession).count(),
             s.query(TenantAdminSession).count(),
-            [(a.failed_login_attempts, a.is_locked, a.last_login) for a in s.query(SystemAdmin).all()],
-            [(a.failed_login_attempts, a.is_locked, a.last_login) for a in s.query(TenantAdmin).all()],
+            [(a.failed_login_attempts, a.is_active, a.last_login) for a in s.query(SystemAdmin).all()],
+            [(a.failed_login_attempts, a.is_active, a.last_login) for a in s.query(TenantAdmin).all()],
         )
     finally:
         s.close()
@@ -82,7 +86,7 @@ def _ids(harness):  # noqa: F811
 
 def _complete(harness, token, secret):  # noqa: F811
     return harness.client.post(
-        "/v1/admin/users/login/2fa", json={"temp_token": token, "code": pyotp.TOTP(secret).now()}
+        "/v1/admin/users/login/2fa", json={"temp_token": token, "code": next_code(secret)}
     )
 
 
@@ -114,7 +118,7 @@ def _robot(**kw):
 # =============================================================================
 
 class TestTheChallengeNamesItsPrincipal:
-    @pytest.mark.parametrize("kind", sorted(PRINCIPALS.names()))  # every registered principal
+    @pytest.mark.parametrize("kind", sorted(n for n in PRINCIPALS.names() if PRINCIPALS.get(n).find_admin))  # every principal with administrator rows
     def test_each_principal_completes_its_own(self, harness, kind):  # noqa: F811
         secret = _enrol_2fa(harness, kind)
         before = _state(harness)
@@ -124,7 +128,7 @@ class TestTheChallengeNamesItsPrincipal:
         assert set(body) == {
             "token", "admin", "tenant_id", "tenant_display_name", "is_trial", "trial_ends_at", "suspended",
         }
-        claims = jwt.decode(body["token"], JWT_SECRET, algorithms=["HS256"])
+        claims = read_session(harness.SessionFactory, body["token"])
         assert claims["typ"] == "admin" and claims["admin_type"] == kind
         after = _state(harness)
         if kind == "system":
@@ -139,13 +143,13 @@ class TestTheChallengeNamesItsPrincipal:
         me = harness.client.get("/v1/admin/users/me/2fa/status", headers=harness.bearer(body["token"]))
         assert me.status_code == 200 and me.json()["enabled"] is True
 
-    @pytest.mark.parametrize("kind", sorted(PRINCIPALS.names()))  # every registered principal
+    @pytest.mark.parametrize("kind", sorted(n for n in PRINCIPALS.names() if PRINCIPALS.get(n).find_admin))  # every principal with administrator rows
     @pytest.mark.parametrize("admin_type", ["robot", None, "System", "TENANT", " tenant", "tenant ", 7, "tenant_admin"])
     def test_a_type_nobody_registered_is_refused(self, harness, kind, admin_type):  # noqa: F811
         """With the right code, of a real administrator of either kind: the
         challenge is no registered principal's, so nobody completes it."""
         secret = _enrol_2fa(harness, kind)
-        token = _reissue(_challenge(harness, kind), admin_type=admin_type)
+        token = _reissue(harness, _challenge(harness, kind), admin_type=admin_type)
         before = _state(harness)
         r = _complete(harness, token, secret)
         assert r.status_code == 401, r.text
@@ -157,7 +161,7 @@ class TestTheChallengeNamesItsPrincipal:
         """Registered, but with no administrator rows and no sign-in of its
         own: it is not handed the tenant administrator's."""
         secret = _enrol_2fa(harness, "tenant")
-        token = _reissue(_challenge(harness, "tenant"), admin_type="robot")
+        token = _reissue(harness, _challenge(harness, "tenant"), admin_type="robot")
         before = _state(harness)
         with registered(_robot()):
             assert _complete(harness, token, secret).status_code == 401

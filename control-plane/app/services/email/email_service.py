@@ -14,7 +14,7 @@ carries no link.
 import logging
 from typing import Optional
 
-import httpx
+from app.services.outbound_http import outbound_async_client
 from app.composition.hooks import portal_public_url
 from app.env_vars import BRUTOR_RESEND_API_KEY, BRUTOR_RESEND_FROM_EMAIL
 
@@ -44,6 +44,17 @@ class EmailService:
         self, to_email: str, subject: str, html_body: str
     ) -> Optional[str]:
         """Send an email. Returns the Resend message ID or None on failure."""
+        try:
+            return await self.deliver(to_email, subject, html_body)
+        except Exception as e:
+            log.error(f"Failed to send email to {to_email}: {e}")
+            return None
+
+    async def deliver(self, to_email: str, subject: str, html_body: str) -> Optional[str]:
+        """Send an email and RAISE when it could not be sent; None when email
+        is switched off (`BRUTOR_RESEND_API_KEY` unset), which is not a
+        failure. For a notice whose loss must be seen
+        (`app/services/mfa/notify.py`)."""
         if not self.enabled:
             log.info(f"Email skipped (disabled): to={to_email}, subject={subject}")
             return None
@@ -59,19 +70,22 @@ class EmailService:
             "Content-Type": "application/json",
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    RESEND_API_URL, json=payload, headers=headers
-                )
-                resp.raise_for_status()
-                result = resp.json()
-                msg_id = result.get("id", "")
-                log.info(f"Email sent: id={msg_id}, to={to_email}")
-                return msg_id
-        except Exception as e:
-            log.error(f"Failed to send email to {to_email}: {e}")
-            return None
+        async with outbound_async_client(timeout=10.0) as client:
+            resp = await client.post(
+                RESEND_API_URL, json=payload, headers=headers
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            msg_id = result.get("id", "")
+            log.info(f"Email sent: id={msg_id}, to={to_email}")
+            return msg_id
+
+    async def send_message(
+        self, to_email: str, subject: str, html_body: str
+    ) -> Optional[str]:
+        """Send one message built elsewhere (an extension's own mail).
+        Returns the Resend message ID, or None when it was not sent."""
+        return await self._send(to_email, subject, html_body)
 
     # ── Welcome email (admin-created end user) ─────────────────────
 
@@ -199,13 +213,41 @@ class EmailService:
 </body>
 </html>"""
 
-    # ── 2FA setup confirmation email ───────────────────────────────
+    # ── Security notices about an administrator's own account ─────
 
-    async def send_2fa_enabled_email(
-        self, to_email: str, name: str
-    ) -> Optional[str]:
-        """Notify user that 2FA was enabled on their account."""
-        subject = "Two-Factor Authentication Enabled — Brutor AI"
+    #: The notices `security_notice` sends: subject and the sentence.
+    SECURITY_NOTICES = {
+        "2fa_enabled": (
+            "Two-Factor Authentication Enabled",
+            "Two-factor authentication has been <strong>enabled</strong> on your account. "
+            "You will now need your authenticator app to sign in.",
+        ),
+        "2fa_disabled": (
+            "Two-Factor Authentication Disabled",
+            "Two-factor authentication has been <strong>disabled</strong> on your account.",
+        ),
+        "2fa_reset": (
+            "Two-Factor Authentication Reset",
+            "Two-factor authentication on your account has been <strong>reset</strong> by an "
+            "administrator. Set it up again the next time you sign in.",
+        ),
+        "recovery_code_used": (
+            "A Recovery Code Was Used",
+            "A recovery code was used to sign in to your account.",
+        ),
+        "recovery_codes_regenerated": (
+            "New Recovery Codes",
+            "New recovery codes were made for your account; the old ones no longer work.",
+        ),
+    }
+
+    async def security_notice(self, to_email: str, name: str, kind: str, detail: str = "") -> Optional[str]:
+        """Tell an administrator what just happened to the second factor of
+        their account. RAISES when the message could not be sent."""
+        from html import escape
+
+        subject, sentence = self.SECURITY_NOTICES[kind]
+        extra = f'<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4a4b4c;">{escape(detail)}</p>' if detail else ""
         html = f"""\
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"></head>
@@ -217,13 +259,11 @@ class EmailService:
           <h1 style="margin:0;font-size:22px;font-weight:700;color:#000000;">Brutor AI Platform</h1>
         </td></tr>
         <tr><td style="padding:24px 40px;">
-          <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4a4b4c;">Hi {name},</p>
-          <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4a4b4c;">
-            Two-factor authentication has been <strong>enabled</strong> on your account.
-            You will now need your authenticator app to log in.
-          </p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4a4b4c;">Hi {escape(name)},</p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4a4b4c;">{sentence}</p>
+          {extra}
           <p style="margin:0;font-size:13px;line-height:1.5;color:#717273;">
-            If you did not enable this, please contact your administrator immediately.
+            If this was not you, contact your administrator immediately.
           </p>
         </td></tr>
         <tr><td style="padding:20px 40px;background:#f8f9fb;border-top:1px solid #e8e9ea;">
@@ -233,7 +273,7 @@ class EmailService:
     </td></tr>
   </table>
 </body></html>"""
-        return await self._send(to_email, subject, html)
+        return await self.deliver(to_email, f"{subject} — Brutor AI", html)
 
 
 # ── Singleton ──────────────────────────────────────────────────────

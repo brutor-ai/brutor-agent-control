@@ -1,0 +1,5 @@
+# The gateway's fixtures that an SDK vendors byte for byte (each SDK workflow compares its copy with
+# cmp, on Windows runners too, which check out with core.autocrlf=true): LF on every OS, as the
+# copies are (sdk/dotnet/.gitattributes).
+core-gateway/tests/fixtures/token_exchange_cases.json text eol=lf
+core-gateway/tests/fixtures/dpop_proof_cases.json text eol=lf

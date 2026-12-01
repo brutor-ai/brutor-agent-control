@@ -12,10 +12,11 @@
 //! - **Pre-emptive Guardrails**: Validates prompt safety before sending requests upstream.
 //! - **Usage Tracking**: Background tasks calculate token costs and enforce tenant quotas.
 
+use crate::services::json_body::JsonBody;
 use std::time::Instant;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
@@ -32,9 +33,6 @@ use crate::models::proxy::{
 use crate::routes::{llm_helpers, route_helpers};
 use std::sync::Arc;
 
-use crate::services::a2a_delegation::{
-    CallChain, TraceContinuity, derive_tenant_key, parse_or_mint,
-};
 use crate::services::llm_preflight::{self, PreflightOptions};
 use crate::services::llm_refusal::{self, Refusal, RefusalScope};
 use crate::services::proxy_logger::{
@@ -44,17 +42,8 @@ use crate::services::response_cache::{
     self, CacheBody, CacheKey, ResponseCacheSession, StoreFacts, StorePlan,
 };
 use crate::services::system_alerts::{SystemAlertInput, spawn_raise};
+use crate::services::url_params::Path;
 use crate::services::{SharedState, auth, llm_router, providers, proxy_metrics, usage};
-
-/// Read a header as an owned `Option<String>` for `parse_or_mint`'s
-/// closure-shaped contract. Duplicates the small helper used in
-/// `routes/a2a.rs` so the wiring sites are symmetric across surfaces.
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-}
 
 /// Decide which `trace_root_kind` to stamp on a root span. Called once
 /// per request, after preflight has populated `auth_ctx.auth_type`.
@@ -298,10 +287,10 @@ pub fn router() -> Router<SharedState> {
 )]
 pub(crate) async fn chat_completions(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut request): Json<ChatCompletionRequest>,
+    JsonBody(mut request): JsonBody<ChatCompletionRequest>,
 ) -> Response {
     let start = Instant::now();
     let correlation_id = route_helpers::extract_correlation_id(&headers);
@@ -314,7 +303,7 @@ pub(crate) async fn chat_completions(
     // once from the central record-probe path.
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Establish the call chain at request entry,
@@ -325,31 +314,7 @@ pub(crate) async fn chat_completions(
     // root_task_id / current_task_id / parent_task_id / depth so an
     // operator can grep one ULID and reconstruct the entire LLM ↔ MCP
     // ↔ Skill agent flow.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    // Resolve the conversation this request belongs to, if the client
-    // asserted one. Derived here rather than in the middleware because the
-    // HMAC needs the tenant key, which only exists after auth.
-    if let Some(sess) = crate::services::a2a_delegation::resolve_asserted_session(
-        |h| {
-            headers
-                .get(h)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        },
-        &tenant_key,
-    ) {
-        crate::middleware::run_end::set_resolved_session(sess.to_string());
-    }
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    // Captured up front: the chain is moved into the telemetry task
-    // further down, and the response headers are stamped after that.
-    let run_id_header = call_chain.root_task_id.to_string();
-    let current_task_id_str = current_task_id.to_string();
-    // Where this call sits in its run — every refusal or block row of this
-    // request (pre-flight, guardrail, post-response governance) lands on it.
-    let run_attr =
-        llm_refusal::RunAttribution::chain(&call_chain, &current_task_id_str, trace_continuity);
+    let chain_key = crate::services::run_identity::chain_signing_key(&state, &tenant_id);
 
     tracing::debug!(
         model_requested = ?request.model,
@@ -361,25 +326,25 @@ pub(crate) async fn chat_completions(
 
     // Preflight: auth → model resolution → access check → quota enforcement
     let pf_body = serde_json::to_string(&request).unwrap_or_default();
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
         &correlation_id,
         request.model.as_deref(),
         request.model_id.as_deref(),
-        // Arm the run-level caps: the chain minted above gives both the run
-        // this call belongs to and which delegation hop it is.
-        &PreflightOptions::full(run_attr.clone()),
+        // The preflight resolves the run once the caller is judged, and
+        // arms the run-level caps on it.
+        &PreflightOptions::full().chat_view(llm_preflight::ChatView::Messages(&request.messages)),
         error_response,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let llm_preflight::PreflightResult {
         auth_ctx,
@@ -387,8 +352,44 @@ pub(crate) async fn chat_completions(
         target_group,
         enforcement,
         out_ceiling,
+        run,
+        transformed_messages,
+        attachments,
         ..
     } = pf;
+    // The run the preflight resolved, once the caller was authenticated and
+    // judged: every row of this request (pre-flight, guardrail,
+    // post-response governance) lands on it, and every response carries it.
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    // What the policy attachments passed on is what every later step judges
+    // and what is forwarded.
+    if let Some(view) = &transformed_messages
+        && let Err(llm_preflight::chat_view::Unsupported(detail)) =
+            llm_preflight::chat_view::write_chat_messages(&mut request.messages, view)
+    {
+        return llm_preflight::refuse_inexpressible(
+            &state,
+            &RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                "/chat/completions",
+                &run_attr,
+            ),
+            "request",
+            crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+            detail,
+            error_response,
+        )
+        .await;
+    }
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // The state the response is stamped with: the stream task takes `state`.
+    let stamp_state = state.clone();
     // A probe's metric is written by the central probe recorder; its usage
     // (real tokens and cost, billed to Unbound) is written here. Only
     // the platform service key's probe counts.
@@ -397,7 +398,7 @@ pub(crate) async fn chat_completions(
     // Determine the chain root-kind tag for this request. Only root
     // spans (depth == 0) get a tag; downstream steps inherit via the
     // chain's root_task_id rather than re-tagging.
-    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Data residency check.
     //
@@ -436,16 +437,14 @@ pub(crate) async fn chat_completions(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -468,15 +467,13 @@ pub(crate) async fn chat_completions(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Capability flag: ``requires_responses_api``. Some upstream models
@@ -485,26 +482,25 @@ pub(crate) async fn chat_completions(
     // 400. The seed flags these so the proxy can tell the caller to
     // hit the Responses route directly rather than falling through to
     // an opaque provider-side error.
-    if let Some(caps) = model.capabilities.as_ref().and_then(|v| v.as_object()) {
-        if caps
+    if let Some(caps) = model.capabilities.as_ref().and_then(|v| v.as_object())
+        && caps
             .get("requires_responses_api")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-        {
-            tracing::info!(
-                model = %model.model_name,
-                provider = %model.provider,
-                "Chat completions blocked: model is flagged requires_responses_api"
-            );
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "Model '{}' only supports the Responses endpoint. \
+    {
+        tracing::info!(
+            model = %model.model_name,
+            provider = %model.provider,
+            "Chat completions blocked: model is flagged requires_responses_api"
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Model '{}' only supports the Responses endpoint. \
                      POST to /v1/proxy/llm/responses with this model_name instead.",
-                    model.model_name
-                ),
-            );
-        }
+                model.model_name
+            ),
+        );
     }
 
     // A caller's own choice the model is known to refuse (the catalog's
@@ -540,7 +536,14 @@ pub(crate) async fn chat_completions(
             provider = %model.provider,
             "Chat completions refused: the request needs what this Bedrock model does not support"
         );
-        return error_response(StatusCode::BAD_REQUEST, &reason);
+        return match reason {
+            crate::services::bedrock_runtime::converse::ConverseError::Parameter(p) => {
+                (StatusCode::BAD_REQUEST, Json(p.body())).into_response()
+            }
+            crate::services::bedrock_runtime::converse::ConverseError::Request(reason) => {
+                error_response(StatusCode::BAD_REQUEST, &reason)
+            }
+        };
     }
 
     // Snapshot the governed params BEFORE `apply_governance` clamps them in
@@ -593,7 +596,7 @@ pub(crate) async fn chat_completions(
     .await
     {
         Ok(caps) => caps,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     // The output this call was admitted for: what every token and spend cap
     // still has room for. Bound here, on the request, and again after the
@@ -674,19 +677,20 @@ pub(crate) async fn chat_completions(
                 &run_attr,
             )
             .started(start),
-            &input_text,
+            llm_preflight::RedactableInput {
+                text: &input_text,
+                write_back: |r| {
+                    llm_preflight::apply_redactions_to_openai_messages(&mut request.messages, r)
+                },
+            },
             crate::constants::guardrail_surface::CHAT_INPUT,
             None,
             Some(&guard_target),
         )
         .await
         {
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
             Ok(Some(redaction)) => {
-                llm_preflight::apply_redactions_to_openai_messages(
-                    &mut request.messages,
-                    &redaction.content,
-                );
                 // Set when a PII-category input check redacted the prompt —
                 // stamped on this request's success audit row(s) so the
                 // compliance tagger derives has_pii/has_phi (GDPR/HIPAA).
@@ -702,7 +706,7 @@ pub(crate) async fn chat_completions(
     // each is governed, billed and recorded as a step of the caller's run.
     let self_call_headers = (state.response_cache.makes_self_calls()
         || state.context_enricher.makes_self_calls())
-    .then(|| llm_helpers::self_call_headers(&headers, &call_chain, current_task_id, &tenant_key));
+    .then(|| llm_helpers::self_call_headers(&state, &headers, &run));
     let caller_headers = self_call_headers.as_ref().unwrap_or(&headers);
     let cache_auth_headers = llm_helpers::embedding_self_call_headers(caller_headers);
 
@@ -836,7 +840,7 @@ pub(crate) async fn chat_completions(
             });
 
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(4);
-            tokio::spawn(async move {
+            crate::services::audit_admission::spawn_in_call(async move {
                 let _ = tx
                     .send(Ok(
                         Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
@@ -862,10 +866,13 @@ pub(crate) async fn chat_completions(
             // The run this response belongs to, so a client can attribute
             // feedback to the task it just saw rather than the server having
             // to infer it from timing. Counterpart of the inbound header.
-            if let Ok(v) = run_id_header.parse() {
-                resp.headers_mut()
-                    .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-            }
+            crate::services::run_identity::stamp(
+                &state,
+                resp.headers_mut(),
+                &run,
+                acting_group_id.as_deref(),
+            )
+            .await;
             return resp;
         } else {
             // Merge a `brutor_cache` field into the cached
@@ -898,10 +905,13 @@ pub(crate) async fn chat_completions(
             // The run this response belongs to, so a client can attribute
             // feedback to the task it just saw rather than the server having
             // to infer it from timing. Counterpart of the inbound header.
-            if let Ok(v) = run_id_header.parse() {
-                resp.headers_mut()
-                    .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-            }
+            crate::services::run_identity::stamp(
+                &state,
+                resp.headers_mut(),
+                &run,
+                acting_group_id.as_deref(),
+            )
+            .await;
             return resp;
         }
     }
@@ -971,7 +981,7 @@ pub(crate) async fn chat_completions(
         return crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
             .scope(
                 param_caps.clone().unwrap_or_default(),
-                crate::routes::gemini::forward_via_openai_surface(
+                Box::pin(crate::routes::gemini::forward_via_openai_surface(
                     &state,
                     &model,
                     &auth_ctx,
@@ -993,7 +1003,8 @@ pub(crate) async fn chat_completions(
                         root_kind: trace_root_kind.map(str::to_string),
                     },
                     input_pii_redacted,
-                ),
+                    attachments.clone(),
+                )),
             )
             .await;
     }
@@ -1017,7 +1028,7 @@ pub(crate) async fn chat_completions(
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Determine if streaming
@@ -1050,18 +1061,21 @@ pub(crate) async fn chat_completions(
             crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
                 .scope(
                     caps_for_scope,
-                    crate::services::anthropic_adapter::forward_via_openai_surface_streaming(
-                        &state,
-                        &headers,
-                        openai_body,
-                        &model,
-                        &auth_ctx,
-                        &tenant_id,
-                        target_group.as_ref(),
-                        &correlation_id,
-                        start,
-                        input_pii_redacted,
-                        run_attr.clone(),
+                    Box::pin(
+                        crate::services::anthropic_adapter::forward_via_openai_surface_streaming(
+                            &state,
+                            &headers,
+                            openai_body,
+                            &model,
+                            &auth_ctx,
+                            &tenant_id,
+                            target_group.as_ref(),
+                            &correlation_id,
+                            start,
+                            input_pii_redacted,
+                            run_attr.clone(),
+                            attachments.clone(),
+                        ),
                     ),
                 )
                 .await
@@ -1069,7 +1083,7 @@ pub(crate) async fn chat_completions(
             crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
                 .scope(
                     caps_for_scope,
-                    crate::services::anthropic_adapter::forward_via_openai_surface_non_streaming(
+                    Box::pin(crate::services::anthropic_adapter::forward_via_openai_surface_non_streaming(
                         &state,
                         &headers,
                         openai_body,
@@ -1081,7 +1095,8 @@ pub(crate) async fn chat_completions(
                         start,
                         input_pii_redacted,
                         run_attr.clone(),
-                    ),
+                        attachments.clone(),
+                    )),
                 )
                 .await
         };
@@ -1119,22 +1134,29 @@ pub(crate) async fn chat_completions(
         .await
         {
             Ok(guard) => guard,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
         // Set the outbound chain
         // header pairs as a task-local around the streaming send.
         // The depth-N reqwest builder in `llm_router::forward_*`
         // reads them and emits the four `x-brutor-delegation-*`
-        // headers on every outbound provider request.
-        let outbound_chain = call_chain.to_header_pairs(&tenant_key);
+        // headers on every outbound provider request. A provider is no
+        // principal: its copy is issued for nobody (correlation only), so
+        // no gateway trusts it from anyone who replays it.
+        let outbound_chain = chain_key
+            .as_ref()
+            .map(|key| {
+                call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
+            })
+            .unwrap_or_default();
         let outbound_chain_owned: Vec<(&'static str, String)> =
             outbound_chain.into_iter().collect();
         // Scope a cell the router fills with the EXACT body POSTed
         // upstream (resolved model, provider-translated shape, injected
         // system prompt, prompt-cache markers) so the proxy log records
         // what the provider actually received, not the inbound client body.
-        let (fwd_outcome, outbound_body_logged) = llm_router::OUTBOUND_REQUEST_BODY
-            .scope(std::cell::RefCell::new(None), async {
+        let (fwd_outcome, outbound_body_logged) = Box::pin(
+            llm_router::OUTBOUND_REQUEST_BODY.scope(std::cell::RefCell::new(None), async {
                 let r = crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
                     .scope(
                         param_caps.clone().unwrap_or_default(),
@@ -1148,8 +1170,9 @@ pub(crate) async fn chat_completions(
                     .await;
                 let captured = llm_router::OUTBOUND_REQUEST_BODY.with(|c| c.borrow().clone());
                 (r, captured)
-            })
-            .await;
+            }),
+        )
+        .await;
         match fwd_outcome {
             Ok(upstream_resp) => {
                 let byte_stream = upstream_resp.bytes_stream();
@@ -1244,175 +1267,134 @@ pub(crate) async fn chat_completions(
                     }
                 };
 
-                tokio::spawn(crate::services::guardrails::flags::carried(async move {
-                    // Hold the RG concurrency slot for the whole stream —
-                    // dropped when this task ends (normal completion, client
-                    // disconnect, or error), releasing the cluster-wide slot.
-                    let _stream_conc_guard = stream_conc_guard;
-                    // Output-guardrail state machine for this stream.
-                    // `process()` runs the full orchestrator over the
-                    // streamed content — sync buffer-and-release with
-                    // redaction when a redact-action output check is
-                    // active (`stream_guard::needs_sync`), else
-                    // async-interrupt (forward verbatim, terminate on a
-                    // Block). Both SSE branches route every content chunk
-                    // through it so the policy lives in one place.
-                    let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
-                        stream_guardrail_configs.into_vec(),
-                        state_bg.http_client.clone(),
-                    )
-                    .for_run(tenant_id_bg.clone(), run_id_for_abort.clone());
-                    // `guardrail_blocked` guards the check from re-emitting
-                    // the error event if banned content keeps streaming
-                    // past the first hit. After we set it and `break
-                    // 'stream`, the loop never re-enters — but Clippy
-                    // doesn't know that, so we read it back at end of
-                    // scope via the `tracing::debug` below to be explicit.
-                    let mut guardrail_blocked = false;
-                    let mut sse_buf = crate::services::sse::SseByteBuffer::new();
-                    let mut total_chunks = 0u32;
-                    let mut total_response_bytes = 0usize;
-                    // The on-the-wire response text (post-guard / post-redaction),
-                    // accumulated by `emit_stream_action` from the frames we
-                    // actually send to the client. This is what the proxy log
-                    // records, so the audit body matches the wire exactly.
-                    let mut accumulated_content = String::with_capacity(4096);
-                    // Streamed tool-call output governance: accumulate the
-                    // tool calls and HOLD the terminal finish chunk until
-                    // governance runs at stream end (banned-arg patterns,
-                    // argument policies, per-group tool-call counters). Without
-                    // this, streamed tool calls bypassed governance entirely.
-                    let mut tool_acc =
-                        crate::services::stream_guard::ToolCallAccumulator::default();
-                    let mut held_finish_chunk: Option<String> = None;
-                    // Raw upstream text is deliberately discarded: we must not
-                    // persist unredacted PII in the audit log. `extract_stream_chunk_data`
-                    // still needs a sink for its content pass while it harvests
-                    // finish_reason / usage / cache counters from each chunk.
-                    let mut upstream_text_sink = String::with_capacity(4096);
-                    let mut finish_reason: Option<String> = None;
-                    let mut prompt_tokens: Option<i32> = None;
-                    let mut completion_tokens: Option<i32> = None;
-                    // Provider-side prompt-cache counters harvested from
-                    // the stream's usage events. 0 + 0 means either the
-                    // provider doesn't expose cache telemetry or the
-                    // request simply didn't hit.
-                    let mut cache_write_tokens: i32 = 0;
-                    let mut cache_read_tokens: i32 = 0;
-                    let mut normalizer = providers::create_stream_normalizer(&model_bg.provider);
+                // Whether the policy attachments hold this stream whole
+                // until they judged it (the stream guard's hold posture).
+                let held_bg = crate::services::stream_guard::hold::HeldResponse::of(
+                    &state,
+                    attachments.as_ref(),
+                );
+                crate::services::audit_admission::spawn_in_call(
+                    crate::services::guardrails::flags::carried(async move {
+                        // Hold the RG concurrency slot for the whole stream —
+                        // dropped when this task ends (normal completion, client
+                        // disconnect, or error), releasing the cluster-wide slot.
+                        let _stream_conc_guard = stream_conc_guard;
+                        // Output-guardrail state machine for this stream.
+                        // `process()` runs the full orchestrator over the
+                        // streamed content — sync buffer-and-release with
+                        // redaction when a redact-action output check is
+                        // active (`stream_guard::needs_sync`), else
+                        // async-interrupt (forward verbatim, terminate on a
+                        // Block). Both SSE branches route every content chunk
+                        // through it so the policy lives in one place.
+                        let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
+                            stream_guardrail_configs.into_vec(),
+                            state_bg.http_client.clone(),
+                        )
+                        .for_run(tenant_id_bg.clone(), run_id_for_abort.clone())
+                        .held(held_bg);
+                        // `guardrail_blocked` guards the check from re-emitting
+                        // the error event if banned content keeps streaming
+                        // past the first hit. After we set it and `break
+                        // 'stream`, the loop never re-enters — but Clippy
+                        // doesn't know that, so we read it back at end of
+                        // scope via the `tracing::debug` below to be explicit.
+                        let mut guardrail_blocked = false;
+                        let mut sse_buf = crate::services::sse::SseByteBuffer::new();
+                        let mut total_chunks = 0u32;
+                        let mut total_response_bytes = 0usize;
+                        // The on-the-wire response text (post-guard / post-redaction),
+                        // accumulated by `emit_stream_action` from the frames we
+                        // actually send to the client. This is what the proxy log
+                        // records, so the audit body matches the wire exactly.
+                        let mut accumulated_content = String::with_capacity(4096);
+                        // Streamed tool-call output governance: accumulate the
+                        // tool calls and HOLD the terminal finish chunk until
+                        // governance runs at stream end (banned-arg patterns,
+                        // argument policies, per-group tool-call counters). Without
+                        // this, streamed tool calls bypassed governance entirely.
+                        let mut tool_acc =
+                            crate::services::stream_guard::ToolCallAccumulator::default();
+                        let mut held_finish_chunk: Option<String> = None;
+                        // Raw upstream text is deliberately discarded: we must not
+                        // persist unredacted PII in the audit log. `extract_stream_chunk_data`
+                        // still needs a sink for its content pass while it harvests
+                        // finish_reason / usage / cache counters from each chunk.
+                        let mut upstream_text_sink = String::with_capacity(4096);
+                        let mut finish_reason: Option<String> = None;
+                        let mut prompt_tokens: Option<i32> = None;
+                        let mut completion_tokens: Option<i32> = None;
+                        // Provider-side prompt-cache counters harvested from
+                        // the stream's usage events. 0 + 0 means either the
+                        // provider doesn't expose cache telemetry or the
+                        // request simply didn't hit.
+                        let mut cache_write_tokens: i32 = 0;
+                        let mut cache_read_tokens: i32 = 0;
+                        let mut normalizer =
+                            providers::create_stream_normalizer(&model_bg.provider);
 
-                    futures::pin_mut!(byte_stream);
-                    // When the client disconnects mid-stream, the SSE receiver
-                    // is dropped and `tx.send()` starts returning Err. The
-                    // mpsc is bounded (cap 32), so silently ignoring that Err
-                    // with `let _ =` previously let the task keep buffering
-                    // upstream bytes into a dead channel until the next
-                    // `.await` on a full buffer blocked forever — the stream
-                    // appeared to hang with no logs. Break immediately on
-                    // send failure and surface it in tracing.
-                    'stream: while let Some(chunk_result) = byte_stream.next().await {
-                        match chunk_result {
-                            Ok(bytes) => {
-                                total_response_bytes += bytes.len();
-                                if total_response_bytes > MAX_STREAM_BYTES {
-                                    tracing::warn!(
-                                        total_bytes = total_response_bytes,
-                                        "Stream exceeded safety ceiling ({} MB), aborting",
-                                        MAX_STREAM_BYTES / (1024 * 1024)
-                                    );
-                                    break;
-                                }
-                                sse_buf.push(&bytes);
+                        // Held whole until judged, where the attachments say
+                        // so; frames rebuilt from a transformed response are
+                        // already OpenAI-shaped.
+                        let passed = stream_guard
+                            .hold_or_pass(
+                                byte_stream,
+                                crate::services::stream_guard::hold::HoldShape::OpenAiChat,
+                                || {
+                                    if needs_normalization {
+                                        crate::services::stream_guard::hold::Decode::Normalized(
+                                            providers::create_stream_normalizer(&model_bg.provider),
+                                        )
+                                    } else {
+                                        crate::services::stream_guard::hold::Decode::Sse
+                                    }
+                                },
+                                crate::services::refusal_envelope::StreamFamily::OpenAiChat,
+                                &tx,
+                            )
+                            .await;
+                        let needs_normalization = needs_normalization && !passed.rebuilt;
+                        guardrail_blocked |= passed.refused;
+                        let byte_stream = passed.stream;
+                        futures::pin_mut!(byte_stream);
+                        // When the client disconnects mid-stream, the SSE receiver
+                        // is dropped and `tx.send()` starts returning Err. The
+                        // mpsc is bounded (cap 32), so silently ignoring that Err
+                        // with `let _ =` previously let the task keep buffering
+                        // upstream bytes into a dead channel until the next
+                        // `.await` on a full buffer blocked forever — the stream
+                        // appeared to hang with no logs. Break immediately on
+                        // send failure and surface it in tracing.
+                        'stream: while let Some(chunk_result) = byte_stream.next().await {
+                            match chunk_result {
+                                Ok(bytes) => {
+                                    total_response_bytes += bytes.len();
+                                    if total_response_bytes > MAX_STREAM_BYTES {
+                                        tracing::warn!(
+                                            total_bytes = total_response_bytes,
+                                            "Stream exceeded safety ceiling ({} MB), aborting",
+                                            MAX_STREAM_BYTES / (1024 * 1024)
+                                        );
+                                        break;
+                                    }
+                                    sse_buf.push(&bytes);
 
-                                // Parse SSE events — UTF-8-safe (decodes only
-                                // complete events) and CRLF-aware. See
-                                // services::sse.
-                                while let Some(event_str) = sse_buf.next_event() {
-                                    for line in event_str.lines() {
-                                        if let Some(data) =
-                                            crate::services::sse::sse_field(line, "data")
-                                        {
-                                            if needs_normalization {
-                                                // Convert Anthropic SSE → OpenAI SSE
-                                                for converted in normalizer.convert(data) {
-                                                    if converted == "[DONE]" {
-                                                        // Flush any sync-mode held-back content
-                                                        // before [DONE] so the tail precedes it.
-                                                        let action = stream_guard.finish().await;
-                                                        if emit_stream_action(
-                                                            &tx,
-                                                            action,
-                                                            &mut total_chunks,
-                                                            &mut guardrail_blocked,
-                                                            &mut accumulated_content,
-                                                            &corr_id,
-                                                        )
-                                                        .await
-                                                        {
-                                                            break 'stream;
-                                                        }
-                                                        // Gate any held tool-call finish chunk on
-                                                        // output governance before the terminal.
-                                                        if finalize_streamed_tool_governance(
-                                                            &tx,
-                                                            &state_bg,
-                                                            &target_group_bg,
-                                                            &model_bg.id,
-                                                            &tool_acc,
-                                                            &mut held_finish_chunk,
-                                                            finish_reason.as_deref(),
-                                                            &RefusalScope::new(
-                                                                &auth_bg,
-                                                                &headers_bg,
-                                                                &corr_id,
-                                                                "/chat/completions",
-                                                                &run_attr_bg,
-                                                            )
-                                                            .started(start),
-                                                        )
-                                                        .await
-                                                        {
-                                                            guardrail_blocked = true;
-                                                            break 'stream;
-                                                        }
-                                                        if tx
-                                                            .send(Ok(
-                                                                Event::default().data("[DONE]")
-                                                            ))
-                                                            .await
-                                                            .is_err()
-                                                        {
-                                                            tracing::debug!(
-                                                                correlation_id = %corr_id,
-                                                                chunks = total_chunks,
-                                                                "Client disconnected mid-stream; aborting forwarder"
-                                                            );
-                                                            break 'stream;
-                                                        }
-                                                    } else {
-                                                        // Extract content/usage for the audit log,
-                                                        // then route the chunk through the output
-                                                        // guard (sync redaction or async-interrupt).
-                                                        extract_stream_chunk_data(
-                                                            &converted,
-                                                            &mut upstream_text_sink,
-                                                            &mut finish_reason,
-                                                            &mut prompt_tokens,
-                                                            &mut completion_tokens,
-                                                            &mut cache_write_tokens,
-                                                            &mut cache_read_tokens,
-                                                        );
-                                                        // Accumulate tool calls; hold the finish
-                                                        // chunk for a tool-call response so it can
-                                                        // be gated on governance at [DONE].
-                                                        if !ingest_and_maybe_hold_finish(
-                                                            &converted,
-                                                            &mut tool_acc,
-                                                            &mut held_finish_chunk,
-                                                        ) {
-                                                            let action = stream_guard
-                                                                .process(&converted)
-                                                                .await;
+                                    // Parse SSE events — UTF-8-safe (decodes only
+                                    // complete events) and CRLF-aware. See
+                                    // services::sse.
+                                    while let Some(event_str) = sse_buf.next_event() {
+                                        for line in event_str.lines() {
+                                            if let Some(data) =
+                                                crate::services::sse::sse_field(line, "data")
+                                            {
+                                                if needs_normalization {
+                                                    // Convert Anthropic SSE → OpenAI SSE
+                                                    for converted in normalizer.convert(data) {
+                                                        if converted == "[DONE]" {
+                                                            // Flush any sync-mode held-back content
+                                                            // before [DONE] so the tail precedes it.
+                                                            let action =
+                                                                stream_guard.finish().await;
                                                             if emit_stream_action(
                                                                 &tx,
                                                                 action,
@@ -1425,103 +1407,89 @@ pub(crate) async fn chat_completions(
                                                             {
                                                                 break 'stream;
                                                             }
+                                                            // Gate any held tool-call finish chunk on
+                                                            // output governance before the terminal.
+                                                            if finalize_streamed_tool_governance(
+                                                                &tx,
+                                                                &state_bg,
+                                                                &target_group_bg,
+                                                                &model_bg.id,
+                                                                &tool_acc,
+                                                                &mut held_finish_chunk,
+                                                                finish_reason.as_deref(),
+                                                                &RefusalScope::new(
+                                                                    &auth_bg,
+                                                                    &headers_bg,
+                                                                    &corr_id,
+                                                                    "/chat/completions",
+                                                                    &run_attr_bg,
+                                                                )
+                                                                .started(start),
+                                                            )
+                                                            .await
+                                                            {
+                                                                guardrail_blocked = true;
+                                                                break 'stream;
+                                                            }
+                                                            if tx
+                                                                .send(Ok(
+                                                                    Event::default().data("[DONE]")
+                                                                ))
+                                                                .await
+                                                                .is_err()
+                                                            {
+                                                                tracing::debug!(
+                                                                    correlation_id = %corr_id,
+                                                                    chunks = total_chunks,
+                                                                    "Client disconnected mid-stream; aborting forwarder"
+                                                                );
+                                                                break 'stream;
+                                                            }
+                                                        } else {
+                                                            // Extract content/usage for the audit log,
+                                                            // then route the chunk through the output
+                                                            // guard (sync redaction or async-interrupt).
+                                                            extract_stream_chunk_data(
+                                                                &converted,
+                                                                &mut upstream_text_sink,
+                                                                &mut finish_reason,
+                                                                &mut prompt_tokens,
+                                                                &mut completion_tokens,
+                                                                &mut cache_write_tokens,
+                                                                &mut cache_read_tokens,
+                                                            );
+                                                            // Accumulate tool calls; hold the finish
+                                                            // chunk for a tool-call response so it can
+                                                            // be gated on governance at [DONE].
+                                                            if let Some(to_guard) =
+                                                                ingest_and_maybe_hold_finish(
+                                                                    &converted,
+                                                                    &mut tool_acc,
+                                                                    &mut held_finish_chunk,
+                                                                )
+                                                            {
+                                                                let action = stream_guard
+                                                                    .process(&to_guard)
+                                                                    .await;
+                                                                if emit_stream_action(
+                                                                    &tx,
+                                                                    action,
+                                                                    &mut total_chunks,
+                                                                    &mut guardrail_blocked,
+                                                                    &mut accumulated_content,
+                                                                    &corr_id,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    break 'stream;
+                                                                }
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            } else if data.trim() == "[DONE]" {
-                                                // Flush any sync-mode held-back content before
-                                                // [DONE] so the tail precedes it.
-                                                let action = stream_guard.finish().await;
-                                                if emit_stream_action(
-                                                    &tx,
-                                                    action,
-                                                    &mut total_chunks,
-                                                    &mut guardrail_blocked,
-                                                    &mut accumulated_content,
-                                                    &corr_id,
-                                                )
-                                                .await
-                                                {
-                                                    break 'stream;
-                                                }
-                                                // Gate any held tool-call finish chunk on output
-                                                // governance before the terminal [DONE].
-                                                if finalize_streamed_tool_governance(
-                                                    &tx,
-                                                    &state_bg,
-                                                    &target_group_bg,
-                                                    &model_bg.id,
-                                                    &tool_acc,
-                                                    &mut held_finish_chunk,
-                                                    finish_reason.as_deref(),
-                                                    &RefusalScope::new(
-                                                        &auth_bg,
-                                                        &headers_bg,
-                                                        &corr_id,
-                                                        "/chat/completions",
-                                                        &run_attr_bg,
-                                                    )
-                                                    .started(start),
-                                                )
-                                                .await
-                                                {
-                                                    guardrail_blocked = true;
-                                                    break 'stream;
-                                                }
-                                                if tx
-                                                    .send(Ok(Event::default().data("[DONE]")))
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    tracing::debug!(
-                                                        correlation_id = %corr_id,
-                                                        chunks = total_chunks,
-                                                        "Client disconnected mid-stream; aborting forwarder"
-                                                    );
-                                                    break 'stream;
-                                                }
-                                            } else {
-                                                // Extract content/usage for the audit log, then
-                                                // route the chunk through the output guard.
-                                                extract_stream_chunk_data(
-                                                    data,
-                                                    &mut upstream_text_sink,
-                                                    &mut finish_reason,
-                                                    &mut prompt_tokens,
-                                                    &mut completion_tokens,
-                                                    &mut cache_write_tokens,
-                                                    &mut cache_read_tokens,
-                                                );
-                                                // Accumulate tool calls; hold the finish chunk for
-                                                // a tool-call response (gated at [DONE]).
-                                                if !ingest_and_maybe_hold_finish(
-                                                    data,
-                                                    &mut tool_acc,
-                                                    &mut held_finish_chunk,
-                                                ) {
-                                                    // An
-                                                    // operator can stop a run
-                                                    // mid-stream. Dropping
-                                                    // the upstream connection
-                                                    // is what stops the
-                                                    // provider generating,
-                                                    // and billing.
-                                                    if stream_guard.run_aborted(&state).await {
-                                                        let _ = emit_stream_action(
-                                                            &tx,
-                                                            crate::services::stream_guard::StreamAction::Block(
-                                                                crate::services::run_intervention::ABORTED_MESSAGE
-                                                                    .to_string(),
-                                                            ),
-                                                            &mut total_chunks,
-                                                            &mut guardrail_blocked,
-                                                            &mut accumulated_content,
-                                                            &corr_id,
-                                                        )
-                                                        .await;
-                                                        break 'stream;
-                                                    }
-                                                    let action = stream_guard.process(data).await;
+                                                } else if data.trim() == "[DONE]" {
+                                                    // Flush any sync-mode held-back content before
+                                                    // [DONE] so the tail precedes it.
+                                                    let action = stream_guard.finish().await;
                                                     if emit_stream_action(
                                                         &tx,
                                                         action,
@@ -1534,413 +1502,517 @@ pub(crate) async fn chat_completions(
                                                     {
                                                         break 'stream;
                                                     }
+                                                    // Gate any held tool-call finish chunk on output
+                                                    // governance before the terminal [DONE].
+                                                    if finalize_streamed_tool_governance(
+                                                        &tx,
+                                                        &state_bg,
+                                                        &target_group_bg,
+                                                        &model_bg.id,
+                                                        &tool_acc,
+                                                        &mut held_finish_chunk,
+                                                        finish_reason.as_deref(),
+                                                        &RefusalScope::new(
+                                                            &auth_bg,
+                                                            &headers_bg,
+                                                            &corr_id,
+                                                            "/chat/completions",
+                                                            &run_attr_bg,
+                                                        )
+                                                        .started(start),
+                                                    )
+                                                    .await
+                                                    {
+                                                        guardrail_blocked = true;
+                                                        break 'stream;
+                                                    }
+                                                    if tx
+                                                        .send(Ok(Event::default().data("[DONE]")))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        tracing::debug!(
+                                                            correlation_id = %corr_id,
+                                                            chunks = total_chunks,
+                                                            "Client disconnected mid-stream; aborting forwarder"
+                                                        );
+                                                        break 'stream;
+                                                    }
+                                                } else {
+                                                    // Extract content/usage for the audit log, then
+                                                    // route the chunk through the output guard.
+                                                    extract_stream_chunk_data(
+                                                        data,
+                                                        &mut upstream_text_sink,
+                                                        &mut finish_reason,
+                                                        &mut prompt_tokens,
+                                                        &mut completion_tokens,
+                                                        &mut cache_write_tokens,
+                                                        &mut cache_read_tokens,
+                                                    );
+                                                    // Accumulate tool calls; hold the finish chunk for
+                                                    // a tool-call response (gated at [DONE]).
+                                                    if let Some(to_guard) =
+                                                        ingest_and_maybe_hold_finish(
+                                                            data,
+                                                            &mut tool_acc,
+                                                            &mut held_finish_chunk,
+                                                        )
+                                                    {
+                                                        // An
+                                                        // operator can stop a run
+                                                        // mid-stream. Dropping
+                                                        // the upstream connection
+                                                        // is what stops the
+                                                        // provider generating,
+                                                        // and billing.
+                                                        if stream_guard.run_aborted(&state).await {
+                                                            let _ = emit_stream_action(
+                                                            &tx,
+                                                            crate::services::stream_guard::StreamAction::Block(
+                                                                crate::services::run_intervention::ABORTED_MESSAGE
+                                                                    .to_string(),
+                                                            ),
+                                                            &mut total_chunks,
+                                                            &mut guardrail_blocked,
+                                                            &mut accumulated_content,
+                                                            &corr_id,
+                                                        )
+                                                        .await;
+                                                            break 'stream;
+                                                        }
+                                                        let action =
+                                                            stream_guard.process(&to_guard).await;
+                                                        if emit_stream_action(
+                                                            &tx,
+                                                            action,
+                                                            &mut total_chunks,
+                                                            &mut guardrail_blocked,
+                                                            &mut accumulated_content,
+                                                            &corr_id,
+                                                        )
+                                                        .await
+                                                        {
+                                                            break 'stream;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                tracing::warn!("Stream error: {e}");
-                                break;
+                                Err(e) => {
+                                    tracing::warn!("Stream error: {e}");
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    // Flush any sync-mode held-back tail for providers that
-                    // end the stream without a `[DONE]` sentinel (the
-                    // in-loop `[DONE]` handlers already flush; this is the
-                    // no-`[DONE]` safety net — the segmenter is empty after
-                    // an earlier flush, so it's a no-op in the common case).
-                    if !guardrail_blocked {
-                        let action = stream_guard.finish().await;
-                        let _ = emit_stream_action(
-                            &tx,
-                            action,
-                            &mut total_chunks,
-                            &mut guardrail_blocked,
-                            &mut accumulated_content,
-                            &corr_id,
-                        )
-                        .await;
-                    }
-
-                    // No-`[DONE]` providers: a tool-call finish chunk may still
-                    // be held (the in-loop [DONE] handlers already finalised
-                    // when a [DONE] arrived — `held_finish_chunk` is then None,
-                    // so this is a no-op in that case). Gate it on governance
-                    // here so streamed tool calls are never released ungoverned.
-                    if !guardrail_blocked && held_finish_chunk.is_some() {
-                        if finalize_streamed_tool_governance(
-                            &tx,
-                            &state_bg,
-                            &target_group_bg,
-                            &model_bg.id,
-                            &tool_acc,
-                            &mut held_finish_chunk,
-                            finish_reason.as_deref(),
-                            &RefusalScope::new(
-                                &auth_bg,
-                                &headers_bg,
+                        // Flush any sync-mode held-back tail for providers that
+                        // end the stream without a `[DONE]` sentinel (the
+                        // in-loop `[DONE]` handlers already flush; this is the
+                        // no-`[DONE]` safety net — the segmenter is empty after
+                        // an earlier flush, so it's a no-op in the common case).
+                        if !guardrail_blocked {
+                            let action = stream_guard.finish().await;
+                            let _ = emit_stream_action(
+                                &tx,
+                                action,
+                                &mut total_chunks,
+                                &mut guardrail_blocked,
+                                &mut accumulated_content,
                                 &corr_id,
-                                "/chat/completions",
-                                &run_attr_bg,
                             )
-                            .started(start),
-                        )
-                        .await
+                            .await;
+                        }
+
+                        // No-`[DONE]` providers: a tool-call finish chunk may still
+                        // be held (the in-loop [DONE] handlers already finalised
+                        // when a [DONE] arrived — `held_finish_chunk` is then None,
+                        // so this is a no-op in that case). Gate it on governance
+                        // here so streamed tool calls are never released ungoverned.
+                        if !guardrail_blocked
+                            && held_finish_chunk.is_some()
+                            && finalize_streamed_tool_governance(
+                                &tx,
+                                &state_bg,
+                                &target_group_bg,
+                                &model_bg.id,
+                                &tool_acc,
+                                &mut held_finish_chunk,
+                                finish_reason.as_deref(),
+                                &RefusalScope::new(
+                                    &auth_bg,
+                                    &headers_bg,
+                                    &corr_id,
+                                    "/chat/completions",
+                                    &run_attr_bg,
+                                )
+                                .started(start),
+                            )
+                            .await
                         {
                             guardrail_blocked = true;
                         }
-                    }
 
-                    // accumulated_content is already built incrementally
-                    let (reasoning_logged, reasoning_withheld) = stream_guard.reasoning_record();
-                    let reasoning_logged = reasoning_logged.map(str::to_owned);
-                    tracing::debug!(
-                        correlation_id = %corr_id,
-                        chunks = total_chunks,
-                        guardrail_blocked,
-                        "Stream loop exited"
-                    );
-                    let total_tokens = prompt_tokens.zip(completion_tokens).map(|(p, c)| p + c);
-
-                    // Background logging after stream completes
-                    let duration = start.elapsed().as_millis() as f64;
-                    // Background logging after a streaming call — pass
-                    // stream=true so Gemini's URL is logged as the
-                    // `:streamGenerateContent` variant we actually hit.
-                    let target_url = providers::build_url(&model_bg, "/chat/completions", true);
-                    // Reflect a guardrail/governance block in the audit row.
-                    // Previously the streaming log was hard-coded 200/success,
-                    // so a blocked stream (content OR tool-call governance) was
-                    // mis-recorded as a successful 200.
-                    let (log_status, log_success, log_error): (u16, bool, Option<&str>) =
-                        if guardrail_blocked {
-                            (
-                                403,
-                                false,
-                                Some("Response blocked by output guardrail / governance policy"),
-                            )
-                        } else {
-                            (200, true, None)
-                        };
-                    let mut log = proxy_logger::build_proxy_log(
-                        "llm",
-                        &auth_bg,
-                        "POST",
-                        "/chat/completions",
-                        Some(&target_url),
-                        Some(&model_bg.id),
-                        log_status,
-                        duration,
-                        log_success,
-                        log_error,
-                        &corr_id,
-                    );
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::CHAT_COMPLETIONS.to_string());
-                    llm_helpers::populate_group_id(&mut log, &target_group_bg);
-                    log.user_agent = user_agent.clone();
-                    log.request_size_bytes = Some(request_body_str.len() as i32);
-                    log.request_headers = Some(sanitized_req_headers.clone());
-                    log.request_body_preview = Some(body_preview(&request_body_str));
-                    log.response_size_bytes = Some(total_response_bytes as i32);
-                    log.response_body_preview = Some(
-                        serde_json::to_string(&json!({
-                            "streaming": true,
-                            "chunks": total_chunks,
-                            "finish_reason": finish_reason,
-                            "content": accumulated_content,
-                            "reasoning_content": reasoning_logged,
-                            "reasoning_withheld": reasoning_withheld,
-                        }))
-                        .unwrap_or_default(),
-                    );
-                    log.llm_model_requested = model_requested.clone();
-                    log.llm_model_used = Some(model_bg.model_name.clone());
-                    log.llm_provider = Some(model_bg.provider.clone());
-                    log.llm_prompt_tokens = prompt_tokens;
-                    log.llm_completion_tokens = completion_tokens;
-                    log.llm_total_tokens = total_tokens;
-                    log.llm_streaming = Some(true);
-                    log.llm_used_fallback = Some(false);
-                    populate_llm_request_fields(&mut log, &request_body_val);
-
-                    // Estimate cost
-                    log.llm_estimated_cost_usd = llm_helpers::estimate_llm_cost(
-                        prompt_tokens,
-                        completion_tokens,
-                        input_cost,
-                        output_cost,
-                    );
-
-                    // Prompt cache telemetry (streaming). We accumulated
-                    // the provider's cache counters off the usage events
-                    // as the stream ran. Mission Control reads these to
-                    // show per-group / per-tenant cache hit rate and $
-                    // saved. Zero counters → skip the fields so we don't
-                    // pollute aggregates with rows that look like "cache
-                    // supported but not hitting" when the provider
-                    // doesn't report cache usage at all.
-                    let pc_mechanism = crate::services::prompt_cache_usage::mechanism_for_provider(
-                        &model_bg.provider,
-                        &model_bg.model_name,
-                    );
-                    let pc_usage = crate::services::prompt_cache_usage::usage_from_stream_totals(
-                        cache_write_tokens,
-                        cache_read_tokens,
-                        pc_mechanism,
-                        &model_bg,
-                    );
-                    if pc_usage.write_tokens > 0 || pc_usage.read_tokens > 0 {
-                        log.prompt_cache_write_tokens = Some(pc_usage.write_tokens);
-                        log.prompt_cache_read_tokens = Some(pc_usage.read_tokens);
-                        log.prompt_cache_savings_usd = Some(pc_usage.savings_usd);
-                        let mech_label =
-                            crate::services::proxy_metrics::mechanism_label(pc_mechanism);
-                        crate::services::proxy_metrics::record_prompt_cache_tokens(
-                            "read",
-                            mech_label,
-                            &model_bg.provider,
-                            pc_usage.read_tokens,
+                        // accumulated_content is already built incrementally
+                        let (reasoning_logged, reasoning_withheld) =
+                            stream_guard.reasoning_record();
+                        let reasoning_logged = reasoning_logged.map(str::to_owned);
+                        tracing::debug!(
+                            correlation_id = %corr_id,
+                            chunks = total_chunks,
+                            guardrail_blocked,
+                            "Stream loop exited"
                         );
-                        crate::services::proxy_metrics::record_prompt_cache_tokens(
-                            "write",
-                            mech_label,
-                            &model_bg.provider,
-                            pc_usage.write_tokens,
-                        );
-                        crate::services::proxy_metrics::record_prompt_cache_savings(
-                            mech_label,
-                            &model_bg.provider,
-                            pc_usage.savings_usd,
-                        );
-                        // The answer warmed this model's cache (or read
-                        // from it): tell the session, which may pin the
-                        // conversation to the model so the next request
-                        // with the same prefix picks up the hit.
-                        prompt_cache_bg
-                            .record_warm(&request_for_cache, &model_bg, pc_usage.write_tokens)
-                            .await;
-                    }
+                        let total_tokens = prompt_tokens.zip(completion_tokens).map(|(p, c)| p + c);
 
-                    // RAG fields
-                    llm_helpers::populate_rag_log_fields(&mut log, &rag_result_bg);
-
-                    let estimated_cost = log.llm_estimated_cost_usd;
-
-                    proxy_logger::apply_call_chain(
-                        &mut log,
-                        &call_chain,
-                        &current_task_id_str,
-                        trace_continuity,
-                        trace_root_kind,
-                    );
-                    // How the guard ended the stream (operator abort / guardrail block) is recorded on its own
-                    // outcome row — the row that names the run and step and carries the
-                    // tokens the provider billed before the guard stopped it.
-                    stream_guard.stamp_outcome(&mut log);
-                    match &residency_decision {
-                        Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
-                        None => proxy_logger::apply_residency_not_evaluated(
-                            &mut log,
-                            provider_region_for_audit.as_deref(),
-                        ),
-                    }
-                    if input_pii_redacted {
-                        proxy_logger::apply_pii_detected(&mut log);
-                    }
-                    state_bg
-                        .background_writer
-                        .write_proxy_log(state_bg.db.clone(), log);
-
-                    // Store in semantic cache (streaming path).
-                    //
-                    // Contract reminder — both layers cache or both skip,
-                    // gated by `should_cache_tool_response`:
-                    //   * no tool invoked → always cache
-                    //   * tool invoked + master switch on → skip
-                    //   * tool invoked + master off + per-tool rules → allow/skip
-                    {
-                        // The answer's side of the tool gate. The streaming
-                        // path does not accumulate whole tool-call objects,
-                        // so a tool call is one unnamed entry: enough for
-                        // "a tool was invoked" to apply.
-                        let invoked_tools: Vec<(String, String)> =
-                            if llm_helpers::finish_reason_is_tool_call(finish_reason.as_deref()) {
-                                vec![(String::new(), String::new())]
+                        // Background logging after stream completes
+                        let duration = start.elapsed().as_millis() as f64;
+                        // Background logging after a streaming call — pass
+                        // stream=true so Gemini's URL is logged as the
+                        // `:streamGenerateContent` variant we actually hit.
+                        let target_url = providers::build_url(&model_bg, "/chat/completions", true);
+                        // Reflect a guardrail/governance block in the audit row.
+                        // Previously the streaming log was hard-coded 200/success,
+                        // so a blocked stream (content OR tool-call governance) was
+                        // mis-recorded as a successful 200.
+                        let (log_status, log_success, log_error): (u16, bool, Option<&str>) =
+                            if guardrail_blocked {
+                                (
+                                    403,
+                                    false,
+                                    Some(
+                                        "Response blocked by output guardrail / governance policy",
+                                    ),
+                                )
                             } else {
-                                Vec::new()
+                                (200, true, None)
                             };
-                        let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
-                        let cache_key = CacheKey {
-                            tenant_id: &tenant_id_bg,
-                            group_id: target_group_bg.as_ref().map(|g| g.id.as_str()),
-                            model_name: &model_bg.model_name,
-                            body: CacheBody::Chat(&request_for_cache),
-                        };
-                        // A stream the output guardrail stopped must
-                        // not be cached. `accumulated_content` is built
-                        // incrementally and is NOT cleared on a block, so at this
-                        // point it holds whatever got through before the guard
-                        // fired: the refused text, truncated. Storing it converts
-                        // a one-off block into a permanent cached answer, because
-                        // the lookup path returns cached bodies without a
-                        // guardrail pass. The audit row above already records the
-                        // block as 403; this is the other half of honouring it.
-                        //
-                        // Nor is a RAG-grounded answer.
-                        if !guardrail_blocked
-                            && !kb_grounded
-                            && let Some(plan) = cache_session_bg.plan_store(
-                                &cache_key,
-                                StoreFacts {
-                                    invoked_tools,
-                                    token_count: total,
-                                },
-                            )
-                        {
-                            // A non-streaming response built from the
-                            // accumulated content.
-                            plan.commit(serde_json::json!({
-                                "id": format!("chatcmpl-cached-{}", ulid::Ulid::new()),
-                                "object": "chat.completion",
-                                "choices": [{
-                                    "index": 0,
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": accumulated_content
-                                    },
-                                    "finish_reason": finish_reason
-                                }],
-                                "usage": {
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens,
-                                    "total_tokens": total
-                                }
-                            }));
-                        }
-                    }
-
-                    // Proxy metric
-                    let llm_metric_data = serde_json::json!({
-                        "provider": model_bg.provider,
-                        "model_requested": model_requested,
-                        "model_used": model_bg.model_name,
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens,
-                        "estimated_cost_usd": estimated_cost,
-                        "streaming": true,
-                    });
-                    if !is_probe {
-                        let metric = proxy_logger::build_proxy_metric(
+                        let mut log = proxy_logger::build_proxy_log(
                             "llm",
                             &auth_bg,
                             "POST",
                             "/chat/completions",
-                            "chat_completions",
+                            Some(&target_url),
                             Some(&model_bg.id),
-                            200,
+                            log_status,
                             duration,
-                            true,
+                            log_success,
+                            log_error,
                             &corr_id,
-                            Some(request_body_str.len() as i32),
-                            Some(total_response_bytes as i32),
-                            Some(req_headers_count),
-                            None,
-                            user_agent.as_deref(),
-                            Some(llm_metric_data),
-                            None,
                         );
+                        log.proxy_subtype =
+                            Some(crate::constants::proxy_subtype::CHAT_COMPLETIONS.to_string());
+                        llm_helpers::populate_group_id(&mut log, &target_group_bg);
+                        log.user_agent = user_agent.clone();
+                        log.request_size_bytes = Some(request_body_str.len() as i32);
+                        log.request_headers = Some(sanitized_req_headers.clone());
+                        log.request_body_preview = Some(body_preview(&request_body_str));
+                        log.response_size_bytes = Some(total_response_bytes as i32);
+                        log.response_body_preview = Some(
+                            serde_json::to_string(&json!({
+                                "streaming": true,
+                                "chunks": total_chunks,
+                                "finish_reason": finish_reason,
+                                "content": accumulated_content,
+                                "reasoning_content": reasoning_logged,
+                                "reasoning_withheld": reasoning_withheld,
+                            }))
+                            .unwrap_or_default(),
+                        );
+                        log.llm_model_requested = model_requested.clone();
+                        log.llm_model_used = Some(model_bg.model_name.clone());
+                        log.llm_provider = Some(model_bg.provider.clone());
+                        log.llm_prompt_tokens = prompt_tokens;
+                        log.llm_completion_tokens = completion_tokens;
+                        log.llm_total_tokens = total_tokens;
+                        log.llm_streaming = Some(true);
+                        log.llm_used_fallback = Some(false);
+                        populate_llm_request_fields(&mut log, &request_body_val);
+
+                        // Estimate cost
+                        log.llm_estimated_cost_usd = llm_helpers::estimate_llm_cost(
+                            prompt_tokens,
+                            completion_tokens,
+                            input_cost,
+                            output_cost,
+                        );
+
+                        // Prompt cache telemetry (streaming). We accumulated
+                        // the provider's cache counters off the usage events
+                        // as the stream ran. Mission Control reads these to
+                        // show per-group / per-tenant cache hit rate and $
+                        // saved. Zero counters → skip the fields so we don't
+                        // pollute aggregates with rows that look like "cache
+                        // supported but not hitting" when the provider
+                        // doesn't report cache usage at all.
+                        let pc_mechanism =
+                            crate::services::prompt_cache_usage::mechanism_for_provider(
+                                &model_bg.provider,
+                                &model_bg.model_name,
+                            );
+                        let pc_usage =
+                            crate::services::prompt_cache_usage::usage_from_stream_totals(
+                                cache_write_tokens,
+                                cache_read_tokens,
+                                pc_mechanism,
+                                &model_bg,
+                            );
+                        if pc_usage.write_tokens > 0 || pc_usage.read_tokens > 0 {
+                            log.prompt_cache_write_tokens = Some(pc_usage.write_tokens);
+                            log.prompt_cache_read_tokens = Some(pc_usage.read_tokens);
+                            log.prompt_cache_savings_usd = Some(pc_usage.savings_usd);
+                            let mech_label =
+                                crate::services::proxy_metrics::mechanism_label(pc_mechanism);
+                            crate::services::proxy_metrics::record_prompt_cache_tokens(
+                                "read",
+                                mech_label,
+                                &model_bg.provider,
+                                pc_usage.read_tokens,
+                            );
+                            crate::services::proxy_metrics::record_prompt_cache_tokens(
+                                "write",
+                                mech_label,
+                                &model_bg.provider,
+                                pc_usage.write_tokens,
+                            );
+                            crate::services::proxy_metrics::record_prompt_cache_savings(
+                                mech_label,
+                                &model_bg.provider,
+                                pc_usage.savings_usd,
+                            );
+                            // The answer warmed this model's cache (or read
+                            // from it): tell the session, which may pin the
+                            // conversation to the model so the next request
+                            // with the same prefix picks up the hit.
+                            prompt_cache_bg
+                                .record_warm(&request_for_cache, &model_bg, pc_usage.write_tokens)
+                                .await;
+                        }
+
+                        // RAG fields
+                        llm_helpers::populate_rag_log_fields(&mut log, &rag_result_bg);
+
+                        let estimated_cost = log.llm_estimated_cost_usd;
+
+                        proxy_logger::apply_call_chain(
+                            &mut log,
+                            &call_chain,
+                            &current_task_id_str,
+                            trace_continuity,
+                            trace_root_kind,
+                        );
+                        // How the guard ended the stream (operator abort / guardrail block) is recorded on its own
+                        // outcome row — the row that names the run and step and carries the
+                        // tokens the provider billed before the guard stopped it.
+                        stream_guard.stamp_outcome(&mut log);
+                        match &residency_decision {
+                            Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
+                            None => proxy_logger::apply_residency_not_evaluated(
+                                &mut log,
+                                provider_region_for_audit.as_deref(),
+                            ),
+                        }
+                        if input_pii_redacted {
+                            proxy_logger::apply_pii_detected(&mut log);
+                        }
                         state_bg
                             .background_writer
-                            .write_proxy_metric(state_bg.db.clone(), metric);
-                    }
-                    // A probe records its real usage (billed to Unbound);
-                    // only the metric is left to the central probe recorder.
+                            .write_proxy_log(state_bg.db.clone(), log);
 
-                    // Usage log
-                    usage::write_llm_usage_log(
-                        &state_bg.usage_state,
-                        &state_bg.background_writer,
-                        &state_bg.model_metrics,
-                        state_bg.db.clone(),
-                        &tenant_id_bg,
-                        &auth_bg,
-                        target_group_bg.as_ref(),
-                        &model_bg.id,
-                        &model_bg.model_name,
-                        &model_bg.provider,
-                        prompt_tokens,
-                        completion_tokens,
-                        estimated_cost,
-                        input_cost,
-                        output_cost,
-                        &target_url,
-                        &corr_id,
-                        200,
-                        duration,
-                    );
-                    if let Some(ref g) = target_group_bg {
-                        usage::spawn_alert_evaluation(
+                        // Store in semantic cache (streaming path).
+                        //
+                        // Contract reminder — both layers cache or both skip,
+                        // gated by `should_cache_tool_response`:
+                        //   * no tool invoked → always cache
+                        //   * tool invoked + master switch on → skip
+                        //   * tool invoked + master off + per-tool rules → allow/skip
+                        {
+                            // The answer's side of the tool gate. The streaming
+                            // path does not accumulate whole tool-call objects,
+                            // so a tool call is one unnamed entry: enough for
+                            // "a tool was invoked" to apply.
+                            let invoked_tools: Vec<(String, String)> =
+                                if llm_helpers::finish_reason_is_tool_call(finish_reason.as_deref())
+                                {
+                                    vec![(String::new(), String::new())]
+                                } else {
+                                    Vec::new()
+                                };
+                            let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
+                            let cache_key = CacheKey {
+                                tenant_id: &tenant_id_bg,
+                                group_id: target_group_bg.as_ref().map(|g| g.id.as_str()),
+                                model_name: &model_bg.model_name,
+                                body: CacheBody::Chat(&request_for_cache),
+                            };
+                            // A stream the output guardrail stopped must
+                            // not be cached. `accumulated_content` is built
+                            // incrementally and is NOT cleared on a block, so at this
+                            // point it holds whatever got through before the guard
+                            // fired: the refused text, truncated. Storing it converts
+                            // a one-off block into a permanent cached answer, because
+                            // the lookup path returns cached bodies without a
+                            // guardrail pass. The audit row above already records the
+                            // block as 403; this is the other half of honouring it.
+                            //
+                            // Nor is a RAG-grounded answer.
+                            if !guardrail_blocked
+                                && !kb_grounded
+                                && let Some(plan) = cache_session_bg.plan_store(
+                                    &cache_key,
+                                    StoreFacts {
+                                        invoked_tools,
+                                        token_count: total,
+                                    },
+                                )
+                            {
+                                // A non-streaming response built from the
+                                // accumulated content.
+                                plan.commit(serde_json::json!({
+                                    "id": format!("chatcmpl-cached-{}", ulid::Ulid::new()),
+                                    "object": "chat.completion",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": accumulated_content
+                                        },
+                                        "finish_reason": finish_reason
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": prompt_tokens,
+                                        "completion_tokens": completion_tokens,
+                                        "total_tokens": total
+                                    }
+                                }));
+                            }
+                        }
+
+                        // Proxy metric
+                        let llm_metric_data = serde_json::json!({
+                            "provider": model_bg.provider,
+                            "model_requested": model_requested,
+                            "model_used": model_bg.model_name,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total_tokens,
+                            "estimated_cost_usd": estimated_cost,
+                            "streaming": true,
+                        });
+                        if !is_probe {
+                            let metric = proxy_logger::build_proxy_metric(
+                                "llm",
+                                &auth_bg,
+                                "POST",
+                                "/chat/completions",
+                                "chat_completions",
+                                Some(&model_bg.id),
+                                200,
+                                duration,
+                                true,
+                                &corr_id,
+                                Some(request_body_str.len() as i32),
+                                Some(total_response_bytes as i32),
+                                Some(req_headers_count),
+                                None,
+                                user_agent.as_deref(),
+                                Some(llm_metric_data),
+                                None,
+                            );
+                            state_bg
+                                .background_writer
+                                .write_proxy_metric(state_bg.db.clone(), metric);
+                        }
+                        // A probe records its real usage (billed to Unbound);
+                        // only the metric is left to the central probe recorder.
+
+                        // Usage log
+                        usage::write_llm_usage_log(
+                            &state_bg.usage_state,
+                            &state_bg.background_writer,
+                            &state_bg.model_metrics,
                             state_bg.db.clone(),
-                            tenant_id_bg.clone(),
-                            g.clone(),
-                            "llm".into(),
-                            Some(corr_id.clone()),
-                        );
-                    }
-
-                    // Prometheus metrics
-                    proxy_metrics::record_request("llm", "POST", 200, &model_bg.provider);
-                    proxy_metrics::record_latency(
-                        "llm",
-                        "POST",
-                        &model_bg.provider,
-                        duration / 1000.0,
-                    );
-                    if let Some(pt) = prompt_tokens {
-                        proxy_metrics::record_tokens(
-                            "prompt",
-                            &model_bg.provider,
+                            &tenant_id_bg,
+                            &auth_bg,
+                            target_group_bg.as_ref(),
+                            &model_bg.id,
                             &model_bg.model_name,
-                            pt,
-                        );
-                    }
-                    if let Some(ct) = completion_tokens {
-                        proxy_metrics::record_tokens(
-                            "completion",
                             &model_bg.provider,
-                            &model_bg.model_name,
-                            ct,
+                            prompt_tokens,
+                            completion_tokens,
+                            estimated_cost,
+                            input_cost,
+                            output_cost,
+                            &target_url,
+                            &corr_id,
+                            200,
+                            duration,
                         );
-                    }
-                    if let Some(cost) = estimated_cost {
-                        proxy_metrics::record_cost(&model_bg.provider, &model_bg.model_name, cost);
-                    }
-                    proxy_metrics::stream_closed();
+                        if let Some(ref g) = target_group_bg {
+                            usage::spawn_alert_evaluation(
+                                state_bg.db.clone(),
+                                tenant_id_bg.clone(),
+                                g.clone(),
+                                "llm".into(),
+                                Some(corr_id.clone()),
+                            );
+                        }
 
-                    // Router state: record stream completion
-                    let stream_total_tokens = prompt_tokens
-                        .zip(completion_tokens)
-                        .map(|(p, c)| (p as i64) + (c as i64));
-                    llm_router::record_stream_success(
-                        &state_bg.router_state,
-                        &model_bg.id,
-                        duration,
-                        stream_total_tokens,
-                        model_bg.routed_via_group_id.as_deref(),
-                    );
+                        // Prometheus metrics
+                        proxy_metrics::record_request("llm", "POST", 200, &model_bg.provider);
+                        proxy_metrics::record_latency(
+                            "llm",
+                            "POST",
+                            &model_bg.provider,
+                            duration / 1000.0,
+                        );
+                        if let Some(pt) = prompt_tokens {
+                            proxy_metrics::record_tokens(
+                                "prompt",
+                                &model_bg.provider,
+                                &model_bg.model_name,
+                                pt,
+                            );
+                        }
+                        if let Some(ct) = completion_tokens {
+                            proxy_metrics::record_tokens(
+                                "completion",
+                                &model_bg.provider,
+                                &model_bg.model_name,
+                                ct,
+                            );
+                        }
+                        if let Some(cost) = estimated_cost {
+                            proxy_metrics::record_cost(
+                                &model_bg.provider,
+                                &model_bg.model_name,
+                                cost,
+                            );
+                        }
+                        proxy_metrics::stream_closed();
 
-                    // Live health status update for streaming completion
-                    state_bg.mcp_health.record_llm_success(
-                        state_bg.db.clone(),
-                        &tenant_id_bg,
-                        &model_bg.id,
-                    );
-                }));
+                        // Router state: record stream completion
+                        let stream_total_tokens = prompt_tokens
+                            .zip(completion_tokens)
+                            .map(|(p, c)| (p as i64) + (c as i64));
+                        llm_router::record_stream_success(
+                            &state_bg.router_state,
+                            &model_bg.id,
+                            duration,
+                            stream_total_tokens,
+                            model_bg.routed_via_group_id.as_deref(),
+                        );
+
+                        // Live health status update for streaming completion
+                        state_bg.mcp_health.record_llm_success(
+                            state_bg.db.clone(),
+                            &tenant_id_bg,
+                            &model_bg.id,
+                        );
+                    }),
+                );
 
                 let stream = ReceiverStream::new(rx);
                 let mut resp = Sse::new(stream)
@@ -1954,10 +2026,13 @@ pub(crate) async fn chat_completions(
                 // The run this response belongs to, so a client can attribute
                 // feedback to the task it just saw rather than the server having
                 // to infer it from timing. Counterpart of the inbound header.
-                if let Ok(v) = run_id_header.parse() {
-                    resp.headers_mut()
-                        .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-                }
+                crate::services::run_identity::stamp(
+                    &stamp_state,
+                    resp.headers_mut(),
+                    &run,
+                    acting_group_id.as_deref(),
+                )
+                .await;
                 resp.headers_mut().insert(
                     crate::constants::headers::X_AUTH_TYPE,
                     auth_ctx.auth_type.to_string().parse().unwrap(),
@@ -1968,15 +2043,21 @@ pub(crate) async fn chat_completions(
             Err(e) => {
                 let duration = start.elapsed().as_millis() as f64;
 
-                // Live health status update on streaming error
-                state.mcp_health.record_llm_failure(
-                    state.db.clone(),
-                    &tenant_id,
-                    &model.id,
-                    &e.to_string(),
-                );
+                // Live health status update on streaming error (a parameter
+                // the caller chose says nothing about the model's health).
+                if e.caller_error().is_none() {
+                    state.mcp_health.record_llm_failure(
+                        state.db.clone(),
+                        &tenant_id,
+                        &model.id,
+                        &e.to_string(),
+                    );
+                }
 
                 let (status, body) = match &e {
+                    llm_router::LlmRouterError::UnsupportedParameter(p) => {
+                        (StatusCode::BAD_REQUEST, p.body())
+                    }
                     llm_router::LlmRouterError::UpstreamHttpError { status, body } => (
                         StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
                         body.clone(),
@@ -2106,20 +2187,25 @@ pub(crate) async fn chat_completions(
         .await
         {
             Ok(guard) => guard,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
 
         // Propagate the verified
         // call chain into every fallback provider request via the
         // task-local read by `llm_router`'s reqwest builder.
-        let outbound_chain = call_chain.to_header_pairs(&tenant_key);
+        let outbound_chain = chain_key
+            .as_ref()
+            .map(|key| {
+                call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
+            })
+            .unwrap_or_default();
         let outbound_chain_owned: Vec<(&'static str, String)> =
             outbound_chain.into_iter().collect();
         // Capture the exact body POSTed upstream (resolved model,
         // provider-translated shape, system prompt, prompt-cache markers)
         // so the proxy log records what the provider actually received.
-        let (fwd_outcome, outbound_body_logged) = llm_router::OUTBOUND_REQUEST_BODY
-            .scope(std::cell::RefCell::new(None), async {
+        let (fwd_outcome, outbound_body_logged) = Box::pin(
+            llm_router::OUTBOUND_REQUEST_BODY.scope(std::cell::RefCell::new(None), async {
                 let r = crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
                     .scope(
                         param_caps.clone().unwrap_or_default(),
@@ -2146,8 +2232,14 @@ pub(crate) async fn chat_completions(
                                     Some(&state),
                                     target_group.as_ref(),
                                 );
+                                // A grounded answer is not cached here
+                                // either: no dispatch cache.
                                 response_cache::with_dispatch_cache(
-                                    state.response_cache.dispatch_cache(&headers, &auth_ctx),
+                                    if kb_grounded {
+                                        None
+                                    } else {
+                                        state.response_cache.dispatch_cache(&headers, &auth_ctx)
+                                    },
                                     forward,
                                 )
                             },
@@ -2156,8 +2248,9 @@ pub(crate) async fn chat_completions(
                     .await;
                 let captured = llm_router::OUTBOUND_REQUEST_BODY.with(|c| c.borrow().clone());
                 (r, captured)
-            })
-            .await;
+            }),
+        )
+        .await;
         match fwd_outcome {
             Ok((mut resp_body, status_code, used_model, used_fallback)) => {
                 let duration = start.elapsed().as_millis() as f64;
@@ -2184,7 +2277,7 @@ pub(crate) async fn chat_completions(
                         .ok()
                         .map(|s| {
                             if s.len() > 500 {
-                                format!("{}…", &s[..500])
+                                format!("{}…", &s[..s.floor_char_boundary(500)])
                             } else {
                                 s
                             }
@@ -2519,16 +2612,11 @@ pub(crate) async fn chat_completions(
                 // captured block response is returned after the row is written.
                 let mut guardrail_block: Option<Response> = None;
 
-                // Post-response governance: scan emitted tool calls against
-                // banned_argument_patterns + increment the per-group
-                // hourly/daily tool-call counters the pre-flight check reads
-                // on the NEXT request. A block 403s the response.
-                if let Err(resp) = llm_preflight::apply_response_governance(
+                // The policy attachments judge the response first: every
+                // later step (governance, output guardrails, the reply)
+                // judges and carries what they let through.
+                if let Err(resp) = llm_preflight::judge_model_response(
                     &state,
-                    &target_group,
-                    &model.id,
-                    &resp_body,
-                    error_response,
                     &RefusalScope::new(
                         &auth_ctx,
                         &headers,
@@ -2537,10 +2625,39 @@ pub(crate) async fn chat_completions(
                         &run_attr,
                     )
                     .started(start),
+                    attachments.as_ref(),
+                    llm_preflight::chat_view::ResponseFormat::OpenAiChat,
+                    &mut resp_body,
+                    error_response,
                 )
                 .await
                 {
-                    guardrail_block = Some(resp);
+                    guardrail_block = Some(resp.into());
+                }
+
+                // Post-response governance: scan emitted tool calls against
+                // banned_argument_patterns + increment the per-group
+                // hourly/daily tool-call counters the pre-flight check reads
+                // on the NEXT request. A block 403s the response.
+                if guardrail_block.is_none()
+                    && let Err(resp) = llm_preflight::apply_response_governance(
+                        &state,
+                        &target_group,
+                        &model.id,
+                        &resp_body,
+                        error_response,
+                        &RefusalScope::new(
+                            &auth_ctx,
+                            &headers,
+                            &correlation_id,
+                            "/chat/completions",
+                            &run_attr,
+                        )
+                        .started(start),
+                    )
+                    .await
+                {
+                    guardrail_block = Some(resp.into());
                 }
 
                 // Output-side guardrails — scan every assistant message
@@ -2592,7 +2709,7 @@ pub(crate) async fn chat_completions(
                         .await
                         {
                             Err(resp) => {
-                                guardrail_block = Some(resp);
+                                guardrail_block = Some(resp.into());
                                 break 'guard;
                             }
                             Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -2615,10 +2732,35 @@ pub(crate) async fn chat_completions(
                     }
                 }
 
+                // The tool calls' arguments, judged as a streamed answer's are.
+                if guardrail_block.is_none() {
+                    match llm_preflight::apply_tool_argument_guardrails(
+                        &state,
+                        &tenant_id,
+                        &RefusalScope::new(
+                            &auth_ctx,
+                            &headers,
+                            &correlation_id,
+                            "/chat/completions",
+                            &run_attr,
+                        )
+                        .started(start),
+                        &mut resp_body,
+                        crate::constants::guardrail_surface::CHAT_OUTPUT,
+                        None,
+                    )
+                    .await
+                    {
+                        Err(resp) => guardrail_block = Some(resp.into()),
+                        Ok(true) => proxy_logger::apply_pii_detected(&mut log),
+                        Ok(false) => {}
+                    }
+                }
+
                 // Output checks cover the answer, not the model's reasoning, so
                 // reasoning goes no further where a policy can block or redact.
-                if guardrail_block.is_none() {
-                    if let Err(resp) = llm_preflight::withhold_unscanned_reasoning(
+                if guardrail_block.is_none()
+                    && let Err(resp) = llm_preflight::withhold_unscanned_reasoning(
                         &state,
                         &tenant_id,
                         &RefusalScope::new(
@@ -2632,9 +2774,8 @@ pub(crate) async fn chat_completions(
                         &mut resp_body,
                     )
                     .await
-                    {
-                        guardrail_block = Some(resp);
-                    }
+                {
+                    guardrail_block = Some(resp.into());
                 }
 
                 // On a guardrail block, `apply_output_guardrails` /
@@ -2672,6 +2813,8 @@ pub(crate) async fn chat_completions(
                 let final_body_str = serde_json::to_string(&resp_body).unwrap_or_default();
                 log.response_size_bytes = Some(final_body_str.len() as i32);
                 log.response_body_preview = Some(body_preview(&final_body_str));
+                // The call's row carries its response's tool calls' decisions too.
+                crate::services::run_controls::restamp_model_row(&mut log);
                 state
                     .background_writer
                     .write_proxy_log(state.db.clone(), log);
@@ -2686,19 +2829,20 @@ pub(crate) async fn chat_completions(
                 // The run this response belongs to, so a client can attribute
                 // feedback to the task it just saw rather than the server having
                 // to infer it from timing. Counterpart of the inbound header.
-                if let Ok(v) = run_id_header.parse() {
-                    resp.headers_mut()
-                        .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-                }
+                crate::services::run_identity::stamp(
+                    &state,
+                    resp.headers_mut(),
+                    &run,
+                    acting_group_id.as_deref(),
+                )
+                .await;
                 resp.headers_mut().insert(
                     crate::constants::headers::X_AUTH_TYPE,
                     auth_ctx.auth_type.to_string().parse().unwrap(),
                 );
 
-                if used_fallback {
-                    if let Ok(val) = used_model.model_name.parse() {
-                        resp.headers_mut().insert("x-fallback-model", val);
-                    }
+                if used_fallback && let Ok(val) = used_model.model_name.parse() {
+                    resp.headers_mut().insert("x-fallback-model", val);
                 }
 
                 // Add usage warning headers
@@ -2716,20 +2860,28 @@ pub(crate) async fn chat_completions(
             Err(e) => {
                 let duration = start.elapsed().as_millis() as f64;
 
-                // Live health status update on failure
-                state.mcp_health.record_llm_failure(
-                    state.db.clone(),
-                    &tenant_id,
-                    &model.id,
-                    &e.to_string(),
-                );
+                // Live health status update on failure (a parameter the
+                // caller chose says nothing about the model's health).
+                if e.caller_error().is_none() {
+                    state.mcp_health.record_llm_failure(
+                        state.db.clone(),
+                        &tenant_id,
+                        &model.id,
+                        &e.to_string(),
+                    );
+                }
 
                 let target_url = providers::build_url(&model, "/chat/completions", false);
                 let request_body_str = serde_json::to_string(&request).unwrap_or_default();
                 // A gateway routing limit is a refusal (429, sealed `denied`);
+                // a parameter the model cannot take is the caller's (400);
                 // anything else is a downstream failure (502).
                 let limit_subtype = llm_refusal::router_limit_subtype(&e);
-                let row_status: u16 = if limit_subtype.is_some() { 429 } else { 502 };
+                let row_status: u16 = match (e.caller_error(), &limit_subtype) {
+                    (Some((status, _)), _) => status,
+                    (None, Some(_)) => 429,
+                    (None, None) => 502,
+                };
                 let mut log = proxy_logger::build_proxy_log(
                     "llm",
                     &auth_ctx,
@@ -2798,14 +2950,14 @@ pub(crate) async fn chat_completions(
 )]
 pub(crate) async fn responses(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut request): Json<ResponsesRequest>,
+    JsonBody(mut request): JsonBody<ResponsesRequest>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     // Probe traffic skips metric writes — see chat_completions doc.
@@ -2815,35 +2967,9 @@ pub(crate) async fn responses(
     // latency dashboards mean.
     let request_start = Instant::now();
 
-    // Establish the call chain at request entry,
-    // same pattern as chat_completions. See chat_completions for the
-    // detailed rationale; identical contract here.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    // Resolve the conversation this request belongs to, if the client
-    // asserted one. Derived here rather than in the middleware because the
-    // HMAC needs the tenant key, which only exists after auth.
-    if let Some(sess) = crate::services::a2a_delegation::resolve_asserted_session(
-        |h| {
-            headers
-                .get(h)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        },
-        &tenant_key,
-    ) {
-        crate::middleware::run_end::set_resolved_session(sess.to_string());
-    }
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    let current_task_id_str = current_task_id.to_string();
-
     // Preflight: auth → model resolution → access check → quota enforcement
     let pf_body = serde_json::to_string(&request).unwrap_or_default();
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr =
-        llm_refusal::RunAttribution::chain(&call_chain, &current_task_id_str, trace_continuity);
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
@@ -2853,26 +2979,62 @@ pub(crate) async fn responses(
         // Arm the run-scoped controls (run caps + abort) — every governed
         // LLM surface decides them in preflight, for agent and non-agent
         // callers alike. This surface used to run neither.
-        &PreflightOptions::quota_only(run_attr.clone()),
+        &PreflightOptions::quota_only().chat_view(llm_preflight::ChatView::Responses {
+            instructions: request.extra.get("instructions").and_then(Value::as_str),
+            input: &request.input,
+        }),
         error_response,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let llm_preflight::PreflightResult {
         auth_ctx,
         model,
         target_group,
         out_ceiling,
+        run,
+        transformed_messages,
+        attachments,
         ..
     } = pf;
+    // The run the preflight resolved, once the caller was authenticated and
+    // judged: every row of this request (pre-flight, guardrail,
+    // post-response governance) lands on it, and every response carries it.
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // What the policy attachments passed on is what is forwarded.
+    if let Some(view) = &transformed_messages
+        && let Err(llm_preflight::chat_view::Unsupported(detail)) =
+            llm_preflight::chat_view::write_responses(&mut request.extra, &mut request.input, view)
+    {
+        return llm_preflight::refuse_inexpressible(
+            &state,
+            &RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                "/responses",
+                &run_attr,
+            ),
+            "request",
+            crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+            detail,
+            error_response,
+        )
+        .await;
+    }
 
-    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Data residency check. Same shape as
     // chat_completions; see that handler for the semantics.
@@ -2893,16 +3055,14 @@ pub(crate) async fn responses(
         &headers,
         &correlation_id,
         request_start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -2924,15 +3084,13 @@ pub(crate) async fn responses(
         &headers,
         &correlation_id,
         request_start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     tracing::debug!(
@@ -2967,19 +3125,20 @@ pub(crate) async fn responses(
                 &run_attr,
             )
             .started(request_start),
-            &input_text,
+            llm_preflight::RedactableInput {
+                text: &input_text,
+                write_back: |r| {
+                    llm_preflight::apply_redactions_to_flattened_input(&mut request.input, r)
+                },
+            },
             crate::constants::guardrail_surface::CHAT_INPUT,
             None,
             Some(&guard_target),
         )
         .await
         {
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
             Ok(Some(redaction)) => {
-                llm_preflight::apply_redactions_to_flattened_input(
-                    &mut request.input,
-                    &redaction.content,
-                );
                 input_pii_redacted = redaction.pii;
             }
             Ok(None) => {}
@@ -3025,15 +3184,16 @@ pub(crate) async fn responses(
         .await
         {
             Ok(_caps) => apply_responses_chat_view_back(&mut request, &gov_view),
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         }
     }
 
     // The response cache's view of this request, with the
     // headers its self-calls forward (see `chat_completions`).
-    let self_call_headers = state.response_cache.makes_self_calls().then(|| {
-        llm_helpers::self_call_headers(&headers, &call_chain, current_task_id, &tenant_key)
-    });
+    let self_call_headers = state
+        .response_cache
+        .makes_self_calls()
+        .then(|| llm_helpers::self_call_headers(&state, &headers, &run));
     let cache_session = state
         .response_cache
         .session(
@@ -3111,10 +3271,13 @@ pub(crate) async fn responses(
         // The run this response belongs to, so a client can attribute
         // feedback to the task it just saw rather than the server having
         // to infer it from timing. Counterpart of the inbound header.
-        if let Ok(v) = call_chain.root_task_id.to_string().parse() {
-            resp.headers_mut()
-                .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-        }
+        crate::services::run_identity::stamp(
+            &state,
+            resp.headers_mut(),
+            &run,
+            acting_group_id.as_deref(),
+        )
+        .await;
         return resp;
     }
 
@@ -3152,9 +3315,11 @@ pub(crate) async fn responses(
             )
             .await
         {
-            return resp;
+            return resp.into();
         }
-        providers::prepare_request(&mut body, &model);
+        if let Err(unsupported) = providers::prepare_request(&mut body, &model) {
+            return (StatusCode::BAD_REQUEST, axum::Json(unsupported.body())).into_response();
+        }
     }
     // The output this call was admitted for (every token and spend cap's
     // room): bound the provider body to it, in the spelling of the API it
@@ -3203,9 +3368,7 @@ pub(crate) async fn responses(
             // streaming handler's audit rows join the same trace as
             // this entry handler's. Without this, the trace would
             // fragment at the SSE boundary.
-            call_chain.clone(),
-            current_task_id_str.clone(),
-            trace_continuity,
+            run.clone(),
             trace_root_kind,
             // Same idea for residency: thread the
             // already-evaluated decision so the streaming audit rows
@@ -3213,6 +3376,7 @@ pub(crate) async fn responses(
             residency_decision.clone(),
             provider_region_for_audit.clone(),
             input_pii_redacted,
+            attachments,
         )
         .await;
     }
@@ -3295,7 +3459,34 @@ pub(crate) async fn responses(
             // deferred success-log write to avoid double-logging.
             let mut guardrail_block: Option<Response> = None;
 
-            if success {
+            // The policy attachments judge the response first; every later
+            // step judges what they let through.
+            if success
+                && let Err(resp) = llm_preflight::judge_model_response(
+                    &state,
+                    &RefusalScope::new(
+                        &auth_ctx,
+                        &headers,
+                        &correlation_id,
+                        "/responses",
+                        &run_attr,
+                    )
+                    .started(request_start),
+                    attachments.as_ref(),
+                    if use_responses_api {
+                        llm_preflight::chat_view::ResponseFormat::OpenAiResponses
+                    } else {
+                        llm_preflight::chat_view::ResponseFormat::OpenAiChat
+                    },
+                    &mut resp_body,
+                    error_response,
+                )
+                .await
+            {
+                guardrail_block = Some(resp.into());
+            }
+
+            if success && guardrail_block.is_none() {
                 // Tool-call arg policies + banned-arg patterns +
                 // tool-call rate counters. The Responses upstream emits
                 // tool calls as `output[].type=="function_call"`; the
@@ -3322,7 +3513,7 @@ pub(crate) async fn responses(
                 )
                 .await
                 {
-                    guardrail_block = Some(resp);
+                    guardrail_block = Some(resp.into());
                 }
             }
 
@@ -3356,7 +3547,7 @@ pub(crate) async fn responses(
                         .await
                         {
                             Err(resp) => {
-                                guardrail_block = Some(resp);
+                                guardrail_block = Some(resp.into());
                                 break 'guard_responses;
                             }
                             Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -3408,7 +3599,7 @@ pub(crate) async fn responses(
                         .await
                         {
                             Err(resp) => {
-                                guardrail_block = Some(resp);
+                                guardrail_block = Some(resp.into());
                                 break 'guard_chat;
                             }
                             Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -3430,12 +3621,39 @@ pub(crate) async fn responses(
                 }
             }
 
+            // The tool calls' input (`output[]` items, or `choices[]` from a
+            // non-Responses upstream), judged as a streamed answer's is.
+            if success && guardrail_block.is_none() {
+                match llm_preflight::apply_tool_argument_guardrails(
+                    &state,
+                    &tenant_id,
+                    &RefusalScope::new(
+                        &auth_ctx,
+                        &headers,
+                        &correlation_id,
+                        "/responses",
+                        &run_attr,
+                    )
+                    .started(request_start),
+                    &mut resp_body,
+                    crate::constants::guardrail_surface::CHAT_OUTPUT,
+                    None,
+                )
+                .await
+                {
+                    Err(resp) => guardrail_block = Some(resp.into()),
+                    Ok(true) => proxy_logger::apply_pii_detected(&mut log),
+                    Ok(false) => {}
+                }
+            }
+
             // Output checks cover the answer, not the reasoning summary, so
             // reasoning goes no further where a policy can block or redact.
             // Before the log and the semantic-cache store, which both read
             // this body.
-            if success && guardrail_block.is_none() {
-                if let Err(resp) = llm_preflight::withhold_unscanned_reasoning(
+            if success
+                && guardrail_block.is_none()
+                && let Err(resp) = llm_preflight::withhold_unscanned_reasoning(
                     &state,
                     &tenant_id,
                     &RefusalScope::new(
@@ -3449,9 +3667,8 @@ pub(crate) async fn responses(
                     &mut resp_body,
                 )
                 .await
-                {
-                    guardrail_block = Some(resp);
-                }
+            {
+                guardrail_block = Some(resp.into());
             }
 
             // On a block, the helper already wrote the authoritative 403
@@ -3493,6 +3710,8 @@ pub(crate) async fn responses(
                 pc_mechanism,
                 &model.provider,
             );
+            // The call's row carries its response's tool calls' decisions too.
+            crate::services::run_controls::restamp_model_row(&mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
@@ -3615,11 +3834,13 @@ pub(crate) async fn responses(
             // The run this response belongs to, so a client can attribute
             // feedback to the task it just saw rather than the server having
             // to infer it from timing. Counterpart of the inbound header.
-            if let Ok(v) = call_chain.root_task_id.to_string().parse() {
-                response
-                    .headers_mut()
-                    .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-            }
+            crate::services::run_identity::stamp(
+                &state,
+                response.headers_mut(),
+                &run,
+                acting_group_id.as_deref(),
+            )
+            .await;
             response
         }
         Err(e) => {
@@ -3685,55 +3906,22 @@ pub(crate) async fn responses(
 )]
 pub(crate) async fn completions(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut request): Json<CompletionRequest>,
+    JsonBody(mut request): JsonBody<CompletionRequest>,
 ) -> Response {
     let start = Instant::now();
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     // Probe traffic skips metric writes — see chat_completions doc.
 
-    // Call chain established at request entry so
-    // outbound calls this handler makes can carry the four
-    // `x-brutor-delegation-*` headers. Bindings are `_`-prefixed here
-    // because the legacy `/completions` route in its current shape
-    // doesn't emit proxy_log rows (it delegates the per-call audit to
-    // chat_completions internally); when outbound header emission
-    // lands here we'll drop the underscores.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    // Resolve the conversation this request belongs to, if the client
-    // asserted one. Derived here rather than in the middleware because the
-    // HMAC needs the tenant key, which only exists after auth.
-    if let Some(sess) = crate::services::a2a_delegation::resolve_asserted_session(
-        |h| {
-            headers
-                .get(h)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        },
-        &tenant_key,
-    ) {
-        crate::middleware::run_end::set_resolved_session(sess.to_string());
-    }
-    let (_call_chain, _current_task_id, _trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    let run_id_header = _call_chain.root_task_id.to_string();
-
     // Preflight: auth → model resolution → access check → quota enforcement
     let pf_body = serde_json::to_string(&request).unwrap_or_default();
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr = llm_refusal::RunAttribution::chain(
-        &_call_chain,
-        &_current_task_id.to_string(),
-        _trace_continuity,
-    );
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
@@ -3741,24 +3929,60 @@ pub(crate) async fn completions(
         request.model.as_deref(),
         request.model_id.as_deref(),
         // Run-scoped controls (run caps + abort), as on every LLM surface.
-        &PreflightOptions::with_guardrails(run_attr.clone()),
+        &PreflightOptions::with_guardrails()
+            .chat_view(llm_preflight::ChatView::PromptText(&request.prompt)),
         error_response,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let llm_preflight::PreflightResult {
         auth_ctx,
         model,
         target_group,
         out_ceiling,
+        run,
+        transformed_messages,
+        attachments,
         ..
     } = pf;
+    // The run the preflight resolved, once the caller was authenticated and
+    // judged: every row of this request (pre-flight, guardrail,
+    // post-response governance) lands on it, and every response carries it.
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // What the policy attachments passed on is what is forwarded.
+    if let Some(view) = &transformed_messages {
+        let mut prompt = Value::from(request.prompt.as_str());
+        match llm_preflight::chat_view::write_prompt(&mut prompt, view) {
+            Ok(()) => request.prompt = prompt.as_str().unwrap_or_default().to_owned(),
+            Err(llm_preflight::chat_view::Unsupported(detail)) => {
+                return llm_preflight::refuse_inexpressible(
+                    &state,
+                    &RefusalScope::new(
+                        &auth_ctx,
+                        &headers,
+                        &correlation_id,
+                        "/completions",
+                        &run_attr,
+                    ),
+                    "request",
+                    crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+                    detail,
+                    error_response,
+                )
+                .await;
+            }
+        }
+    }
 
     // Data residency, as on `/chat/completions`, `/responses` and
     // `/embeddings`: this route reaches the same
@@ -3777,15 +4001,13 @@ pub(crate) async fn completions(
         &headers,
         &correlation_id,
         start,
-        &_call_chain,
-        &_current_task_id.to_string(),
-        _trace_continuity,
-        root_kind_for_auth(&auth_ctx.auth_type, _call_chain.depth == 0),
+        &run,
+        root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step()),
         error_response,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // The actor planes, as on `/chat/completions`
@@ -3802,15 +4024,13 @@ pub(crate) async fn completions(
         &headers,
         &correlation_id,
         start,
-        &_call_chain,
-        &_current_task_id.to_string(),
-        _trace_continuity,
-        root_kind_for_auth(&auth_ctx.auth_type, _call_chain.depth == 0),
+        &run,
+        root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step()),
         error_response,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Guardrails — check input. CompletionRequest carries a
@@ -3833,23 +4053,29 @@ pub(crate) async fn completions(
             &run_attr,
         )
         .started(start),
-        &request.prompt,
+        llm_preflight::RedactableInput {
+            text: &request.prompt.clone(),
+            // A single string: the redaction is the whole prompt.
+            write_back: |r| {
+                request.prompt = r.to_string();
+                true
+            },
+        },
         crate::constants::guardrail_surface::CHAT_INPUT,
         None,
         Some(&guard_target),
     )
     .await
     {
-        Ok(Some(redaction)) => {
+        Ok(Some(_redaction)) => {
             // NOTE: the legacy /completions handler writes only a
             // proxy_metric + usage_log on success — it never emits a
             // proxy_logs row, so there is no audit row here to carry
             // `pii_detected`. `redaction.pii` is intentionally not
             // threaded; see the task report's "remaining gap" note.
-            request.prompt = redaction.content;
         }
         Ok(None) => {}
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     }
 
     tracing::debug!(
@@ -3882,9 +4108,9 @@ pub(crate) async fn completions(
                 model: Some((&model, None)),
                 group_id: None,
                 run: Some(&llm_refusal::RunAttribution::chain(
-                    &_call_chain,
-                    &_current_task_id.to_string(),
-                    _trace_continuity,
+                    &call_chain,
+                    &current_task_id.to_string(),
+                    trace_continuity,
                 )),
                 request_body: None,
             },
@@ -3895,15 +4121,16 @@ pub(crate) async fn completions(
                 request.temperature = gov_view.temperature;
                 request.max_tokens = gov_view.max_tokens;
             }
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         }
     }
 
     // The response cache's view of this request, with the
     // headers its self-calls forward (see `chat_completions`).
-    let self_call_headers = state.response_cache.makes_self_calls().then(|| {
-        llm_helpers::self_call_headers(&headers, &_call_chain, _current_task_id, &tenant_key)
-    });
+    let self_call_headers = state
+        .response_cache
+        .makes_self_calls()
+        .then(|| llm_helpers::self_call_headers(&state, &headers, &run));
     let cache_session = state
         .response_cache
         .session(
@@ -3942,15 +4169,23 @@ pub(crate) async fn completions(
         // The run this response belongs to, so a client can attribute
         // feedback to the task it just saw rather than the server having
         // to infer it from timing. Counterpart of the inbound header.
-        if let Ok(v) = run_id_header.parse() {
-            resp.headers_mut()
-                .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-        }
+        crate::services::run_identity::stamp(
+            &state,
+            resp.headers_mut(),
+            &run,
+            acting_group_id.as_deref(),
+        )
+        .await;
         return resp;
     }
 
     let mut body = serde_json::to_value(&request).unwrap_or_default();
-    let converted_to_chat = providers::prepare_text_completion(&mut body, &model);
+    let converted_to_chat = match providers::prepare_text_completion(&mut body, &model) {
+        Ok(chat) => chat,
+        Err(unsupported) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(unsupported.body())).into_response();
+        }
+    };
     // The output this call was admitted for: bound the provider body to it,
     // in the provider's own spelling.
     if let Some(ceiling) = out_ceiling {
@@ -3989,6 +4224,28 @@ pub(crate) async fn completions(
             } else {
                 resp_body
             };
+
+            // The policy attachments judge the completion first; the output
+            // guardrails judge what they let through.
+            if success
+                && let Err(resp) = llm_preflight::judge_model_response(
+                    &state,
+                    &RefusalScope::new(
+                        &auth_ctx,
+                        &headers,
+                        &correlation_id,
+                        "/completions",
+                        &run_attr,
+                    ),
+                    attachments.as_ref(),
+                    llm_preflight::chat_view::ResponseFormat::OpenAiChat,
+                    &mut final_body,
+                    error_response,
+                )
+                .await
+            {
+                return resp.into();
+            }
 
             // Output guardrails on the completion text at PARITY
             // with chat_completions. Legacy completions carry the
@@ -4034,7 +4291,7 @@ pub(crate) async fn completions(
                     )
                     .await
                     {
-                        Err(resp) => return resp,
+                        Err(resp) => return resp.into(),
                         Ok(llm_preflight::OutputCheckResult::Pass) => {}
                         Ok(llm_preflight::OutputCheckResult::Redacted {
                             content: new_text,
@@ -4186,11 +4443,13 @@ pub(crate) async fn completions(
             // The run this response belongs to, so a client can attribute
             // feedback to the task it just saw rather than the server having
             // to infer it from timing. Counterpart of the inbound header.
-            if let Ok(v) = run_id_header.parse() {
-                response
-                    .headers_mut()
-                    .insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-            }
+            crate::services::run_identity::stamp(
+                &state,
+                response.headers_mut(),
+                &run,
+                acting_group_id.as_deref(),
+            )
+            .await;
             response
         }
         Err(e) => {
@@ -4236,13 +4495,9 @@ async fn responses_streaming(
     tenant_id: String,
     request_body_for_cache: Value,
     cache_session: Arc<dyn ResponseCacheSession>,
-    // Chain inherited from the caller (`responses`).
-    // See chat_completions for the parse-or-mint semantics; here the
-    // chain is always pre-established because this fn is only reached
-    // via `responses`, which has already done parse_or_mint at entry.
-    call_chain: CallChain,
-    current_task_id_str: String,
-    trace_continuity: TraceContinuity,
+    // The run `responses` resolved: the streaming handler's rows and
+    // response join it.
+    run: crate::services::run_identity::RunResolution,
     trace_root_kind: Option<&'static str>,
     // Residency decision inherited from
     // `responses`. The check already ran at entry; streaming path
@@ -4253,8 +4508,14 @@ async fn responses_streaming(
     // prompt — stamped on the streaming success audit row so the
     // compliance tagger derives has_pii/has_phi (GDPR/HIPAA).
     input_pii_redacted: bool,
+    // The step the policy attachments judge the response of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
     let start = Instant::now();
+    let call_chain = run.chain.clone();
+    let current_task_id_str = run.current_task_id.to_string();
+    let trace_continuity = run.trace_continuity;
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
     let request_body_str = serde_json::to_string(&body).unwrap_or_default();
     // Probe traffic skips metric writes — see chat_completions doc.
     let is_probe = crate::services::catalog_probe::is_health_probe_request(headers, &auth_ctx);
@@ -4338,10 +4599,13 @@ async fn responses_streaming(
             crate::constants::headers::X_CORRELATION_ID,
             correlation_id.parse().unwrap(),
         );
-        crate::services::a2a_delegation::stamp_run_root(
+        crate::services::run_identity::stamp(
+            &state,
             response.headers_mut(),
-            &call_chain.root_task_id,
-        );
+            &run,
+            acting_group_id.as_deref(),
+        )
+        .await;
         return response;
     }
 
@@ -4402,8 +4666,6 @@ async fn responses_streaming(
     };
 
     // The run the mid-stream abort poll watches.
-    // The run root, kept for the response header: `call_chain` moves into the stream task.
-    let response_run_root = call_chain.root_task_id.to_string();
     let abort_run_id = call_chain.root_task_id.to_string();
     // The run and request the post-stream function-call check records on.
     let headers_bg = headers.clone();
@@ -4412,88 +4674,108 @@ async fn responses_streaming(
         &current_task_id_str,
         trace_continuity,
     );
-    tokio::spawn(crate::services::guardrails::flags::carried(async move {
-        let mut sse_buf = crate::services::sse::SseByteBuffer::new();
-        let mut sink = ResponsesSink::new(&tx);
-        // Complete function-call items seen in the stream, for a stream that
-        // ends without `response.completed`.
-        let mut completed_calls: Vec<Value> = Vec::new();
-        let mut total_response_bytes = 0usize;
-        let mut accumulated_text = String::with_capacity(4096);
-        // Usage arrives once, on the terminal `response.completed` event
-        // (`response.created` / `in_progress` carry `usage: null`, which
-        // parses as empty and is ignored).
-        let mut stream_usage = llm_helpers::ResponsesUsage::default();
-        // Output-guardrail state machine for this Responses stream.
-        let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
-            stream_guardrail_configs.into_vec(),
-            state_bg.http_client.clone(),
-        )
-        .for_run(tenant_id_bg.clone(), abort_run_id);
-        let mut guardrail_blocked = false;
-        // Final upstream `response` object harvested from
-        // `event: response.completed` so we can store the full
-        // response in the semantic cache.
-        let mut final_response: Option<Value> = None;
+    // Whether the policy attachments hold this stream whole until judged.
+    let held_bg =
+        crate::services::stream_guard::hold::HeldResponse::of(&state, attachments.as_ref());
+    crate::services::audit_admission::spawn_in_call(crate::services::guardrails::flags::carried(
+        async move {
+            let mut sse_buf = crate::services::sse::SseByteBuffer::new();
+            let mut sink = ResponsesSink::new(&tx);
+            // Complete function-call items seen in the stream, for a stream that
+            // ends without `response.completed`.
+            let mut completed_calls: Vec<Value> = Vec::new();
+            let mut total_response_bytes = 0usize;
+            let mut accumulated_text = String::with_capacity(4096);
+            // Usage arrives once, on the terminal `response.completed` event
+            // (`response.created` / `in_progress` carry `usage: null`, which
+            // parses as empty and is ignored).
+            let mut stream_usage = llm_helpers::ResponsesUsage::default();
+            // Output-guardrail state machine for this Responses stream.
+            let mut stream_guard = crate::services::stream_guard::StreamGuard::new(
+                stream_guardrail_configs.into_vec(),
+                state_bg.http_client.clone(),
+            )
+            .for_run(tenant_id_bg.clone(), abort_run_id)
+            .held(held_bg);
+            let mut guardrail_blocked = false;
+            // Final upstream `response` object harvested from
+            // `event: response.completed` so we can store the full
+            // response in the semantic cache.
+            let mut final_response: Option<Value> = None;
 
-        futures::pin_mut!(byte_stream);
-        'outer: while let Some(chunk_result) = byte_stream.next().await {
-            match chunk_result {
-                Ok(bytes) => {
-                    total_response_bytes += bytes.len();
-                    if total_response_bytes > MAX_STREAM_BYTES {
-                        tracing::warn!(
-                            total_bytes = total_response_bytes,
-                            "Responses stream exceeded safety ceiling, aborting"
-                        );
-                        break;
-                    }
-                    sse_buf.push(&bytes);
-
-                    // Drain SSE events — UTF-8-safe (complete events only) and
-                    // CRLF-aware. See services::sse.
-                    while let Some(event_block) = sse_buf.next_event() {
-                        // An operator can stop the run
-                        // mid-stream; dropping the upstream connection is
-                        // what stops the provider generating, and billing.
-                        if stream_guard.run_aborted(&state_bg).await {
-                            emit_responses_text_action(
-                                &mut sink,
-                                crate::services::stream_guard::TextAction::Block(
-                                    crate::services::run_intervention::ABORTED_MESSAGE.to_string(),
-                                ),
-                                &mut guardrail_blocked,
-                                &corr_id_bg,
-                            )
-                            .await;
-                            break 'outer;
+            // Held whole until judged, where the attachments say so.
+            let passed = stream_guard
+                .hold_or_pass(
+                    byte_stream,
+                    crate::services::stream_guard::hold::HoldShape::OpenAiResponses,
+                    || crate::services::stream_guard::hold::Decode::Sse,
+                    crate::services::refusal_envelope::StreamFamily::OpenAiResponses,
+                    &tx,
+                )
+                .await;
+            guardrail_blocked |= passed.refused;
+            let byte_stream = passed.stream;
+            futures::pin_mut!(byte_stream);
+            'outer: while let Some(chunk_result) = byte_stream.next().await {
+                match chunk_result {
+                    Ok(bytes) => {
+                        total_response_bytes += bytes.len();
+                        if total_response_bytes > MAX_STREAM_BYTES {
+                            tracing::warn!(
+                                total_bytes = total_response_bytes,
+                                "Responses stream exceeded safety ceiling, aborting"
+                            );
+                            break;
                         }
-                        // Forward the event verbatim. SSE wire format
-                        // is line-oriented; axum's `Event::default()
-                        // .data(...)` would re-prefix with `data:` and
-                        // strip our `event:` line, so we use the
-                        // builder explicitly to preserve named events.
-                        let mut event_name: Option<String> = None;
-                        let mut data_lines: Vec<&str> = Vec::new();
-                        for line in event_block.lines() {
-                            if let Some(name) = crate::services::sse::sse_field(line, "event") {
-                                event_name = Some(name.to_string());
-                            } else if let Some(d) = crate::services::sse::sse_field(line, "data") {
-                                data_lines.push(d);
+                        sse_buf.push(&bytes);
+
+                        // Drain SSE events — UTF-8-safe (complete events only) and
+                        // CRLF-aware. See services::sse.
+                        while let Some(event_block) = sse_buf.next_event() {
+                            // An operator can stop the run
+                            // mid-stream; dropping the upstream connection is
+                            // what stops the provider generating, and billing.
+                            if stream_guard.run_aborted(&state_bg).await {
+                                emit_responses_text_action(
+                                    &mut sink,
+                                    crate::services::stream_guard::TextAction::Block(
+                                        crate::services::run_intervention::ABORTED_MESSAGE
+                                            .to_string(),
+                                    ),
+                                    &mut guardrail_blocked,
+                                    &corr_id_bg,
+                                )
+                                .await;
+                                break 'outer;
                             }
-                            // ignore comments / id lines
-                        }
-                        let mut data_joined = data_lines.join("\n");
+                            // Forward the event verbatim. SSE wire format
+                            // is line-oriented; axum's `Event::default()
+                            // .data(...)` would re-prefix with `data:` and
+                            // strip our `event:` line, so we use the
+                            // builder explicitly to preserve named events.
+                            let mut event_name: Option<String> = None;
+                            let mut data_lines: Vec<&str> = Vec::new();
+                            for line in event_block.lines() {
+                                if let Some(name) = crate::services::sse::sse_field(line, "event") {
+                                    event_name = Some(name.to_string());
+                                } else if let Some(d) =
+                                    crate::services::sse::sse_field(line, "data")
+                                {
+                                    data_lines.push(d);
+                                }
+                                // ignore comments / id lines
+                            }
+                            let mut data_joined = data_lines.join("\n");
 
-                        // Output checks cover the answer, not the reasoning
-                        // summary, so where a policy can block or redact
-                        // (sync) reasoning events are dropped and reasoning
-                        // items emptied, before the log and the cache read
-                        // the final response below.
-                        if stream_guard.is_sync() {
-                            // The type is on the `event:` line, or only in the
-                            // payload when an upstream leaves that line out.
-                            let reasoning_event = match event_name.as_deref() {
+                            // Output checks cover the answer, not the reasoning
+                            // summary, so where a policy can block or redact
+                            // (sync) reasoning events are dropped and reasoning
+                            // items emptied, before the log and the cache read
+                            // the final response below.
+                            if stream_guard.is_sync() {
+                                // The type is on the `event:` line, or only in the
+                                // payload when an upstream leaves that line out.
+                                let reasoning_event = match event_name.as_deref() {
                                 Some(name) => {
                                     crate::services::stream_guard::is_responses_reasoning_event(
                                         name,
@@ -4511,128 +4793,207 @@ async fn responses_streaming(
                                             .unwrap_or(false)
                                 }
                             };
-                            if reasoning_event {
-                                continue;
+                                if reasoning_event {
+                                    continue;
+                                }
+                                if data_joined.contains("\"reasoning\"")
+                                    && let Ok(mut v) = serde_json::from_str::<Value>(&data_joined)
+                                    && crate::services::stream_guard::strip_responses_reasoning(
+                                        &mut v,
+                                    )
+                                {
+                                    data_joined = v.to_string();
+                                }
                             }
-                            if data_joined.contains("\"reasoning\"")
-                                && let Ok(mut v) = serde_json::from_str::<Value>(&data_joined)
-                                && crate::services::stream_guard::strip_responses_reasoning(&mut v)
-                            {
-                                data_joined = v.to_string();
-                            }
-                        }
 
-                        // The events that repeat the answer's text
-                        // (`output_text.done`, `content_part.done`,
-                        // `output_item.done`, `response.completed`) carry the
-                        // same redactions as the deltas did. Done here, before
-                        // the final response is taken for the log and the
-                        // cache below, so those hold the redacted text too.
-                        if stream_guard.is_sync()
-                            && data_joined.contains("output_text")
-                            && let Ok(mut v) = serde_json::from_str::<Value>(&data_joined)
-                        {
-                            let repeated =
-                                crate::services::stream_guard::responses_repeated_texts(&v);
-                            if !repeated.is_empty() {
-                                use crate::services::stream_guard::TextAction;
-                                let mut checked = Vec::with_capacity(repeated.len());
-                                let mut refused: Option<String> = None;
-                                for text in &repeated {
-                                    match stream_guard.check_repeated_text(text).await {
-                                        TextAction::Emit(t) => checked.extend(t),
-                                        TextAction::Block(reason) => {
-                                            refused = Some(reason);
-                                            break;
+                            // The events that repeat the answer's text
+                            // (`output_text.done`, `content_part.done`,
+                            // `output_item.done`, `response.completed`) carry the
+                            // same redactions as the deltas did. Done here, before
+                            // the final response is taken for the log and the
+                            // cache below, so those hold the redacted text too.
+                            if stream_guard.is_sync()
+                                && data_joined.contains("output_text")
+                                && let Ok(mut v) = serde_json::from_str::<Value>(&data_joined)
+                            {
+                                let repeated =
+                                    crate::services::stream_guard::responses_repeated_texts(&v);
+                                if !repeated.is_empty() {
+                                    use crate::services::stream_guard::TextAction;
+                                    let mut checked = Vec::with_capacity(repeated.len());
+                                    let mut refused: Option<String> = None;
+                                    for text in &repeated {
+                                        match stream_guard.check_repeated_text(text).await {
+                                            TextAction::Emit(t) => checked.extend(t),
+                                            TextAction::Block(reason) => {
+                                                refused = Some(reason);
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                // Fail closed: a repeat that is refused, or
-                                // that cannot be put back where it came from,
-                                // ends the stream rather than going out as it
-                                // arrived.
-                                let replaced = refused.is_none()
+                                    // Fail closed: a repeat that is refused, or
+                                    // that cannot be put back where it came from,
+                                    // ends the stream rather than going out as it
+                                    // arrived.
+                                    let replaced = refused.is_none()
                                     && crate::services::stream_guard::replace_responses_repeated_texts(
                                         &mut v, checked,
                                     );
-                                if !replaced {
-                                    emit_responses_text_action(
+                                    if !replaced {
+                                        emit_responses_text_action(
+                                            &mut sink,
+                                            TextAction::Block(refused.unwrap_or_else(|| {
+                                                "a repeated answer text could not be checked"
+                                                    .to_string()
+                                            })),
+                                            &mut guardrail_blocked,
+                                            &corr_id_bg,
+                                        )
+                                        .await;
+                                        break 'outer;
+                                    }
+                                    data_joined = v.to_string();
+                                }
+                            }
+
+                            // A tool call's input is held until it is complete
+                            // and checked; every repeat of it carries the
+                            // checked form (before the final response is taken
+                            // for the log and the cache below).
+                            if data_joined.contains("_call")
+                                && let Ok(mut v) = serde_json::from_str::<Value>(&data_joined)
+                            {
+                                use crate::services::stream_guard::{
+                                    ResponsesToolAction, TextAction,
+                                };
+                                match stream_guard
+                                    .process_responses_tool_event(event_name.as_deref(), &mut v)
+                                    .await
+                                {
+                                    ResponsesToolAction::NotToolEvent => {}
+                                    ResponsesToolAction::Replaced => data_joined = v.to_string(),
+                                    ResponsesToolAction::Drop => continue,
+                                    ResponsesToolAction::Emit(frames) => {
+                                        sink.hold();
+                                        for (name, data) in frames {
+                                            if sink
+                                                .send(Event::default().event(name).data(data))
+                                                .await
+                                            {
+                                                break 'outer;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    ResponsesToolAction::Block(reason) => {
+                                        emit_responses_text_action(
+                                            &mut sink,
+                                            TextAction::Block(reason),
+                                            &mut guardrail_blocked,
+                                            &corr_id_bg,
+                                        )
+                                        .await;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+
+                            // From the first frame of a function
+                            // call, the turn is held until its calls are judged.
+                            if is_responses_function_call_event(event_name.as_deref(), &data_joined)
+                            {
+                                sink.hold();
+                                if let Ok(v) = serde_json::from_str::<Value>(&data_joined)
+                                    && event_name
+                                        .as_deref()
+                                        .or_else(|| v.get("type").and_then(Value::as_str))
+                                        == Some("response.output_item.done")
+                                    && let Some(item) = v.get("item")
+                                {
+                                    completed_calls.push(item.clone());
+                                }
+                            }
+
+                            // Sniff event payload for telemetry —
+                            // text deltas and the final response so we
+                            // can populate proxy_log + cache after the
+                            // stream closes. Best-effort JSON parse;
+                            // unparseable events still get forwarded.
+                            // `delta_text` is set when this event carries an
+                            // `response.output_text.delta` assistant text
+                            // chunk — the slice the output guardrails scan.
+                            let mut delta_text: Option<String> = None;
+                            if let Ok(v) = serde_json::from_str::<Value>(&data_joined) {
+                                if let Some(delta) = v.get("delta").and_then(|d| d.as_str()) {
+                                    // Only treat `output_text.delta` as guardable
+                                    // assistant text; reasoning / refusal / args
+                                    // deltas use other event types and aren't the
+                                    // user-visible answer text.
+                                    let is_text_delta = event_name
+                                        .as_deref()
+                                        .map(|n| n == "response.output_text.delta")
+                                        .unwrap_or(true);
+                                    if is_text_delta {
+                                        delta_text = Some(delta.to_string());
+                                    }
+                                }
+                                if let Some(resp) = v.get("response") {
+                                    let u = llm_helpers::ResponsesUsage::from_body(resp);
+                                    if !u.is_empty() {
+                                        stream_usage = u;
+                                    }
+                                    // The `response.completed` event
+                                    // carries the full response object.
+                                    final_response = Some(resp.clone());
+                                }
+                            }
+
+                            // Route assistant text deltas through the
+                            // output-guardrail state machine. Non-text events
+                            // (created / item.added / completed / tool args /
+                            // reasoning) are forwarded verbatim.
+                            if let Some(text) = delta_text {
+                                accumulated_text.push_str(&text);
+                                if stream_guard.is_sync() {
+                                    // Sync (redaction): suppress the original
+                                    // delta; emit redacted segments as synthetic
+                                    // output_text.delta events (held back across
+                                    // boundaries by the segmenter).
+                                    let action = stream_guard.process_text(&text).await;
+                                    if emit_responses_text_action(
                                         &mut sink,
-                                        TextAction::Block(refused.unwrap_or_else(|| {
-                                            "a repeated answer text could not be checked"
-                                                .to_string()
-                                        })),
+                                        action,
                                         &mut guardrail_blocked,
                                         &corr_id_bg,
                                     )
-                                    .await;
-                                    break 'outer;
+                                    .await
+                                    {
+                                        break 'outer;
+                                    }
+                                    // original delta event intentionally dropped
+                                    continue;
+                                } else {
+                                    // Async (block-only): scan, forward verbatim,
+                                    // terminate on a Block verdict.
+                                    use crate::services::stream_guard::TextAction;
+                                    if let TextAction::Block(reason) =
+                                        stream_guard.process_text(&text).await
+                                    {
+                                        emit_responses_text_action(
+                                            &mut sink,
+                                            TextAction::Block(reason),
+                                            &mut guardrail_blocked,
+                                            &corr_id_bg,
+                                        )
+                                        .await;
+                                        break 'outer;
+                                    }
                                 }
-                                data_joined = v.to_string();
-                            }
-                        }
-
-                        // From the first frame of a function
-                        // call, the turn is held until its calls are judged.
-                        if is_responses_function_call_event(event_name.as_deref(), &data_joined) {
-                            sink.hold();
-                            if let Ok(v) = serde_json::from_str::<Value>(&data_joined)
-                                && event_name
-                                    .as_deref()
-                                    .or_else(|| v.get("type").and_then(Value::as_str))
-                                    == Some("response.output_item.done")
-                                && let Some(item) = v.get("item")
-                            {
-                                completed_calls.push(item.clone());
-                            }
-                        }
-
-                        // Sniff event payload for telemetry —
-                        // text deltas and the final response so we
-                        // can populate proxy_log + cache after the
-                        // stream closes. Best-effort JSON parse;
-                        // unparseable events still get forwarded.
-                        // `delta_text` is set when this event carries an
-                        // `response.output_text.delta` assistant text
-                        // chunk — the slice the output guardrails scan.
-                        let mut delta_text: Option<String> = None;
-                        if let Ok(v) = serde_json::from_str::<Value>(&data_joined) {
-                            if let Some(delta) = v.get("delta").and_then(|d| d.as_str()) {
-                                // Only treat `output_text.delta` as guardable
-                                // assistant text; reasoning / refusal / args
-                                // deltas use other event types and aren't the
-                                // user-visible answer text.
-                                let is_text_delta = event_name
-                                    .as_deref()
-                                    .map(|n| n == "response.output_text.delta")
-                                    .unwrap_or(true);
-                                if is_text_delta {
-                                    delta_text = Some(delta.to_string());
-                                }
-                            }
-                            if let Some(resp) = v.get("response") {
-                                let u = llm_helpers::ResponsesUsage::from_body(resp);
-                                if !u.is_empty() {
-                                    stream_usage = u;
-                                }
-                                // The `response.completed` event
-                                // carries the full response object.
-                                final_response = Some(resp.clone());
-                            }
-                        }
-
-                        // Route assistant text deltas through the
-                        // output-guardrail state machine. Non-text events
-                        // (created / item.added / completed / tool args /
-                        // reasoning) are forwarded verbatim.
-                        if let Some(text) = delta_text {
-                            accumulated_text.push_str(&text);
-                            if stream_guard.is_sync() {
-                                // Sync (redaction): suppress the original
-                                // delta; emit redacted segments as synthetic
-                                // output_text.delta events (held back across
-                                // boundaries by the segmenter).
-                                let action = stream_guard.process_text(&text).await;
+                            } else if event_name.as_deref() == Some("response.completed") {
+                                // Flush any sync-mode held-back tail as a final
+                                // synthetic text delta BEFORE the terminal event,
+                                // so the redacted tail precedes `completed`.
+                                let action = stream_guard.finish_text().await;
                                 if emit_responses_text_action(
                                     &mut sink,
                                     action,
@@ -4643,328 +5004,301 @@ async fn responses_streaming(
                                 {
                                     break 'outer;
                                 }
-                                // original delta event intentionally dropped
-                                continue;
-                            } else {
-                                // Async (block-only): scan, forward verbatim,
-                                // terminate on a Block verdict.
-                                use crate::services::stream_guard::TextAction;
-                                if let TextAction::Block(reason) =
-                                    stream_guard.process_text(&text).await
-                                {
-                                    emit_responses_text_action(
-                                        &mut sink,
-                                        TextAction::Block(reason),
-                                        &mut guardrail_blocked,
-                                        &corr_id_bg,
-                                    )
-                                    .await;
-                                    break 'outer;
-                                }
                             }
-                        } else if event_name.as_deref() == Some("response.completed") {
-                            // Flush any sync-mode held-back tail as a final
-                            // synthetic text delta BEFORE the terminal event,
-                            // so the redacted tail precedes `completed`.
-                            let action = stream_guard.finish_text().await;
-                            if emit_responses_text_action(
-                                &mut sink,
-                                action,
-                                &mut guardrail_blocked,
-                                &corr_id_bg,
-                            )
-                            .await
-                            {
+
+                            let mut sse_event = Event::default();
+                            if let Some(ref name) = event_name {
+                                sse_event = sse_event.event(name.clone());
+                            }
+                            if sink.send(sse_event.data(data_joined)).await {
                                 break 'outer;
                             }
                         }
-
-                        let mut sse_event = Event::default();
-                        if let Some(ref name) = event_name {
-                            sse_event = sse_event.event(name.clone());
-                        }
-                        if sink.send(sse_event.data(data_joined)).await {
-                            break 'outer;
-                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Responses upstream stream error");
+                        break;
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Responses upstream stream error");
-                    break;
-                }
             }
-        }
 
-        // The function calls the answer asked for are
-        // judged (data scope, argument policies, tool-call rate) before the
-        // held rest of the turn goes out. Judged on the completed response,
-        // or, when the stream ended without one, on the complete call items
-        // it carried. A refusal writes its own row; the client gets an error
-        // event and never the turn's end.
-        let held = sink.release();
-        let tool_view = match final_response.as_ref() {
-            Some(resp) => responses_output_to_chat_tool_view(resp),
-            None => responses_output_to_chat_tool_view(&json!({ "output": completed_calls })),
-        };
-        let refused = match tool_view {
-            Some(view) if !held.is_empty() => llm_preflight::apply_response_governance(
-                &state_bg,
-                &target_group_bg,
-                &model_bg.id,
-                &view,
-                error_response,
-                &RefusalScope::new(
-                    &auth_bg,
-                    &headers_bg,
-                    &corr_id_bg,
-                    "/responses",
-                    &run_attr_bg,
+            // The function calls the answer asked for are
+            // judged (data scope, argument policies, tool-call rate) before the
+            // held rest of the turn goes out. Judged on the completed response,
+            // or, when the stream ended without one, on the complete call items
+            // it carried. A refusal writes its own row; the client gets an error
+            // event and never the turn's end.
+            let held = sink.release();
+            let tool_view = match final_response.as_ref() {
+                Some(resp) => responses_output_to_chat_tool_view(resp),
+                None => responses_output_to_chat_tool_view(&json!({ "output": completed_calls })),
+            };
+            let refused = match tool_view {
+                Some(view) if !held.is_empty() => llm_preflight::apply_response_governance(
+                    &state_bg,
+                    &target_group_bg,
+                    &model_bg.id,
+                    &view,
+                    error_response,
+                    &RefusalScope::new(
+                        &auth_bg,
+                        &headers_bg,
+                        &corr_id_bg,
+                        "/responses",
+                        &run_attr_bg,
+                    )
+                    .started(start),
                 )
-                .started(start),
-            )
-            .await
-            .is_err(),
-            _ => false,
-        };
-        if refused {
-            tracing::warn!(
-                correlation_id = %corr_id_bg,
-                "Streamed Responses function call refused by output governance"
-            );
-            let _ = tx
+                .await
+                .is_err(),
+                _ => false,
+            };
+            if refused {
+                tracing::warn!(
+                    correlation_id = %corr_id_bg,
+                    "Streamed Responses function call refused by output governance"
+                );
+                let _ = tx
                 .send(Ok(Event::default().event("error").data(
                     "{\"error\":{\"type\":\"guardrail_block\",\"message\":\"Response blocked by output governance policy\"}}",
                 )))
                 .await;
-        } else {
-            for event in held {
-                if tx.send(Ok(event)).await.is_err() {
-                    break;
+            } else {
+                for event in held {
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
                 }
             }
-        }
 
-        // Send a final keepalive-style done marker. OpenAI's
-        // Responses API doesn't send `[DONE]` — `response.completed`
-        // is the terminal event — so we don't fabricate one here.
+            // Send a final keepalive-style done marker. OpenAI's
+            // Responses API doesn't send `[DONE]` — `response.completed`
+            // is the terminal event — so we don't fabricate one here.
 
-        proxy_metrics::stream_closed();
+            proxy_metrics::stream_closed();
 
-        let duration = start.elapsed().as_millis() as f64;
-        let response_body_str = final_response
-            .as_ref()
-            .map(|r| serde_json::to_string(r).unwrap_or_default())
-            .unwrap_or_else(|| accumulated_text.clone());
-        let prompt_tokens = stream_usage.input_tokens;
-        let completion_tokens = stream_usage.output_tokens;
+            let duration = start.elapsed().as_millis() as f64;
+            let response_body_str = final_response
+                .as_ref()
+                .map(|r| serde_json::to_string(r).unwrap_or_default())
+                .unwrap_or_else(|| accumulated_text.clone());
+            let prompt_tokens = stream_usage.input_tokens;
+            let completion_tokens = stream_usage.output_tokens;
 
-        // Reflect a streaming output-guardrail block in the audit
-        // row. Without this a blocked stream would be mis-recorded as a
-        // successful 200 (same fix the chat streaming path carries).
-        let (log_status, log_success, log_error): (u16, bool, Option<&str>) = if guardrail_blocked {
-            (
-                403,
-                false,
-                Some("Response blocked by output guardrail policy"),
-            )
-        } else {
-            (200, true, None)
-        };
-        let mut log = proxy_logger::build_proxy_log(
-            "llm",
-            &auth_bg,
-            "POST",
-            "/responses",
-            Some(&url),
-            Some(&model_bg.id),
-            log_status,
-            duration,
-            log_success,
-            log_error,
-            &corr_id_bg,
-        );
-        log.proxy_subtype = Some(crate::constants::proxy_subtype::RESPONSES.to_string());
-        llm_helpers::populate_group_id(&mut log, &target_group_bg);
-        log.user_agent = user_agent;
-        log.request_size_bytes = Some(req_body_str_bg.len() as i32);
-        log.request_body_preview = Some(body_preview(&req_body_str_bg));
-        log.response_size_bytes = Some(response_body_str.len() as i32);
-        log.response_body_preview = Some(body_preview(&response_body_str));
-        log.llm_model_requested = model_requested.clone();
-        log.llm_model_used = Some(model_bg.model_name.clone());
-        log.llm_provider = Some(model_bg.provider.clone());
-        log.llm_streaming = Some(true);
-        if input_pii_redacted {
-            proxy_logger::apply_pii_detected(&mut log);
-        }
-        // Same parser and cost formula as the non-streaming branch and as
-        // usage_logs below, so the three agree for a streamed call.
-        let estimated_cost =
-            llm_helpers::populate_llm_usage_fields(&mut log, &stream_usage, &model_bg);
-        populate_llm_request_fields(&mut log, &outbound_body_bg);
-        // Prompt cache telemetry — the Responses stream reports
-        // `input_tokens_details.cached_tokens` on the terminal event.
-        let pc_mechanism = crate::services::prompt_cache_usage::mechanism_for_provider(
-            &model_bg.provider,
-            &model_bg.model_name,
-        );
-        let pc_usage = crate::services::prompt_cache_usage::usage_from_stream_totals(
-            0,
-            stream_usage.cached_input_tokens,
-            pc_mechanism,
-            &model_bg,
-        );
-        llm_helpers::apply_prompt_cache_usage(
-            &mut log,
-            &pc_usage,
-            pc_mechanism,
-            &model_bg.provider,
-        );
-        proxy_logger::apply_call_chain(
-            &mut log,
-            &call_chain,
-            &current_task_id_str,
-            trace_continuity,
-            trace_root_kind,
-        );
-        // How the guard ended the stream (operator abort / guardrail block) is recorded on its own
-        // outcome row — the row that names the run and step and carries the
-        // tokens the provider billed before the guard stopped it.
-        stream_guard.stamp_outcome(&mut log);
-        match &residency_decision {
-            Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
-            None => proxy_logger::apply_residency_not_evaluated(
-                &mut log,
-                provider_region_for_audit.as_deref(),
-            ),
-        }
-        state_bg
-            .background_writer
-            .write_proxy_log(state_bg.db.clone(), log);
-
-        // proxy_metrics row — Mission Control reads exclusively
-        // from `proxy_metrics`, so without this write every
-        // streaming /responses call (used by reasoning models like
-        // o1 / o3 in Responses-API mode) is invisible to the
-        // dashboard while resource-group usage sees it.
-        let llm_metric_data = serde_json::json!({
-            "provider": model_bg.provider,
-            "model_requested": model_requested,
-            "model_used": model_bg.model_name,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens.zip(completion_tokens).map(|(p, c)| p + c),
-            "estimated_cost_usd": estimated_cost,
-            "streaming": true,
-        });
-        if !is_probe {
-            let metric = proxy_logger::build_proxy_metric(
+            // Reflect a streaming output-guardrail block in the audit
+            // row. Without this a blocked stream would be mis-recorded as a
+            // successful 200 (same fix the chat streaming path carries).
+            let (log_status, log_success, log_error): (u16, bool, Option<&str>) =
+                if guardrail_blocked {
+                    (
+                        403,
+                        false,
+                        Some("Response blocked by output guardrail policy"),
+                    )
+                } else {
+                    (200, true, None)
+                };
+            let mut log = proxy_logger::build_proxy_log(
                 "llm",
                 &auth_bg,
                 "POST",
                 "/responses",
-                "responses",
+                Some(&url),
                 Some(&model_bg.id),
-                200,
+                log_status,
                 duration,
-                true,
+                log_success,
+                log_error,
                 &corr_id_bg,
-                Some(req_body_str_bg.len() as i32),
-                Some(response_body_str.len() as i32),
-                None,
-                None,
-                None,
-                Some(llm_metric_data),
-                None,
             );
-            state_bg
-                .background_writer
-                .write_proxy_metric(state_bg.db.clone(), metric);
-        } // end if !is_probe
-
-        if let Some(pt) = prompt_tokens {
-            proxy_metrics::record_tokens("prompt", &model_bg.provider, &model_bg.model_name, pt);
-        }
-        if let Some(ct) = completion_tokens {
-            proxy_metrics::record_tokens(
-                "completion",
+            log.proxy_subtype = Some(crate::constants::proxy_subtype::RESPONSES.to_string());
+            llm_helpers::populate_group_id(&mut log, &target_group_bg);
+            log.user_agent = user_agent;
+            log.request_size_bytes = Some(req_body_str_bg.len() as i32);
+            log.request_body_preview = Some(body_preview(&req_body_str_bg));
+            log.response_size_bytes = Some(response_body_str.len() as i32);
+            log.response_body_preview = Some(body_preview(&response_body_str));
+            log.llm_model_requested = model_requested.clone();
+            log.llm_model_used = Some(model_bg.model_name.clone());
+            log.llm_provider = Some(model_bg.provider.clone());
+            log.llm_streaming = Some(true);
+            if input_pii_redacted {
+                proxy_logger::apply_pii_detected(&mut log);
+            }
+            // Same parser and cost formula as the non-streaming branch and as
+            // usage_logs below, so the three agree for a streamed call.
+            let estimated_cost =
+                llm_helpers::populate_llm_usage_fields(&mut log, &stream_usage, &model_bg);
+            populate_llm_request_fields(&mut log, &outbound_body_bg);
+            // Prompt cache telemetry — the Responses stream reports
+            // `input_tokens_details.cached_tokens` on the terminal event.
+            let pc_mechanism = crate::services::prompt_cache_usage::mechanism_for_provider(
                 &model_bg.provider,
                 &model_bg.model_name,
-                ct,
             );
-        }
-
-        // A probe records its real usage (billed to Unbound);
-        // only the metric is left to the central probe recorder.
-        // Usage record for cost / quota / limits. Same helper
-        // the chat-completions streaming path uses — fields
-        // identical, just the endpoint string changes.
-        usage::write_llm_usage_log(
-            &state_bg.usage_state,
-            &state_bg.background_writer,
-            &state_bg.model_metrics,
-            state_bg.db.clone(),
-            &tenant_id_bg,
-            &auth_bg,
-            target_group_bg.as_ref(),
-            &model_bg.id,
-            &model_bg.model_name,
-            &model_bg.provider,
-            prompt_tokens,
-            completion_tokens,
-            estimated_cost,
-            model_bg.cost_per_input_token.unwrap_or(0.0),
-            model_bg.cost_per_output_token.unwrap_or(0.0),
-            &url,
-            &corr_id_bg,
-            200,
-            duration,
-        );
-        if let Some(ref g) = target_group_bg {
-            usage::spawn_alert_evaluation(
-                state_bg.db.clone(),
-                tenant_id_bg.clone(),
-                g.clone(),
-                "llm".into(),
-                Some(corr_id_bg.clone()),
+            let pc_usage = crate::services::prompt_cache_usage::usage_from_stream_totals(
+                0,
+                stream_usage.cached_input_tokens,
+                pc_mechanism,
+                &model_bg,
             );
-        }
-
-        // Semantic-cache store. We cache the final `response`
-        // object — a re-issuance of the same prompt by another
-        // user can later be served from cache as a single-shot
-        // JSON without re-streaming. Tools / continuations
-        // gating mirrors the non-streaming /responses path.
-        if let Some(resp_value) = final_response {
-            let total = match (prompt_tokens, completion_tokens) {
-                (Some(p), Some(c)) => p + c,
-                _ => prompt_tokens.unwrap_or(0),
-            };
-            let cache_key = CacheKey {
-                tenant_id: &tenant_id_bg,
-                group_id: target_group_bg.as_ref().map(|g| g.id.as_str()),
-                model_name: &model_bg.model_name,
-                body: CacheBody::Value(&request_for_cache),
-            };
-            // A stream the output guardrail stopped, or whose function
-            // call output governance refused, is not cached: the lookup
-            // returns a cached body with no guardrail pass, so storing it
-            // would turn one refusal into an answer for everyone who asks
-            // next (as on the streamed chat store).
-            if !guardrail_blocked
-                && !refused
-                && let Some(plan) = cache_session.plan_store(
-                    &cache_key,
-                    StoreFacts {
-                        invoked_tools: llm_helpers::extract_responses_tool_calls(&resp_value),
-                        token_count: total,
-                    },
-                )
-            {
-                plan.commit(resp_value);
+            llm_helpers::apply_prompt_cache_usage(
+                &mut log,
+                &pc_usage,
+                pc_mechanism,
+                &model_bg.provider,
+            );
+            proxy_logger::apply_call_chain(
+                &mut log,
+                &call_chain,
+                &current_task_id_str,
+                trace_continuity,
+                trace_root_kind,
+            );
+            // How the guard ended the stream (operator abort / guardrail block) is recorded on its own
+            // outcome row — the row that names the run and step and carries the
+            // tokens the provider billed before the guard stopped it.
+            stream_guard.stamp_outcome(&mut log);
+            match &residency_decision {
+                Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
+                None => proxy_logger::apply_residency_not_evaluated(
+                    &mut log,
+                    provider_region_for_audit.as_deref(),
+                ),
             }
-        }
-    }));
+            state_bg
+                .background_writer
+                .write_proxy_log(state_bg.db.clone(), log);
+
+            // proxy_metrics row — Mission Control reads exclusively
+            // from `proxy_metrics`, so without this write every
+            // streaming /responses call (used by reasoning models like
+            // o1 / o3 in Responses-API mode) is invisible to the
+            // dashboard while resource-group usage sees it.
+            let llm_metric_data = serde_json::json!({
+                "provider": model_bg.provider,
+                "model_requested": model_requested,
+                "model_used": model_bg.model_name,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.zip(completion_tokens).map(|(p, c)| p + c),
+                "estimated_cost_usd": estimated_cost,
+                "streaming": true,
+            });
+            if !is_probe {
+                let metric = proxy_logger::build_proxy_metric(
+                    "llm",
+                    &auth_bg,
+                    "POST",
+                    "/responses",
+                    "responses",
+                    Some(&model_bg.id),
+                    200,
+                    duration,
+                    true,
+                    &corr_id_bg,
+                    Some(req_body_str_bg.len() as i32),
+                    Some(response_body_str.len() as i32),
+                    None,
+                    None,
+                    None,
+                    Some(llm_metric_data),
+                    None,
+                );
+                state_bg
+                    .background_writer
+                    .write_proxy_metric(state_bg.db.clone(), metric);
+            } // end if !is_probe
+
+            if let Some(pt) = prompt_tokens {
+                proxy_metrics::record_tokens(
+                    "prompt",
+                    &model_bg.provider,
+                    &model_bg.model_name,
+                    pt,
+                );
+            }
+            if let Some(ct) = completion_tokens {
+                proxy_metrics::record_tokens(
+                    "completion",
+                    &model_bg.provider,
+                    &model_bg.model_name,
+                    ct,
+                );
+            }
+
+            // A probe records its real usage (billed to Unbound);
+            // only the metric is left to the central probe recorder.
+            // Usage record for cost / quota / limits. Same helper
+            // the chat-completions streaming path uses — fields
+            // identical, just the endpoint string changes.
+            usage::write_llm_usage_log(
+                &state_bg.usage_state,
+                &state_bg.background_writer,
+                &state_bg.model_metrics,
+                state_bg.db.clone(),
+                &tenant_id_bg,
+                &auth_bg,
+                target_group_bg.as_ref(),
+                &model_bg.id,
+                &model_bg.model_name,
+                &model_bg.provider,
+                prompt_tokens,
+                completion_tokens,
+                estimated_cost,
+                model_bg.cost_per_input_token.unwrap_or(0.0),
+                model_bg.cost_per_output_token.unwrap_or(0.0),
+                &url,
+                &corr_id_bg,
+                200,
+                duration,
+            );
+            if let Some(ref g) = target_group_bg {
+                usage::spawn_alert_evaluation(
+                    state_bg.db.clone(),
+                    tenant_id_bg.clone(),
+                    g.clone(),
+                    "llm".into(),
+                    Some(corr_id_bg.clone()),
+                );
+            }
+
+            // Semantic-cache store. We cache the final `response`
+            // object — a re-issuance of the same prompt by another
+            // user can later be served from cache as a single-shot
+            // JSON without re-streaming. Tools / continuations
+            // gating mirrors the non-streaming /responses path.
+            if let Some(resp_value) = final_response {
+                let total = match (prompt_tokens, completion_tokens) {
+                    (Some(p), Some(c)) => p + c,
+                    _ => prompt_tokens.unwrap_or(0),
+                };
+                let cache_key = CacheKey {
+                    tenant_id: &tenant_id_bg,
+                    group_id: target_group_bg.as_ref().map(|g| g.id.as_str()),
+                    model_name: &model_bg.model_name,
+                    body: CacheBody::Value(&request_for_cache),
+                };
+                // A stream the output guardrail stopped, or whose function
+                // call output governance refused, is not cached: the lookup
+                // returns a cached body with no guardrail pass, so storing it
+                // would turn one refusal into an answer for everyone who asks
+                // next (as on the streamed chat store).
+                if !guardrail_blocked
+                    && !refused
+                    && let Some(plan) = cache_session.plan_store(
+                        &cache_key,
+                        StoreFacts {
+                            invoked_tools: llm_helpers::extract_responses_tool_calls(&resp_value),
+                            token_count: total,
+                        },
+                    )
+                {
+                    plan.commit(resp_value);
+                }
+            }
+        },
+    ));
 
     let stream = ReceiverStream::new(rx);
     let mut response = Sse::new(stream)
@@ -4974,7 +5308,13 @@ async fn responses_streaming(
         crate::constants::headers::X_CORRELATION_ID,
         correlation_id.parse().unwrap(),
     );
-    crate::services::a2a_delegation::stamp_run_root(response.headers_mut(), &response_run_root);
+    crate::services::run_identity::stamp(
+        &state,
+        response.headers_mut(),
+        &run,
+        acting_group_id.as_deref(),
+    )
+    .await;
     response
 }
 
@@ -5039,15 +5379,15 @@ fn stamp_internal_embedding(
 )]
 pub(crate) async fn embeddings(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut request): Json<EmbeddingRequest>,
+    JsonBody(mut request): JsonBody<EmbeddingRequest>,
 ) -> Response {
     let start = Instant::now();
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     // Whether the platform's own code makes this call for the caller (the
@@ -5056,67 +5396,55 @@ pub(crate) async fn embeddings(
     let internal_embedding = crate::services::internal_call::internal_embedding(&headers);
     // Probe traffic skips metric writes — see chat_completions doc.
 
-    // Establish the call chain at request entry.
-    // See chat_completions for the detailed rationale.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    // Resolve the conversation this request belongs to, if the client
-    // asserted one. Derived here rather than in the middleware because the
-    // HMAC needs the tenant key, which only exists after auth.
-    if let Some(sess) = crate::services::a2a_delegation::resolve_asserted_session(
-        |h| {
-            headers
-                .get(h)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        },
-        &tenant_key,
-    ) {
-        crate::middleware::run_end::set_resolved_session(sess.to_string());
-    }
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    let current_task_id_str = current_task_id.to_string();
-
     // Preflight: auth → model resolution → access check → quota enforcement
     let pf_body = serde_json::to_string(&request).unwrap_or_default();
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr =
-        llm_refusal::RunAttribution::chain(&call_chain, &current_task_id_str, trace_continuity);
-    let pf = match llm_preflight::run_preflight(
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
         &correlation_id,
         request.model.as_deref(),
         request.model_id.as_deref(),
-        // Refusals land on this call's run. Run caps are not armed here:
-        // embeddings are also the semantic cache's own self-calls.
-        &PreflightOptions::quota_only(run_attr.clone())
-            .not_run_accounted()
-            .no_output(),
+        // Refusals land on this call's run. An embedding is spend of the
+        // run, not one of its model calls: the semantic cache's and the
+        // Knowledge Base's own embeddings ride on the caller's run.
+        &PreflightOptions::quota_only()
+            .run_spend_only()
+            .no_output()
+            .embeddings(),
         error_response,
-        client_addr.ip(),
+        &client_addr,
         None,
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let llm_preflight::PreflightResult {
         auth_ctx,
         model,
         target_group,
+        run,
+        attachments,
         ..
     } = pf;
+    // The run the preflight resolved, once the caller was authenticated and
+    // judged: every row of this request (pre-flight, guardrail,
+    // post-response governance) lands on it, and every response carries it.
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
     // A probe's metric is written by the central probe recorder; its usage
     // (real tokens and cost, billed to Unbound) is written here. Only
     // the platform service key's probe counts.
     let is_probe = crate::services::catalog_probe::is_health_probe_request(&headers, &auth_ctx);
 
-    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Data residency check.
     // Data residency: one shared
@@ -5136,16 +5464,14 @@ pub(crate) async fn embeddings(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -5170,15 +5496,13 @@ pub(crate) async fn embeddings(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         error_response,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     tracing::debug!(
@@ -5311,19 +5635,20 @@ pub(crate) async fn embeddings(
                 &run_attr,
             )
             .started(start),
-            &embed_input_text,
+            llm_preflight::RedactableInput {
+                text: &embed_input_text,
+                write_back: |r| {
+                    llm_preflight::apply_redactions_to_flattened_input(&mut request.input, r)
+                },
+            },
             crate::constants::guardrail_surface::EMBEDDINGS_INPUT,
             None,
             Some(&guard_target),
         )
         .await
         {
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
             Ok(Some(redaction)) => {
-                llm_preflight::apply_redactions_to_flattened_input(
-                    &mut request.input,
-                    &redaction.content,
-                );
                 input_pii_redacted = redaction.pii;
             }
             Ok(None) => {}
@@ -5346,7 +5671,19 @@ pub(crate) async fn embeddings(
     .await;
     let mut candidates: Vec<crate::models::db::LlmModel> = Vec::with_capacity(1 + fb_chain.len());
     candidates.push(model);
-    candidates.extend(fb_chain);
+    // A fallback whose credential cannot be made ready (a Microsoft Entra ID
+    // row whose sign-in fails) is not tried; the first model was made ready
+    // by the preflight.
+    for fallback in fb_chain {
+        match providers::authorize(&state.http_client, &fallback).await {
+            Ok(()) => candidates.push(fallback),
+            Err(refusal) => tracing::warn!(
+                model = %fallback.model_name,
+                error_type = refusal.error_type,
+                "embeddings fallback not tried: its sign-in failed"
+            ),
+        }
+    }
 
     // What the successful calls of a failed multi-call Bedrock request had
     // used: recorded below whichever candidate answers in the end.
@@ -5460,8 +5797,31 @@ pub(crate) async fn embeddings(
         llm_router::FallbackSend::Response { response: resp, .. } => {
             let status = resp.status().as_u16();
             let duration = start.elapsed().as_millis() as f64;
-            let resp_body: Value = crate::services::providers::upstream_json(resp).await;
+            let mut resp_body: Value = crate::services::providers::upstream_json(resp).await;
             let success = (200..300).contains(&status);
+
+            // The policy attachments judge the response (an embedding has
+            // no text: its view is empty, and nothing can be written into
+            // it).
+            if success
+                && let Err(resp) = llm_preflight::judge_model_response(
+                    &state,
+                    &RefusalScope::new(
+                        &auth_ctx,
+                        &headers,
+                        &correlation_id,
+                        "/embeddings",
+                        &run_attr,
+                    ),
+                    attachments.as_ref(),
+                    llm_preflight::chat_view::ResponseFormat::OpenAiChat,
+                    &mut resp_body,
+                    error_response,
+                )
+                .await
+            {
+                return resp.into();
+            }
 
             // Extract token usage for embeddings
             let prompt_tokens = resp_body
@@ -5634,10 +5994,13 @@ pub(crate) async fn embeddings(
                 crate::constants::headers::X_CORRELATION_ID,
                 correlation_id.parse().unwrap(),
             );
-            crate::services::a2a_delegation::stamp_run_root(
+            crate::services::run_identity::stamp(
+                &state,
                 response.headers_mut(),
-                &call_chain.root_task_id,
-            );
+                &run,
+                acting_group_id.as_deref(),
+            )
+            .await;
             response
         }
         llm_router::FallbackSend::Transport { error: e, .. } => {
@@ -5777,6 +6140,7 @@ async fn health(State(state): State<SharedState>) -> Json<Value> {
 pub(crate) async fn reset_resilience(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(model_id): Path<String>,
 ) -> Response {
@@ -5790,10 +6154,10 @@ pub(crate) async fn reset_resilience(
     // platform service key, or nothing is done. It read no credential, so
     // anyone who could name a tenant declared its failing models healthy.
     if let Err(resp) =
-        crate::services::service_auth::require_platform_key(&state, &headers, &tenant_id, None)
+        crate::services::service_auth::require_platform_key(&state, &headers, &tenant_id, &caller.0)
             .await
     {
-        return resp;
+        return resp.into();
     }
     // Record tenant_id on the span so a slow-request capture can
     // correlate the snapshot to the right tenant.
@@ -5930,6 +6294,7 @@ pub(crate) async fn reset_resilience(
 pub(crate) async fn invalidate_model_cache(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(model_id): Path<String>,
 ) -> Response {
@@ -5941,10 +6306,10 @@ pub(crate) async fn invalidate_model_cache(
     };
     // The control plane's route: the platform service key.
     if let Err(resp) =
-        crate::services::service_auth::require_platform_key(&state, &headers, &tenant_id, None)
+        crate::services::service_auth::require_platform_key(&state, &headers, &tenant_id, &caller.0)
             .await
     {
-        return resp;
+        return resp.into();
     }
 
     // The invalidate/invalidate_tenant methods live on the
@@ -6001,22 +6366,21 @@ pub(crate) async fn invalidate_model_cache(
 )]
 pub(crate) async fn list_models(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_addr.ip(),
+        &client_addr,
         true,
     )
     .await
@@ -6032,80 +6396,41 @@ pub(crate) async fn list_models(
         .await;
     }
 
-    // Resolve which resource groups the user belongs to
-    // An unreadable membership list is a 503, not an empty catalogue.
-    let group_ids = match resolve_user_group_ids(&state.db, &auth_ctx, &tenant_id).await {
-        Ok(g) => g,
-        Err(e) => return crate::services::db_errors::unavailable("your resource groups", &e),
-    };
-
-    if group_ids.is_empty() {
-        return Json(json!({
-            "object": "list",
-            "data": []
-        }))
-        .into_response();
-    }
-
-    // Get all chat-capable models accessible through these groups.
-    // Embedding and other non-chat models are excluded — they are used internally
-    // (e.g., semantic cache) but should not appear as selectable models in the portal.
-    //
-    // Use EXISTS rather than `JOIN … SELECT DISTINCT m.*`: a model bound to
-    // several of the user's groups would otherwise appear once per binding,
-    // and `DISTINCT m.*` over the whole row fails on Postgres because
-    // `llm_model` carries `json`-typed columns (e.g. `features`, `settings`)
-    // and the `json` type has no equality operator (only `jsonb` does).
-    // EXISTS yields at most one row per model, so no DISTINCT is needed.
-    let models: Vec<crate::models::db::LlmModel> = match sqlx::query_as(concat!(
-        "SELECT m.* FROM llm_model m WHERE m.tenant_id = $2 AND ",
+    // Every available chat-capable model of the tenant, then the ones this
+    // caller may call, by the call path's own rules
+    // (`llm_preflight::callable_models`). Embedding and other non-chat
+    // models are excluded: they are used internally (e.g. the semantic
+    // cache) and are not selectable models.
+    let candidates: Vec<crate::models::db::LlmModel> = match sqlx::query_as(concat!(
+        "SELECT m.* FROM llm_model m WHERE m.tenant_id = $1 AND ",
         crate::model_available_sql!("m."),
         " AND (m.mode IS NULL OR m.mode IN ('chat', 'responses', 'completion')) \
-             AND EXISTS ( \
-                 SELECT 1 FROM resource_group_llm_models rglm \
-                 WHERE rglm.llm_model_id = m.id AND rglm.resource_group_id = ANY($1) \
-             ) \
-             ORDER BY m.name ASC"
+             ORDER BY m.name ASC, m.id ASC"
     ))
-    .bind(&group_ids)
     .bind(&tenant_id)
     .fetch_all(&state.db)
     .await
     {
         Ok(rows) => rows,
-        Err(e) => {
-            // Don't silently return an empty model list on a query
-            // failure — that masks the bug as "user has no models".
-            tracing::error!(error = %e, "list_models: group-accessible model query failed");
-            return error_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to list models",
-            );
-        }
+        Err(e) => return crate::services::db_errors::unavailable("the models", &e),
     };
+    let mut models = match crate::services::llm_preflight::callable_models(
+        &state,
+        &headers,
+        &auth_ctx,
+        &tenant_id,
+        candidates,
+        error_response,
+    )
+    .await
+    {
+        Ok(models) => models,
+        Err(resp) => return resp.into(),
+    };
+    // `owned_by` is the provider slug, stamped after the load.
+    state.provider_cache.stamp_models(&mut models).await;
 
-    // Also include models from parent groups in the chain
-    let mut all_model_ids: std::collections::HashSet<String> =
-        models.iter().map(|m| m.id.clone()).collect();
-    let mut all_models = models;
-
-    // Walk parent chains for each group
-    for gid in &group_ids {
-        let parent_models = match get_inherited_models(&state.db, gid, &tenant_id).await {
-            Ok(m) => m,
-            Err(e) => return crate::services::db_errors::unavailable("inherited models", &e),
-        };
-        for m in parent_models {
-            if all_model_ids.insert(m.id.clone()) {
-                all_models.push(m);
-            }
-        }
-    }
-
-    all_models.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let data: Vec<Value> = all_models.iter().map(model_to_openai_object).collect();
-
+    let data: Vec<Value> = models.iter().map(model_to_openai_object).collect();
     Json(json!({
         "object": "list",
         "data": data
@@ -6138,23 +6463,22 @@ pub(crate) async fn list_models(
 )]
 pub(crate) async fn get_model(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(model_id): Path<String>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_addr.ip(),
+        &client_addr,
         true,
     )
     .await
@@ -6170,46 +6494,44 @@ pub(crate) async fn get_model(
         .await;
     }
 
-    // Resolve the model by ID or name (slug stamped post-load).
-    let model: Result<Option<crate::models::db::LlmModel>, sqlx::Error> = sqlx::query_as(concat!(
+    // The rows the id or name names, in the order a call resolves a shared
+    // name (the first one this caller may call wins), then the first of them
+    // this caller may call, by the call path's own rules
+    // (`llm_preflight::callable_models`). One it may not call is not found.
+    let candidates: Vec<crate::models::db::LlmModel> = match sqlx::query_as(concat!(
         "SELECT * FROM llm_model \
              WHERE (id = $1 OR model_name = $1 OR name = $1) AND tenant_id = $2 AND ",
         crate::model_available_sql!(""),
-        " LIMIT 1"
+        " ORDER BY routing_weight DESC NULLS LAST, id"
     ))
     .bind(&model_id)
     .bind(&tenant_id)
-    .fetch_optional(&state.db)
-    .await;
-    let model = match model {
-        Ok(m) => m,
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
         Err(e) => return crate::services::db_errors::unavailable("the model", &e),
     };
-
-    let mut model = match model {
-        Some(m) => m,
-        None => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("Model '{model_id}' not found"),
-            );
-        }
+    let callable = match crate::services::llm_preflight::callable_models(
+        &state,
+        &headers,
+        &auth_ctx,
+        &tenant_id,
+        candidates,
+        error_response,
+    )
+    .await
+    {
+        Ok(models) => models,
+        Err(resp) => return resp.into(),
     };
-    state.provider_cache.stamp_one(&mut model).await;
-
-    // Verify the user has access to this model via their resource groups
-    let access =
-        match usage::resolve_model_access(&state.db, &auth_ctx, &tenant_id, &model.id).await {
-            Ok(a) => a,
-            Err(e) => return crate::services::db_errors::unavailable("model access", &e),
-        };
-
-    if access.is_none() {
+    let Some(mut model) = callable.into_iter().next() else {
         return error_response(
             StatusCode::NOT_FOUND,
             &format!("Model '{model_id}' not found"),
         );
-    }
+    };
+    state.provider_cache.stamp_one(&mut model).await;
 
     Json(model_to_openai_object(&model)).into_response()
 }
@@ -6223,109 +6545,9 @@ fn model_to_openai_object(model: &crate::models::db::LlmModel) -> Value {
     json!({
         "id": model.model_name,
         "object": "model",
-        "created": model.created_at.map(|t| t.timestamp()).unwrap_or(0),
+        "created": model.created_at.map(|t| t.unix_seconds()).unwrap_or(0),
         "owned_by": model.provider,
     })
-}
-
-/// Resolve all resource group IDs for the authenticated user.
-async fn resolve_user_group_ids(
-    db: &sqlx::PgPool,
-    auth: &crate::models::auth::AuthContext,
-    tenant_id: &str,
-) -> Result<Vec<String>, sqlx::Error> {
-    // API key with bound group
-    if let Some(ref gid) = auth.api_key_group_id {
-        return Ok(vec![gid.clone()]);
-    }
-
-    // Gateway user — get all group memberships, keyed by the integer user id.
-    // `gateway_user_id` is only numeric for a real Gateway-JWT user or a
-    // user-scoped API key. A GLOBAL API key gets a synthetic subject
-    // (`api_key_<id>`); it has no user/end-user memberships, so skip the query
-    // rather than feed a non-integer into the `$1::int` cast (which would error
-    // and 500 the request). Group-scoped keys never reach here — they return
-    // early via `api_key_group_id` above.
-    let user_id: i32 = match auth.gateway_user_id.as_deref().and_then(|u| u.parse().ok()) {
-        Some(uid) => uid,
-        None => return Ok(vec![]),
-    };
-
-    // Union direct + EndUserGroup-mediated access.
-    let groups: Vec<(String,)> = sqlx::query_as(
-        r#"SELECT rg.id
-           FROM resource_groups rg
-           WHERE rg.tenant_id = $2
-             AND rg.is_active = true
-             AND rg.id IN (
-                 SELECT group_id
-                 FROM resource_group_memberships
-                 WHERE user_id = $1::int
-                   AND tenant_id = $2
-                 UNION
-                 SELECT rgeug.resource_group_id
-                 FROM resource_group_end_user_groups rgeug
-                 JOIN end_user_group_members eugm
-                   ON eugm.end_user_group_id = rgeug.end_user_group_id
-                 WHERE eugm.end_user_id = $1::int
-             )"#,
-    )
-    .bind(user_id)
-    .bind(tenant_id)
-    .fetch_all(db)
-    .await?;
-
-    Ok(groups.into_iter().map(|(id,)| id).collect())
-}
-
-/// Get models inherited from parent groups in the hierarchy chain.
-async fn get_inherited_models(
-    db: &sqlx::PgPool,
-    group_id: &str,
-    tenant_id: &str,
-) -> Result<Vec<crate::models::db::LlmModel>, sqlx::Error> {
-    // Walk the parent chain (max 10 levels to prevent infinite loops)
-    let mut current_id = group_id.to_string();
-    let mut inherited = Vec::new();
-    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for _ in 0..10 {
-        let parent: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT parent_group_id FROM resource_groups WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(&current_id)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await?;
-
-        match parent {
-            Some((Some(pid),)) => {
-                // Get chat-capable models from this parent group
-                let models: Vec<crate::models::db::LlmModel> = sqlx::query_as(concat!(
-                    "SELECT m.* FROM llm_model m \
-                         JOIN resource_group_llm_models rglm ON m.id = rglm.llm_model_id \
-                         WHERE rglm.resource_group_id = $1 AND m.tenant_id = $2 AND ",
-                    crate::model_available_sql!("m."),
-                    " AND (m.mode IS NULL OR m.mode IN ('chat', 'responses', 'completion'))"
-                ))
-                .bind(&pid)
-                .bind(tenant_id)
-                .fetch_all(db)
-                .await?;
-
-                for m in models {
-                    if seen_ids.insert(m.id.clone()) {
-                        inherited.push(m);
-                    }
-                }
-
-                current_id = pid;
-            }
-            _ => break,
-        }
-    }
-
-    Ok(inherited)
 }
 
 // ---------------------------------------------------------------------------
@@ -6377,8 +6599,14 @@ fn classify_router_error(err: &llm_router::LlmRouterError) -> Option<DownstreamR
         E::AllModelsBusy { .. } => Some(DownstreamReason {
             error_code: Some("all_models_busy".into()),
         }),
+        // The provider answered with something the OpenAI shape cannot hold.
+        E::UnmappableResponse(_) => Some(DownstreamReason {
+            error_code: Some("unmappable_response".into()),
+        }),
         // Local per-tenant limits, config issues, or bugs.
         E::NoModelSpecified
+        // A parameter the caller chose that the model cannot take.
+        | E::UnsupportedParameter(_)
         | E::ModelNotFound(_)
         | E::DbError(_)
         | E::SerializationError(_)
@@ -6487,6 +6715,13 @@ fn router_error_response(
     // provider's status; everything else becomes 502 BAD_GATEWAY or 429
     // for rate/concurrency issues. This keeps the HTTP contract stable.
     use llm_router::LlmRouterError as E;
+    if let Some((status, body)) = err.caller_error() {
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            axum::Json(body),
+        )
+            .into_response();
+    }
     let status = match err {
         E::UpstreamHttpError { status, .. } => {
             StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
@@ -6584,35 +6819,36 @@ async fn finalize_streamed_tool_governance(
 }
 
 /// Ingest a streamed chunk into the tool-call accumulator and, if it is the
-/// terminal (`finish_reason`) chunk of a tool-call response, HOLD it (returns
-/// `true` so the caller does NOT forward it yet). The held finish chunk is
-/// released — or replaced with an error — by
-/// [`finalize_streamed_tool_governance`] once governance has run. Non-tool
-/// chunks are never held (returns `false`).
+/// terminal (`finish_reason`) chunk of a tool-call response, HOLD its finish.
+/// Returns the chunk the caller sends through the output guard now: the chunk
+/// itself, or — when its finish is held — the chunk without its finish (a
+/// provider can put the last tool-call delta and the finish in one chunk, and
+/// that delta must reach the guard, not ride out unchecked with the held
+/// finish). The held finish is released — or replaced with an error — by
+/// [`finalize_streamed_tool_governance`] once governance has run.
 fn ingest_and_maybe_hold_finish(
     chunk_str: &str,
     tool_acc: &mut crate::services::stream_guard::ToolCallAccumulator,
     held_finish_chunk: &mut Option<String>,
-) -> bool {
+) -> Option<String> {
     tool_acc.ingest_chunk_str(chunk_str);
     if tool_acc.is_empty() {
-        return false;
+        return Some(chunk_str.to_string());
     }
-    let has_finish = serde_json::from_str::<Value>(chunk_str)
-        .ok()
-        .and_then(|v| {
-            v.get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("finish_reason"))
-                .map(|fr| !fr.is_null())
-        })
-        .unwrap_or(false);
-    if has_finish {
-        *held_finish_chunk = Some(chunk_str.to_string());
-        true
-    } else {
-        false
+    let Ok(chunk) = serde_json::from_str::<Value>(chunk_str) else {
+        return Some(chunk_str.to_string());
+    };
+    let has_finish = chunk
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("finish_reason"))
+        .is_some_and(|fr| !fr.is_null());
+    if !has_finish {
+        return Some(chunk_str.to_string());
     }
+    let (body, finish) = crate::services::stream_guard::split_finish(&chunk);
+    *held_finish_chunk = Some(finish);
+    body
 }
 
 /// Extract content, finish_reason, and usage from an OpenAI-format streaming chunk.
@@ -6821,12 +7057,11 @@ fn apply_responses_chat_view_back(
         .find(|m| m.role == "system")
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_str())
+        && !sys.is_empty()
     {
-        if !sys.is_empty() {
-            request
-                .extra
-                .insert("instructions".to_string(), Value::String(sys.to_string()));
-        }
+        request
+            .extra
+            .insert("instructions".to_string(), Value::String(sys.to_string()));
     }
 }
 
@@ -6884,10 +7119,10 @@ fn extract_responses_output_text(resp_body: &Value) -> Vec<(usize, usize, String
             if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
                 for (j, part) in parts.iter().enumerate() {
                     // output_text parts carry the assistant text.
-                    if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
-                        if !txt.is_empty() {
-                            out.push((i, j, txt.to_string()));
-                        }
+                    if let Some(txt) = part.get("text").and_then(|t| t.as_str())
+                        && !txt.is_empty()
+                    {
+                        out.push((i, j, txt.to_string()));
                     }
                 }
             }
@@ -7009,29 +7244,28 @@ fn convert_responses_to_chat(body: &mut Value) {
     }
 
     // instructions → system message (prepended)
-    if let Some(instructions) = obj.remove("instructions") {
-        if let Some(instr_str) = instructions.as_str() {
-            if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                messages.insert(
-                    0,
-                    serde_json::json!({"role": "system", "content": instr_str}),
-                );
-            }
-        }
+    if let Some(instructions) = obj.remove("instructions")
+        && let Some(instr_str) = instructions.as_str()
+        && let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut())
+    {
+        messages.insert(
+            0,
+            serde_json::json!({"role": "system", "content": instr_str}),
+        );
     }
 
     // max_output_tokens → max_tokens
-    if let Some(mot) = obj.remove("max_output_tokens") {
-        if !obj.contains_key("max_tokens") {
-            obj.insert("max_tokens".into(), mot);
-        }
+    if let Some(mot) = obj.remove("max_output_tokens")
+        && !obj.contains_key("max_tokens")
+    {
+        obj.insert("max_tokens".into(), mot);
     }
 
     // text_format → response_format
-    if let Some(tf) = obj.remove("text_format") {
-        if !obj.contains_key("response_format") {
-            obj.insert("response_format".into(), tf);
-        }
+    if let Some(tf) = obj.remove("text_format")
+        && !obj.contains_key("response_format")
+    {
+        obj.insert("response_format".into(), tf);
     }
 
     // Remove Responses-API-only params that chat completions doesn't understand
@@ -7076,7 +7310,7 @@ fn convert_responses_to_chat(body: &mut Value) {
 )]
 pub(crate) async fn probe_catalog(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(model_id): Path<String>,
@@ -7095,11 +7329,11 @@ pub(crate) async fn probe_catalog(
         &state,
         &headers,
         &tenant_id,
-        client_addr.ip(),
+        &client_addr,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Single round-trip JOIN: model row + provider's models_api_url
@@ -7147,21 +7381,38 @@ pub(crate) async fn probe_catalog(
         }
     };
 
-    // Decrypt the model's api_key. Same wrapper the LLM router
-    // uses, so failures behave consistently (blank → no auth
-    // header rather than ciphertext-as-bearer).
-    let decrypted_key: Option<String> = encrypted_key.and_then(|ct| {
-        if ct.is_empty() {
-            return None;
-        }
-        match state.encryption.decrypt(&ct) {
+    // Open the model's api_key for its row. A key that does not open is
+    // refused with the model's own refusal, never probed without it (the
+    // provider would answer for a caller with no key) and never sent as
+    // stored.
+    let decrypted_key: Option<String> = match encrypted_key.as_deref().filter(|ct| !ct.is_empty()) {
+        None => None,
+        Some(ct) => match state.encryption.decrypt_row(
+            crate::services::encryption::Row::new(
+                "llm_model",
+                "api_key",
+                &model_id,
+                Some(&tenant_id),
+            ),
+            ct,
+        ) {
             Ok(plain) => Some(plain),
             Err(e) => {
-                tracing::warn!(model_id = %model_id, "probe_catalog: api_key decrypt failed: {e}");
-                None
+                tracing::error!(model_id = %model_id, "probe_catalog: the stored api_key does not open ({e}); refused");
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(json!({
+                        "error": "provider_credential_missing",
+                        "message": format!(
+                            "provider_credential_missing: the stored credential of model '{model_id}' cannot be \
+                             decrypted with this gateway's keyring; save it again"
+                        ),
+                    })),
+                )
+                    .into_response();
             }
-        }
-    });
+        },
+    };
 
     let inputs = crate::services::catalog_probe::CatalogProbeInputs {
         provider_key: provider_key.clone(),
@@ -7275,11 +7526,11 @@ pub(crate) struct RecordProbeResultBody {
 )]
 pub(crate) async fn record_probe_result(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(model_id): Path<String>,
-    Json(body): Json<RecordProbeResultBody>,
+    JsonBody(body): JsonBody<RecordProbeResultBody>,
 ) -> Response {
     let tenant_id = match tenant.as_ref() {
         Some(axum::Extension(ctx)) => ctx.tenant_id.clone(),
@@ -7332,10 +7583,9 @@ pub(crate) async fn record_probe_result(
     let mut auth = match crate::services::auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_addr.ip(),
+        &client_addr,
         true,
     )
     .await
@@ -7415,7 +7665,6 @@ pub(crate) async fn record_probe_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     // `error_response` itself is now a thin alias around the
     // shared `services::error_envelope::canonical_error_response`.
@@ -7426,7 +7675,7 @@ mod tests {
         let model = crate::models::db::LlmModel {
             model_name: "claude-sonnet-4-20250514".into(),
             provider: "anthropic".into(),
-            created_at: Some(chrono::Utc.with_ymd_and_hms(2025, 5, 14, 0, 0, 0).unwrap()),
+            created_at: Some(brutor_time::UtcDateTime::from_ymd_hms(2025, 5, 14, 0, 0, 0).unwrap()),
             ..Default::default()
         };
 

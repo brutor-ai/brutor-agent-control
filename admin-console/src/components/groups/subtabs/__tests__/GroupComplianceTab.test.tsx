@@ -30,7 +30,8 @@ const mockToastError = vi.fn();
 // file, or every render hands the effect a new dependency and it loads for ever.
 const stableGateway = {
     updateResourceGroup: mockUpdateResourceGroup,
-    gatewayClient: { getComplianceProfile: mockGetComplianceProfile },
+    // A change of the risk tier is previewed first; no floor rises in these cases.
+    gatewayClient: { getComplianceProfile: mockGetComplianceProfile, previewResourceGroupUpdate: () => Promise.resolve([]) },
 };
 
 vi.mock('../../../../hooks/useGateway', () => ({

@@ -7,7 +7,7 @@
  * The two screens of a TOTP enrolment, shared by the signed-in admin's own
  * enrolment (TwoFactorSetup) and the enrolment a sign-in can require
  * (TwoFactorEnrollmentStep): scan the QR code and enter a code; then the
- * backup codes, shown once.
+ * recovery codes, shown once.
  */
 
 import { Copy, Download, Loader } from 'lucide-react';
@@ -75,23 +75,23 @@ export function TwoFactorQrStep({
     );
 }
 
-interface BackupCodesPanelProps {
+interface RecoveryCodesPanelProps {
     codes: string[];
     onDone: () => void;
     doneLabel?: string;
 }
 
-export function BackupCodesPanel({ codes, onDone, doneLabel = 'Done' }: BackupCodesPanelProps) {
-    const copyBackupCodes = () => {
+export function RecoveryCodesPanel({ codes, onDone, doneLabel = 'Done' }: RecoveryCodesPanelProps) {
+    const copyRecoveryCodes = () => {
         runUserAction(navigator.clipboard.writeText(codes.join('\n')), 'write text');
     };
 
-    const downloadBackupCodes = () => {
+    const downloadRecoveryCodes = () => {
         const blob = new Blob([codes.join('\n')], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'brutor-2fa-backup-codes.txt';
+        a.download = 'brutor-2fa-recovery-codes.txt';
         a.click();
         URL.revokeObjectURL(url);
     };
@@ -100,10 +100,10 @@ export function BackupCodesPanel({ codes, onDone, doneLabel = 'Done' }: BackupCo
         <div className="space-y-4">
             <div className="p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg">
                 <p className="text-sm text-amber-800 dark:text-amber-300 font-medium">
-                    Save these backup codes! They won't be shown again.
+                    Save these recovery codes! They won't be shown again.
                 </p>
                 <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
-                    Each code can only be used once. Store them somewhere safe.
+                    Each code signs you in once if you lose your authenticator app. Store them somewhere safe.
                 </p>
             </div>
             <div className="grid grid-cols-2 gap-2 p-3 bg-surface-alt rounded-lg font-mono text-sm">
@@ -112,10 +112,10 @@ export function BackupCodesPanel({ codes, onDone, doneLabel = 'Done' }: BackupCo
                 ))}
             </div>
             <div className="flex gap-2">
-                <button onClick={copyBackupCodes} className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary">
+                <button onClick={copyRecoveryCodes} className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary">
                     <Copy className="w-3.5 h-3.5" /> Copy
                 </button>
-                <button onClick={downloadBackupCodes} className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary">
+                <button onClick={downloadRecoveryCodes} className="flex items-center gap-1 px-3 py-1.5 text-sm border border-strong rounded-md hover:bg-surface-alt text-secondary">
                     <Download className="w-3.5 h-3.5" /> Download
                 </button>
             </div>

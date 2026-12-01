@@ -200,7 +200,6 @@ def liveness_states(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id.in_(ids),
-            AISystemRun.is_replay.is_(False),
         )
         .group_by(AISystemRun.ai_system_id)
         .all()
@@ -211,7 +210,6 @@ def liveness_states(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id.in_(ids),
-            AISystemRun.is_replay.is_(False),
             success_cond(AISystemRun),
         )
         .group_by(AISystemRun.ai_system_id)
@@ -224,7 +222,6 @@ def liveness_states(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id.in_(ids),
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= window_start,
         )
         .group_by(AISystemRun.ai_system_id)

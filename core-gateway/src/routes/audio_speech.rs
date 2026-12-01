@@ -47,6 +47,7 @@
 //! 6. Optionally persist via the Files API (`persist=true`).
 //! 7. Return the audio bytes.
 
+use crate::services::json_body::JsonBody;
 use axum::{
     Json, Router,
     extract::State,
@@ -54,19 +55,23 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use brutor_time::UtcDateTime;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 use crate::middleware::tenant::TenantContext;
 use crate::models::db::LlmModel;
 use crate::services::SharedState;
+use crate::services::llm_preflight::{
+    self,
+    chat_view::{MediaShape, ResponseFormat},
+};
 use crate::services::media_storage::{MediaKind, ObjectKey};
 use crate::services::multimodal_pipeline::{
-    MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate, multimodal_preflight,
-    record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -76,7 +81,7 @@ pub fn router() -> Router<SharedState> {
     Router::new().route("/", post(speech))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct SpeechRequest {
     model: String,
     voice: String,
@@ -97,6 +102,16 @@ struct SpeechRequest {
     chat_id: Option<String>,
 }
 
+/// What the policy attachments read of a speech request: the text to
+/// speak, and the parameters that shape the audio.
+impl MediaRequest for SpeechRequest {
+    const SHAPE: MediaShape = MediaShape {
+        prompt: "input",
+        prompt_required: true,
+        parameters: &["voice", "response_format", "speed"],
+    };
+}
+
 fn default_format() -> String {
     "mp3".into()
 }
@@ -104,27 +119,61 @@ fn default_speed() -> f32 {
     1.0
 }
 
+/// The route: a governed media response returns its run
+/// (`X-Brutor-Run-Id`), stamped here on whatever [`speech_in_run`] answers
+/// once its run is resolved.
 async fn speech(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut req): Json<SpeechRequest>,
+    body: JsonBody<SpeechRequest>,
+) -> Response {
+    let mut resolved = None;
+    let mut response = speech_in_run(
+        state.clone(),
+        client_addr,
+        headers,
+        tenant,
+        body,
+        &mut resolved,
+    )
+    .await;
+    if let Some((run, acting_group)) = resolved {
+        crate::services::run_identity::stamp(
+            &state,
+            response.headers_mut(),
+            &run,
+            acting_group.as_deref(),
+        )
+        .await;
+    }
+    response
+}
+
+/// [`speech`]'s work. Once the preflight resolves the request's run, it is
+/// left in `resolved` with the acting group, for the route to stamp.
+async fn speech_in_run(
+    state: SharedState,
+    client_addr: crate::routes::request::Caller,
+    headers: HeaderMap,
+    tenant: Option<axum::Extension<TenantContext>>,
+    JsonBody(mut req): JsonBody<SpeechRequest>,
+    resolved: &mut Option<(crate::services::run_identity::RunResolution, Option<String>)>,
 ) -> Response {
     let started = Instant::now();
-    let client_ip = client_addr.ip();
 
     let (tenant_id, user_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip.clone(),
+        &client_addr,
         crate::routes::request::Preflight::Follows,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // Canonical pipeline: auth + model resolve + group access +
@@ -132,27 +181,34 @@ async fn speech(
     // tenant's RPM/TPM/budget caps — `enforce_llm_quota` runs
     // inside `run_preflight`, so multimodal traffic now sees the
     // same caps as chat completions.
+    let model_name = req.model.clone();
     let mut pre = match multimodal_preflight(
         &state,
         &headers,
         &tenant_id,
-        &req.model,
+        &model_name,
         "audio_speech",
-        Some(req.input.as_str()),
-        client_ip.clone(),
-        |s, m| error_resp(s, m),
+        // Judged, and rewritten in place by a policy transform or an
+        // input-guardrail redaction: the upstream speaks what was judged.
+        &mut req,
+        // The approval is bound to the request as forwarded.
+        None,
+        &client_addr,
+        // Of the request as forwarded (a transform's included).
+        &|m: &crate::models::db::LlmModel, r: &SpeechRequest| {
+            m.cost_per_audio_char.unwrap_or(0.0) * r.input.chars().count() as f64
+        },
+        error_resp,
     )
     .await
     {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
-    // Honour the input guardrail's Redacted outcome — overwrite
-    // req.input so the TTS upstream synthesises the redacted text
-    // rather than the original (which may carry PII).
-    if let Some(redacted) = &pre.redacted_prompt {
-        req.input = redacted.clone();
-    }
+    *resolved = Some((
+        pre.run.clone(),
+        pre.target_group.as_ref().map(|g| g.id.clone()),
+    ));
 
     // Data residency. Block before any upstream
     // provider call (no gate acquired yet, so nothing to abandon).
@@ -165,7 +221,7 @@ async fn speech(
     .await
     {
         Ok(d) => d,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let model = std::sync::Arc::new(pre.model.clone());
@@ -176,7 +232,7 @@ async fn speech(
     // gate the chat handler runs.
     let gate_guard = match acquire_gate(&state, &pre).await {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let mut gate_guard = Some(gate_guard);
 
@@ -195,29 +251,29 @@ async fn speech(
             ),
         );
     }
-    if let Some(voices) = jsonb_string_array(&model.supported_voices) {
-        if !voices.iter().any(|v| v == &req.voice) {
-            abandon_gate(&mut gate_guard);
-            return error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "voice {:?} not in this model's whitelist {:?}",
-                    req.voice, voices
-                ),
-            );
-        }
+    if let Some(voices) = jsonb_string_array(&model.supported_voices)
+        && !voices.iter().any(|v| v == &req.voice)
+    {
+        abandon_gate(&mut gate_guard);
+        return error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "voice {:?} not in this model's whitelist {:?}",
+                req.voice, voices
+            ),
+        );
     }
-    if let Some(formats) = jsonb_string_array(&model.supported_audio_formats) {
-        if !formats.iter().any(|f| f == &req.response_format) {
-            abandon_gate(&mut gate_guard);
-            return error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "response_format {:?} not in this model's whitelist {:?}",
-                    req.response_format, formats
-                ),
-            );
-        }
+    if let Some(formats) = jsonb_string_array(&model.supported_audio_formats)
+        && !formats.iter().any(|f| f == &req.response_format)
+    {
+        abandon_gate(&mut gate_guard);
+        return error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "response_format {:?} not in this model's whitelist {:?}",
+                req.response_format, formats
+            ),
+        );
     }
     if !(0.25..=4.0).contains(&req.speed) {
         abandon_gate(&mut gate_guard);
@@ -294,7 +350,7 @@ async fn speech(
                     &state,
                     &headers,
                     "/v1/proxy/llm/audio/speech",
-                    &format!("quota: {reason}"),
+                    &reason,
                     error_resp,
                 );
             }
@@ -402,10 +458,49 @@ async fn speech(
         .unwrap_or(0.0);
     let mime = mime_for_format(&req.response_format);
 
+    // The policy attachments judge the answer before it is stored or
+    // returned. Audio carries no text: the view's content is null, so a
+    // transform can only leave it as it is.
+    if let Err(resp) = llm_preflight::judge_model_response(
+        &state,
+        &pre.refusal_scope(&headers, "/v1/proxy/llm/audio/speech"),
+        pre.attachments.as_ref(),
+        ResponseFormat::Textless,
+        &mut json!({}),
+        error_resp,
+    )
+    .await
+    {
+        record_multimodal_outcome(
+            &state,
+            &pre,
+            &MultimodalOutcome {
+                // The refusal row itself was written by the judgement; this
+                // row carries what the provider billed.
+                status_code: resp.status().as_u16(),
+                duration_ms: started.elapsed().as_millis() as f64,
+                success: false,
+                error: Some("policy attachment refusal"),
+                cost_usd: cost,
+                endpoint: "/v1/proxy/llm/audio/speech",
+                request_summary: None,
+                media_units: MediaUnitCounters {
+                    audio_chars: Some(req.input.chars().count() as i64),
+                    ..Default::default()
+                },
+                pii_detected: false,
+                residency: Some(&residency),
+            },
+            &headers,
+            gate_guard.take(),
+        );
+        return resp.into();
+    }
+
     // Optional persistence via the Files API.
     let mut file_id_header: Option<String> = None;
     if req.persist {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let file_id = format!("file_{}", ulid::Ulid::new());
         let ext = ext_for_format(&req.response_format);
         match ObjectKey::build(&tenant_id, MediaKind::AudioSpeech, &file_id, &ext, now) {
@@ -438,7 +533,7 @@ async fn speech(
                     .bind(&model.id)
                     .bind(&user_id)
                     .bind(now)
-                    .bind(now + ChronoDuration::days(DEFAULT_RETENTION_DAYS))
+                    .bind(now + brutor_time::days(DEFAULT_RETENTION_DAYS))
                     .execute(&state.db)
                     .await;
                     if res.is_ok() {
@@ -512,10 +607,10 @@ async fn speech(
     if let Ok(v) = HeaderValue::from_str(&mime) {
         resp_headers.insert("X-Brutor-Mime-Type", v);
     }
-    if let Some(fid) = file_id_header {
-        if let Ok(v) = HeaderValue::from_str(&fid) {
-            resp_headers.insert("X-Brutor-File-Id", v);
-        }
+    if let Some(fid) = file_id_header
+        && let Ok(v) = HeaderValue::from_str(&fid)
+    {
+        resp_headers.insert("X-Brutor-File-Id", v);
     }
     (StatusCode::OK, resp_headers, audio_bytes).into_response()
 }

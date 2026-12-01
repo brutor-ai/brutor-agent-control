@@ -31,8 +31,11 @@ const _client = {
     addAgentMembership: vi.fn(),
     removeAgentMembership: vi.fn(),
     listAgentReleases: mockReleases,
+    // The certificate denials of a stored identity, listed in its dialog.
+    listCertificateDenials: () => Promise.resolve({ denials: [], total: 0 }),
 };
 const _fetchTree = vi.fn().mockResolvedValue({ tree: [] });
+vi.mock('../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
 vi.mock('../hooks/useGateway', () => ({
     useGateway: () => ({ gatewayClient: _client, fetchGroupHierarchyTree: _fetchTree }),
 }));
@@ -238,7 +241,8 @@ describe('deep link a2a-identities:<id>:implementation', () => {
         render(<AgentIdentitiesResourceTab initialAgentId="agent-1" initialSection="implementation" />);
         expect(await screen.findByTestId('agent-implementation')).toBeInTheDocument();
         expect(screen.getByText(/Edit Agent Identity — screening-bot/)).toBeInTheDocument();
-        expect(scroll).toHaveBeenCalled();
+        // The scroll runs in an effect after the section first renders.
+        await waitFor(() => expect(scroll).toHaveBeenCalled());
         // Closing it does not reopen it.
         fireEvent.click(screen.getByText('Cancel'));
         await waitFor(() => expect(screen.queryByTestId('agent-implementation')).toBeNull());

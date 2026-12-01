@@ -8,6 +8,9 @@ Complete and updated version with aligned response structures
 """
 
 from typing import Any, Dict, List, Literal, Optional, Union
+
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, status
@@ -36,6 +39,7 @@ from app.api.v1.models.admin.proxy_log import (
 )
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
+from app.services.proxy_signing import PruneSealError
 from app.services.proxy_log_service import UnifiedProxyLogService
 from app.services.admin_export import (
     PROXY_LOG_CSV_HEADERS,
@@ -115,6 +119,16 @@ def log_query_arguments(body: LogQueryRequest) -> Dict[str, Any]:
         sort_order=body.sort_order,
     )
 
+
+
+class TraceListPage(BrutorModel):
+    """One page of the traces, the latest first."""
+
+    tenant_id: Optional[str] = None
+    total: int = Field(description="Every trace matching, not only this page's.")
+    limit: int
+    offset: int
+    traces: List[Dict[str, Any]]
 
 def create_unified_proxy_logs_admin_router(
         logger: BrutorLogger,
@@ -852,6 +866,18 @@ def create_unified_proxy_logs_admin_router(
 
         except HTTPException:
             raise
+        except PruneSealError as e:
+            # Nothing was deleted: the rows go only with a sealed declaration.
+            db.rollback()
+            logger.warning("Log cleanup not done: the prune could not be sealed", context={
+                "admin_id": admin_id,
+                "error": str(e)
+            })
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"No logs were deleted: the Core Gateway did not seal the prune record ({e})",
+                headers={"Retry-After": "30"},
+            )
         except Exception as e:
             logger.error("Failed to cleanup logs", context={
                 "admin_id": admin_id,
@@ -882,6 +908,7 @@ def create_unified_proxy_logs_admin_router(
 
     @router.get(
         "/traces",
+        response_model=TraceListPage,
         summary="List recent traces",
         description=(
             "Paginated list of distinct `root_task_id` values matching "
@@ -1144,26 +1171,29 @@ def create_unified_proxy_logs_admin_router(
     @router.get(
         "/health",
         summary="Get logging system health",
-        description="Check if the unified logging system is operational (public endpoint)"
+        description=(
+            "Whether the logging system answers (public endpoint): the status "
+            "and a timestamp, never a count or any figure of what was logged"
+        ),
     )
     def get_health(db: Session = Depends(get_db)):
-        """Get logging system health status"""
+        """The logging system's status: `healthy` or `unhealthy`, nothing else."""
         try:
             health = block_on(log_service.get_system_health(db=db))
-
-            # Ensure timestamp is included
-            if isinstance(health, dict) and 'timestamp' not in health:
-                health['timestamp'] = datetime.now(timezone.utc).isoformat()
-
-            return health
+            status_ = health.get("status") if isinstance(health, dict) else None
+            if status_ not in ("healthy", "unhealthy"):
+                status_ = "unhealthy"
         except Exception as e:
             logger.error("Health check failed", context={
                 "error": str(e)
             }, exc_info=True)
-            return {
-                "status": "unhealthy",
-                "error": str(e),
-                "timestamp": datetime.now(timezone.utc).isoformat()
-            }
+            # Public (liveness): the status only, the cause in the log.
+            status_ = "unhealthy"
+        # Built here, field by field: whatever a service returns, nothing
+        # but the status leaves.
+        return {
+            "status": status_,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
 
     return router

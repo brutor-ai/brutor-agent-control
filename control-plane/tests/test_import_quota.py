@@ -26,11 +26,11 @@ import io
 import os
 import zipfile
 
+import json
+
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin import agent_cards as agent_cards_module
@@ -185,15 +185,13 @@ def test_a_skill_zip_past_the_quota_is_reported_as_refused_and_the_others_are_im
 def _discovered(name):
     return {
         "skill_path": f"skills/{name}/SKILL.md",
-        "name": name,
-        "description": f"The {name} skill",
-        "skill_md_body": f"# {name}\n",
+        "skill_md": f"---\nname: {name}\ndescription: The {name} skill\n---\n# {name}\n",
     }
 
 
 def test_a_skill_source_ingest_past_the_quota_skips_the_new_skill_and_keeps_the_others(h):
     _quota(h, max_agent_skills=2)
-    payload = {"commit_sha": "abc1234", "discovered": [_discovered(n) for n in ("alpha", "beta", "gamma")]}
+    payload = {"commit_sha": "a" * 40, "discovered": [_discovered(n) for n in ("alpha", "beta", "gamma")]}
     r = h.client.post("/v1/admin/skill-sources/sks-1/sync-ingest", json=payload, headers=h.headers())
     assert r.status_code == 200, r.text
     summary = r.json()
@@ -207,7 +205,7 @@ def test_a_skill_source_ingest_past_the_quota_skips_the_new_skill_and_keeps_the_
         assert {skill.name for skill in s.query(AgentSkill).filter(AgentSkill.tenant_id == "t1")} == {"alpha", "beta"}
 
     # A second sync at the quota: the skills that exist are not creations.
-    payload["commit_sha"] = "def5678"
+    payload["commit_sha"] = "b" * 40
     r = h.client.post("/v1/admin/skill-sources/sks-1/sync-ingest", json=payload, headers=h.headers())
     assert r.status_code == 200, r.text
     assert (r.json()["created"], r.json()["unchanged"], r.json()["skipped"]) == (0, 2, 1)
@@ -217,7 +215,11 @@ def test_a_skill_source_ingest_past_the_quota_skips_the_new_skill_and_keeps_the_
 
 
 def _card(name):
-    return {"name": name, "description": f"The {name} agent", "version": "1.0.0", "capabilities": [{"name": "do"}]}
+    return {"name": name, "description": f"The {name} agent", "version": "1.0.0",
+            "supportedInterfaces": [{"url": f"https://{name}.example/a2a", "protocolBinding": "JSONRPC",
+                                     "protocolVersion": "1.0"}],
+            "capabilities": {}, "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
+            "skills": [{"id": "do", "name": "do", "description": "Does it", "tags": ["t"]}]}
 
 
 @pytest.fixture()
@@ -226,7 +228,8 @@ def remote_cards(monkeypatch):
 
     async def fetch(source_url, timeout_secs):
         name = source_url.split("//", 1)[1].split(".", 1)[0]
-        return _card(name), f"{source_url}/.well-known/agent-card.json"
+        card = _card(name)
+        return card, f"{source_url}/.well-known/agent-card.json", json.dumps(card).encode()
 
     monkeypatch.setattr(agent_cards_module, "_fetch_well_known_card", fetch)
 

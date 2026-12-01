@@ -89,6 +89,25 @@ def describe(db: Session, group: Any) -> Dict[str, Any]:
         "effective_source": source,
         "min_seconds": MIN_SECONDS,
         "max_seconds": MAX_SECONDS,
+        **reminders(db, group),
+    }
+
+
+def reminders(db: Session, group: Any) -> Dict[str, Any]:
+    """What this group states for the reminder and the escalation of its
+    holds, and what a hold raised for it gets."""
+    from app.database.models.tenant import Tenant
+    from app.services.approval_reminders import shares_for
+
+    tenant = db.query(Tenant).filter(Tenant.id == group.tenant_id).first()
+    shares = shares_for(group, tenant)
+    return {
+        "approval_reminder_percent": group.approval_reminder_percent,
+        "approval_escalation_percent": group.approval_escalation_percent,
+        "effective_reminder_percent": shares.reminder,
+        "effective_reminder_source": shares.reminder_source,
+        "effective_escalation_percent": shares.escalation,
+        "effective_escalation_source": shares.escalation_source,
     }
 
 

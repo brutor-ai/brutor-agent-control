@@ -23,18 +23,35 @@ import {
     XCircle,
     Info,
     Shield,
-    RefreshCw
+    RefreshCw,
+    RotateCw,
+    Network
 } from 'lucide-react';
 import { ResourceGroup, GroupAPIKey, GroupAPIKeyUsageResponse } from '../../../lib/groupTypes';
 import { useGateway } from '../../../hooks/useGateway';
-import CreateGroupKeyModal from './CreateGroupKeyModal';
+import CreateGroupKeyModal, { AllowedCidrsField } from './CreateGroupKeyModal';
+import RotateKeyModal from './RotateKeyModal';
+import SecretShownOnceModal from '../../common/SecretShownOnceModal';
 import { useConfirm } from '../../common/ConfirmationDialog';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground, runUserAction } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
 import { useAuth } from '../../../hooks/useAuth';
-import { IDENTITY_POLICY_READ, keyStanding, LEVEL_LABELS, type IdentityPolicyResponse, type KeyStanding } from '../../../lib/identityPolicy';
+import {
+    ATTRIBUTION_MEANING,
+    IDENTITY_POLICY_READ,
+    NETWORK_CLASS_LABELS,
+    keyMintRefusal,
+    keyNetworkOf,
+    keyStanding,
+    LEVEL_LABELS,
+    levelBadgeText,
+    parseAllowedCidrsInput,
+    validateAllowedCidrs,
+    type IdentityPolicyResponse,
+    type KeyStanding,
+} from '../../../lib/identityPolicy';
 
 /** What the gateway does with a usable key under the group's identity policy, when it is not simply accepted. */
 function standingText(standing: KeyStanding, governed: boolean): string | null {
@@ -46,15 +63,28 @@ function standingText(standing: KeyStanding, governed: boolean): string | null {
         case 'below_policy':
             return `Served but recorded below policy (requires ${LEVEL_LABELS[standing.required]})` + (governed ? '; promotion will refuse this key.' : '.');
         case 'refused_after_promotion':
-            return 'Promotion will refuse this key: an AI System in production requires workload identity.';
+            return standing.level === 'bound_key'
+                ? 'Promotion will refuse this key unless the AI System is granted a gate exception or the tenant accepts network-bound keys in production.'
+                : 'Promotion will refuse this key: an AI System in production requires workload identity.';
     }
+}
+
+/** The networks dialog of one key: what is typed, and the Control Plane's refusal. */
+interface NetworksEdit {
+    key: GroupAPIKey;
+    text: string;
+    error: string | null;
+    saving: boolean;
 }
 
 interface Props {
     group: ResourceGroup;
+    /** Open this group's Governance → Identity, where its identity policy
+     *  and its gate exceptions are: the way out of a key warning. */
+    onOpenIdentity?: () => void;
 }
 
-const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
+const GroupAPIKeysTab: React.FC<Props> = ({ group, onOpenIdentity }) => {
     const { gatewayClient, fetchGroupAPIKeys, fetchGroupAPIKeyUsage, revokeAPIKey, enableAPIKey, disableAPIKey } = useGateway();
     const { hasPermission } = useAuth();
     const canReadIdentity = hasPermission(IDENTITY_POLICY_READ);
@@ -73,6 +103,8 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
     const [newlyCreatedKey, setNewlyCreatedKey] = useState<any | null>(null);
     const [showNewKeyModal, setShowNewKeyModal] = useState(false);
     const [showInfoModal, setShowInfoModal] = useState(false);
+    const [rotatingKey, setRotatingKey] = useState<GroupAPIKey | null>(null);
+    const [networksEdit, setNetworksEdit] = useState<NetworksEdit | null>(null);
 
     useEffect(() => {
         runBackground(loadKeys(), 'keys');
@@ -159,6 +191,17 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
             setError(errorMessage(err, 'Failed to revoke key'));
         } finally {
             setActioningKey(null);
+        }
+    };
+
+    const saveNetworks = async (edit: NetworksEdit) => {
+        setNetworksEdit({ ...edit, saving: true, error: null });
+        try {
+            await gatewayClient.updateGroupAPIKeyNetworks(edit.key.id, parseAllowedCidrsInput(edit.text));
+            setNetworksEdit(null);
+            await loadKeys();
+        } catch (err) {
+            setNetworksEdit({ ...edit, saving: false, error: keyMintRefusal(err, group.id)?.text ?? errorMessage(err, 'The networks were not saved') });
         }
     };
 
@@ -316,6 +359,8 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                             </thead>
                             <tbody className="bg-surface divide-y divide-default">
                             {filteredKeys.map((key) => {
+                                const network = keyNetworkOf(key);
+                                const rotatable = !key.revoked && !key.is_expired && key.enabled && network.rotation_overlap_until === null;
                                 return (
                                     <tr key={key.id} className="hover:bg-surface-alt transition-colors">
                                         {/* Name + ID */}
@@ -408,22 +453,45 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                                             )}
                                         </td>
 
-                                        {/* Credential level, and the key's standing under the identity policy */}
+                                        {/* Credential level, its networks, and the key's standing under the identity policy */}
                                         <td className="px-6 py-4">
                                             <span
                                                 className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono font-medium bg-surface-alt text-secondary"
-                                                title="Every API key is credential level key"
+                                                title={
+                                                    network.reachable_level === 'bound_key'
+                                                        ? ATTRIBUTION_MEANING.network
+                                                        : 'A key that works from anywhere is level key: bind it to networks and give it an expiry to reach bound_key'
+                                                }
                                                 data-testid={`key-level-${key.id}`}
                                             >
-                                                key
+                                                {levelBadgeText(network.reachable_level)}
                                             </span>
+                                            {network.allowed_cidrs && (
+                                                <div className="mt-1 text-xs text-muted font-mono max-w-xs whitespace-normal break-all" data-testid={`key-networks-${key.id}`}>
+                                                    {network.allowed_cidrs.join(', ')}
+                                                </div>
+                                            )}
                                             {(() => {
                                                 if (!identity || key.revoked || key.is_expired) return null;
-                                                const text = standingText(keyStanding(identity, key.scope), identity.attributed_to_ai_system);
+                                                const text = standingText(keyStanding(identity, key.scope, network.reachable_level), identity.attributed_to_ai_system);
                                                 return text ? (
                                                     <div className="mt-1 flex items-start gap-1 text-xs text-amber-700 max-w-xs whitespace-normal" data-testid={`key-warning-${key.id}`}>
                                                         <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
-                                                        <span>{text}</span>
+                                                        <span>
+                                                            {text}
+                                                            {onOpenIdentity && (
+                                                                <>
+                                                                    {' '}
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={onOpenIdentity}
+                                                                        className="underline hover:text-amber-900"
+                                                                    >
+                                                                        Governance → Identity
+                                                                    </button>
+                                                                </>
+                                                            )}
+                                                        </span>
                                                     </div>
                                                 ) : null;
                                             })()}
@@ -440,6 +508,17 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                                             <div className="text-xs text-muted">
                                                 {key.usage_count} {key.usage_count === 1 ? 'request' : 'requests'}
                                             </div>
+                                            {network.last_used_ip && (
+                                                <div className="text-xs text-muted font-mono" title="The client address of the last call, and its network" data-testid={`key-last-network-${key.id}`}>
+                                                    {network.last_used_ip}
+                                                    {network.last_used_network ? ` (${network.last_used_network})` : ''}
+                                                    {network.last_used_network_class && (
+                                                        <span className="ml-1 font-sans" data-testid={`key-last-network-class-${key.id}`}>
+                                                            · {NETWORK_CLASS_LABELS[network.last_used_network_class]}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            )}
                                         </td>
 
                                         {/* Expires */}
@@ -451,6 +530,11 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                                                         {key.is_expired && (
                                                             <div className="text-xs text-red-600 font-medium mt-0.5">
                                                                 Expired
+                                                            </div>
+                                                        )}
+                                                        {network.rotation_overlap_until && !key.is_expired && (
+                                                            <div className="text-xs text-amber-700 mt-0.5" data-testid={`key-rotating-${key.id}`}>
+                                                                expires at {new Date(network.rotation_overlap_until).toLocaleString()} (rotating)
                                                             </div>
                                                         )}
                                                     </>
@@ -465,6 +549,22 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                                             <div className="flex items-center justify-end space-x-2">
                                                 {!key.revoked && (
                                                     <>
+                                                        <button
+                                                            onClick={() => setNetworksEdit({ key, text: (network.allowed_cidrs ?? []).join('\n'), error: null, saving: false })}
+                                                            className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded-lg transition-colors"
+                                                            title="Edit allowed networks"
+                                                        >
+                                                            <Network className="w-4 h-4" />
+                                                        </button>
+                                                        {rotatable && (
+                                                            <button
+                                                                onClick={() => setRotatingKey(key)}
+                                                                className="p-2 text-secondary hover:text-default hover:bg-surface-raised rounded-lg transition-colors"
+                                                                title="Rotate key"
+                                                            >
+                                                                <RotateCw className="w-4 h-4" />
+                                                            </button>
+                                                        )}
                                                         <button
                                                             onClick={asyncHandler(() => handleToggleEnabled(key), 'click')}
                                                             disabled={actioningKey === key.id}
@@ -546,6 +646,7 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
             {showCreateModal && (
                 <CreateGroupKeyModal
                     group={group}
+                    identity={identity}
                     onClose={() => setShowCreateModal(false)}
                     onKeyCreated={(key) => {
                         setNewlyCreatedKey(key);
@@ -556,116 +657,89 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                 />
             )}
 
-            {/* Newly Created Key Modal */}
-            {showNewKeyModal && newlyCreatedKey && (
-                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[60]">
-                    <div className="bg-surface rounded-lg shadow-xl max-w-2xl w-full mx-4">
-                        {/* Header */}
-                        <div className="flex items-start justify-between p-6 border-b border-default">
-                            <div className="flex items-start space-x-3">
-                                <div className="flex-shrink-0 w-10 h-10 bg-surface-alt rounded-lg flex items-center justify-center">
-                                    <CheckCircle className="w-6 h-6 text-green-600" />
-                                </div>
-                                <div>
-                                    <h3 className="text-lg font-semibold text-default">
-                                        API Key Created Successfully
-                                    </h3>
-                                    <p className="text-sm text-secondary mt-1">
-                                        {newlyCreatedKey.name}
-                                    </p>
-                                </div>
-                            </div>
-                            <button
-                                onClick={() => {
-                                    setShowNewKeyModal(false);
-                                    setNewlyCreatedKey(null);
-                                }}
-                                className="text-muted hover:text-secondary transition-colors"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
+            {/* Rotate a key: the successor's secret is shown in the dialog, once */}
+            {rotatingKey && (
+                <RotateKeyModal
+                    apiKey={rotatingKey}
+                    onClose={() => setRotatingKey(null)}
+                    onRotated={() => {
+                        runBackground(loadKeys(), 'keys');
+                        runBackground(loadUsage(), 'usage');
+                    }}
+                />
+            )}
 
-                        {/* Body */}
-                        <div className="p-6 space-y-4">
-                            {/* Warning */}
-                            <div className="flex items-start space-x-3 p-4 bg-surface-alt border border-default rounded-lg">
-                                <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
-                                <div>
-                                    <p className="text-sm font-medium text-amber-900">
-                                        Save this key now!
-                                    </p>
-                                    <p className="text-sm text-amber-700 mt-1">
-                                        This is the only time you'll be able to see the full key. Make sure to copy and store it securely.
-                                    </p>
+            {/* The networks a key may be used from */}
+            {networksEdit && (() => {
+                const cidrs = parseAllowedCidrsInput(networksEdit.text);
+                const problems = cidrs ? validateAllowedCidrs(cidrs) : [];
+                return (
+                    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[60]" role="dialog" aria-label={`Networks of ${networksEdit.key.name}`}>
+                        <div className="bg-surface rounded-lg shadow-xl max-w-lg w-full mx-4 p-6 space-y-4">
+                            <h3 className="text-lg font-semibold text-default">Allowed networks of {networksEdit.key.name}</h3>
+                            {networksEdit.error && (
+                                <div className="flex items-start gap-2 p-3 border border-default rounded-lg bg-surface-alt text-sm text-red-700">
+                                    <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                                    <span>{networksEdit.error}</span>
                                 </div>
+                            )}
+                            <AllowedCidrsField
+                                id="edit-key-cidrs"
+                                value={networksEdit.text}
+                                onChange={(text) => setNetworksEdit({ ...networksEdit, text, error: null })}
+                                problems={problems}
+                            />
+                            <div className="flex justify-end gap-2">
+                                <button type="button" onClick={() => setNetworksEdit(null)} className="px-4 py-2 border border-strong text-secondary rounded-lg text-sm">
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={networksEdit.saving || problems.length > 0}
+                                    onClick={asyncHandler(() => saveNetworks(networksEdit), 'save key networks')}
+                                    className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 text-sm disabled:opacity-50"
+                                >
+                                    Save networks
+                                </button>
                             </div>
-
-                            {/* Key Display */}
-                            <div>
-                                <label className="block text-sm font-medium text-secondary mb-2">
-                                    Your API Key
-                                </label>
-                                <div className="flex items-center space-x-2">
-                                    <div className="flex-1 px-4 py-3 bg-surface-alt border border-strong rounded-lg min-h-0 min-w-0">
-                                        <code className="text-sm text-default font-mono break-all">
-                                            {newlyCreatedKey.key_value || newlyCreatedKey.full_key || newlyCreatedKey.key}
-                                        </code>
-                                    </div>
-                                    <button
-                                        onClick={() => copyToClipboard('new', newlyCreatedKey.key_value || newlyCreatedKey.full_key || newlyCreatedKey.key)}
-                                        className="px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors flex items-center space-x-2 flex-shrink-0"
-                                    >
-                                        {copiedKey === 'new' ? (
-                                            <>
-                                                <Check className="w-4 h-4" />
-                                                <span className="text-sm font-medium">Copied!</span>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <Copy className="w-4 h-4" />
-                                                <span className="text-sm font-medium">Copy</span>
-                                            </>
-                                        )}
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Key Details */}
-                            <div className="grid grid-cols-2 gap-4 pt-4 border-t border-default">
-                                <div>
-                                    <p className="text-xs text-muted uppercase tracking-wide mb-1">Key Prefix</p>
-                                    <code className="text-sm text-default font-mono">{newlyCreatedKey.key_prefix}</code>
-                                </div>
-                                <div>
-                                    <p className="text-xs text-muted uppercase tracking-wide mb-1">Access Mode</p>
-                                    <p className="text-sm text-default">
-                                        {newlyCreatedKey.access_mode === 'user' ? 'User-Specific' : 'Shared Access'}
-                                    </p>
-                                </div>
-                                {newlyCreatedKey.user_email && (
-                                    <div className="col-span-2">
-                                        <p className="text-xs text-muted uppercase tracking-wide mb-1">User</p>
-                                        <p className="text-sm text-default">{newlyCreatedKey.user_email}</p>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-
-                        {/* Footer */}
-                        <div className="flex items-center justify-end space-x-3 px-6 py-4 bg-surface-alt border-t border-default rounded-b-lg">
-                            <button
-                                onClick={() => {
-                                    setShowNewKeyModal(false);
-                                    setNewlyCreatedKey(null);
-                                }}
-                                className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors font-medium"
-                            >
-                                Done
-                            </button>
                         </div>
                     </div>
-                </div>
+                );
+            })()}
+
+            {/* Newly Created Key Modal */}
+            {showNewKeyModal && newlyCreatedKey && (
+                <SecretShownOnceModal
+                    title="API Key Created Successfully"
+                    subtitle={newlyCreatedKey.name}
+                    label="Your API Key"
+                    secret={newlyCreatedKey.key_value || newlyCreatedKey.full_key || newlyCreatedKey.key}
+                    testId="new-key-secret"
+                    onClose={() => {
+                        // The secret leaves the screen with the dialog.
+                        setShowNewKeyModal(false);
+                        setNewlyCreatedKey(null);
+                    }}
+                >
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <p className="text-xs text-muted uppercase tracking-wide mb-1">Key Prefix</p>
+                            <code className="text-sm text-default font-mono">{newlyCreatedKey.key_prefix}</code>
+                        </div>
+                        <div>
+                            <p className="text-xs text-muted uppercase tracking-wide mb-1">Access Mode</p>
+                            <p className="text-sm text-default">
+                                {newlyCreatedKey.access_mode === 'user' ? 'User-Specific' : 'Shared Access'}
+                            </p>
+                        </div>
+                        {newlyCreatedKey.user_email && (
+                            <div className="col-span-2">
+                                <p className="text-xs text-muted uppercase tracking-wide mb-1">User</p>
+                                <p className="text-sm text-default">{newlyCreatedKey.user_email}</p>
+                            </div>
+                        )}
+                    </div>
+                </SecretShownOnceModal>
             )}
 
             {/* Info Modal */}
@@ -713,15 +787,15 @@ const GroupAPIKeysTab: React.FC<Props> = ({ group }) => {
                                             <ul className="space-y-2 text-primary">
                                                 <li className="flex items-start">
                                                     <CheckCircle className="w-4 h-4 text-primary mr-2 flex-shrink-0 mt-0.5" />
-                                                    <span>Can be used by all members of this group and descendant groups</span>
+                                                    <span>Acts in this group only: child groups do not inherit it, and their callers need a key of their own group</span>
                                                 </li>
                                                 <li className="flex items-start">
                                                     <CheckCircle className="w-4 h-4 text-primary mr-2 flex-shrink-0 mt-0.5" />
-                                                    <span>Usage is tracked per user for accountability and auditing</span>
+                                                    <span>Takes this group&apos;s models, tools, guardrails and limits</span>
                                                 </li>
                                                 <li className="flex items-start">
                                                     <CheckCircle className="w-4 h-4 text-primary mr-2 flex-shrink-0 mt-0.5" />
-                                                    <span>Access permissions follow the group hierarchy</span>
+                                                    <span>Every call is recorded against the key; a user-specific key&apos;s calls are attributed to its user</span>
                                                 </li>
                                             </ul>
                                         </div>

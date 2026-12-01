@@ -25,7 +25,9 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
+
+use crate::services::risk_tier::is_high_risk_tier;
 
 use super::{
     JS_DIVERGENCE_THRESHOLD, MIN_ABSOLUTE_RATE_CHANGE, PAGE_HINKLEY_DELTA, PAGE_HINKLEY_THRESHOLD,
@@ -61,6 +63,9 @@ pub struct ImpactContext {
     pub autonomy_level: Option<String>,
     /// EU AI Act tier from the AI System's resource group.
     pub risk_tier: Option<String>,
+    /// The AI System's compliance profile framework blocks, read with
+    /// `risk_tier` (Korea's classification lives there).
+    pub frameworks: Option<serde_json::Value>,
     /// Whether the system holds grants that can change the world.
     pub has_side_effecting_grants: bool,
 }
@@ -266,10 +271,7 @@ pub fn grade(effect: f64, metric_key: &str, impact: &ImpactContext) -> &'static 
         score *= 1.6;
     }
 
-    if matches!(
-        impact.risk_tier.as_deref(),
-        Some("high") | Some("unacceptable")
-    ) {
+    if is_high_risk_tier(impact.risk_tier.as_deref(), impact.frameworks.as_ref()) {
         score *= 1.5;
     }
 
@@ -323,7 +325,7 @@ pub fn correlated_metric_names(detections: &[Detection], exclude: &str) -> Vec<S
 }
 
 /// Map a change-point index back to a timestamp.
-pub fn change_point_time(starts: &[DateTime<Utc>], index: Option<usize>) -> Option<DateTime<Utc>> {
+pub fn change_point_time(starts: &[UtcDateTime], index: Option<usize>) -> Option<UtcDateTime> {
     index.and_then(|i| starts.get(i).copied())
 }
 
@@ -397,7 +399,7 @@ mod tests {
     #[test]
     fn a_sustained_step_change_is_drift() {
         let mut series = vec![5.0; 100];
-        series.extend(std::iter::repeat(25.0).take(100));
+        series.extend(std::iter::repeat_n(25.0, 100));
         let d = detect_continuous(
             metric::ACTION_COUNT,
             &ready(5.0, 1.0),
@@ -435,7 +437,7 @@ mod tests {
     #[test]
     fn a_drop_is_drift_as_much_as_a_rise() {
         let mut series = vec![50.0; 100];
-        series.extend(std::iter::repeat(5.0).take(100));
+        series.extend(std::iter::repeat_n(5.0, 100));
         let d = detect_continuous(
             metric::ACTION_COUNT,
             &ready(50.0, 2.0),
@@ -454,9 +456,8 @@ mod tests {
         // change point anywhere in it. Before the trend series existed this
         // detected nothing, and a permanently drifted system reported clean
         // — the exact opposite of the guarantee this phase sells.
-        let trend: Vec<f64> = std::iter::repeat(5.0)
-            .take(100)
-            .chain(std::iter::repeat(30.0).take(100))
+        let trend: Vec<f64> = std::iter::repeat_n(5.0, 100)
+            .chain(std::iter::repeat_n(30.0, 100))
             .collect();
         let observed = vec![30.0; 20]; // the last 24h, entirely post-change
 
@@ -484,10 +485,9 @@ mod tests {
         // A change that has already reverted must not keep alerting: the
         // trend still contains the excursion, but "is it different *now*"
         // is answered by the observation window alone.
-        let trend: Vec<f64> = std::iter::repeat(5.0)
-            .take(60)
-            .chain(std::iter::repeat(40.0).take(60))
-            .chain(std::iter::repeat(5.0).take(60))
+        let trend: Vec<f64> = std::iter::repeat_n(5.0, 60)
+            .chain(std::iter::repeat_n(40.0, 60))
+            .chain(std::iter::repeat_n(5.0, 60))
             .collect();
         let observed = vec![5.0; 20]; // back to normal
 
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn cost_drift_is_classified_as_cost() {
         let mut series = vec![0.01; 100];
-        series.extend(std::iter::repeat(0.5).take(100));
+        series.extend(std::iter::repeat_n(0.5, 100));
         let d = detect_continuous(
             metric::COST_PER_RUN,
             &ready(0.01, 0.002),

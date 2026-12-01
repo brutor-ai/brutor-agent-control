@@ -181,10 +181,13 @@ class LLMAccessService:
         if not group_ids:
             return []
 
+        # Active groups only, as the gateway weighs them: an inactive group
+        # grants nothing.
         return db.query(ResourceGroup).filter(
             and_(
                 ResourceGroup.tenant_id == tenant_id,
-                ResourceGroup.id.in_(group_ids)
+                ResourceGroup.id.in_(group_ids),
+                ResourceGroup.is_active == True,  # noqa: E712 — SQLAlchemy needs ==
             )
         ).all()
 
@@ -347,9 +350,9 @@ class LLMAccessService:
         - Uses ResourceGroup.get_effective_llm_models() which includes inherited models
         - If user is in child group, they get parent group's models too
 
-        All models are assigned to resource groups (at minimum the 'Default' group). Users access
-        models through their group memberships. All users belong to the Default
-        group, which replaces the old "global/no-group" concept.
+        Models are denied by default: a user reaches only the models bound to
+        their active groups or to an ancestor each inherits from (the
+        gateway's chain). A user whose groups hold no model reaches none.
 
         Args:
             db: Database session
@@ -379,7 +382,6 @@ class LLMAccessService:
         accessible_models_dict = {}  # Use dict to avoid duplicates
 
         # Get models from each group (includes inherited from parents)
-        # The Default group ensures all default models are accessible to all users
         for group in user_groups:
             effective_models = group.get_effective_llm_models()
             for model in effective_models:

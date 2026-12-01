@@ -15,6 +15,7 @@
 // - Group concurrency uses Redis INCR/DECR for cross-pod slot tracking.
 // - Latency, response cache, and tool call counters stay per-pod only.
 
+use crate::services::cache::usage_state::store::StoreConn;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +38,12 @@ pub struct RouterState {
     /// Per-model (or group) active request count for least-busy routing
     active_requests: DashMap<String, AtomicI64>,
     /// Optional Redis connection for cross-pod state sharing
-    redis: Option<redis::aio::ConnectionManager>,
+    redis: Option<StoreConn>,
+    /// The clock of the per-minute RPM and TPM windows (Unix seconds): `0`
+    /// reads the system clock; anything else is a time a test pinned with
+    /// [`RouterState::pin_rate_window_clock`], so the window it counts in
+    /// cannot roll over under it.
+    rate_clock_pinned_secs: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +68,7 @@ struct LatencyEntry {
 }
 
 impl RouterState {
-    pub fn new(redis: Option<redis::aio::ConnectionManager>) -> Self {
+    pub fn new(redis: Option<StoreConn>) -> Self {
         if redis.is_none() {
             tracing::warn!(
                 "Redis not configured for RouterState — rate limits and cooldowns are per-pod only. \
@@ -76,6 +82,7 @@ impl RouterState {
             latency_tracker: DashMap::new(),
             active_requests: DashMap::new(),
             redis,
+            rate_clock_pinned_secs: AtomicU64::new(0),
         }
     }
 
@@ -190,6 +197,13 @@ impl RouterState {
         self.redis_set_ex(redis_key, "1".to_string(), ttl_secs);
     }
 
+    /// End a model's cooldown on this replica (an operator's release; the
+    /// shared `cooldown:<model>` key is dropped with the release's other
+    /// keys). Returns whether this replica held one.
+    pub fn clear_cooldown(&self, model_id: &str) -> bool {
+        self.cooldowns.remove(model_id).is_some()
+    }
+
     /// Check if a model is currently in cooldown.
     /// Reads from local DashMap only (fast path).
     pub fn is_cooled_down(&self, model_id: &str) -> bool {
@@ -202,10 +216,10 @@ impl RouterState {
     /// Reads from local DashMap only.
     pub fn cooldown_remaining(&self, model_id: &str) -> Option<Duration> {
         if let Some(entry) = self.cooldowns.get(model_id) {
-            if let Some(left) = entry.duration.checked_sub(entry.started_at.elapsed()) {
-                if !left.is_zero() {
-                    return Some(left);
-                }
+            if let Some(left) = entry.duration.checked_sub(entry.started_at.elapsed())
+                && !left.is_zero()
+            {
+                return Some(left);
             }
             // Expired — remove it
             drop(entry);
@@ -216,12 +230,8 @@ impl RouterState {
 
     /// Seconds until the minute the per-model RPM and TPM counters are kept
     /// in ends (1 to 60): when a member that used up its rate counts anew.
-    pub fn seconds_until_rate_window_ends() -> u64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        60 - now % 60
+    pub fn seconds_until_rate_window_ends(&self) -> u64 {
+        60 - self.rate_clock_secs() % 60
     }
 
     /// Async cooldown check that also consults Redis.
@@ -281,22 +291,45 @@ impl RouterState {
     }
 
     // =========================================================================
-    // RPM / TPM rate limiting (1-minute sliding windows)
+    // RPM / TPM rate limiting (fixed 1-minute windows)
     // =========================================================================
 
-    fn current_minute_key() -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+    // The windows are fixed, one per UTC minute: a counter belongs to the
+    // minute it was incremented in, and a member at its rate counts anew
+    // when the next minute starts (`seconds_until_rate_window_ends`).
+
+    /// The windows' clock (Unix seconds): the system clock, or the time a
+    /// test pinned.
+    fn rate_clock_secs(&self) -> u64 {
+        match self.rate_clock_pinned_secs.load(Ordering::Relaxed) {
+            0 => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            pinned => pinned,
+        }
+    }
+
+    /// Pin the clock of the RPM and TPM windows at `unix_secs` (`None`: the
+    /// system clock again). For tests that count in one window and must not
+    /// see it roll over between the counting and the check. The epoch
+    /// itself (`Some(0)`) is the one time that cannot be pinned.
+    #[doc(hidden)]
+    pub fn pin_rate_window_clock(&self, unix_secs: Option<u64>) {
+        assert_ne!(unix_secs, Some(0), "the epoch cannot be pinned");
+        self.rate_clock_pinned_secs
+            .store(unix_secs.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    fn current_minute_key(&self) -> String {
         // minute-level granularity
-        format!("{}", now / 60)
+        format!("{}", self.rate_clock_secs() / 60)
     }
 
     /// Increment RPM counter for a model. Returns the new count.
     /// Also increments the Redis counter (fire-and-forget) for cross-pod aggregation.
     pub fn increment_rpm(&self, model_id: &str) -> i64 {
-        let key = format!("{}:rpm:{}", model_id, Self::current_minute_key());
+        let key = format!("{}:rpm:{}", model_id, self.current_minute_key());
         let counter = self
             .rpm_counters
             .entry(key.clone())
@@ -312,7 +345,7 @@ impl RouterState {
 
     /// Get current RPM for a model (local DashMap only).
     pub fn get_rpm(&self, model_id: &str) -> i64 {
-        let key = format!("{}:rpm:{}", model_id, Self::current_minute_key());
+        let key = format!("{}:rpm:{}", model_id, self.current_minute_key());
         self.rpm_counters
             .get(&key)
             .map(|c| c.load(Ordering::Relaxed))
@@ -334,7 +367,7 @@ impl RouterState {
 
         // Check Redis for cross-pod aggregate
         if let Some(ref redis) = self.redis {
-            let key = format!("{}:rpm:{}", model_id, Self::current_minute_key());
+            let key = format!("{}:rpm:{}", model_id, self.current_minute_key());
             let redis_key = format!("rpm:{key}");
             let mut conn = redis.clone();
             let result: Result<i64, _> = redis::cmd("GET")
@@ -353,7 +386,7 @@ impl RouterState {
     /// Increment TPM counter for a model by `tokens`. Returns the new count.
     /// Also increments the Redis counter (fire-and-forget) for cross-pod aggregation.
     pub fn add_tpm(&self, model_id: &str, tokens: i64) -> i64 {
-        let key = format!("{}:tpm:{}", model_id, Self::current_minute_key());
+        let key = format!("{}:tpm:{}", model_id, self.current_minute_key());
         let counter = self
             .tpm_counters
             .entry(key.clone())
@@ -369,7 +402,7 @@ impl RouterState {
 
     /// Get current TPM for a model (local DashMap only).
     pub fn get_tpm(&self, model_id: &str) -> i64 {
-        let key = format!("{}:tpm:{}", model_id, Self::current_minute_key());
+        let key = format!("{}:tpm:{}", model_id, self.current_minute_key());
         self.tpm_counters
             .get(&key)
             .map(|c| c.load(Ordering::Relaxed))
@@ -388,7 +421,7 @@ impl RouterState {
         }
 
         if let Some(ref redis) = self.redis {
-            let key = format!("{}:tpm:{}", model_id, Self::current_minute_key());
+            let key = format!("{}:tpm:{}", model_id, self.current_minute_key());
             let redis_key = format!("tpm:{key}");
             let mut conn = redis.clone();
             let result: Result<i64, _> = redis::cmd("GET")
@@ -497,7 +530,7 @@ impl RouterState {
 
     /// Evict expired cooldowns and stale rate-limit counters.
     pub fn cleanup(&self) {
-        let current_min = Self::current_minute_key();
+        let current_min = self.current_minute_key();
 
         // Remove expired cooldowns
         self.cooldowns
@@ -683,6 +716,63 @@ mod tests {
             state.increment_rpm("model-a");
         }
         assert!(state.check_rpm("model-a", 5));
+    }
+
+    /// A minute of the windows' clock: 2026-11-28T12:00:00Z.
+    const MINUTE: u64 = 1_795_867_200;
+
+    /// A member at its rate in the last second of a minute stays limited
+    /// for that second, and the hint is the one second left; the window
+    /// really resets when the next minute starts, and only then is it
+    /// admitted, with the hint a whole minute.
+    #[test]
+    fn rpm_window_is_the_minute_and_resets_only_when_it_ends() {
+        assert_eq!(MINUTE % 60, 0);
+        let state = RouterState::new(None);
+        state.pin_rate_window_clock(Some(MINUTE + 59));
+        state.increment_rpm("model-a");
+        assert!(state.check_rpm("model-a", 1), "at its rate at :59");
+        assert_eq!(state.seconds_until_rate_window_ends(), 1);
+        state.pin_rate_window_clock(Some(MINUTE + 60));
+        assert!(!state.check_rpm("model-a", 1), "a new minute counts anew");
+        assert_eq!(state.get_rpm("model-a"), 0);
+        assert_eq!(state.seconds_until_rate_window_ends(), 60);
+        // Within one minute the count is kept however late the check is.
+        state.increment_rpm("model-a");
+        state.pin_rate_window_clock(Some(MINUTE + 119));
+        assert!(state.check_rpm("model-a", 1), "the same minute at :59");
+    }
+
+    /// The TPM window is the same minute.
+    #[test]
+    fn tpm_window_is_the_minute_and_resets_only_when_it_ends() {
+        let state = RouterState::new(None);
+        state.pin_rate_window_clock(Some(MINUTE));
+        state.add_tpm("model-a", 100);
+        state.pin_rate_window_clock(Some(MINUTE + 59));
+        assert!(state.check_tpm("model-a", 100));
+        state.pin_rate_window_clock(Some(MINUTE + 60));
+        assert!(!state.check_tpm("model-a", 100));
+    }
+
+    /// Cleanup drops the windows of minutes that ended and keeps the
+    /// current one's; unpinned, the clock is the system's again.
+    #[test]
+    fn cleanup_keeps_only_the_current_minute_and_unpinning_reads_the_system_clock() {
+        let state = RouterState::new(None);
+        state.pin_rate_window_clock(Some(MINUTE + 30));
+        state.increment_rpm("model-a");
+        state.pin_rate_window_clock(Some(MINUTE + 90));
+        state.increment_rpm("model-b");
+        state.cleanup();
+        assert_eq!(state.rpm_counters.len(), 1);
+        assert_eq!(state.get_rpm("model-b"), 1);
+        state.pin_rate_window_clock(None);
+        let system = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(state.rate_clock_secs().abs_diff(system) <= 1);
     }
 
     // =========================================================================

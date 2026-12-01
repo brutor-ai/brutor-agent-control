@@ -18,7 +18,6 @@ in the Rust pin (and vice-versa). Keep the two pin tests in lockstep.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.constants.proxy import (
@@ -69,6 +68,20 @@ def test_proxy_subtype_values_pinned():
     assert ProxySubtype.UNACCEPTED_CALLER.value == "unaccepted_caller"
     # An LLM-surface governance policy refused the request pre-provider.
     assert ProxySubtype.LLM_GOVERNANCE_BLOCK.value == "llm_governance_block"
+    # The token exchange's own audit row (`POST /v1/auth/token`): not a call.
+    assert ProxySubtype.TOKEN_EXCHANGE.value == "token_exchange"
+    # The MCP OAuth proxy's grants and the gateway's service-token grant, on
+    # their own audit rows (type `oauth`): credential exchanges, not calls.
+    assert ProxySubtype.AUTHORIZATION_CODE.value == "authorization_code"
+    assert ProxySubtype.REFRESH_TOKEN.value == "refresh_token"
+    assert ProxySubtype.CLIENT_CREDENTIALS.value == "client_credentials"
+    # A request to that endpoint interrupted before its grant was read.
+    assert ProxySubtype.TOKEN_REQUEST.value == "token_request"
+    # The AI System's contract does not declare the skill version or content
+    # hash the gateway resolved, and the contract refuses undeclared versions.
+    assert ProxySubtype.SKILL_CONTRACT_UNDECLARED.value == "skill_contract_undeclared"
+    assert ProxySubtype.SKILL_REVOKED.value == "skill_revoked"
+    assert ProxySubtype.SKILL_DISTRIBUTION.value == "skill_distribution"
 
 
 def test_chain_integrity_values_pinned():
@@ -172,10 +185,12 @@ def test_declared_outcome_wire_contract_pinned():
     assert (o.MAX_OUTCOMES, o.MAX_VARIANTS, o.LABEL_MAX) == (32, 32, 128)
     assert [x["id"] for x in o.starter_catalogue()] == ["nothing_to_do", "task_completed"]
 
-    # The CEL run-facts context: a key was removed, so the version moved (core: 2).
+    # The CEL run-facts context: a key was removed, so the version moved (core: 2);
+    # `implementation_fingerprint` became the per-component list (core: 3).
     from app.constants.assurance import RUN_FACT_KEYS, RUN_FACTS_VERSION
 
-    assert RUN_FACTS_VERSION == 2
+    assert RUN_FACTS_VERSION == 3
+    assert "implementation_fingerprints" in RUN_FACT_KEYS and "implementation_fingerprint" not in RUN_FACT_KEYS
     assert {"outcome_id", "outcome_conformance", "error_cause", "run_class"} <= set(RUN_FACT_KEYS)
     assert "client_outcome" not in RUN_FACT_KEYS
 
@@ -183,6 +198,68 @@ def test_declared_outcome_wire_contract_pinned():
     assert not hasattr(ai_system_run, "CLIENT_OUTCOMES")
     assert not hasattr(ai_system_run, "TERMINAL_BLOCKED_POLICY")
     assert "client_outcome" not in ai_system_run.AISystemRun.__table__.columns
+
+
+def test_outcome_basis_wire_contract_pinned():
+    """A delegate's outcome basis: the header and metadata names, the
+    conformance vocabulary, the basis fields, the limits, and the record-id
+    hash construction the gateway seals with (and control recomputes for
+    erasure by record). The core pins the same literals."""
+    from app.constants import outcomes as o
+    from app.services import run_actions
+
+    assert o.OUTCOME_BASIS_HEADER == "X-Brutor-Outcome-Basis"
+    assert o.OUTCOME_BASIS_CONFORMANCE_HEADER == "X-Brutor-Outcome-Basis-Conformance"
+    assert o.TASK_METADATA_OUTCOME_BASIS == "brutor.outcome.basis"
+    assert o.TASK_METADATA_OUTCOME_BASIS_CONFORMANCE == "brutor.outcome.basis_conformance"
+    assert o.BASIS_CONFORMANCES == ("none", "ok", "capped", "missing", "invalid")
+    assert o.BASIS_DEVIATIONS == ("missing", "invalid")
+    assert o.BASIS_FIELDS == ("record", "as_of", "ruleset", "expires")
+    assert (o.MAX_BASIS_BYTES, o.MAX_BASIS_RECORDS) == (1024, 8)
+    assert (o.MAX_RECORD_KIND, o.MAX_RECORD_ID, o.MAX_RECORD_VERSION) == (64, 128, 64)
+    assert (o.MAX_RULESET_NAME, o.MAX_RULESET_VERSION) == (64, 64)
+    assert o.AS_OF_FUTURE_SKEW_SECONDS == 60
+    assert o.MAX_VALIDITY_SECONDS == 86400
+    assert o.RECORD_ID_HMAC_DOMAIN == "brutor-record-id/1"
+    assert o.RAW_HMAC_DOMAIN == "brutor-outcome-basis-raw/1"
+    assert o.RECORD_ID_HMAC_PREFIX == "rid1"
+    assert o.RAW_HMAC_PREFIX == "rraw1"
+    assert o.KEY_PURPOSE_RECORD_ID == "record_id"
+    assert o.PROBLEM_RECORD_KEY_UNAVAILABLE == "record_key_unavailable"
+    assert o.BASIS_PROBLEMS == (
+        "multiple_values", "not_a_string", "too_long", "not_ascii",
+        "malformed_entry", "unknown_field", "duplicate_field", "too_many_records",
+        "bad_record", "duplicate_record", "bad_timestamp", "bad_ruleset",
+        "as_of_in_future", "expires_before_as_of", "signature_invalid", "signature_required",
+        "unreadable", "record_key_unavailable",
+    )
+    # The delegate's detached signature over its basis.
+    assert o.OUTCOME_BASIS_SIGNATURE_HEADER == "X-Brutor-Outcome-Basis-Signature"
+    assert o.TASK_METADATA_OUTCOME_BASIS_SIGNATURE == "brutor.outcome.basis_signature"
+    assert o.BASIS_SIGNATURE_TYP == "brutor-outcome-basis+jws"
+    assert o.BASIS_SIGNATURE_VERDICTS == ("verified", "invalid", "absent")
+    assert o.BASIS_SIGNATURE_ALGS == ("ES256", "EdDSA")
+    assert (o.MAX_BASIS_SIGNATURE_BYTES, o.MAX_OUTCOME_SIGNING_KEYS) == (2048, 8)
+    assert o.BASIS_SPEC_REQUIRE_SIGNATURE == "require_signature"
+    # A sealed value names its keyring version by the key id, in the
+    # keyring's grammar (a bootstrap id included).
+    for kid in ("kr-0123456789ab", "boot-4f112d0d1e50a8b2", "k" + "0" * 47):
+        assert o.SEALING_KID_RE.match(kid), kid
+    for kid in ("k1", "", "KR-1", "1kr", "k" + "0" * 48, "kr_1"):
+        assert not o.SEALING_KID_RE.match(kid), kid
+    assert (o.DELEGATE_BASIS_MIN_SEGMENTS, o.DELEGATE_BASIS_WARN_SHARE, o.DELEGATE_BASIS_FAIL_SHARE) == (
+        20, 0.01, 0.05)
+    # The grammar of a record kind and id (erasure by record validates by it).
+    for kind in ("application", "case", "a.b_c-d", "k" * 64):
+        assert o.RECORD_KIND_RE.match(kind), kind
+    for kind in ("", "a:b", "k" * 65, "a b", "ä"):
+        assert not o.RECORD_KIND_RE.match(kind), kind
+    for rid in ("APP-1", "emea:C0001", "x" * 128):
+        assert o.RECORD_ID_RE.match(rid), rid
+    for rid in ("", "a/1", "x" * 129, "a@1", "a b"):
+        assert not o.RECORD_ID_RE.match(rid), rid
+    # The row a delegate's basis is stored on.
+    assert (run_actions.A2A_PROXY_TYPE, run_actions.A2A_OUTBOUND_SUBTYPE) == ("a2a", "outbound")
 
 
 def test_terminal_states_pinned():
@@ -304,6 +381,7 @@ def test_agent_identity_response_literals_match_the_database_vocabulary():
         AgentEnforcementMode,
         AgentSource,
         AgentStatus,
+        AgentStoredStatus,
     )
     from app.database.models.agent_identity import (
         AGENT_SOURCES,
@@ -313,7 +391,11 @@ def test_agent_identity_response_literals_match_the_database_vocabulary():
 
     assert set(typing.get_args(AgentSource)) == set(AGENT_SOURCES)
     assert set(typing.get_args(AgentEnforcementMode)) == set(ENFORCEMENT_MODES)
-    assert set(typing.get_args(AgentStatus)) == set(AGENT_STATUSES)
+    # What an identity can be (the response) is the database's vocabulary;
+    # what an update may set is that without `deleted`, which only the
+    # delete route sets (a tombstone).
+    assert set(typing.get_args(AgentStoredStatus)) == set(AGENT_STATUSES)
+    assert set(typing.get_args(AgentStatus)) == set(AGENT_STATUSES) - {"deleted"}
 
 
 def test_tool_approval_status_values_pinned():
@@ -601,7 +683,7 @@ def test_drift_resolution_wire_contract_pinned():
 
     # Windows excuse PERFORMANCE, never FACTS.
     assert PURPOSE_RATE == "rate"
-    assert FACT_DRIFT_CLASSES == {"agent", "conformance"}
+    assert FACT_DRIFT_CLASSES == {"agent", "conformance", "identity"}
 
     import typing
 

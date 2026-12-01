@@ -36,8 +36,10 @@ from app.services.ai_system_signal_profile import (
     NOT_APPLICABLE,
     PROFILES,
     RELAXATION_REASONS,
+    KIND_SIGNALS,
     SIGNALS,
     apply_profile,
+    opt_in_levels,
     level_for,
     profile_for,
     profile_gaps,
@@ -59,8 +61,10 @@ def test_every_system_kind_has_a_profile():
 
 
 def test_every_profile_covers_every_signal():
+    """Every signal a kind decides; the opt-in ones are the system's own
+    setting, never a kind's."""
     for kind, prof in PROFILES.items():
-        assert set(prof) == set(SIGNALS), f"{kind} profile is missing signals"
+        assert set(prof) == set(KIND_SIGNALS), f"{kind} profile is missing signals"
         assert set(prof.values()) <= LEVELS, f"{kind} has an unknown level"
 
 
@@ -93,7 +97,7 @@ def test_agent_is_the_strictest_profile():
 
 @pytest.mark.parametrize("kind", sorted(SYSTEM_KINDS))
 def test_no_profile_is_stricter_than_agent(kind):
-    for signal in SIGNALS:
+    for signal in KIND_SIGNALS:
         if PROFILES[SYSTEM_KIND_AGENT][signal] == ENFORCED:
             assert PROFILES[kind][signal] in LEVELS
 
@@ -105,7 +109,7 @@ def test_no_profile_is_stricter_than_agent(kind):
 
 @pytest.mark.parametrize("kind", [None, "", "not-a-kind", "AGENT", "coding_agent"])
 def test_unknown_or_missing_kind_falls_back_to_the_strictest_profile(kind):
-    assert profile_for(kind) == PROFILES[DEFAULT_SYSTEM_KIND]
+    assert profile_for(kind) == {**PROFILES[DEFAULT_SYSTEM_KIND], **opt_in_levels()}
     assert relaxations(kind) == []
 
 

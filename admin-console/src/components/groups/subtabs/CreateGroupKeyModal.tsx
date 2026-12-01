@@ -19,19 +19,85 @@ import {
     Key
 } from 'lucide-react';
 import { useGateway } from '../../../hooks/useGateway';
-import { ResourceGroup, formatGroupLabel } from '../../../lib/groupTypes';
+import { ResourceGroup, formatGroupLabel, type CreateGroupAPIKeyRequest } from '../../../lib/groupTypes';
 import { errorKind, errorMessage, failureSentence } from '../../../lib/narrow';
-import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { asyncHandler } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
+import { useEndUserSearch } from '../../../hooks/useEndUserSearch';
+import EndUserMatchesNote from '../../users/EndUserMatchesNote';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
-import { keyMintRefusal } from '../../../lib/identityPolicy';
+import {
+    ATTRIBUTION_MEANING,
+    BOUND_KEY_MIN_PREFIX,
+    CIDR_PROBLEM_TEXT,
+    floorLowered,
+    keyMintRefusal,
+    levelBadgeText,
+    parseAllowedCidrsInput,
+    reachableLevel,
+    validateAllowedCidrs,
+    type CidrListProblem,
+    type IdentityPolicyResponse,
+} from '../../../lib/identityPolicy';
 import { KeyTradeOffs } from '../../identity/IdentityTradeOffs';
 
 interface CreateGroupKeyModalProps {
     group: ResourceGroup;
     onClose: () => void;
     onKeyCreated: (key: any) => void;
+    /** The group's identity policy, when it could be read: the level the key will reach is said under it. */
+    identity?: IdentityPolicyResponse | null;
 }
+
+/** Days from now to an expiry typed in a date-time input, or null when there is none. */
+function daysUntil(expiresAt: string, now: number = Date.now()): number | null {
+    if (!expiresAt) return null;
+    const at = new Date(expiresAt).getTime();
+    return Number.isNaN(at) ? null : Math.max(0, (at - now) / 86_400_000);
+}
+
+interface AllowedCidrsFieldProps {
+    id: string;
+    value: string;
+    onChange: (text: string) => void;
+    problems: readonly CidrListProblem[];
+}
+
+/**
+ * The networks an API key may be used from: one CIDR per line (or comma),
+ * up to 20, and the problems the Control Plane would refuse, named at their
+ * entry. Empty is a key bound to no network.
+ */
+export const AllowedCidrsField: React.FC<AllowedCidrsFieldProps> = ({ id, value, onChange, problems }) => (
+    <div>
+        <label htmlFor={id} className="block text-sm font-medium text-secondary mb-1">
+            Allowed networks (optional)
+        </label>
+        <textarea
+            id={id}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            rows={3}
+            spellCheck={false}
+            className="w-full px-3 py-2 font-mono text-sm border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
+            placeholder={'10.1.2.16/28\n2001:db8:1:2::/64'}
+        />
+        {problems.length > 0 && (
+            <ul className="mt-1 text-xs text-red-700 space-y-0.5" data-testid={`${id}-problems`}>
+                {problems.map((p) => (
+                    <li key={`${p.index ?? 'list'}-${p.problem}`}>
+                        {p.value ?? 'The list'}: {CIDR_PROBLEM_TEXT[p.problem]}
+                    </li>
+                ))}
+            </ul>
+        )}
+        <p className="text-xs text-muted mt-1">
+            One network per line, in CIDR form, at most 20. The gateway refuses this key from any other address (403
+            {' '}<code>API_KEY_NETWORK_NOT_ALLOWED</code>); the client address is the one the gateway&apos;s trusted proxies decide.
+            Leave empty for a key that works from anywhere.
+        </p>
+    </div>
+);
 
 interface EndUser {
     id: number;
@@ -51,7 +117,7 @@ type AccessMode = 'user' | 'shared';
  * - User Access: Key grants access for specific users when they access this group
  * - Shared Access: Key grants shared access to group resources (not tied to specific users)
  */
-const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClose, onKeyCreated }) => {
+const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClose, onKeyCreated, identity = null }) => {
     const { createGroupAPIKey, fetchEndUsers, gatewayClient } = useGateway();
 
     const [name, setName] = useState('');
@@ -59,6 +125,16 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
     const [accessMode, setAccessMode] = useState<AccessMode>('shared');
     const [selectedUser, setSelectedUser] = useState<EndUser | null>(null);
     const [expiresAt, setExpiresAt] = useState('');
+    // The networks the key may be used from; none typed is a key bound to none.
+    const [cidrsText, setCidrsText] = useState('');
+    const cidrs = parseAllowedCidrsInput(cidrsText);
+    const cidrProblems = cidrs ? validateAllowedCidrs(cidrs) : [];
+    const level = reachableLevel(
+        { allowed_cidrs: cidrs, expires_in_days: daysUntil(expiresAt) },
+        identity?.effective ?? { max_key_ttl_days: null },
+        identity ? floorLowered(identity) : false,
+        BOUND_KEY_MIN_PREFIX,
+    );
     // Optional agent-identity binding: calls with this key are attributed to
     // the agent principal and pass its agent-authz grants.
     const [agentId, setAgentId] = useState('');
@@ -69,18 +145,9 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
     const [error, setError] = useState<string | null>(null);
 
     // User selection state
-    const [users, setUsers] = useState<EndUser[]>([]);
-    const [loadingUsers, setLoadingUsers] = useState(false);
     const [userSearch, setUserSearch] = useState('');
     const [showUserDropdown, setShowUserDropdown] = useState(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
-
-    // Load users when access mode changes to 'user'
-    useEffect(() => {
-        if (accessMode === 'user' && users.length === 0) {
-            runBackground(loadUsers(), 'users');
-        }
-    }, [accessMode]);
 
     // Close dropdown when clicking outside
     useEffect(() => {
@@ -94,21 +161,26 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    const loadUsers = async () => {
-        setLoadingUsers(true);
-        try {
-            const response = await fetchEndUsers({
-                active_only: true,
-                limit: 100
-            });
-            setUsers(response.users || []);
-        } catch (err) {
-            console.error('Failed to load users:', errorKind(err));
-            setError(failureSentence('Failed to load users', err));
-        } finally {
-            setLoadingUsers(false);
-        }
+    const getUserDisplayName = (user: EndUser): string => {
+        const name = [user.first_name, user.last_name].filter(Boolean).join(' ');
+        return name ? `${name} (${user.email})` : user.email;
     };
+
+    // Users are searched on the server, which matches a username or email:
+    // one page filtered here would hide every user past it. The box shows
+    // the picked user's name once one is picked; that is not a search.
+    const searchTerm = selectedUser && userSearch === getUserDisplayName(selectedUser) ? '' : userSearch;
+    const userMatches = useEndUserSearch(fetchEndUsers, {
+        enabled: accessMode === 'user',
+        search: searchTerm,
+        activeOnly: true,
+    });
+    const users = userMatches.users as EndUser[];
+    const loadingUsers = userMatches.loading;
+    const usersFailure = userMatches.error ? failureSentence('Failed to load users', userMatches.error) : null;
+    useEffect(() => {
+        if (userMatches.error) console.error('Failed to load users:', errorKind(userMatches.error));
+    }, [userMatches.error]);
 
     useEffect(() => {
         if (!gatewayClient) return;
@@ -132,18 +204,6 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
         setError(null);
     };
 
-    const getUserDisplayName = (user: EndUser): string => {
-        const name = [user.first_name, user.last_name].filter(Boolean).join(' ');
-        return name ? `${name} (${user.email})` : user.email;
-    };
-
-    const filteredUsers = users.filter(user => {
-        if (!userSearch.trim()) return true;
-        const searchLower = userSearch.toLowerCase();
-        const displayName = getUserDisplayName(user).toLowerCase();
-        const userId = String(user.id).toLowerCase();
-        return displayName.includes(searchLower) || userId.includes(searchLower);
-    });
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -158,19 +218,26 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
             return;
         }
 
+        if (cidrProblems.length > 0) {
+            setError('Correct the allowed networks first.');
+            return;
+        }
+
         setCreating(true);
         setError(null);
 
         try {
             // Use Gateway client to create the key
-            const keyData = await createGroupAPIKey(group.id, {
+            const request: CreateGroupAPIKeyRequest & { allowed_cidrs?: string[] } = {
                 name: name.trim(),
                 description: description.trim() || undefined,
                 access_mode: accessMode,
                 user_id: accessMode === 'user' && selectedUser ? selectedUser.id : undefined,  // Send as number
                 expires_at: expiresAt || undefined,
-                agent_id: agentId || undefined
-            });
+                agent_id: agentId || undefined,
+                allowed_cidrs: cidrs ?? undefined,
+            };
+            const keyData = await createGroupAPIKey(group.id, request);
 
             onKeyCreated(keyData);
             onClose();
@@ -215,11 +282,11 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                     <KeyTradeOffs />
 
                     {/* Error Message */}
-                    {error && (
+                    {(error || (accessMode === 'user' && usersFailure)) && (
                         <div className="bg-surface-alt border border-default rounded-lg p-3 flex items-start space-x-2">
                             <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
                             <div className="flex-1 min-h-0 min-w-0">
-                                <p className="text-sm text-red-700">{error}</p>
+                                <p className="text-sm text-red-700">{error || usersFailure}</p>
                             </div>
                         </div>
                     )}
@@ -343,7 +410,7 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                                 Select User <span className="text-red-500">*</span>
                             </label>
 
-                            {loadingUsers ? (
+                            {!userMatches.loaded ? (
                                 <div className="flex items-center justify-center py-8">
                                     <RefreshCw className="w-5 h-5 text-primary-600 animate-spin" />
                                     <span className="ml-2 text-sm text-secondary">Loading users...</span>
@@ -365,7 +432,7 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                                             }}
                                             onFocus={() => setShowUserDropdown(true)}
                                             className="w-full pl-9 pr-10 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-                                            placeholder="Search by name or email..."
+                                            placeholder="Search by username or email..."
                                         />
                                         <ChevronDown className="absolute right-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted" />
                                     </div>
@@ -373,13 +440,13 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                                     {/* Dropdown */}
                                     {showUserDropdown && (
                                         <div className="absolute z-10 w-full mt-1 bg-surface border border-strong rounded-lg shadow-lg max-h-60 overflow-y-auto">
-                                            {filteredUsers.length === 0 ? (
+                                            {users.length === 0 ? (
                                                 <div className="px-4 py-8 text-center text-sm text-muted">
                                                     {userSearch ? 'No users found matching your search' : 'No users available'}
                                                 </div>
                                             ) : (
                                                 <ul className="py-1">
-                                                    {filteredUsers.map((user) => (
+                                                    {users.map((user) => (
                                                         <li key={user.id}>
                                                             <button
                                                                 type="button"
@@ -410,6 +477,7 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                                                     ))}
                                                 </ul>
                                             )}
+                                            <EndUserMatchesNote className="px-4 py-2 border-t border-default" shown={users.length} total={userMatches.total} />
                                         </div>
                                     )}
 
@@ -434,7 +502,7 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                                     {/* Refresh Button */}
                                     <button
                                         type="button"
-                                        onClick={asyncHandler(loadUsers, 'click')}
+                                        onClick={userMatches.reload}
                                         disabled={loadingUsers}
                                         className="mt-2 text-xs text-primary-600 hover:text-primary-700 flex items-center space-x-1 disabled:opacity-50"
                                     >
@@ -448,10 +516,11 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
 
                     {/* Expiration Date */}
                     <div>
-                        <label className="block text-sm font-medium text-secondary mb-1">
+                        <label htmlFor="create-key-expires-at" className="block text-sm font-medium text-secondary mb-1">
                             Expiration Date (optional)
                         </label>
                         <input
+                            id="create-key-expires-at"
                             type="datetime-local"
                             value={expiresAt}
                             onChange={(e) => setExpiresAt(e.target.value)}
@@ -460,6 +529,25 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                         <p className="text-xs text-muted mt-1">
                             Leave empty for keys that never expire
                         </p>
+                    </div>
+
+                    {/* Allowed networks, and the level the key reaches with them */}
+                    <AllowedCidrsField id="create-key-cidrs" value={cidrsText} onChange={setCidrsText} problems={cidrProblems} />
+                    <div className="text-xs text-secondary border border-default rounded-lg p-3 bg-surface-alt" data-testid="create-key-level">
+                        {level === 'bound_key' ? (
+                            <>
+                                <p>
+                                    This key reaches <code>{levelBadgeText('bound_key')}</code>.
+                                </p>
+                                <p className="mt-1">{ATTRIBUTION_MEANING.network}</p>
+                            </>
+                        ) : cidrs && !expiresAt ? (
+                            <p>This key stays at level key: a bound key needs an expiry date as well as its networks.</p>
+                        ) : cidrs ? (
+                            <p>This key stays at level key: its expiry is later than the identity policy allows a bound key, or a network is too wide for this AI System&apos;s floor.</p>
+                        ) : (
+                            <p>This key is level key: it works from anywhere. Bind it to networks and give it an expiry to reach bound_key.</p>
+                        )}
                     </div>
 
                     {/* Agent identity binding */}
@@ -502,7 +590,7 @@ const CreateGroupKeyModal: React.FC<CreateGroupKeyModalProps> = ({ group, onClos
                             const form = e.target.closest('.bg-surface').querySelector('form');
                             if (form) form.requestSubmit();
                         }}
-                        disabled={creating || (accessMode === 'user' && !selectedUser)}
+                        disabled={creating || (accessMode === 'user' && !selectedUser) || cidrProblems.length > 0}
                         className="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-2"
                     >
                         {creating ? (

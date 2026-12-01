@@ -217,8 +217,8 @@ const SystemTasksPane: React.FC = () => {
                     </h2>
                     <p className="text-xs text-secondary">
                         Singleton control-plane loops. Trigger fires an
-                        out-of-band tick on whichever replica holds the
-                        scheduler. Pause/Resume persist across restarts and apply on every replica.
+                        out-of-band tick on whichever instance holds the
+                        scheduler. Pause/Resume persist across restarts and apply on every instance.
                     </p>
                 </div>
                 <button
@@ -565,11 +565,11 @@ function actionLabel(kind: ActionKind): string {
 function actionExplanation(kind: ActionKind): string {
     switch (kind) {
         case 'trigger':
-            return 'Fires an immediate out-of-band tick on the replica that holds the scheduler. The scheduler will still run its regular interval afterwards.';
+            return 'Fires an immediate out-of-band tick on the instance that holds the scheduler. The scheduler will still run its regular interval afterwards.';
         case 'pause':
-            return 'Stops the scheduler from running new ticks on every replica until it is resumed. Work currently in flight is allowed to complete.';
+            return 'Stops the scheduler from running new ticks on every instance until it is resumed. Work currently in flight is allowed to complete.';
         case 'resume':
-            return "Allows the scheduler's next regular tick to proceed on every replica.";
+            return "Allows the scheduler's next regular tick to proceed on every instance.";
     }
 }
 

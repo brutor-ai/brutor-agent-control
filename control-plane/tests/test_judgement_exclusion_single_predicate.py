@@ -37,7 +37,6 @@ from itertools import count
 from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -108,6 +107,9 @@ HOLD_FACT_READERS = {
     APP / "api" / "v1" / "endpoints" / "admin" / "tool_approvals.py",
     # GDPR erasure of the subject's tool-call arguments.
     SERVICES / "data_erasure.py",
+    # Retention: a decided hold's arguments go after body_days (a fact about
+    # each row, never a rate).
+    SERVICES / "data_retention" / "sweeper.py",
     # A sealed record's approval expiry (a fact about one record).
     SERVICES / "compliance" / "resolvers" / "records.py",
     # The model registry.
@@ -115,6 +117,15 @@ HOLD_FACT_READERS = {
     # What one hold on a connection line came to (decided, or lapsed): the
     # line counts lapsed holds apart and never grades them as a rate.
     SERVICES / "ai_system_connection_status.py",
+    # The pending holds that are due a reminder or an escalation: a fact
+    # about each hold, never a rate.
+    SERVICES / "approval_reminders.py",
+    # Whether an agent identity still has a pending hold, which refuses its
+    # delete: a fact about the identity, never a rate.
+    APP / "api" / "v1" / "endpoints" / "admin" / "agent_identity_deletion.py",
+    # A revoked skill version's holds are void: it expires each pending or
+    # approved hold of that skill (a fact about each hold, never a rate).
+    SERVICES / "agent_skill_lifecycle.py",
 }
 _HOLD_SQL = re.compile(r"\b(FROM|JOIN|UPDATE)\s+tool_approval_requests\b", re.IGNORECASE)
 
@@ -349,7 +360,7 @@ def _run(h, sid, at, *, state="completed", client=None, logs=None):
         s.add(AISystemRun(
             id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
             started_at=at, ended_at=at + timedelta(seconds=5), terminal_state=state, **work_outcome(state),
-            finalized_by="explicit", is_replay=False, action_count=1, llm_call_count=1,
+            finalized_by="explicit", action_count=1, llm_call_count=1,
             chain_integrity="intact", client_label=client,
         ))
         for status in logs or ():
@@ -539,6 +550,7 @@ def _hold(h, gid, at, status, *, by="approver-a"):
     hid = f"xh-{next(_n)}"
     decided = status in ("approved", "rejected")
     h.seed(lambda s: s.add(ToolApprovalRequest(
+        originating_delegation_depth=0,
         id=hid, tenant_id=T1, capability_type="tool", capability_name="t",
         requester_type="api_key", requester_group_id=gid, status=status,
         timeout_seconds=300, expires_at=at + timedelta(minutes=5),

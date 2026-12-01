@@ -25,6 +25,7 @@ redact-action output check is active.
 from __future__ import annotations
 
 import pytest
+from tests.guardrail_payloads import toggles
 from pydantic import ValidationError
 
 from app.api.v1.endpoints.admin.guardrails import _config_to_response
@@ -59,7 +60,6 @@ def _bare_config(**overrides) -> GuardrailConfig:
         moderation_input_enabled=True,
         mcp_input_enabled=True,
         mcp_output_enabled=True,
-        mcp_registration_enabled=True,
         skill_input_enabled=True,
         skill_output_enabled=True,
         a2a_inbound_enabled=False,
@@ -115,10 +115,10 @@ def test_to_dict_defaults_streaming_output_mode_to_auto():
 
 @pytest.mark.parametrize("mode", ["auto", "sync", "async"])
 def test_create_request_accepts_valid_streaming_output_mode(mode):
-    req = GuardrailConfigCreateRequest(name="x", streaming_output_mode=mode)
+    req = GuardrailConfigCreateRequest(surfaces=toggles(), name="x", streaming_output_mode=mode)
     assert req.streaming_output_mode == mode
 
 
 def test_create_request_rejects_invalid_streaming_output_mode():
     with pytest.raises(ValidationError):
-        GuardrailConfigCreateRequest(name="x", streaming_output_mode="buffered")
+        GuardrailConfigCreateRequest(surfaces=toggles(), name="x", streaming_output_mode="buffered")

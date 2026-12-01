@@ -39,11 +39,16 @@ and membership changes appear in the audit trail.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
+
+from app.core.model_base import BrutorModel
+
+from app.api.v1.models.admin.pagination import PageInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
 from app.api.v1.models.admin.end_user_group import (
     AddMembersRequest,
@@ -93,10 +98,7 @@ _ERROR_HTTP_MAP: Dict[str, int] = {
 
 
 def _http_for(err: EndUserGroupError) -> HTTPException:
-    return HTTPException(
-        status_code=_ERROR_HTTP_MAP.get(err.code, 400),
-        detail={"code": err.code, "message": err.message},
-    )
+    return Refusal(_ERROR_HTTP_MAP.get(err.code, 400), err.code, err.message)
 
 
 # One tenant-scoping rule for every admin route — see
@@ -150,6 +152,14 @@ def _to_detail(group: EndUserGroup) -> EndUserGroupDetail:
     )
 
 
+
+class EndUserGroupListPage(BrutorModel):
+    """One page of the end-user groups, with where it sits in the whole list."""
+
+    groups: List[Dict[str, Any]]
+    pagination: PageInfo
+    filters: Dict[str, Any]
+
 def create_end_user_groups_router(
     logger: BrutorLogger,
     manager: Optional[EndUserGroupManager] = None,
@@ -171,7 +181,7 @@ def create_end_user_groups_router(
 
     @router.get(
         "",
-        response_model=Dict[str, Any],
+        response_model=EndUserGroupListPage,
         summary="List end-user groups",
     )
     def list_groups(
@@ -301,13 +311,7 @@ def create_end_user_groups_router(
             with_members=True, with_resource_groups=True,
         )
         if group is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "not_found",
-                    "message": f"EndUserGroup {group_id!r} not found",
-                },
-            )
+            raise Refusal(404, "not_found", f"EndUserGroup {group_id!r} not found")
         return _to_detail(group)
 
     # ------------------------------------------------------------------
@@ -616,13 +620,7 @@ def create_end_user_groups_router(
         # changes (the manager would otherwise touch each RG without
         # noticing the UG is gone).
         if mgr.get(db, tenant_id=tenant_id, group_id=group_id) is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "not_found",
-                    "message": f"EndUserGroup {group_id!r} not found",
-                },
-            )
+            raise Refusal(404, "not_found", f"EndUserGroup {group_id!r} not found")
         try:
             for rg_id in payload.resource_group_ids:
                 mgr.bind_to_resource_group(
@@ -683,13 +681,7 @@ def create_end_user_groups_router(
         admin_obj, admin_type = admin_and_type
         tenant_id = _resolve_tenant_id(admin_obj, admin_type)
         if mgr.get(db, tenant_id=tenant_id, group_id=group_id) is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "not_found",
-                    "message": f"EndUserGroup {group_id!r} not found",
-                },
-            )
+            raise Refusal(404, "not_found", f"EndUserGroup {group_id!r} not found")
         try:
             for rg_id in payload.resource_group_ids:
                 mgr.unbind_from_resource_group(

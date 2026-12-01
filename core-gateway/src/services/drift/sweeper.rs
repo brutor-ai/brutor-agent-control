@@ -27,7 +27,7 @@
 //! four alerts for one cause is how an operator learns to filter the
 //! category out of their inbox.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sqlx::{FromRow, PgPool};
 
@@ -54,8 +54,8 @@ use crate::services::db_errors::DbResultExt;
 pub const OBSERVATION_WINDOW_HOURS: i64 = 24;
 
 /// Where the reference period ends and the observation window begins.
-pub fn observation_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - Duration::hours(OBSERVATION_WINDOW_HOURS)
+pub fn observation_start(now: UtcDateTime) -> UtcDateTime {
+    now - SignedDuration::from_hours(OBSERVATION_WINDOW_HOURS)
 }
 
 /// An AI System worth sweeping.
@@ -71,7 +71,21 @@ pub struct DriftCandidate {
     /// "not known to be autonomous" rather than failing the sweep.
     pub autonomy_level: Option<String>,
     pub risk_tier: Option<String>,
+    /// The system's compliance profile framework blocks, if it has a profile.
+    pub frameworks: Option<serde_json::Value>,
     pub eligible_runs: i64,
+    /// The system opted in to its basis deviations as a delegate counting
+    /// (`resource_groups.delegate_basis_health`).
+    pub delegate_basis_health: bool,
+}
+
+impl DriftCandidate {
+    /// What the system opted in to beyond its kind's profile.
+    pub fn opt_ins(&self) -> profiles::MetricOptIns {
+        profiles::MetricOptIns {
+            delegate_basis: self.delegate_basis_health,
+        }
+    }
 }
 
 const CANDIDATES_SQL: &str = r#"
@@ -82,14 +96,17 @@ SELECT
     rg.system_kind,
     NULL::text                              AS autonomy_level,
     rg.eu_ai_act_risk_tier                  AS risk_tier,
-    COALESCE(r.eligible_runs, 0)            AS eligible_runs
+    p.frameworks                            AS frameworks,
+    COALESCE(r.eligible_runs, 0)            AS eligible_runs,
+    rg.delegate_basis_health
 FROM resource_groups rg
+LEFT JOIN ai_system_compliance_profiles p
+       ON p.tenant_id = rg.tenant_id AND p.ai_system_id = rg.id
 LEFT JOIN LATERAL (
     SELECT COUNT(*) AS eligible_runs
       FROM ai_system_runs ar
      WHERE ar.tenant_id = rg.tenant_id
        AND ar.ai_system_id = rg.id
-       AND NOT ar.is_replay
        AND ar.chain_integrity IN ('intact', 'client_asserted', 'observed_external')
        AND ar.started_at >= NOW() - MAKE_INTERVAL(days => $1)
 ) r ON TRUE
@@ -139,7 +156,7 @@ pub struct Finding {
     pub detection: Detection,
     pub attribution: Attribution,
     /// Resolved against the cohort's own timestamps.
-    pub change_point: Option<DateTime<Utc>>,
+    pub change_point: Option<UtcDateTime>,
     /// The samples the primary detection was judged on, so
     /// [`record`] can refuse evidence a human closure already settled.
     pub evidence: Evidence,
@@ -166,7 +183,7 @@ pub struct Finding {
 pub async fn sweep_system(
     db: &PgPool,
     candidate: &DriftCandidate,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     outcome: &mut SweepOutcome,
 ) -> Vec<Finding> {
     let (win_start, win_end) = baseline::window(now);
@@ -248,8 +265,8 @@ async fn sweep_cohort(
     source: SampleSource,
     cohort: &Cohort<'_>,
     epochs: &Epochs,
-    win_start: DateTime<Utc>,
-    obs_start: DateTime<Utc>,
+    win_start: UtcDateTime,
+    obs_start: UtcDateTime,
     outcome: &mut SweepOutcome,
 ) -> Option<Finding> {
     let basis = source.basis();
@@ -267,6 +284,7 @@ async fn sweep_cohort(
                 source,
                 &b.reference(obs_start),
                 candidate.system_kind.as_deref(),
+                candidate.opt_ins(),
                 &floors,
             )
         })
@@ -306,7 +324,11 @@ async fn sweep_cohort(
     let mut detections: Vec<(Detection, Evidence, String)> = Vec::new();
     for bucket in &buckets {
         let floors = epochs.for_cohort_bucket(&cohort.caller_system_id, &bucket.key);
-        for metric_key in profiles::alertable_metrics(basis, candidate.system_kind.as_deref()) {
+        for metric_key in profiles::alertable_metrics_with(
+            basis,
+            candidate.system_kind.as_deref(),
+            candidate.opt_ins(),
+        ) {
             if !bucket.is_all() && !profiles::is_bucketed(metric_key) {
                 continue;
             }
@@ -330,6 +352,7 @@ async fn sweep_cohort(
                 cost_delta_usd: 0.0,
                 autonomy_level: candidate.autonomy_level.clone(),
                 risk_tier: candidate.risk_tier.clone(),
+                frameworks: candidate.frameworks.clone(),
                 has_side_effecting_grants: false,
             };
 
@@ -466,8 +489,8 @@ async fn shape_findings(
     candidate: &DriftCandidate,
     samples: &[Sample],
     epochs: &Epochs,
-    win_start: DateTime<Utc>,
-    obs_start: DateTime<Utc>,
+    win_start: UtcDateTime,
+    obs_start: UtcDateTime,
     outcome: &mut SweepOutcome,
 ) -> Vec<Finding> {
     let split = samples.partition_point(|s| s.started_at < obs_start);
@@ -595,14 +618,14 @@ struct FactScope<'a> {
     source: SampleSource,
     /// Set for a per-caller service cohort.
     caller_system_id: Option<&'a str>,
-    window_start: DateTime<Utc>,
+    window_start: UtcDateTime,
 }
 
 async fn gather_facts(
     db: &PgPool,
     candidate: &DriftCandidate,
     scope: &FactScope<'_>,
-    change_point: Option<DateTime<Utc>>,
+    change_point: Option<UtcDateTime>,
     input_moved: bool,
     detections: &[Detection],
     primary: &Detection,
@@ -691,7 +714,7 @@ pub async fn record(
     db: &PgPool,
     candidate: &DriftCandidate,
     finding: &Finding,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     outcome: &mut SweepOutcome,
 ) {
     let Finding {
@@ -749,7 +772,7 @@ pub async fn record(
         .bind(&candidate.tenant_id)
         .bind(&candidate.ai_system_id)
         .bind(detection.drift_class)
-        .bind(now - Duration::seconds(ALERT_COOLDOWN_SECONDS))
+        .bind(now - SignedDuration::from_secs(ALERT_COOLDOWN_SECONDS))
         .bind(*basis)
         .bind(caller)
         // The control plane's `dependency:*` findings on this system are not the
@@ -986,7 +1009,7 @@ async fn system_display_name(db: &PgPool, tenant_id: &str, id: &str) -> String {
 
 /// Sweep every watched AI System.
 pub async fn sweep(db: &PgPool) -> SweepOutcome {
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let candidates = load_candidates(db, super::BASELINE_WINDOW_DAYS).await;
     let mut outcome = SweepOutcome {
         checked: candidates.len(),
@@ -1033,7 +1056,7 @@ pub async fn run_drift_loop(
                 let outcome = sweep(&db).await;
                 // On the same tick: cross-run record reach.
                 let (rules, reach_findings) =
-                    crate::services::record_reach::sweep(&db, Utc::now()).await;
+                    crate::services::record_reach::sweep(&db, UtcDateTime::now()).await;
                 if reach_findings > 0 {
                     tracing::info!(rules, reach_findings, "reach sweep raised findings");
                 }
@@ -1174,7 +1197,6 @@ mod tests {
 
     #[test]
     fn the_candidate_query_excludes_untrustworthy_runs() {
-        assert!(CANDIDATES_SQL.contains("NOT ar.is_replay"));
         assert!(
             CANDIDATES_SQL
                 .contains("chain_integrity IN ('intact', 'client_asserted', 'observed_external')"),

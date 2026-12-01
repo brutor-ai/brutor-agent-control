@@ -102,18 +102,27 @@ OWN_TENANT_FIELDS = {
     # does are in test_mfa_policy_enforcement.py.
     "mfa_policy": "optional",
     "data_residency": {"allowed_regions": ["eu"], "block_global": True},
-    "data_retention": {"store_bodies": "full", "body_days": None, "log_days": None, "run_days": None},
+    "data_retention": {"store_bodies": "full", "store_skill_content": False, "body_days": None, "log_days": None, "run_days": None},
     "default_embedding_model_id": None,
     "default_judge_model_id": None,
     "assurance_capture_interval_hours": 24,
     "default_approval_window_seconds": 600,
+    "default_approval_reminder_percent": 50,
+    "skills_mcp_extension": True,
+    "default_approval_escalation_percent": 80,
     "ai_system_gate_policy": None,
     "identity_policy_default": None,
+    "network_bound_keys_in_production": None,
     # Set and cleared together (test_tenant_google_drive_picker.py): alone,
     # each can only be written as it is (clear).
     "portal_google_drive_client_id": None,
     "portal_google_drive_api_key": None,
 }
+# Also a tenant administrator's, but not a column to read back: the tenant's
+# maximum price per call is stored as micro-dollars, and a raise of it is
+# confirmed by a flag of the request that is never stored
+# (`tests/test_tool_price_limit.py` holds both).
+OWN_TENANT_REQUEST_FIELDS = {"max_price_per_call_usd", "confirm_price_limit_raise"}
 # Reserved to tenant management: in `TenantUpdate`, not in `TenantSettingsUpdate`.
 MANAGEMENT_FIELDS = {
     "theme": {"primary_color": "#112233"},

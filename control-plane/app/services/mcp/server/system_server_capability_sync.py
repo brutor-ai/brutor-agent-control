@@ -165,7 +165,7 @@ class SystemServerCapabilitySync:
             description_parts.append(skill.description)
 
         # Add category and tags as hints for the LLM
-        category = skill.get_metadata_value("category")
+        category = skill.get_gateway_value("category")
         if category:
             description_parts.append(f"Category: {category}")
 
@@ -179,15 +179,9 @@ class SystemServerCapabilitySync:
                 "⚠️ This skill requires human approval before execution."
             )
 
-        cost_estimate = skill.get_cost_estimate() if hasattr(skill, 'get_cost_estimate') else None
-        if cost_estimate and cost_estimate > 0:
-            description_parts.append(
-                f"Estimated cost: ${cost_estimate:.4f} per execution."
-            )
-
         description = " | ".join(description_parts) if description_parts else tool_name
 
-        # Build input schema from skill metadata
+        # Build input schema from the gateway settings
         input_schema = self._build_input_schema(skill)
 
         return {
@@ -201,8 +195,8 @@ class SystemServerCapabilitySync:
         Build the JSON Schema for the tool's input parameters.
 
         Sources (in priority order):
-        1. skill.metadata.input_schema — explicit JSON Schema from SKILL.md frontmatter
-        2. skill.metadata.parameters — simplified parameter definitions
+        1. gateway_config.input_schema — the version's explicit JSON Schema
+        2. gateway_config.parameters — simplified parameter definitions
         3. Fallback — generic schema accepting any input_params object
 
         The schema always includes the skill execution envelope fields
@@ -210,13 +204,13 @@ class SystemServerCapabilitySync:
         skill-specific parameters.
         """
         # Try explicit input_schema first
-        explicit_schema = skill.get_metadata_value("input_schema")
+        explicit_schema = skill.get_gateway_value("input_schema")
         if explicit_schema and isinstance(explicit_schema, dict):
             # Merge envelope fields into explicit schema
             return self._merge_envelope_fields(explicit_schema)
 
         # Try simplified parameters definition
-        parameters = skill.get_metadata_value("parameters")
+        parameters = skill.get_gateway_value("parameters")
         if parameters and isinstance(parameters, list):
             return self._parameters_to_schema(parameters)
 

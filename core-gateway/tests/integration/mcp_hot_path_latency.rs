@@ -62,8 +62,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 async fn redis_conn() -> redis::aio::ConnectionManager {
-    let url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string());
+    let url = common::test_redis_url();
     let client = redis::Client::open(url.as_str()).expect("redis url");
     redis::aio::ConnectionManager::new(client)
         .await
@@ -77,6 +76,9 @@ fn request(api_key: &str, server: &str, body: &Value) -> Request<Body> {
         .header("authorization", format!("Bearer {api_key}"))
         .header("x-tenant-id", TENANT)
         .header("content-type", "application/json")
+        // Every call is a step of one run: the measurement is the call, not
+        // the principal's ceiling on the runs it opens.
+        .header("x-brutor-run-id", common::process_run("mcp-hot-path"))
         .body(Body::from(body.to_string()))
         .expect("request");
     let peer: SocketAddr = "127.0.0.1:55555".parse().expect("peer");
@@ -207,7 +209,7 @@ async fn mcp_hot_path_latency(pool: PgPool) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ('ap-mcpbench', $1, 'bench-band', 'mcp_input', 'transfer_funds', '*', 'json', \
+         VALUES ('ap-mcpbench', $1, 'bench-band', 'mcp_input', 'ms-mcpbench/transfer_funds', '*', 'json', \
                  NULL, $2::jsonb, true, 'deny', now(), now())",
     )
     .bind(TENANT)
@@ -224,7 +226,7 @@ async fn mcp_hot_path_latency(pool: PgPool) {
     .await
     .expect("bind policy");
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
         pool.clone(),
         Some(redis_conn().await),
@@ -233,6 +235,10 @@ async fn mcp_hot_path_latency(pool: PgPool) {
             prometheus_handle: None,
         },
     );
+    // `BRUTOR_BENCH_AUDIT_WAL=<dir>`: the writer has a spill and an intent
+    // log there, as a served gateway does, so every measured call writes its
+    // intent (group-committed) before it is sent.
+    state.background_writer = common::bench_audit_wal(state.background_writer);
     let app = GatewayBuilder::assemble(state, Vec::new())
         .expect("assemble")
         .app;

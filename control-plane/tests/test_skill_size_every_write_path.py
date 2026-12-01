@@ -54,8 +54,8 @@ def _skill(h, body: str = "# Thing\n\nDo the thing.") -> str:
 def _refused(r):
     assert r.status_code == 413, r.text
     detail = r.json()["detail"]
-    assert detail["reason"] == "too_large"
-    assert LIMIT_TEXT in detail["error"]
+    assert detail["code"] == "too_large"
+    assert LIMIT_TEXT in detail["message"]
 
 
 KINDS = [
@@ -151,7 +151,7 @@ def test_ingest_refuses_a_discovered_skill_past_the_limit(harness, monkeypatch):
         summary = _ingest_discovered_skills(
             db=s,
             source=src,
-            payload=SkillSourceIngestRequest(commit_sha="commit-1", discovered=[big]),
+            payload=SkillSourceIngestRequest(commit_sha="0101010101010101010101010101010101010101", discovered=[big]),
             logger=_NullLogger(),
         )
         assert summary.created == 0 and summary.skipped == 1
@@ -182,7 +182,7 @@ def test_ingest_counts_a_base64_file_decoded(harness, monkeypatch):  # noqa: F81
         summary = _ingest_discovered_skills(
             db=s,
             source=src,
-            payload=SkillSourceIngestRequest(commit_sha="commit-1", discovered=[skill]),
+            payload=SkillSourceIngestRequest(commit_sha="0101010101010101010101010101010101010101", discovered=[skill]),
             logger=_NullLogger(),
         )
         assert summary.created == 1, summary.errors
@@ -240,10 +240,22 @@ def test_github_sync_reports_the_refused_skill_on_the_source(monkeypatch):
     from app.services.skill_source_sync import scheduler
 
     monkeypatch.setattr(constants, "SKILL_MAX_BYTES", LIMIT)
-    monkeypatch.setattr(scheduler, "_claim_source", lambda source_id: ("https://github.com/o/r", "main", None, None))
+    from app.services.skill_source_sync import credentials
+
+    anonymous = credentials.ResolvedCredential(token=None, ref=credentials.ANONYMOUS_REF, source=credentials.SOURCE_ANONYMOUS)
+    monkeypatch.setattr(
+        scheduler,
+        "_claim_source",
+        lambda source_id: scheduler._Claim("https://github.com/o/r", "main", None, anonymous),
+    )
+
+    async def fetch_repo_access(client, owner, repo, token):
+        return credentials.RepoAccess(private=False, permissions=["pull"], token_scopes=None, expires_at=None)
+
+    monkeypatch.setattr(credentials, "fetch_repo_access", fetch_repo_access)
 
     async def fetch_tree(client, owner, repo, ref, token):
-        return "commit-1", _entries([100, 1000, 1000])
+        return "0101010101010101010101010101010101010101", _entries([100, 1000, 1000])
 
     async def fetch_blob(client, owner, repo, sha, token):
         raise AssertionError("nothing of a refused skill is downloaded")
@@ -254,7 +266,9 @@ def test_github_sync_reports_the_refused_skill_on_the_source(monkeypatch):
     monkeypatch.setattr(
         scheduler,
         "_ingest_and_finish",
-        lambda source_id, commit_sha, discovered, refused=(): captured.update(discovered=discovered, refused=list(refused)),
+        lambda source_id, credential, commit_sha, discovered, refused=(): captured.update(
+            discovered=discovered, refused=list(refused)
+        ),
     )
     asyncio.run(scheduler._sync_one_source(None, "sks-test"))
     assert captured["discovered"] == []

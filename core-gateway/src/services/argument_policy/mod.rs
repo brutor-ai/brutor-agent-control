@@ -36,9 +36,21 @@ pub mod sql;
 pub mod url_analyzer;
 
 pub use cache::ArgumentPolicyCache;
-pub use enforce::{Arguments, enforce, enforce_view};
+pub use enforce::{Arguments, Effect, Judgement, JudgingPolicy, ScopedCall, enforce, enforce_view};
 
-pub use evaluator::{Violation, evaluate};
+/// Whether the tenant has an enabled skill-scoped argument policy
+/// (`during_skill`).
+pub async fn has_scoped(db: &sqlx::PgPool, tenant_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM argument_policies \
+                         WHERE tenant_id = $1 AND enabled AND during_skill IS NOT NULL)",
+    )
+    .bind(tenant_id)
+    .fetch_one(db)
+    .await
+}
+
+pub use evaluator::{Violation, evaluate, evaluate_all, strictest};
 pub use policy::{ArgumentPolicy, Rule, Severity, Surface};
 
 /// What kind of argument we just parsed. The evaluator dispatches
@@ -431,13 +443,12 @@ fn flatten_json(
                 }
                 Value::String(text) => {
                     facts.json_strings.insert(prefix.to_string(), text.clone());
-                    if !strict_numbers {
-                        if let Ok(f) = text.trim().parse::<f64>() {
-                            if f.is_finite() {
-                                facts.json_numbers.insert(prefix.to_string(), f);
-                                facts.json_coerced_paths.insert(prefix.to_string());
-                            }
-                        }
+                    if !strict_numbers
+                        && let Ok(f) = text.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        facts.json_numbers.insert(prefix.to_string(), f);
+                        facts.json_coerced_paths.insert(prefix.to_string());
                     }
                 }
                 Value::Bool(b) => {
@@ -615,7 +626,9 @@ pub(crate) fn truncate_excerpt(s: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else if s.len() > 1024 {
-        Some(format!("{}…", &s[..1024]))
+        // At most 1024 bytes, cut at a character boundary: a byte index
+        // inside a multi-byte character panics.
+        Some(format!("{}…", &s[..s.floor_char_boundary(1024)]))
     } else {
         Some(s.to_string())
     }
@@ -642,6 +655,41 @@ mod tests {
         let out = truncate_excerpt(&s).unwrap();
         assert_eq!(out.chars().count(), 1025); // 1024 'a' + '…'
         assert!(out.ends_with('…'));
+    }
+
+    /// An argument whose 1024th byte falls inside a multi-byte character
+    /// (a `€` in a loan purpose, found by the Demo System) is cut at the
+    /// character before it. Slicing at the byte panicked the request's task,
+    /// and the caller saw the connection dropped without an answer.
+    #[test]
+    fn truncate_excerpt_never_cuts_inside_a_character() {
+        for pad in 1021..=1024 {
+            let s = format!("{}€ and more text after the cut", "a".repeat(pad));
+            let out = truncate_excerpt(&s).unwrap();
+            let kept = out.strip_suffix('…').unwrap();
+            assert!(kept.len() <= 1024, "{pad}: {} bytes", kept.len());
+            assert!(s.starts_with(kept), "{pad}");
+            assert!(
+                kept.len() >= 1022,
+                "{pad}: cut no further back than the character"
+            );
+        }
+        // Every character multi-byte: still a valid prefix, never past 1024.
+        let s = "€".repeat(700);
+        let kept = truncate_excerpt(&s).unwrap();
+        let kept = kept.strip_suffix('…').unwrap();
+        assert_eq!(kept.len(), 1023);
+    }
+
+    /// The same argument through the analyzer that records it: the finding
+    /// keeps an excerpt and nothing panics.
+    #[test]
+    fn analyze_keeps_an_excerpt_of_a_long_multibyte_argument() {
+        let s = format!("{}€{}", "a".repeat(1023), "b".repeat(100));
+        let f = analyze(&json!(s), ArgKind::Sql, None);
+        let excerpt = f.raw_excerpt.expect("an excerpt");
+        assert!(excerpt.ends_with('…'));
+        assert!(s.starts_with(excerpt.strip_suffix('…').unwrap()));
     }
 
     #[test]

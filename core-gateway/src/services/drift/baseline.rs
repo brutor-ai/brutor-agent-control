@@ -44,7 +44,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::UtcDateTime;
 use serde_json::json;
 use sqlx::{FromRow, PgPool};
 
@@ -117,7 +117,7 @@ impl SampleSource {
 #[derive(Debug, Clone, FromRow)]
 pub struct Sample {
     /// Run start, or the segment's first action.
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcDateTime,
     pub action_count: i32,
     /// The ACTIVE duration — elapsed less time parked on a human
     /// approval (runs: `active_duration_ms`; segments: `active_ms`). This is
@@ -170,6 +170,10 @@ pub struct Sample {
     pub run_id: Option<String>,
     /// Runs only; `None` on a run that recorded none.
     pub tools_used: Option<serde_json::Value>,
+    /// Segments only: whether the delegate's basis was a deviation
+    /// (`missing` or `invalid`); `None` when it was not judged or the
+    /// gateway could not seal it (`record_key_unavailable`).
+    pub basis_deviation: Option<bool>,
 }
 
 impl Sample {
@@ -244,13 +248,13 @@ SELECT * FROM (
         outcome_counts_toward_baseline,
         error_cause,
         id AS run_id,
-        tools_used
+        tools_used,
+        NULL::boolean AS basis_deviation
     FROM ai_system_runs
     WHERE tenant_id = $1
       AND ai_system_id = $2
       AND started_at >= $3
       AND started_at < $4
-      AND NOT is_replay
       AND chain_integrity IN ('intact', 'client_asserted', 'observed_external')
       AND reopened_count <= $5
       AND {excl}
@@ -270,10 +274,9 @@ static SAMPLES_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The segment counterpart of [`SAMPLES_SQL`].
 ///
 /// Same window, same cap, same ordering — and the **same honesty clauses**,
-/// applied to the run the segment belongs to: a segment of a replay, of a
-/// run whose chain could not be trusted, or of a run stitched back together
-/// past the cap is a fragment of a fragment. (Replays write no segments
-/// today; the clause keeps that true if one ever does.) The run-side
+/// applied to the run the segment belongs to: a segment of a run whose chain
+/// could not be trusted, or of a run stitched back together past the cap, is
+/// a fragment of a fragment. The run-side
 /// columns are unqualified on purpose — they exist only on
 /// `ai_system_runs`, and the fragments stay textually identical to the
 /// run query so the guards below pin both.
@@ -305,14 +308,16 @@ SELECT * FROM (
         NULL::boolean AS outcome_counts_toward_baseline,
         s.error_cause,
         NULL::varchar AS run_id,
-        NULL::jsonb AS tools_used
+        NULL::jsonb AS tools_used,
+        CASE WHEN s.outcome_basis_conformance IS NULL
+                  OR s.outcome_basis ->> 'problem' = 'record_key_unavailable' THEN NULL
+             ELSE s.outcome_basis_conformance IN ('missing', 'invalid') END AS basis_deviation
     FROM ai_system_run_segments s
     JOIN ai_system_runs r ON r.id = s.run_id
     WHERE s.tenant_id = $1
       AND s.segment_system_id = $2
       AND s.first_action_at >= $3
       AND s.first_action_at < $4
-      AND NOT is_replay
       AND chain_integrity IN ('intact', 'client_asserted', 'observed_external')
       AND reopened_count <= $5
       -- A delegation stopped by a hold for a person is
@@ -342,8 +347,8 @@ pub async fn load_samples(
     source: SampleSource,
     tenant_id: &str,
     ai_system_id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: UtcDateTime,
+    to: UtcDateTime,
     max_reopens: i32,
 ) -> Vec<Sample> {
     match sqlx::query_as::<_, Sample>(source.sql())
@@ -459,7 +464,7 @@ impl<'a> Bucket<'a> {
 
     /// The part of this bucket a baseline may learn from: everything before
     /// the observation window. Samples are oldest-first.
-    pub fn reference(&self, obs_start: DateTime<Utc>) -> Bucket<'a> {
+    pub fn reference(&self, obs_start: UtcDateTime) -> Bucket<'a> {
         let end = self.samples.partition_point(|s| s.started_at < obs_start);
         Bucket {
             key: self.key.clone(),
@@ -493,10 +498,10 @@ pub fn buckets<'a>(source: SampleSource, samples: &[&'a Sample]) -> Vec<Bucket<'
         .collect();
     let mut by_outcome: BTreeMap<&str, Vec<&'a Sample>> = BTreeMap::new();
     for s in samples.iter().copied() {
-        if matches!(s.run_class(), Some(run_class::SUCCESS | run_class::NO_WORK)) {
-            if let Some(o) = s.outcome_id.as_deref() {
-                by_outcome.entry(o).or_default().push(s);
-            }
+        if matches!(s.run_class(), Some(run_class::SUCCESS | run_class::NO_WORK))
+            && let Some(o) = s.outcome_id.as_deref()
+        {
+            by_outcome.entry(o).or_default().push(s);
         }
     }
     let mut out = vec![Bucket {
@@ -539,7 +544,7 @@ pub struct ComputedBaseline {
     /// The baseline epoch this metric re-learned from, if any.
     /// Persisted as the row's `window_start` when later than the window's,
     /// so the console can say "re-learning since …".
-    pub epoch: Option<DateTime<Utc>>,
+    pub epoch: Option<UtcDateTime>,
 }
 
 impl ComputedBaseline {
@@ -586,6 +591,7 @@ pub fn series_for<S: Borrow<Sample>>(samples: &[S], metric_key: &str) -> Vec<f64
                     None
                 }
             }
+            metric::BASIS_DEVIATION_RATE => s.basis_deviation.map(|d| if d { 1.0 } else { 0.0 }),
             metric::EXHAUSTION_RATE => Some(if s.terminal_state == "exhausted" {
                 1.0
             } else {
@@ -618,10 +624,10 @@ pub fn distribution_for<S: Borrow<Sample>>(
             }
             // The work's mix, over success runs only.
             metric::OUTCOME_MIX => {
-                if s.is_success() {
-                    if let Some(o) = &s.outcome_id {
-                        *counts.entry(o.clone()).or_insert(0.0) += 1.0;
-                    }
+                if s.is_success()
+                    && let Some(o) = &s.outcome_id
+                {
+                    *counts.entry(o.clone()).or_insert(0.0) += 1.0;
                 }
             }
             // Why runs fail, over failed runs only.
@@ -683,7 +689,15 @@ pub fn compute_all<S: Borrow<Sample>>(
     let refs: Vec<&Sample> = samples.iter().map(Borrow::borrow).collect();
     buckets(source, &refs)
         .iter()
-        .flat_map(|b| compute_bucket(source, b, system_kind, floors))
+        .flat_map(|b| {
+            compute_bucket(
+                source,
+                b,
+                system_kind,
+                profiles::MetricOptIns::default(),
+                floors,
+            )
+        })
         .collect()
 }
 
@@ -697,9 +711,10 @@ pub fn compute_bucket(
     source: SampleSource,
     bucket: &Bucket<'_>,
     system_kind: Option<&str>,
+    opt_ins: profiles::MetricOptIns,
     floors: &exclusion::MetricFloors,
 ) -> Vec<ComputedBaseline> {
-    profiles::collected_metrics(source.basis(), system_kind)
+    profiles::collected_metrics_with(source.basis(), system_kind, opt_ins)
         .into_iter()
         .filter(|m| bucket.is_all() || profiles::is_bucketed(m))
         .map(|m| {
@@ -782,8 +797,8 @@ pub async fn upsert(
     basis: &str,
     caller_system_id: &str,
     computed: &ComputedBaseline,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
+    window_start: UtcDateTime,
+    window_end: UtcDateTime,
 ) -> Result<(), sqlx::Error> {
     let dist = computed
         .distribution
@@ -869,8 +884,8 @@ pub async fn retire_segment_cohorts(
 /// The full window a sweep loads: the reference period a baseline is built
 /// from, followed by the observation window judged against it. See
 /// [`super::sweeper::observation_start`].
-pub fn window(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    (now - Duration::days(BASELINE_WINDOW_DAYS), now)
+pub fn window(now: UtcDateTime) -> (UtcDateTime, UtcDateTime) {
+    (now - brutor_time::days(BASELINE_WINDOW_DAYS), now)
 }
 
 #[cfg(test)]
@@ -880,7 +895,7 @@ mod tests {
 
     fn sample(step: i32, cost: f64, state: &str) -> Sample {
         Sample {
-            started_at: Utc::now(),
+            started_at: UtcDateTime::now(),
             action_count: step,
             active_duration_ms: 1000,
             tool_call_count: 4,
@@ -908,6 +923,7 @@ mod tests {
             error_cause: None,
             run_id: None,
             tools_used: None,
+            basis_deviation: None,
         }
     }
 
@@ -920,10 +936,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_basis_deviation_rate_reads_judged_served_calls_only() {
+        let with = |d: Option<bool>| Sample {
+            basis_deviation: d,
+            ..segment(Some("caller"), 3)
+        };
+        let samples = vec![
+            with(Some(true)),
+            with(Some(false)),
+            with(None),
+            with(Some(false)),
+        ];
+        assert_eq!(
+            series_for(&samples, metric::BASIS_DEVIATION_RATE),
+            vec![1.0, 0.0, 0.0]
+        );
+        // No served call was judged: no sample at all, never a zero.
+        assert!(series_for(&[with(None)], metric::BASIS_DEVIATION_RATE).is_empty());
+    }
+
+    #[test]
+    fn the_segment_samples_exclude_a_basis_the_gateway_could_not_seal() {
+        assert!(SEGMENT_SAMPLES_SQL_TEMPLATE.contains("'record_key_unavailable' THEN NULL"));
+        assert!(SEGMENT_SAMPLES_SQL_TEMPLATE.contains("IN ('missing', 'invalid')"));
+        assert!(!SEGMENT_SAMPLES_SQL_TEMPLATE.contains("outcome_basis_clear"));
+    }
+
     /// A served call, shaped the way `SEGMENT_SAMPLES_SQL` returns it.
     fn segment(caller: Option<&str>, actions: i32) -> Sample {
         Sample {
-            started_at: Utc::now(),
+            started_at: UtcDateTime::now(),
             action_count: actions,
             active_duration_ms: 800,
             tool_call_count: 2,
@@ -949,6 +992,7 @@ mod tests {
             error_cause: None,
             run_id: None,
             tools_used: None,
+            basis_deviation: None,
         }
     }
 
@@ -1097,10 +1141,9 @@ mod tests {
 
     #[test]
     fn the_exclusion_clause_is_in_the_sql() {
-        // These three exclusions are what keep a baseline honest; losing
+        // These exclusions are what keep a baseline honest; losing
         // any of them silently teaches the detector a shape that never
         // happened.
-        assert!(SAMPLES_SQL.contains("NOT is_replay"));
         assert!(
             SAMPLES_SQL.contains(crate::services::run_ledger::chain::OBSERVED_COMPLETE_SQL),
             "baseline sampling must accept every complete observation — excluding \
@@ -1118,11 +1161,9 @@ mod tests {
 
     // -- baseline epochs ------------------------------------------
 
-    fn at_hour(h: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-09-14T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::hours(h)
+    fn at_hour(h: i64) -> UtcDateTime {
+        UtcDateTime::parse_rfc3339("2026-09-14T00:00:00Z").unwrap()
+            + brutor_time::SignedDuration::from_hours(h)
     }
 
     #[test]
@@ -1338,9 +1379,8 @@ mod tests {
 
     #[test]
     fn the_segment_query_applies_the_run_honesty_clauses() {
-        // A segment of a replay, an untrusted chain or an over-reopened run
-        // is a fragment of a fragment.
-        assert!(SEGMENT_SAMPLES_SQL.contains("NOT is_replay"));
+        // A segment of an untrusted chain or an over-reopened run is a
+        // fragment of a fragment.
         assert!(
             SEGMENT_SAMPLES_SQL.contains(crate::services::run_ledger::chain::OBSERVED_COMPLETE_SQL)
         );

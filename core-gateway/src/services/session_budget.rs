@@ -33,8 +33,9 @@
 //!     feature: someone at 99% of their cap gets a clean $500 because a
 //!     cache bounced.
 //!
-//! So the usage ledger is the source of truth — spend summed over the
-//! session's rows — and the live counter in Redis is SEEDED from it whenever
+//! So the audit log is the source of truth — spend summed over the
+//! session's rows: each model call's cost and each priced call's charge
+//! (`tool_cost_usd`, set only when the call kept it) — and the live counter in Redis is SEEDED from it whenever
 //! it is absent (first call, eviction, restart, an idle week). From there the
 //! counter is a dimension of every call's admission: the call's worst case
 //! is reserved against the ceiling and settled to its actual cost, so
@@ -250,7 +251,8 @@ pub async fn usage_for_session(
     // watermark, and `r.reset_at IS NULL` must mean "count everything"
     // rather than excluding the session entirely.
     let row: Result<Option<(Option<f64>,)>, _> = sqlx::query_as(
-        "SELECT COALESCE(SUM(pl.llm_estimated_cost_usd), 0)::float8 \
+        "SELECT (COALESCE(SUM(pl.llm_estimated_cost_usd), 0) \
+                + COALESCE(SUM(pl.tool_cost_usd), 0)::float8)::float8 \
          FROM proxy_logs pl \
          LEFT JOIN session_budget_resets r \
                 ON r.tenant_id = pl.tenant_id \
@@ -280,14 +282,14 @@ async fn reset_watermark_ms(
     tenant_id: &str,
     session_id: &str,
 ) -> Result<i64, sqlx::Error> {
-    let row: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
+    let row: Option<(brutor_time::UtcDateTime,)> = sqlx::query_as(
         "SELECT reset_at FROM session_budget_resets WHERE tenant_id = $1 AND session_id = $2",
     )
     .bind(tenant_id)
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(t,)| t.timestamp_millis()).unwrap_or(0))
+    Ok(row.map(|(t,)| t.unix_millis()).unwrap_or(0))
 }
 
 /// A conversation's live spend counter (micro-USD). The reset watermark is
@@ -325,11 +327,24 @@ pub async fn admission(
     group_id: &str,
     session_id: &str,
 ) -> Result<Option<SessionAdmission>, String> {
-    use crate::services::cache::usage_state::{Dim, Measure};
-    use crate::services::limits::{DimRefusal, LimitDim};
     let caps = caps_for_group(pool, tenant_id, group_id)
         .await
         .map_err(|e| e.to_string())?;
+    admission_with(pool, usage_state, tenant_id, session_id, caps).await
+}
+
+/// [`admission`] against caps already read (a step's run caps carry the
+/// conversation's ceiling from the same envelope read,
+/// `run_budget::RunCaps::session`).
+pub async fn admission_with(
+    pool: &sqlx::PgPool,
+    usage_state: &crate::services::cache::usage_state::UsageState,
+    tenant_id: &str,
+    session_id: &str,
+    caps: SessionCaps,
+) -> Result<Option<SessionAdmission>, String> {
+    use crate::services::cache::usage_state::{Dim, Measure};
+    use crate::services::limits::{DimRefusal, LimitDim};
     let Some(limit) = caps.max_cost_usd else {
         return Ok(None);
     };

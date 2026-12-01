@@ -75,7 +75,8 @@ target "control-plane" {
 
 target "admin-console" {
   inherits = ["community"]
-  context = "admin-console"
+  context = "."
+  dockerfile = "admin-console/Dockerfile"
   tags = tags("brutor-ai/brutor-agent-control-admin-console")
 }
 

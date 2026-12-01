@@ -66,7 +66,24 @@ describe('BlindReviewPanel', () => {
     it('asks for pending reviews only', async () => {
         render(<BlindReviewPanel checkId="chk-1" />);
         await screen.findByTestId('review-row-rev-1');
-        expect(listCheckReviews).toHaveBeenCalledWith('chk-1', { status: 'pending' });
+        expect(listCheckReviews).toHaveBeenCalledWith('chk-1', { status: 'pending', limit: 50, offset: 0 });
+    });
+
+    it('reaches the pending reviews past the first page', async () => {
+        const all = Array.from({ length: 60 }, (_, i) => ({ ...LEAKY_PENDING, id: `rev-${i}`, sample_key: `run-${i}` }));
+        listCheckReviews.mockImplementation((_id: string, q: { offset: number; limit: number }) =>
+            Promise.resolve({ items: all.slice(q.offset, q.offset + q.limit), total: 60, limit: q.limit, offset: q.offset, counts: { pending: 60, graded: 34, skipped: 0 }, agreement: AGREEMENT }),
+        );
+        render(<BlindReviewPanel checkId="chk-1" />);
+        expect(await screen.findByTestId('review-row-rev-0')).toBeInTheDocument();
+        expect(screen.queryByTestId('review-row-rev-59')).toBeNull();
+        expect(screen.getByTestId('review-queue-page')).toHaveTextContent('Page 1 of 2');
+
+        fireEvent.click(screen.getByTestId('review-queue-next'));
+
+        expect(await screen.findByTestId('review-row-rev-59')).toBeInTheDocument();
+        expect(listCheckReviews).toHaveBeenLastCalledWith('chk-1', { status: 'pending', limit: 50, offset: 50 });
+        expect(screen.getByTestId('review-queue-range')).toHaveTextContent('Showing 51–60 of 60 pending reviews.');
     });
 
     it('never shows the judged result or score of a pending review', async () => {

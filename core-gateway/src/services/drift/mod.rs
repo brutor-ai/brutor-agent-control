@@ -77,8 +77,14 @@ pub mod drift_class {
     /// class-`agent` event can never trip or silence the core's per-class
     /// cooldown. In the vocabulary so both planes agree on it.
     pub const AGENT: &str = "agent";
+    /// An identity finding (a credential used from a new network or
+    /// client, from two networks at once, below its policy, or a key in
+    /// production). Raised by the control plane's identity detector from the
+    /// audit log and the sightings, never by these sweeps. In the vocabulary
+    /// so both planes agree on it.
+    pub const IDENTITY: &str = "identity";
 
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 9] = [
         BEHAVIOURAL,
         COST,
         DEPENDENCY,
@@ -87,11 +93,12 @@ pub mod drift_class {
         CONFORMANCE,
         CONTRACT,
         AGENT,
+        IDENTITY,
     ];
 
     /// Classes only the control plane emits. The sweeps' metric → class map
     /// must never produce one (pinned in `profiles`).
-    pub const CP_ONLY: [&str; 2] = [CONTRACT, AGENT];
+    pub const CP_ONLY: [&str; 3] = [CONTRACT, AGENT, IDENTITY];
 }
 
 pub mod baseline_state {
@@ -153,6 +160,11 @@ pub mod metric {
     /// Share of a served call's actions that errored. Segment
     /// basis only.
     pub const ERROR_RATE: &str = "error_rate";
+    /// Share of a delegate's served outcomes whose basis was a deviation
+    /// (`missing` or `invalid`; a basis the gateway could not seal is its
+    /// own fault and not a sample). Segment basis only, and only for an AI
+    /// System that opts in (`delegate_basis_health`).
+    pub const BASIS_DEVIATION_RATE: &str = "basis_deviation_rate";
 
     /// Metric-key namespace owned by the CONTROL PLANE:
     /// `dependency:<target system>` drift events it opens on a ROOT when a
@@ -271,6 +283,8 @@ mod tests {
                 "contract",
                 "cost",
                 "dependency",
+                // CP-emitted identity findings; never swept here.
+                "identity",
                 "input",
                 "model",
             ]

@@ -1,0 +1,9 @@
+{
+  "name": "brutor-agent-control",
+  "license": "Apache-2.0",
+  "private": true,
+  "workspaces": [
+    "ui-style",
+    "admin-console"
+  ]
+}

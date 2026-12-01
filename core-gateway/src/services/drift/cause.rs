@@ -38,7 +38,7 @@
 //! avoid an empty field would be worse than useless: an operator who
 //! chases one fabricated explanation stops believing the true ones.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -160,9 +160,9 @@ pub struct IncidentWindowRef {
     pub id: String,
     /// Declared for every system in the tenant (`ai_system_id IS NULL`).
     pub tenant_wide: bool,
-    pub starts_at: DateTime<Utc>,
+    pub starts_at: UtcDateTime,
     /// `None` while the window is still open.
-    pub ends_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<UtcDateTime>,
     pub cause_category: String,
     pub reason: Option<String>,
 }
@@ -170,8 +170,8 @@ pub struct IncidentWindowRef {
 impl IncidentWindowRef {
     /// Whether `at` lies inside the window or within the cause window of
     /// either edge.
-    pub fn overlaps(&self, at: DateTime<Utc>) -> bool {
-        let slack = Duration::hours(CAUSE_WINDOW_HOURS);
+    pub fn overlaps(&self, at: UtcDateTime) -> bool {
+        let slack = SignedDuration::from_hours(CAUSE_WINDOW_HOURS);
         at >= self.starts_at - slack && self.ends_at.is_none_or(|e| at <= e + slack)
     }
 }
@@ -182,7 +182,7 @@ impl IncidentWindowRef {
 pub struct ContractChange {
     pub from_contract_id: String,
     pub to_contract_id: String,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
 }
 
 /// One side of a release transition.
@@ -213,8 +213,9 @@ impl ReleaseRef {
 }
 
 /// A release transition, or (`version_changed == false`) the
-/// same release showing a new implementation fingerprint: the undeclared
-/// change, which is the one nobody announced.
+/// same release presenting a new fingerprint in one component of its
+/// software surface: the undeclared change, which is the one nobody
+/// announced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReleaseChange {
     /// The agent identity (run basis); `None` on the segment basis, where
@@ -222,8 +223,12 @@ pub struct ReleaseChange {
     pub agent_id: Option<String>,
     pub from: ReleaseRef,
     pub to: ReleaseRef,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
     pub version_changed: bool,
+    /// The undeclared change only: the component that changed
+    /// (`user_agent.<surface>`, `mcp_client`, `instructions`), its
+    /// established fingerprint and the new one.
+    pub component: Option<String>,
     pub from_fingerprint: Option<String>,
     pub to_fingerprint: Option<String>,
     pub trust: Option<String>,
@@ -234,7 +239,7 @@ pub struct ModelChange {
     pub model_id: String,
     pub from_version: Option<String>,
     pub to_version: Option<String>,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
     /// Set when the change is explained by a scheduled retirement — the
     /// strongest evidence available, because it was announced in advance
     /// and names its own successor.
@@ -253,7 +258,7 @@ pub struct RetirementContext {
 pub struct PromptChange {
     pub from_fingerprint: String,
     pub to_fingerprint: String,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
 }
 
 /// The retrieval collection set before and after the change point.
@@ -261,7 +266,7 @@ pub struct PromptChange {
 pub struct CorpusChange {
     pub from_collections: Vec<String>,
     pub to_collections: Vec<String>,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,7 +275,7 @@ pub struct DependencyChange {
     pub tools_added: Vec<String>,
     pub tools_removed: Vec<String>,
     pub schemas_changed: Vec<String>,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,241 +288,238 @@ pub struct DependencyDegraded {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionChange {
     pub description: String,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: UtcDateTime,
 }
 
 /// Whether a candidate's timestamp is close enough to the change point to
 /// be its explanation.
-pub fn within_cause_window(candidate_at: DateTime<Utc>, change_point: DateTime<Utc>) -> bool {
-    (candidate_at - change_point).num_seconds().abs()
-        <= Duration::hours(CAUSE_WINDOW_HOURS).num_seconds()
+pub fn within_cause_window(candidate_at: UtcDateTime, change_point: UtcDateTime) -> bool {
+    (candidate_at - change_point).as_secs().abs()
+        <= SignedDuration::from_hours(CAUSE_WINDOW_HOURS).as_secs()
 }
 
 /// Walk the ladder. Pure — every fact is gathered beforehand.
-pub fn attribute(facts: &CauseFacts, change_point: Option<DateTime<Utc>>) -> Attribution {
+pub fn attribute(facts: &CauseFacts, change_point: Option<UtcDateTime>) -> Attribution {
     // Rung 0 — a human already declared an incident here. Its
     // samples are excluded from judgement, so a change point at its edge is
     // the incident's onset or tail, and saying so is the one explanation an
     // operator has already signed.
-    if let Some(w) = &facts.incident_window {
-        if change_point.map(|cp| w.overlaps(cp)).unwrap_or(true) {
-            let until = w
-                .ends_at
-                .map(|e| e.to_rfc3339())
-                .unwrap_or_else(|| "still open".to_string());
-            return Attribution {
-                cause: kind::INCIDENT_WINDOW,
-                confidence: 0.9,
-                evidence: json!({
-                    "incident_window_id": w.id,
-                    "tenant_wide": w.tenant_wide,
-                    "starts_at": w.starts_at.to_rfc3339(),
-                    "ends_at": w.ends_at.map(|e| e.to_rfc3339()),
-                    "cause_category": w.cause_category,
-                    "reason": w.reason,
-                }),
-                summary: format!(
-                    "This lines up with a declared incident window ({}{}, {} → {}){}. \
+    if let Some(w) = &facts.incident_window
+        && change_point.map(|cp| w.overlaps(cp)).unwrap_or(true)
+    {
+        let until = w
+            .ends_at
+            .map(|e| e.to_rfc3339())
+            .unwrap_or_else(|| "still open".to_string());
+        return Attribution {
+            cause: kind::INCIDENT_WINDOW,
+            confidence: 0.9,
+            evidence: json!({
+                "incident_window_id": w.id,
+                "tenant_wide": w.tenant_wide,
+                "starts_at": w.starts_at.to_rfc3339(),
+                "ends_at": w.ends_at.map(|e| e.to_rfc3339()),
+                "cause_category": w.cause_category,
+                "reason": w.reason,
+            }),
+            summary: format!(
+                "This lines up with a declared incident window ({}{}, {} → {}){}. \
                      Runs inside the window are not judged; this change is at its edge.",
-                    w.cause_category,
-                    if w.tenant_wide { ", tenant-wide" } else { "" },
-                    w.starts_at.to_rfc3339(),
-                    until,
-                    w.reason
-                        .as_deref()
-                        .filter(|r| !r.is_empty())
-                        .map(|r| format!(": {r}"))
-                        .unwrap_or_default(),
-                ),
-            };
-        }
+                w.cause_category,
+                if w.tenant_wide { ", tenant-wide" } else { "" },
+                w.starts_at.to_rfc3339(),
+                until,
+                w.reason
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default(),
+            ),
+        };
     }
 
     // Rung 1 — the system promoted a new contract. A promotion is a signed,
     // dated, reviewed change to what the system may use; when it lines up
     // with the change point nothing else is a better explanation.
-    if let Some(cc) = &facts.contract_change {
-        if change_point
+    if let Some(cc) = &facts.contract_change
+        && change_point
             .map(|cp| within_cause_window(cc.changed_at, cp))
             .unwrap_or(true)
-        {
-            return Attribution {
-                cause: kind::CONTRACT_CHANGE,
-                confidence: 0.9,
-                evidence: json!({
-                    "from_contract_id": cc.from_contract_id,
-                    "to_contract_id": cc.to_contract_id,
-                    "changed_at": cc.changed_at.to_rfc3339(),
-                }),
-                summary: format!(
-                    "This system started serving under a new contract at {} ({} → {}). \
+    {
+        return Attribution {
+            cause: kind::CONTRACT_CHANGE,
+            confidence: 0.9,
+            evidence: json!({
+                "from_contract_id": cc.from_contract_id,
+                "to_contract_id": cc.to_contract_id,
+                "changed_at": cc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "This system started serving under a new contract at {} ({} → {}). \
                      Its callers are now getting the behaviour the new contract permits.",
-                    cc.changed_at.to_rfc3339(),
-                    cc.from_contract_id,
-                    cc.to_contract_id,
-                ),
-            };
-        }
+                cc.changed_at.to_rfc3339(),
+                cc.from_contract_id,
+                cc.to_contract_id,
+            ),
+        };
     }
 
     // Rung 2 — the agent itself changed. A redeploy is the most
     // common change of all, and until the agent declared its release the
     // gateway could not see it. The undeclared variant (same release, new
     // fingerprint) is weaker evidence but the more important finding.
-    if let Some(rc) = &facts.release_change {
-        if change_point
+    if let Some(rc) = &facts.release_change
+        && change_point
             .map(|cp| within_cause_window(rc.changed_at, cp))
             .unwrap_or(true)
-        {
-            let evidence = json!({
-                "agent_id": rc.agent_id,
-                "from": rc.from.evidence(),
-                "to": rc.to.evidence(),
-                "changed_at": rc.changed_at.to_rfc3339(),
-                "version_change": rc.version_changed,
-                "from_fingerprint": rc.from_fingerprint,
-                "to_fingerprint": rc.to_fingerprint,
-                "trust": rc.trust,
-            });
-            return if rc.version_changed {
-                Attribution {
-                    cause: kind::AGENT_RELEASE,
-                    confidence: 0.85,
-                    evidence,
-                    summary: format!(
-                        "The agent behind this system changed release at {} ({} → {}). \
+    {
+        let evidence = json!({
+            "agent_id": rc.agent_id,
+            "from": rc.from.evidence(),
+            "to": rc.to.evidence(),
+            "changed_at": rc.changed_at.to_rfc3339(),
+            "version_change": rc.version_changed,
+            "component": rc.component,
+            "from_fingerprint": rc.from_fingerprint,
+            "to_fingerprint": rc.to_fingerprint,
+            "trust": rc.trust,
+        });
+        return if rc.version_changed {
+            Attribution {
+                cause: kind::AGENT_RELEASE,
+                confidence: 0.85,
+                evidence,
+                summary: format!(
+                    "The agent behind this system changed release at {} ({} → {}). \
                          A new release of the agent is the most direct explanation.",
-                        rc.changed_at.to_rfc3339(),
-                        rc.from.label(),
-                        rc.to.label(),
-                    ),
-                }
-            } else {
-                Attribution {
-                    cause: kind::AGENT_RELEASE,
-                    confidence: 0.7,
-                    evidence,
-                    summary: format!(
-                        "No version change: the agent still declares {} but started \
+                    rc.changed_at.to_rfc3339(),
+                    rc.from.label(),
+                    rc.to.label(),
+                ),
+            }
+        } else {
+            Attribution {
+                cause: kind::AGENT_RELEASE,
+                confidence: 0.7,
+                evidence,
+                summary: format!(
+                    "No version change: the agent still declares {} but started \
                          behaving like different software at {} (new implementation \
-                         fingerprint). An undeclared change to the agent is the likely \
+                         fingerprint: {}). An undeclared change to the agent is the likely \
                          explanation.",
-                        rc.to.label(),
-                        rc.changed_at.to_rfc3339(),
-                    ),
-                }
-            };
-        }
+                    rc.to.label(),
+                    rc.changed_at.to_rfc3339(),
+                    rc.component.as_deref().unwrap_or("software surface"),
+                ),
+            }
+        };
     }
 
     // Rung 3 — a model changed. The demo moment, and the correlation
     // nobody else can make.
-    if let Some(mc) = &facts.model_change {
-        if change_point
+    if let Some(mc) = &facts.model_change
+        && change_point
             .map(|cp| within_cause_window(mc.changed_at, cp))
             .unwrap_or(true)
-        {
-            // A scheduled retirement is the strongest evidence there is:
-            // dated, announced ahead of time, and it names the successor.
-            if let Some(ret) = &mc.retirement {
-                return Attribution {
-                    cause: kind::MODEL_CHANGE,
-                    confidence: 0.95,
-                    evidence: json!({
-                        "model_id": mc.model_id,
-                        "from_version": mc.from_version,
-                        "to_version": mc.to_version,
-                        "changed_at": mc.changed_at.to_rfc3339(),
-                        "retire_date": ret.retire_date,
-                        "replacement_model_name": ret.replacement_model_name,
-                        "notes": ret.notes,
-                    }),
-                    summary: format!(
-                        "Model '{}' reached its announced retirement date ({}){}. \
-                         Traffic moved to the replacement, which is the most likely \
-                         explanation for this change.",
-                        mc.model_id,
-                        ret.retire_date,
-                        ret.replacement_model_name
-                            .as_ref()
-                            .map(|r| format!(" and was replaced by '{r}'"))
-                            .unwrap_or_default(),
-                    ),
-                };
-            }
+    {
+        // A scheduled retirement is the strongest evidence there is:
+        // dated, announced ahead of time, and it names the successor.
+        if let Some(ret) = &mc.retirement {
             return Attribution {
                 cause: kind::MODEL_CHANGE,
-                confidence: 0.85,
+                confidence: 0.95,
                 evidence: json!({
                     "model_id": mc.model_id,
                     "from_version": mc.from_version,
                     "to_version": mc.to_version,
                     "changed_at": mc.changed_at.to_rfc3339(),
+                    "retire_date": ret.retire_date,
+                    "replacement_model_name": ret.replacement_model_name,
+                    "notes": ret.notes,
                 }),
                 summary: format!(
-                    "The model serving this system changed at {} ({} → {}). \
-                     Provider-side model updates are the most common cause of a \
-                     behavioural shift with no configuration change.",
-                    mc.changed_at.to_rfc3339(),
-                    mc.from_version.as_deref().unwrap_or("unknown"),
-                    mc.to_version.as_deref().unwrap_or("unknown"),
+                    "Model '{}' reached its announced retirement date ({}){}. \
+                         Traffic moved to the replacement, which is the most likely \
+                         explanation for this change.",
+                    mc.model_id,
+                    ret.retire_date,
+                    ret.replacement_model_name
+                        .as_ref()
+                        .map(|r| format!(" and was replaced by '{r}'"))
+                        .unwrap_or_default(),
                 ),
             };
         }
+        return Attribution {
+            cause: kind::MODEL_CHANGE,
+            confidence: 0.85,
+            evidence: json!({
+                "model_id": mc.model_id,
+                "from_version": mc.from_version,
+                "to_version": mc.to_version,
+                "changed_at": mc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "The model serving this system changed at {} ({} → {}). \
+                     Provider-side model updates are the most common cause of a \
+                     behavioural shift with no configuration change.",
+                mc.changed_at.to_rfc3339(),
+                mc.from_version.as_deref().unwrap_or("unknown"),
+                mc.to_version.as_deref().unwrap_or("unknown"),
+            ),
+        };
     }
 
     // Rung 3 — a tool's declared schema moved.
-    if let Some(pc) = &facts.prompt_change {
-        if change_point
+    if let Some(pc) = &facts.prompt_change
+        && change_point
             .map(|cp| within_cause_window(pc.changed_at, cp))
             .unwrap_or(true)
-        {
-            return Attribution {
-                cause: kind::PROMPT_CHANGE,
-                confidence: 0.85,
-                evidence: json!({
-                    "from_fingerprint": pc.from_fingerprint,
-                    "to_fingerprint": pc.to_fingerprint,
-                    "changed_at": pc.changed_at.to_rfc3339(),
-                }),
-                summary: format!(
-                    "The instructions this system runs with changed at {} (prompt \
+    {
+        return Attribution {
+            cause: kind::PROMPT_CHANGE,
+            confidence: 0.85,
+            evidence: json!({
+                "from_fingerprint": pc.from_fingerprint,
+                "to_fingerprint": pc.to_fingerprint,
+                "changed_at": pc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "The instructions this system runs with changed at {} (prompt \
                      fingerprint {}… → {}…). A prompt edit ships with no release and \
                      no model change; this is the door it came through.",
-                    pc.changed_at.to_rfc3339(),
-                    &pc.from_fingerprint[..pc.from_fingerprint.len().min(12)],
-                    &pc.to_fingerprint[..pc.to_fingerprint.len().min(12)],
-                ),
-            };
-        }
+                pc.changed_at.to_rfc3339(),
+                &pc.from_fingerprint[..pc.from_fingerprint.len().min(12)],
+                &pc.to_fingerprint[..pc.to_fingerprint.len().min(12)],
+            ),
+        };
     }
-    if let Some(dc) = &facts.dependency_change {
-        if change_point
+    if let Some(dc) = &facts.dependency_change
+        && change_point
             .map(|cp| within_cause_window(dc.changed_at, cp))
             .unwrap_or(true)
-        {
-            return Attribution {
-                cause: kind::DEPENDENCY_CHANGE,
-                confidence: 0.8,
-                evidence: json!({
-                    "mcp_server_id": dc.mcp_server_id,
-                    "tools_added": dc.tools_added,
-                    "tools_removed": dc.tools_removed,
-                    "schemas_changed": dc.schemas_changed,
-                    "changed_at": dc.changed_at.to_rfc3339(),
-                }),
-                summary: format!(
-                    "MCP server '{}' changed its tool definitions at {} \
+    {
+        return Attribution {
+            cause: kind::DEPENDENCY_CHANGE,
+            confidence: 0.8,
+            evidence: json!({
+                "mcp_server_id": dc.mcp_server_id,
+                "tools_added": dc.tools_added,
+                "tools_removed": dc.tools_removed,
+                "schemas_changed": dc.schemas_changed,
+                "changed_at": dc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "MCP server '{}' changed its tool definitions at {} \
                      (+{} / -{} / {} modified). The system is working against a \
                      different contract than it was.",
-                    dc.mcp_server_id,
-                    dc.changed_at.to_rfc3339(),
-                    dc.tools_added.len(),
-                    dc.tools_removed.len(),
-                    dc.schemas_changed.len(),
-                ),
-            };
-        }
+                dc.mcp_server_id,
+                dc.changed_at.to_rfc3339(),
+                dc.tools_added.len(),
+                dc.tools_removed.len(),
+                dc.schemas_changed.len(),
+            ),
+        };
     }
 
     // Rung 4 — a tool got worse without changing shape.
@@ -542,62 +544,60 @@ pub fn attribute(facts: &CauseFacts, change_point: Option<DateTime<Utc>>) -> Att
 
     // Rung 5 — the system's own composition moved. Invisible if you key
     // the lifecycle on an agent credential rather than an AI System.
-    if let Some(cc) = &facts.composition_change {
-        if change_point
+    if let Some(cc) = &facts.composition_change
+        && change_point
             .map(|cp| within_cause_window(cc.changed_at, cp))
             .unwrap_or(true)
-        {
-            return Attribution {
-                cause: kind::COMPOSITION_CHANGE,
-                confidence: 0.75,
-                evidence: json!({
-                    "description": cc.description,
-                    "changed_at": cc.changed_at.to_rfc3339(),
-                }),
-                summary: format!(
-                    "This AI System's composition changed at {}: {}.",
-                    cc.changed_at.to_rfc3339(),
-                    cc.description,
-                ),
-            };
-        }
+    {
+        return Attribution {
+            cause: kind::COMPOSITION_CHANGE,
+            confidence: 0.75,
+            evidence: json!({
+                "description": cc.description,
+                "changed_at": cc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "This AI System's composition changed at {}: {}.",
+                cc.changed_at.to_rfc3339(),
+                cc.description,
+            ),
+        };
     }
 
     // Rung 6 — the disambiguator. The system did not change; the questions
     // did. Placed below the dependency rungs because a real dependency
     // change is a better explanation than a coincident traffic shift, and
     // above `unexplained` because it is a genuine answer.
-    if let Some(cc) = &facts.corpus_change {
-        if change_point
+    if let Some(cc) = &facts.corpus_change
+        && change_point
             .map(|cp| within_cause_window(cc.changed_at, cp))
             .unwrap_or(true)
-        {
-            return Attribution {
-                cause: kind::CORPUS_CHANGE,
-                confidence: 0.75,
-                evidence: json!({
-                    "from_collections": cc.from_collections,
-                    "to_collections": cc.to_collections,
-                    "changed_at": cc.changed_at.to_rfc3339(),
-                }),
-                summary: format!(
-                    "The knowledge this system retrieves from changed at {} \
+    {
+        return Attribution {
+            cause: kind::CORPUS_CHANGE,
+            confidence: 0.75,
+            evidence: json!({
+                "from_collections": cc.from_collections,
+                "to_collections": cc.to_collections,
+                "changed_at": cc.changed_at.to_rfc3339(),
+            }),
+            summary: format!(
+                "The knowledge this system retrieves from changed at {} \
                      ({} → {}). A different corpus behind the same prompt is a \
                      different system, and this is when it became one.",
-                    cc.changed_at.to_rfc3339(),
-                    if cc.from_collections.is_empty() {
-                        "none".to_string()
-                    } else {
-                        cc.from_collections.join(", ")
-                    },
-                    if cc.to_collections.is_empty() {
-                        "none".to_string()
-                    } else {
-                        cc.to_collections.join(", ")
-                    },
-                ),
-            };
-        }
+                cc.changed_at.to_rfc3339(),
+                if cc.from_collections.is_empty() {
+                    "none".to_string()
+                } else {
+                    cc.from_collections.join(", ")
+                },
+                if cc.to_collections.is_empty() {
+                    "none".to_string()
+                } else {
+                    cc.to_collections.join(", ")
+                },
+            ),
+        };
     }
     if facts.input_drifted {
         return Attribution {
@@ -639,13 +639,13 @@ pub async fn find_incident_window(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<IncidentWindowRef>, sqlx::Error> {
     type Row = (
         String,
         bool,
-        DateTime<Utc>,
-        Option<DateTime<Utc>>,
+        UtcDateTime,
+        Option<UtcDateTime>,
         String,
         Option<String>,
     );
@@ -687,9 +687,14 @@ pub async fn find_model_retirement(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<ModelChange>, sqlx::Error> {
-    let row: Option<(String, chrono::NaiveDate, Option<String>, Option<String>)> = sqlx::query_as(
+    let row: Option<(
+        String,
+        brutor_time::jiff_sqlx::Date,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
         "SELECT m.id, m.retire_date, m.retirement_replacement_model_name, m.retirement_notes
                FROM llm_model m
                JOIN resource_group_llm_models b ON b.llm_model_id = m.id
@@ -714,7 +719,7 @@ pub async fn find_model_retirement(
             to_version: replacement.clone(),
             changed_at: change_point,
             retirement: Some(RetirementContext {
-                retire_date: retire_date.to_string(),
+                retire_date: retire_date.to_jiff().to_string(),
                 replacement_model_name: replacement,
                 notes,
             }),
@@ -736,9 +741,9 @@ pub async fn find_dependency_change(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<DependencyChange>, sqlx::Error> {
-    let row: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(String, UtcDateTime)> = sqlx::query_as(
         "SELECT s.mcp_server_id, s.snapshot_at
            FROM mcp_capability_snapshots s
            JOIN server_configs sc ON sc.mcp_server_id = s.mcp_server_id
@@ -779,7 +784,7 @@ pub async fn find_prompt_change(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<PromptChange>, sqlx::Error> {
     let Some(sides) = dominant_before_after(
         db,
@@ -808,7 +813,7 @@ pub async fn find_corpus_change(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<CorpusChange>, sqlx::Error> {
     let Some((before, after, first_after)) = dominant_before_after(
         db,
@@ -846,19 +851,19 @@ async fn dominant_before_after(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
     column: &'static str,
-) -> Result<Option<(String, String, DateTime<Utc>)>, sqlx::Error> {
+) -> Result<Option<(String, String, UtcDateTime)>, sqlx::Error> {
     debug_assert!(column == "prompt_fingerprint" || column == "rag_collection_ids");
     let sql = format!(
         "WITH before AS (
              SELECT {col} AS v FROM ai_system_runs
-              WHERE tenant_id = $1 AND ai_system_id = $2 AND NOT is_replay AND {col} IS NOT NULL
+              WHERE tenant_id = $1 AND ai_system_id = $2 AND {col} IS NOT NULL
                 AND started_at >= $3::timestamptz - MAKE_INTERVAL(hours => $4) AND started_at < $3::timestamptz
               GROUP BY {col} ORDER BY COUNT(*) DESC LIMIT 1),
              after AS (
              SELECT {col} AS v FROM ai_system_runs
-              WHERE tenant_id = $1 AND ai_system_id = $2 AND NOT is_replay AND {col} IS NOT NULL
+              WHERE tenant_id = $1 AND ai_system_id = $2 AND {col} IS NOT NULL
                 AND started_at >= $3::timestamptz AND started_at < $3::timestamptz + MAKE_INTERVAL(hours => $4)
               GROUP BY {col} ORDER BY COUNT(*) DESC LIMIT 1)
          SELECT b.v, a.v,
@@ -868,13 +873,15 @@ async fn dominant_before_after(
            FROM before b, after a",
         col = column
     );
-    let row: Option<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(&sql)
-        .bind(tenant_id)
-        .bind(ai_system_id)
-        .bind(change_point)
-        .bind(CAUSE_WINDOW_HOURS as i32)
-        .fetch_optional(db)
-        .await?;
+    // The text is built from constants only; every value is bound.
+    let row: Option<(String, String, Option<UtcDateTime>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+            .bind(tenant_id)
+            .bind(ai_system_id)
+            .bind(change_point)
+            .bind(CAUSE_WINDOW_HOURS as i32)
+            .fetch_optional(db)
+            .await?;
     Ok(row.map(|(b, a, at)| (b, a, at.unwrap_or(change_point))))
 }
 
@@ -898,9 +905,9 @@ pub async fn find_segment_contract_change(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<ContractChange>, sqlx::Error> {
-    let row: Option<(String, String, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(String, String, UtcDateTime)> = sqlx::query_as(
         "SELECT prev, contract_id, first_action_at FROM (
              SELECT contract_id, first_action_at,
                     LAG(contract_id) OVER (ORDER BY first_action_at, id) AS prev
@@ -945,7 +952,7 @@ pub async fn find_release_change(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
     segments: bool,
 ) -> Result<Option<ReleaseChange>, sqlx::Error> {
     type Row = (
@@ -958,13 +965,15 @@ pub async fn find_release_change(
         Option<String>,
         Option<String>,
         Option<String>,
-        DateTime<Utc>,
+        UtcDateTime,
+        Option<String>,
         Option<String>,
     );
     // (agent, prev name, prev version, prev build, prev fingerprint,
-    //  name, version, build, fingerprint, at, trust)
+    //  name, version, build, fingerprint, at, trust, component)
     let transition_sql = if segments {
-        "SELECT NULL::varchar, pn, pv, pb, NULL::varchar, n, v, b, NULL::varchar, at, t FROM (
+        "SELECT NULL::varchar, pn, pv, pb, NULL::varchar, n, v, b, NULL::varchar, at, t,
+                NULL::varchar FROM (
              SELECT agent_impl_name AS n, agent_impl_version AS v, agent_impl_build AS b,
                     agent_impl_trust AS t, first_action_at AS at,
                     LAG(agent_impl_name) OVER w AS pn, LAG(agent_impl_version) OVER w AS pv,
@@ -983,16 +992,18 @@ pub async fn find_release_change(
           ORDER BY ABS(EXTRACT(EPOCH FROM (at - $3::timestamptz))) ASC
           LIMIT 1"
     } else {
-        "SELECT agent_id, pn, pv, pb, pf, n, v, b, f, at, t FROM (
+        // A version transition is named by its releases; the fingerprints
+        // are per component and belong to the undeclared change below.
+        "SELECT agent_id, pn, pv, pb, NULL::varchar, n, v, b, NULL::varchar, at, t,
+                NULL::varchar FROM (
              SELECT agent_id, agent_impl_name AS n, agent_impl_version AS v,
-                    agent_impl_build AS b, implementation_fingerprint AS f,
+                    agent_impl_build AS b,
                     agent_impl_trust AS t, started_at AS at,
                     LAG(agent_impl_name) OVER w AS pn, LAG(agent_impl_version) OVER w AS pv,
                     LAG(agent_impl_build) OVER w AS pb,
-                    LAG(implementation_fingerprint) OVER w AS pf,
                     LAG(started_at) OVER w AS pat
                FROM ai_system_runs
-              WHERE tenant_id = $1 AND ai_system_id = $2 AND NOT is_replay
+              WHERE tenant_id = $1 AND ai_system_id = $2
                 AND agent_id IS NOT NULL
                 AND (agent_impl_name IS NOT NULL OR agent_impl_version IS NOT NULL)
                 AND started_at >= $3::timestamptz - MAKE_INTERVAL(days => $5)
@@ -1030,6 +1041,7 @@ pub async fn find_release_change(
         changed_at: r.9,
         version_changed,
         trust: r.10,
+        component: r.11,
     };
     if let Some(r) = row {
         return Ok(Some(to_change(r, true)));
@@ -1038,35 +1050,48 @@ pub async fn find_release_change(
         return Ok(None);
     }
 
-    // The undeclared change: same release, a fingerprint that release had
-    // never shown, after it had shown another.
+    // The undeclared change: same release, a fingerprint new to one
+    // COMPONENT of its software surface, after earlier runs of that release
+    // presented that component. Component by component: a run that did
+    // not present a component (an LLM-only run has no MCP client) says
+    // nothing about it, so the run's shape is never a change — and a
+    // changed value in any component it did present still is one.
     let row: Option<Row> = sqlx::query_as(
-        "SELECT agent_id, n, v, b, pf, n, v, b, f, at, t FROM (
-             SELECT agent_id, agent_impl_name AS n, agent_impl_version AS v,
-                    agent_impl_build AS b, implementation_fingerprint AS f,
-                    agent_impl_trust AS t, started_at AS at,
-                    LAG(implementation_fingerprint) OVER w AS pf,
-                    COUNT(*) OVER w_before AS runs_before,
-                    COUNT(*) OVER w_same_fp AS same_fp_before
+        "WITH r AS (
+             SELECT id, agent_id, agent_impl_name AS n, agent_impl_version AS v,
+                    COALESCE(agent_impl_build, '') AS bk, agent_impl_build AS b,
+                    agent_impl_trust AS t, started_at AS at, implementation_fingerprints AS fps
                FROM ai_system_runs
-              WHERE tenant_id = $1 AND ai_system_id = $2 AND NOT is_replay
-                AND agent_id IS NOT NULL AND implementation_fingerprint IS NOT NULL
+              WHERE tenant_id = $1 AND ai_system_id = $2
+                AND agent_id IS NOT NULL
+                AND jsonb_typeof(implementation_fingerprints) = 'object'
                 AND (agent_impl_name IS NOT NULL OR agent_impl_version IS NOT NULL)
                 AND started_at >= $3::timestamptz - MAKE_INTERVAL(days => $5)
                 AND started_at < $3::timestamptz + MAKE_INTERVAL(hours => $4)
-             WINDOW w AS (PARTITION BY agent_id, agent_impl_name, agent_impl_version,
-                                       COALESCE(agent_impl_build, '')
-                          ORDER BY started_at, id),
-                    w_before AS (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),
-                    w_same_fp AS (PARTITION BY agent_id, agent_impl_name, agent_impl_version,
-                                               COALESCE(agent_impl_build, ''),
-                                               implementation_fingerprint
-                                  ORDER BY started_at, id
-                                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
-         ) t
-          WHERE runs_before > 0 AND same_fp_before = 0
-            AND at >= $3::timestamptz - MAKE_INTERVAL(hours => $4)
-          ORDER BY ABS(EXTRACT(EPOCH FROM (at - $3::timestamptz))) ASC
+         ), rc AS (
+             -- One row per (run, component it presented).
+             SELECT r.id, r.agent_id, r.n, r.v, r.bk, r.b, r.t, r.at, s.component, s.vals
+               FROM r, jsonb_each(r.fps) AS s(component, vals)
+              WHERE jsonb_typeof(s.vals) = 'array'
+         ), w AS (
+             -- The previous run of the release that presented the component.
+             SELECT rc.*,
+                    LAG(rc.vals) OVER (PARTITION BY rc.agent_id, rc.n, rc.v, rc.bk, rc.component
+                                       ORDER BY rc.at, rc.id) AS prev_vals
+               FROM rc
+         )
+         SELECT w.agent_id, w.n, w.v, w.b, w.prev_vals ->> 0,
+                w.n, w.v, w.b, f.fp, w.at, w.t, w.component
+           FROM w, jsonb_array_elements_text(w.vals) AS f(fp)
+          WHERE w.prev_vals IS NOT NULL
+            AND w.at >= $3::timestamptz - MAKE_INTERVAL(hours => $4)
+            AND NOT EXISTS (
+                SELECT 1 FROM rc p
+                 WHERE p.agent_id = w.agent_id AND p.n IS NOT DISTINCT FROM w.n
+                   AND p.v IS NOT DISTINCT FROM w.v AND p.bk = w.bk
+                   AND p.component = w.component AND p.vals ? f.fp
+                   AND (p.at, p.id) < (w.at, w.id))
+          ORDER BY ABS(EXTRACT(EPOCH FROM (w.at - $3::timestamptz))) ASC, w.component, f.fp
           LIMIT 1",
     )
     .bind(tenant_id)
@@ -1088,9 +1113,9 @@ pub async fn find_segment_composition_change(
     tenant_id: &str,
     ai_system_id: &str,
     caller_system_id: Option<&str>,
-    change_point: DateTime<Utc>,
+    change_point: UtcDateTime,
 ) -> Result<Option<CompositionChange>, sqlx::Error> {
-    let row: Option<(String, String, Option<String>, String, bool, DateTime<Utc>)> =
+    let row: Option<(String, String, Option<String>, String, bool, UtcDateTime)> =
         sqlx::query_as(
             "SELECT d.ai_system_id,
                     COALESCE(rg.display_name, rg.name, d.ai_system_id),
@@ -1142,8 +1167,8 @@ pub async fn find_new_caller(
     db: &PgPool,
     tenant_id: &str,
     ai_system_id: &str,
-    window_start: DateTime<Utc>,
-    change_point: DateTime<Utc>,
+    window_start: UtcDateTime,
+    change_point: UtcDateTime,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT caller_system_id
@@ -1171,10 +1196,8 @@ pub async fn find_new_caller(
 mod tests {
     use super::*;
 
-    fn at(hour: u32) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(&format!("2026-07-14T{hour:02}:00:00Z"))
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at(hour: u32) -> UtcDateTime {
+        UtcDateTime::parse_rfc3339(&format!("2026-07-14T{hour:02}:00:00Z")).unwrap()
     }
 
     fn model_change(hour: u32) -> ModelChange {
@@ -1591,6 +1614,7 @@ mod tests {
             },
             changed_at: at(hour),
             version_changed,
+            component: (!version_changed).then(|| "instructions".into()),
             from_fingerprint: Some("sha256:aa".into()),
             to_fingerprint: Some("sha256:bb".into()),
             trust: Some("declared".into()),

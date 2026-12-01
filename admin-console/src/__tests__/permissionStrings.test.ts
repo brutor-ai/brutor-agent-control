@@ -14,11 +14,12 @@
  * permission: a misspelt permission hides a feature without an error.
  *
  * `scripts/control-plane-permissions.json` lists what the Control Plane
- * registers, per edition, and names what it was read from: a commit
- * (`node scripts/gen-control-plane-permissions.mjs <commit>` writes it), or
- * the two permission modules in the directory of documents
- * (`BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR=<dir> node scripts/gen-control-plane-permissions.mjs --documents-dir`).
- * Either way it records the SHA-256 of each module's source.
+ * registers, per edition, with the SHA-256 of each permission module's
+ * source (`node scripts/gen-control-plane-permissions.mjs` writes it). The
+ * console and the Control Plane are directories of one repository, so the
+ * list is held to the two modules of the Control Plane beside the console
+ * (`../control-plane`), as they are in this tree, or to the ones in
+ * BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR where that is set.
  * A Community file may check a Community permission only: a Community
  * Control Plane registers no other. An Enterprise file may check either.
  *
@@ -26,20 +27,26 @@
  * package runs it again over both.
  */
 
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { PERMISSIONS_FILE, SOURCES, atCommit, enumValues, permissionsDocument, sourceHash } from '../../scripts/gen-control-plane-permissions.mjs';
-import { siblingForTest, skipped } from '../../scripts/sibling-repositories.mjs';
-import { toolEnv } from '../../scripts/tool-env.mjs';
+import {
+    PERMISSIONS_FILE,
+    SOURCES,
+    editionEntry,
+    enumValues,
+    permissionModulesRoot,
+    permissionsDocument,
+    readPermissionModules,
+    sourceHash,
+} from '../../scripts/gen-control-plane-permissions.mjs';
+import { skipped } from '../../scripts/sibling-repositories.mjs';
+import { PENDING_PERMISSIONS } from '../lib/api/pendingControlPlane';
 import { NOT_SOURCE_DIRS, REPO_ROOT, enterpriseUnderTest, isEnterprisePath, scanRoots } from '../test/sourceRoots';
 
 interface Registered {
-    /** The commit the modules were read at; null when they were read from a directory of documents. */
-    control_plane_commit: string | null;
     /** The SHA-256 of each module's source text. */
     source_sha256: { community: string; enterprise: string };
     community: string[];
@@ -120,8 +127,11 @@ describe('the permission strings the console checks', () => {
     });
 
     it('are all registered by the Control Plane of the file\'s edition', () => {
-        const community = new Set(registered.community);
-        const either = new Set([...registered.community, ...registered.enterprise]);
+        // A permission the next Control Plane registers and the recorded list
+        // does not hold yet (`lib/api/pendingControlPlane.ts`) counts as
+        // registered until the list holds it; the test below fails from then on.
+        const community = new Set([...registered.community, ...PENDING_PERMISSIONS]);
+        const either = new Set([...registered.community, ...registered.enterprise, ...PENDING_PERMISSIONS]);
         const unknown = all.flatMap((check) => {
             const allowed = isEnterprisePath(path.join(REPO_ROOT, check.file)) ? either : community;
             return check.values.filter((value) => !allowed.has(value)).map((value) => `${check.file}: ${value}`);
@@ -132,7 +142,14 @@ describe('the permission strings the console checks', () => {
         ).toEqual([]);
     });
 
-    it('unlocking a tenant administrator asks for the permission that manages administrators', async () => {
+    it('holds no pending permission the Control Plane already registers, and none the console does not check', () => {
+        const listed = new Set([...registered.community, ...registered.enterprise]);
+        expect(PENDING_PERMISSIONS.filter((p) => listed.has(p)), 'The list holds these now: delete them from lib/api/pendingControlPlane.ts').toEqual([]);
+        const checked = new Set(all.flatMap((check) => check.values));
+        expect(PENDING_PERMISSIONS.filter((p) => !checked.has(p)), 'No file checks these: delete them from lib/api/pendingControlPlane.ts').toEqual([]);
+    });
+
+    it('clearing a tenant administrator\'s failed sign-ins asks for the permission that manages administrators', async () => {
         const { ADMIN_USER_UPDATE } = await import('../lib/accountLock');
         expect(ADMIN_USER_UPDATE).toBe('admin:user:update');
         expect(registered.community).toContain(ADMIN_USER_UPDATE);
@@ -140,8 +157,7 @@ describe('the permission strings the console checks', () => {
 });
 
 describe('the list of what the Control Plane registers', () => {
-    it('names what it was read from, and holds both editions\' permissions once each', () => {
-        if (registered.control_plane_commit !== null) expect(registered.control_plane_commit).toMatch(/^[0-9a-f]{40}$/);
+    it('records the hash of each module, and holds both editions\' permissions once each', () => {
         expect(registered.source_sha256.community).toMatch(/^[0-9a-f]{64}$/);
         expect(registered.source_sha256.enterprise).toMatch(/^[0-9a-f]{64}$/);
         expect(registered.community.length).toBeGreaterThan(100);
@@ -154,15 +170,10 @@ describe('the list of what the Control Plane registers', () => {
     it('is built from the two modules\' source, and records the hash of each', () => {
         const community = 'class Permission(str, Enum):\n    A_READ = "a:read"\n';
         const enterprise = 'class EnterprisePermission(str, Enum):\n    B_READ = "b:read"\n';
-        const fromCommit = permissionsDocument({ community, enterprise }, 'a'.repeat(40));
-        expect(fromCommit.control_plane_commit).toBe('a'.repeat(40));
-        expect(fromCommit.community).toEqual(['a:read']);
-        expect(fromCommit.enterprise).toEqual(['b:read']);
-        expect(fromCommit.source_sha256).toEqual({ community: sourceHash(community), enterprise: sourceHash(enterprise) });
-        // Read from a directory of documents: no commit to name.
-        const fromDirectory = permissionsDocument({ community, enterprise }, null);
-        expect(fromDirectory.control_plane_commit).toBeNull();
-        expect(fromDirectory.source_sha256).toEqual(fromCommit.source_sha256);
+        const document = permissionsDocument({ community: editionEntry(community, 'community'), enterprise: editionEntry(enterprise, 'enterprise') });
+        expect(document.community).toEqual(['a:read']);
+        expect(document.enterprise).toEqual(['b:read']);
+        expect(document.source_sha256).toEqual({ community: sourceHash(community), enterprise: sourceHash(enterprise) });
         expect(sourceHash('x')).toBe('2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881');
     });
 
@@ -186,49 +197,39 @@ describe('the list of what the Control Plane registers', () => {
         expect(() => enumValues(source, 'Missing')).toThrow('no class Missing');
     });
 
-    // Beside the Control Plane repository (scripts/sibling-repositories.mjs):
-    // a list read at a commit is what that commit holds. Read with `git show`,
-    // never from its working tree. Elsewhere (this repository alone), or where
-    // the Control Plane's history does not hold that commit, there is nothing
-    // to compare with.
-    const atThatCommit = 'the permission list is what the Control Plane holds at the commit it was read at';
-    const commit = registered.control_plane_commit;
-    const controlPlane = commit === null ? null : siblingForTest('control-plane', atThatCommit);
-    const show = (file: string): string | null => {
-        if (commit === null || controlPlane === null) return null;
-        try {
-            return execFileSync('git', ['-C', controlPlane, 'show', atCommit(commit, file)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024 });
-        } catch {
-            return null;
-        }
-    };
-    const beside = show(SOURCES.community.file) !== null;
-    if (controlPlane !== null && !beside) {
-        skipped(atThatCommit, `the Control Plane at ${controlPlane} has no ${SOURCES.community.file} at ${commit ?? 'no commit'}`);
-    }
+    // The Control Plane of this tree (scripts/sibling-repositories.mjs), or
+    // the directory BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR names: the list is
+    // what its two modules hold now. Without the Community module there is
+    // nothing to compare with: the test is skipped, or fails where every
+    // sibling is required. The Enterprise module is compared wherever it is
+    // there, and must be there for the Enterprise package's run; a
+    // Community tree has no Enterprise Control Plane.
+    const { root, place } = permissionModulesRoot();
+    const modules = readPermissionModules(root);
+    const holdsCommunity = 'the permission list is what the Community permission module of the Control Plane holds';
+    const holdsEnterprise = 'the permission list is what the Enterprise permission module of the Control Plane holds';
+    if (modules.community === null) skipped(holdsCommunity, `there is no ${SOURCES.community.file} in ${place}`);
+    if (modules.enterprise === null && enterpriseUnderTest()) skipped(holdsEnterprise, `there is no ${SOURCES.enterprise.file} in ${place}`);
 
-    it.skipIf(!beside)('is what the Control Plane holds at that commit', () => {
-        const community = show(SOURCES.community.file) ?? '';
-        const enterprise = show(SOURCES.enterprise.file) ?? '';
-        expect(registered.community).toEqual(enumValues(community, SOURCES.community.enum));
-        expect(registered.enterprise).toEqual(enumValues(enterprise, SOURCES.enterprise.enum));
-        expect(registered.source_sha256).toEqual({ community: sourceHash(community), enterprise: sourceHash(enterprise) });
+    it.skipIf(modules.community === null)('is what the Community permission module of the Control Plane holds', () => {
+        const entry = editionEntry(modules.community ?? '', 'community');
+        expect(registered.community, `${PERMISSIONS_FILE} is not what ${place} registers: node scripts/gen-control-plane-permissions.mjs`).toEqual(entry.values);
+        expect(registered.source_sha256.community).toBe(entry.sha256);
     });
 
-    // A list read from a directory of documents is what the two modules in
-    // the directory named now hold, at their Control Plane paths.
-    const documentsDir = toolEnv('BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR');
-    const inDirectory = (file: string): string | null => {
-        const full = documentsDir ? path.join(documentsDir, file) : null;
-        return full !== null && existsSync(full) ? readFileSync(full, 'utf8') : null;
-    };
-    const fromDirectory = commit === null && inDirectory(SOURCES.community.file) !== null && inDirectory(SOURCES.enterprise.file) !== null;
+    it.skipIf(modules.enterprise === null)('is what the Enterprise permission module of the Control Plane holds', () => {
+        const entry = editionEntry(modules.enterprise ?? '', 'enterprise');
+        expect(registered.enterprise, `${PERMISSIONS_FILE} is not what ${place} registers: node scripts/gen-control-plane-permissions.mjs`).toEqual(entry.values);
+        expect(registered.source_sha256.enterprise).toBe(entry.sha256);
+    });
 
-    it.skipIf(!fromDirectory)('is what the permission modules in the directory of documents hold', () => {
-        const community = inDirectory(SOURCES.community.file) ?? '';
-        const enterprise = inDirectory(SOURCES.enterprise.file) ?? '';
-        expect(registered.community).toEqual(enumValues(community, SOURCES.community.enum));
-        expect(registered.enterprise).toEqual(enumValues(enterprise, SOURCES.enterprise.enum));
-        expect(registered.source_sha256).toEqual({ community: sourceHash(community), enterprise: sourceHash(enterprise) });
+    it('reads the modules from the directory of documents where it is named, at their Control Plane paths', () => {
+        const named = permissionModulesRoot({ BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR: REPO_ROOT });
+        expect(named.root).toBe(REPO_ROOT);
+        expect(named.place).toContain('BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR');
+        expect(readPermissionModules(path.join(REPO_ROOT, 'no-such-directory'))).toEqual({ community: null, enterprise: null });
+        expect(readPermissionModules(null)).toEqual({ community: null, enterprise: null });
+        const beside = permissionModulesRoot({});
+        expect(beside.place).toContain(path.resolve(REPO_ROOT, '..', 'control-plane'));
     });
 });

@@ -1,0 +1,16 @@
+# The tools of the SDK's gates, pinned (CI installs exactly these).
+# Every pin installs on every Python the SDK supports (requires-python and the
+# CI matrix: 3.11 to 3.15). A tool whose current release has dropped one of
+# them is pinned per version with an environment marker, so each Python still
+# installs exactly one known release.
+ruff==0.17.6
+mypy==2.4.1
+pytest==9.2.0
+pytest-cov==7.1.0
+coverage==7.17.3
+build==1.6.1
+twine==7.0.0
+packaging==26.3
+# The HTTP clients the adapters sign for (optional for users, exercised by the tests and the types).
+httpx==0.28.1
+requests==2.34.2

@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 from app.api.v1.endpoints.admin._compliance_http import SealStatus
 from app.services.ai_system_composition import DependencyAssumptions
@@ -34,7 +35,9 @@ ConnectionStatus = Literal["ok", "degraded", "down", "idle"]
 # ---------------------------------------------------------------------------
 
 
-class DependencyCreate(BaseModel):
+class DependencyCreate(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: DependencyRole
     depends_on_system_id: Optional[str] = Field(
         None, description="Target AI System (required for shared_service)"
@@ -75,7 +78,7 @@ class DependencyCreate(BaseModel):
     )
 
 
-class DependencyUpdate(BaseModel):
+class DependencyUpdate(BrutorModel):
     """PATCH: omitted fields are unchanged; the merged edge is re-validated."""
 
     model_config = ConfigDict(extra="forbid")
@@ -93,7 +96,7 @@ class DependencyUpdate(BaseModel):
     expected_outcomes: Optional[List[str]] = None
 
 
-class DependencyEdge(BaseModel):
+class DependencyEdge(BrutorModel):
     id: str
     ai_system_id: str
     role: DependencyRole
@@ -127,7 +130,7 @@ class DependencyEdge(BaseModel):
     )
 
 
-class DependencyListResponse(BaseModel):
+class DependencyListResponse(BrutorModel):
     dependencies: List[DependencyEdge]
     total: int
 
@@ -137,12 +140,12 @@ class DependencyListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class InheritedFromRef(BaseModel):
+class InheritedFromRef(BrutorModel):
     id: str
     name: Optional[str] = None
 
 
-class ContractRef(BaseModel):
+class ContractRef(BrutorModel):
     id: str
     version: int
 
@@ -151,13 +154,13 @@ class TargetContractRef(ContractRef):
     pinned: bool
 
 
-class TierSource(BaseModel):
+class TierSource(BrutorModel):
     system_id: str
     system_name: Optional[str] = None
     tier: Optional[str] = None
 
 
-class SeparabilityDeclaration(BaseModel):
+class SeparabilityDeclaration(BrutorModel):
     """A non-contributing edge's separability claim, shown on BOTH systems
     with the sealed declaration record."""
 
@@ -177,7 +180,7 @@ class SeparabilityDeclaration(BaseModel):
     sealed: bool = False
 
 
-class CompositionSystem(BaseModel):
+class CompositionSystem(BrutorModel):
     id: str
     name: str
     system_kind: Optional[str] = Field(
@@ -198,13 +201,13 @@ class CompositionSystem(BaseModel):
     )
 
 
-class LocationEntry(BaseModel):
+class LocationEntry(BrutorModel):
     id: str
     name: Optional[str] = None
     group_type: Optional[str] = None
 
 
-class AgentReleaseRef(BaseModel):
+class AgentReleaseRef(BrutorModel):
     """A member agent's CURRENT release (the one seen last)."""
 
     name: str
@@ -217,7 +220,7 @@ class AgentReleaseRef(BaseModel):
     last_seen_at: Optional[str] = None
 
 
-class AgentRef(BaseModel):
+class AgentRef(BrutorModel):
     id: str
     name: Optional[str] = None
     implementation_name: Optional[str] = None
@@ -228,7 +231,7 @@ class AgentRef(BaseModel):
     )
 
 
-class CompositionConnection(BaseModel):
+class CompositionConnection(BrutorModel):
     """One connector line of the Simple graph — THE rule is
     `ai_system_connection_status.connection_status` (thresholds there)."""
 
@@ -255,7 +258,7 @@ class CompositionConnection(BaseModel):
     last_call_at: Optional[str] = None
 
 
-class ResourceRef(BaseModel):
+class ResourceRef(BrutorModel):
     id: str
     name: Optional[str] = None
     inherited_from: Optional[InheritedFromRef] = None
@@ -285,14 +288,14 @@ class McpResourceRef(ResourceRef):
     )
 
 
-class CompositionResources(BaseModel):
+class CompositionResources(BrutorModel):
     models: List[ResourceRef] = Field(default_factory=list)
     mcp_servers: List[McpResourceRef] = Field(default_factory=list)
     skills: List[ResourceRef] = Field(default_factory=list)
     knowledge_bases: List[ResourceRef] = Field(default_factory=list)
 
 
-class GatewayPolicy(BaseModel):
+class GatewayPolicy(BrutorModel):
     kind: PolicyKind
     id: Optional[str] = None
     name: str
@@ -300,7 +303,7 @@ class GatewayPolicy(BaseModel):
     inherited_from: Optional[InheritedFromRef] = None
 
 
-class GatewayLimit(BaseModel):
+class GatewayLimit(BrutorModel):
     kind: LimitKind
     key: str
     value: Any = None
@@ -308,12 +311,12 @@ class GatewayLimit(BaseModel):
     inherited_from: Optional[InheritedFromRef] = None
 
 
-class CompositionGateway(BaseModel):
+class CompositionGateway(BrutorModel):
     policies: List[GatewayPolicy] = Field(default_factory=list)
     limits: List[GatewayLimit] = Field(default_factory=list)
 
 
-class ObservedCalls(BaseModel):
+class ObservedCalls(BrutorModel):
     """Segment statistics for one edge in the window."""
 
     calls: int = 0
@@ -325,7 +328,24 @@ class ObservedCalls(BaseModel):
     last_seen_at: Optional[str] = None
 
 
-class CompositionDependency(BaseModel):
+class RecordedBasisAge(BrutorModel):
+    count: int = Field(..., description="Outcomes whose basis gave an as_of")
+    p50: Optional[int] = Field(None, description="Median received_at − as_of, whole seconds")
+    p95: Optional[int] = Field(None, description="95th percentile (nearest rank), whole seconds")
+
+
+class EdgeOutcomeBasis(BrutorModel):
+    """A delegate's outcome basis on the calls one caller made to it."""
+
+    window_hours: int
+    outcomes: int = Field(..., description="Served outcomes whose basis was judged")
+    by_conformance: Dict[str, int] = Field(
+        ..., description="none | ok | capped | missing | invalid → count"
+    )
+    recorded_age_seconds: RecordedBasisAge
+
+
+class CompositionDependency(BrutorModel):
     """A delegation node: a declared edge, or a card an a2a_call grant
     reaches with no edge (`declared: false`, edge fields null)."""
 
@@ -356,12 +376,20 @@ class CompositionDependency(BaseModel):
     health: DependencyHealth
     observed: ObservedCalls
     target_contract: Optional[TargetContractRef] = None
+    outcome_basis: Optional[EdgeOutcomeBasis] = Field(
+        None,
+        description=(
+            "Shared-service edges: how the delegate's outcome basis was judged on the calls it "
+            "served this system in the window, and its recorded age; null on an external edge or "
+            "with no such call"
+        ),
+    )
     connection: CompositionConnection = Field(
         ..., description="This system's connection to the delegation agent in the window"
     )
 
 
-class ObservedUndeclared(BaseModel):
+class ObservedUndeclared(BrutorModel):
     system_id: str
     system_name: Optional[str] = None
     calls: int
@@ -369,7 +397,7 @@ class ObservedUndeclared(BaseModel):
     connection: CompositionConnection
 
 
-class Dependent(BaseModel):
+class Dependent(BrutorModel):
     system_id: str
     system_name: Optional[str] = None
     declared: bool = Field(
@@ -382,20 +410,20 @@ class Dependent(BaseModel):
     last_seen_at: Optional[str] = None
 
 
-class ClientLabel(BaseModel):
+class ClientLabel(BrutorModel):
     label: str
     declared: bool
     observed_calls: int = 0
 
 
-class CompositionFinding(BaseModel):
+class CompositionFinding(BrutorModel):
     code: str
     severity: FindingSeverity
     message: str
     subject_id: Optional[str] = None
 
 
-class FallbackCheck(BaseModel):
+class FallbackCheck(BrutorModel):
     """Did the root complete the runs in which a degradable dependency failed?"""
 
     unanswered_calls: int = 0
@@ -405,7 +433,7 @@ class FallbackCheck(BaseModel):
     )
 
 
-class BoundaryMetrics(BaseModel):
+class BoundaryMetrics(BrutorModel):
     """An external dependency, seen only at the gateway boundary."""
 
     calls: int = Field(0, description="Every call in the window (a fact)")
@@ -430,7 +458,7 @@ class BoundaryMetrics(BaseModel):
     )
 
 
-class DependencyHealthEntry(BaseModel):
+class DependencyHealthEntry(BrutorModel):
     """One declared dependency's health, as the root sees it."""
 
     edge_id: str
@@ -460,7 +488,7 @@ class DependencyHealthEntry(BaseModel):
     assumptions: Optional[Dict[str, Any]] = None
 
 
-class DependencyCap(BaseModel):
+class DependencyCap(BrutorModel):
     """Why the root's health is capped at degraded."""
 
     reason: Literal["dependency"]
@@ -470,7 +498,7 @@ class DependencyCap(BaseModel):
     failing_signal: Optional[str] = None
 
 
-class HumanApprovalGate(BaseModel):
+class HumanApprovalGate(BrutorModel):
     source: str = Field(
         ...,
         description="agent_grant | mcp_capability | argument_policy | skill_execution_mode | skill_default",
@@ -490,7 +518,7 @@ class HumanApprovalGate(BaseModel):
     detail: str
 
 
-class HumanApproval(BaseModel):
+class HumanApproval(BrutorModel):
     """Where the system is declared to wait for a person, from the closure.
     What actually happened is on the connection lines (`held`, `held_lapsed`)."""
 
@@ -503,7 +531,7 @@ class HumanApproval(BaseModel):
     gates: List[HumanApprovalGate] = Field(default_factory=list)
 
 
-class CompositionResponse(BaseModel):
+class CompositionResponse(BrutorModel):
     system: CompositionSystem
     window_hours: int
     location: List[LocationEntry]

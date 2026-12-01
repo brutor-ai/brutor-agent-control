@@ -34,7 +34,8 @@ import logging
 from typing import Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.constants.tenant import TenantResourceTypes
@@ -54,8 +55,11 @@ from app.services.claude_desktop.config_export import (
 log = logging.getLogger("brutor-claude-desktop-export")
 
 
-class ClaudeDesktopExportRequest(BaseModel):
+class ClaudeDesktopExportRequest(BrutorModel):
     """Body for POST /admin/end-users/{user_id}/claude-desktop-config."""
+
+    model_config = ConfigDict(extra="forbid")
+
     api_key: str = Field(
         ..., min_length=20, max_length=500,
         description="Plaintext API key (sk_brutor_api_…) — embedded in the config",
@@ -66,7 +70,7 @@ class ClaudeDesktopExportRequest(BaseModel):
     )
 
 
-class ClaudeDesktopExportResponse(BaseModel):
+class ClaudeDesktopExportResponse(BrutorModel):
     """Response shape. The `config` field is the JSON the user will
     paste into their `claude_desktop_config.json`. We DON'T marshal
     it to a string — clients can re-serialise with their own

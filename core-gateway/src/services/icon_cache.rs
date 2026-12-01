@@ -54,14 +54,13 @@ impl IconCache {
                 entries.retain(|_, v| v.inserted_at.elapsed() <= TTL);
             }
             // If still at capacity, evict oldest
-            if entries.len() >= MAX_ENTRIES {
-                if let Some(oldest_key) = entries
+            if entries.len() >= MAX_ENTRIES
+                && let Some(oldest_key) = entries
                     .iter()
                     .min_by_key(|(_, v)| v.inserted_at)
                     .map(|(k, _)| k.clone())
-                {
-                    entries.remove(&oldest_key);
-                }
+            {
+                entries.remove(&oldest_key);
             }
             entries.insert(
                 server_id,
@@ -73,6 +72,12 @@ impl IconCache {
                 },
             );
         }
+    }
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

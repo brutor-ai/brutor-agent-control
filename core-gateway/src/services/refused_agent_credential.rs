@@ -61,6 +61,7 @@
 //! it is without Redis. At most one flush interval of refusals is lost on a
 //! crash; a graceful stop writes what is pending without asking.
 
+use crate::services::cache::usage_state::store::StoreConn;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -92,19 +93,30 @@ pub const META_CREDENTIAL: &str = "refused_credential";
 pub enum Credential {
     ApiKey,
     WorkloadToken,
+    BrutorToken,
+    X509Svid,
 }
 
 impl Credential {
+    pub const ALL: [Credential; 4] = [
+        Credential::ApiKey,
+        Credential::WorkloadToken,
+        Credential::BrutorToken,
+        Credential::X509Svid,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Credential::ApiKey => "api_key",
             Credential::WorkloadToken => "workload_token",
+            Credential::BrutorToken => "brutor_token",
+            Credential::X509Svid => "x509_svid",
         }
     }
 
     /// Is `s` the name of a credential kind?
     pub fn is_kind(s: &str) -> bool {
-        s == Credential::ApiKey.as_str() || s == Credential::WorkloadToken.as_str()
+        Self::ALL.iter().any(|c| c.as_str() == s)
     }
 }
 
@@ -117,13 +129,27 @@ pub enum Why {
     /// The agent stands but is a member of no active group of the tenant
     /// (403 `AGENT_NOT_BOUND`).
     AgentNotBound,
+    /// The agent stands, and the token verified, but it does not carry the
+    /// claims the agent pins (`required_claims`): 401, as for a token of no
+    /// agent.
+    RequiredClaimsMismatch,
+    /// A DPoP proof of a token that verified was presented again: someone
+    /// holds a captured request (401 `invalid_dpop_proof`).
+    DpopReplayed,
+    /// A virtual MCP server's carried possession of the agent's certificate
+    /// that verified was presented again: someone holds a captured request
+    /// of the gateway's own loopback (401 `invalid_client_certificate`).
+    CarriedPossessionReplayed,
 }
 
 impl Why {
     /// The status the caller was answered with.
     pub fn status(self) -> u16 {
         match self {
-            Why::AgentDoesNotStand => 401,
+            Why::AgentDoesNotStand
+            | Why::RequiredClaimsMismatch
+            | Why::DpopReplayed
+            | Why::CarriedPossessionReplayed => 401,
             Why::AgentNotBound => 403,
         }
     }
@@ -132,6 +158,9 @@ impl Why {
         match self {
             Why::AgentDoesNotStand => "",
             Why::AgentNotBound => "unbound:",
+            Why::RequiredClaimsMismatch => "claims:",
+            Why::DpopReplayed => "replayed:",
+            Why::CarriedPossessionReplayed => "carried:",
         }
     }
 }
@@ -349,6 +378,10 @@ pub struct RequestScope {
     recorder: Arc<Recorder>,
     /// One request is one refusal, however often it authenticates.
     counted: AtomicBool,
+    /// The same, for a network-bound key's network refusal.
+    network_counted: AtomicBool,
+    /// The same, for a credential binding refusal.
+    binding_counted: AtomicBool,
 }
 
 impl RequestScope {
@@ -359,6 +392,8 @@ impl RequestScope {
             method: None,
             recorder,
             counted: AtomicBool::new(false),
+            network_counted: AtomicBool::new(false),
+            binding_counted: AtomicBool::new(false),
         }
     }
 
@@ -441,15 +476,30 @@ struct Due {
     count: u64,
 }
 
-/// The refusals of one gateway instance that are not yet written.
+/// The refusals of one gateway instance that are not yet written, and what
+/// the instance tells authentication about every request it serves.
 #[derive(Default)]
 pub struct Recorder {
     slots: Mutex<HashMap<String, Slot>>,
+    /// Rows of network-bound keys refused for their network, one per
+    /// request, written at the next flush.
+    network: Mutex<Vec<crate::models::db::ProxyLogInsert>>,
+    /// The gateway's public URL (`BRUTOR_GATEWAY_PUBLIC_URL`), as
+    /// configured: the issuer and audience of the Brutor tokens it verifies.
+    public_url: Option<String>,
 }
 
 impl Recorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The table of an instance whose public URL is `public_url`.
+    pub fn for_instance(public_url: &str) -> Self {
+        Self {
+            public_url: Some(public_url.to_string()),
+            ..Self::default()
+        }
     }
 
     /// The table of a call outside any request scope (a route not behind
@@ -526,6 +576,66 @@ impl Recorder {
     }
 }
 
+/// The gateway's public URL for the current request, as configured
+/// (`BRUTOR_GATEWAY_PUBLIC_URL`, untrimmed). `None` outside a request scope:
+/// a Brutor token is then verifiable by nothing, and refused.
+pub fn request_public_url() -> Option<String> {
+    REQUEST
+        .try_with(|request| request.recorder.public_url.clone())
+        .ok()
+        .flatten()
+}
+
+/// Queue the refused row of a network-bound API key used from outside its
+/// networks: one per request (a request that authenticates twice is one
+/// refusal), written at the next flush. At most [`MAX_TRACKED`] wait; what
+/// does not fit is counted in
+/// `brutor_refused_key_network_rows_dropped_total`.
+pub fn record_network_refusal(log: crate::models::db::ProxyLogInsert) {
+    let scoped = REQUEST.try_with(|request| {
+        if request.network_counted.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(request.recorder.clone())
+    });
+    let recorder = match scoped {
+        Ok(None) => return,
+        Ok(Some(recorder)) => recorder,
+        Err(_) => Recorder::process().clone(),
+    };
+    let mut queue = recorder.network.lock().unwrap_or_else(|p| p.into_inner());
+    if queue.len() >= MAX_TRACKED {
+        metrics::counter!("brutor_refused_key_network_rows_dropped_total").increment(1);
+        tracing::error!("refused network-bound key not recorded: the queue is full");
+        return;
+    }
+    queue.push(log);
+}
+
+/// Queue the refused row of an agent whose credential binding does not
+/// admit the form a request presented: one per request, written at the next
+/// flush with the network refusals' rows (the same bound).
+pub fn record_binding_refusal(log: crate::models::db::ProxyLogInsert) {
+    let scoped = REQUEST.try_with(|request| {
+        if request.binding_counted.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(request.recorder.clone())
+    });
+    let recorder = match scoped {
+        Ok(None) => return,
+        Ok(Some(recorder)) => recorder,
+        Err(_) => Recorder::process().clone(),
+    };
+    let mut queue = recorder.network.lock().unwrap_or_else(|p| p.into_inner());
+    if queue.len() >= MAX_TRACKED {
+        metrics::counter!("brutor_refused_binding_rows_dropped_total").increment(1);
+        tracing::error!("refused credential binding not recorded: the queue is full");
+        return;
+    }
+    queue.push(log);
+}
+
 /// Count one refusal. Never blocks on I/O; called on the request path, in
 /// the request's scope (the route, the instance's table and the caller's
 /// implementation carriers are read here).
@@ -564,6 +674,16 @@ fn build_row(due: &Due) -> crate::models::db::ProxyLogInsert {
             assurance: Some(crate::models::auth::CredentialAssurance::Workload),
             reference: None,
         },
+        Credential::BrutorToken => crate::models::auth::Credential {
+            kind: crate::models::auth::CredentialKind::BrutorToken,
+            assurance: Some(crate::models::auth::CredentialAssurance::Workload),
+            reference: None,
+        },
+        Credential::X509Svid => crate::models::auth::Credential {
+            kind: crate::models::auth::CredentialKind::X509Svid,
+            assurance: Some(crate::models::auth::CredentialAssurance::WorkloadPop),
+            reference: None,
+        },
     };
     let auth = AuthContext {
         credential_kind: presented.kind,
@@ -574,6 +694,8 @@ fn build_row(due: &Due) -> crate::models::db::ProxyLogInsert {
         auth_type: match refused.credential {
             Credential::ApiKey => AuthType::ApiKey,
             Credential::WorkloadToken => AuthType::IdpOauth,
+            Credential::BrutorToken => AuthType::BrutorToken,
+            Credential::X509Svid => AuthType::X509Svid,
         },
         tenant_id: refused.tenant_id.clone(),
         gateway_user_id: None,
@@ -609,6 +731,27 @@ fn build_row(due: &Due) -> crate::models::db::ProxyLogInsert {
         Why::AgentNotBound => format!(
             "AGENT_NOT_BOUND: the agent is a member of no active resource group of this tenant \
              ({}; {} refusal{} since the previous record)",
+            refused.credential.as_str(),
+            count,
+            plural
+        ),
+        Why::RequiredClaimsMismatch => format!(
+            "required_claims_mismatch: the token does not carry the claims the agent identity \
+             pins ({}; {} refusal{} since the previous record)",
+            refused.credential.as_str(),
+            count,
+            plural
+        ),
+        Why::DpopReplayed => format!(
+            "dpop_replayed: a DPoP proof of the agent's token was presented again ({}; {} \
+             refusal{} since the previous record)",
+            refused.credential.as_str(),
+            count,
+            plural
+        ),
+        Why::CarriedPossessionReplayed => format!(
+            "carried_possession_replayed: a virtual MCP server's carried possession of the \
+             agent's call was presented again ({}; {} refusal{} since the previous record)",
             refused.credential.as_str(),
             count,
             plural
@@ -660,7 +803,7 @@ pub fn interval_key(slot_key: &str) -> String {
 /// May this instance write the record of `slot_key` now? `Ok(false)` when
 /// another instance wrote one inside the interval.
 async fn claim_interval(
-    redis: &redis::aio::ConnectionManager,
+    redis: &StoreConn,
     slot_key: &str,
     interval: Duration,
 ) -> Result<bool, redis::RedisError> {
@@ -693,6 +836,13 @@ pub async fn flush_once(state: &SharedState) -> usize {
 pub async fn flush_due(state: &SharedState, now: Instant, interval: Duration) -> usize {
     let mut written = 0;
     for recorder in [&state.refused_credentials, Recorder::process()] {
+        let rows = std::mem::take(&mut *recorder.network.lock().unwrap_or_else(|p| p.into_inner()));
+        for log in rows {
+            state
+                .background_writer
+                .write_proxy_log(state.db.clone(), log);
+            written += 1;
+        }
         for key in recorder.due_keys(now, interval) {
             if !interval.is_zero()
                 && let Some(redis) = &state.redis
@@ -742,7 +892,7 @@ pub async fn flush_due(state: &SharedState, now: Instant, interval: Duration) ->
 /// the audit writer drains (`builder.rs`), and once more here in case this
 /// task is what runs first.
 pub fn spawn_flusher(state: SharedState, shutdown: CancellationToken) {
-    tokio::spawn(async move {
+    crate::services::audit_admission::spawn_in_call(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(FLUSH_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -84,8 +84,8 @@ describe('the generated Control Plane types of the edition under test', () => {
         expect(requiredWithDefault.slice(0, 5)).toEqual([]);
     });
 
-    // Skipped where the Control Plane is not beside this repository (as
-    // ../brutor-gateway-control or ../control-plane) and no directory of
+    // Skipped where the Control Plane is not beside the console (at
+    // ../control-plane) and no directory of
     // documents is named: the document is not there to generate from.
     const generatesTheSame = 'are what generating from the Control Plane document of this edition gives';
     const document = documentForTest(CONTRACT.edition, `the generated Control Plane types ${generatesTheSame}`);

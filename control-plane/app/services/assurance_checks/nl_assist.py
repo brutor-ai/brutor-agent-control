@@ -15,6 +15,7 @@ import json
 import re
 from typing import Any, Dict, Optional
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.constants.assurance import RUN_FACT_GUIDE
@@ -56,6 +57,17 @@ def _fields_block() -> str:
     return "\n".join(f"- run.{k}: {v}" for k, v in RUN_FACT_GUIDE.items())
 
 
+def _judge_failure(exc: BaseException) -> str:
+    """What the answer says of a failed judge call: a status or the
+    failure's class, never the exception's text (an HTTP error names the
+    gateway's internal URL; the text goes to the log)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"the gateway answered HTTP {exc.response.status_code}"
+    if isinstance(exc, (KeyError, IndexError, TypeError, ValueError)):
+        return f"the gateway's answer held no completion ({type(exc).__name__})"
+    return f"the gateway could not be reached ({type(exc).__name__})"
+
+
 def compile_assist(
     db: Session,
     tenant_id: str,
@@ -88,7 +100,9 @@ def compile_assist(
             tenant_id, model, prompt, ASSIST_MAX_TOKENS
         )
     except Exception as exc:  # noqa: BLE001 — surfaced, not raised
-        return {"proposal": None, "error": f"assist model call failed: {exc}"}
+        logger.warning("Compile assist: the judge call failed",
+                       context={"tenant_id": tenant_id, "model": model, "error": str(exc)})
+        return {"proposal": None, "error": f"assist model call failed: {_judge_failure(exc)}"}
 
     match = re.search(r"\{.*\}", answer, re.DOTALL)
     if not match:
@@ -96,7 +110,10 @@ def compile_assist(
     try:
         proposal = json.loads(match.group(0))
     except json.JSONDecodeError as exc:
-        return {"proposal": None, "error": f"assist model returned bad JSON: {exc}"}
+        return {
+            "proposal": None,
+            "error": f"assist model returned bad JSON (line {exc.lineno}, column {exc.colno})",
+        }
 
     result: Dict[str, Any] = {
         "proposal": proposal,
@@ -116,5 +133,11 @@ def compile_assist(
                     tenant_id, expression, proposal.get("output")
                 )
             except core_client.CoreUnavailable as exc:
-                result["compile"] = {"ok": False, "errors": [str(exc)]}
+                logger.warning("Compile assist: the evaluator could not be reached",
+                               context={"tenant_id": tenant_id, "error": str(exc)})
+                result["compile"] = {
+                    "ok": False,
+                    "errors": ["the evaluator could not be reached, so the proposed expression "
+                               "was not compile-checked; the Control Plane log has the cause"],
+                }
     return result

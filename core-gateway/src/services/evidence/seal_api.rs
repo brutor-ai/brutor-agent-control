@@ -195,10 +195,8 @@ fn check_context(i: usize, ctx: &Map<String, Value>) -> Result<(), SealApiError>
 }
 
 /// Normalise an RFC 3339 timestamp to UTC with milliseconds and `Z`.
-fn normalise_ts(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|t| t.with_timezone(&chrono::Utc))
+fn normalise_ts(raw: &str) -> Option<brutor_time::UtcDateTime> {
+    brutor_time::UtcDateTime::parse_rfc3339(raw).ok()
 }
 
 /// Validate and build one record. Pure: the attribution is looked up by the
@@ -208,7 +206,7 @@ pub fn prepare(
     tenant: &str,
     req: &RecordRequest,
     system: Option<&SystemAttribution>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: brutor_time::UtcDateTime,
 ) -> Result<Prepared, SealApiError> {
     if !is_identifier(&req.record_type) || !req.record_type.starts_with("ai.brutor.") {
         return Err(invalid(
@@ -309,7 +307,7 @@ pub fn prepare(
     let mut b = RecordBuilder::new(
         action_id,
         tenant,
-        ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ts.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
     );
     b.kind = k.into();
     b.verdict = v.into();
@@ -402,7 +400,7 @@ pub async fn seal(
     pool: &PgPool,
     req: &SealRequest,
 ) -> Result<Vec<(Sealed, Option<String>)>, SealApiError> {
-    let now = chrono::Utc::now();
+    let now = brutor_time::UtcDateTime::now();
     let mut prepared = Vec::with_capacity(req.records.len());
     for (i, r) in req.records.iter().enumerate() {
         let system = match &r.ai_system_id {
@@ -438,10 +436,8 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    fn now() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-19T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn now() -> brutor_time::UtcDateTime {
+        brutor_time::UtcDateTime::parse_rfc3339("2026-09-19T12:00:00Z").unwrap()
     }
 
     fn err(r: Result<Prepared, SealApiError>) -> String {

@@ -22,8 +22,6 @@ rows + proxy_logs rows and asserts:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -37,6 +35,8 @@ from sqlalchemy.pool import StaticPool
 from app.core.logging_system import BrutorLogger
 from app.database import Base
 from app.database.models.agent_card import AgentCard
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
+from app.database.models.agent_identity import AgentIdentity
 from app.database.models.agent_skill import (
     AgentSkill,
     resource_group_agent_skills,
@@ -73,12 +73,14 @@ REQUIRED_TABLES = [
     LlmProvider.__table__,
     LLMRoutingGroup.__table__,
     MCPServer.__table__,
+    MCPServerToolFactTrust.__table__,
     VirtualServer.__table__,
     OAuthAppClient.__table__,
     ServerConfig.__table__,
     SkillSource.__table__,
     AgentSkill.__table__,
     AgentCard.__table__,
+    AgentIdentity.__table__,  # agent_cards.serving_agent_id FKs here
     AiAsset.__table__,
     AiAssetFactsheet.__table__,
     ProxyLog.__table__,

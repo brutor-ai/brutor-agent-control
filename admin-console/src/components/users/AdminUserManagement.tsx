@@ -8,7 +8,7 @@ import type { ApiSendableBody } from '../../lib/api/controlPlaneTypes';
 import type { components } from '../../lib/generated/control-plane-api';
 
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
-import { UserPlus, Shield, AlertCircle, CheckCircle, Loader, Trash2, Edit, Lock, Unlock, Eye, EyeOff, X, Check } from 'lucide-react';
+import { UserPlus, Shield, AlertCircle, CheckCircle, Loader, Trash2, Edit, Eraser, Eye, EyeOff, X, Check, KeyRound, RotateCcw } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import { useAuth } from '../../hooks/useAuth';
 import { useConfirm } from '../common/ConfirmationDialog';
@@ -17,6 +17,8 @@ import { ADMIN_USER_UPDATE } from '../../lib/accountLock';
 import { errorKind, errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { PASSWORD_RULE_HINT, passwordMeetsRule } from '../../lib/passwordRule';
+import type { MfaReset } from '../../lib/gatewayApi/adminUsers';
+import { ADMIN_MFA_RESET, PendingMfaResets, RequestMfaResetDialog } from './MfaResets';
 
 interface AdminUser {
     id: string;
@@ -28,7 +30,8 @@ interface AdminUser {
     role_name: string;
     permissions: string[];
     is_active: boolean;
-    is_locked: boolean;
+    /** Consecutive failed sign-ins; from five, a sign-in needs a proof of work. */
+    failed_sign_ins?: number;
     avatar_url?: string;
     totp_enabled?: boolean;
     last_login: string | null;
@@ -59,15 +62,21 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
     // own tenant", so this HAS to reflect the real caller scope, not
     // a hardcoded value.
     const { user: currentAdmin, hasPermission } = useAuth();
-    // Unlocking is the one action of a row the control plane's route asks a
-    // permission of its own for; a viewer without it is not offered it.
-    const canUnlock = hasPermission(ADMIN_USER_UPDATE);
+    // Clearing failed sign-ins and reactivating are updates of an
+    // administrator: a viewer without `admin:user:update` is not offered them.
+    const canClearFailedSignIns = hasPermission(ADMIN_USER_UPDATE);
+    const canReactivate = canClearFailedSignIns;
+    // Resetting another administrator's second factor (`MfaResets.tsx`).
+    const canResetMfa = hasPermission(ADMIN_MFA_RESET);
+    const [resets, setResets] = useState<MfaReset[]>([]);
+    const [resetTarget, setResetTarget] = useState<AdminUser | null>(null);
+    const [resetBusy, setResetBusy] = useState<string | null>(null);
 
     const [users, setUsers] = useState<AdminUser[]>([]);
     const [roles, setRoles] = useState<TenantRole[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
-    /** What the last action did, when it has something to say (an unlock). Gone at the next load of the list. */
+    /** What the last action did, when it has something to say. Gone at the next load of the list. */
     const [notice, setNotice] = useState('');
     const [showCreateUser, setShowCreateUser] = useState(false);
     const [showEditUser, setShowEditUser] = useState<string | null>(null);
@@ -126,13 +135,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
             setError('');
             setNotice('');
 
-            const [usersResponse, rolesResponse] = await Promise.all([
+            const [usersResponse, rolesResponse, resetsResponse] = await Promise.all([
                 gatewayClient.fetchTenantAdminUsers(),
-                gatewayClient.fetchRoles()
+                gatewayClient.fetchRoles(),
+                canResetMfa ? gatewayClient.listMfaResets('pending') : Promise.resolve({ resets: [] }),
             ]);
 
             setUsers(usersResponse.admins || []);
             setRoles(rolesResponse.roles || []);
+            setResets(resetsResponse.resets || []);
         } catch (err) {
             console.error('Failed to fetch data:', errorKind(err));
             setError(errorMessage(err, 'Failed to load data'));
@@ -197,18 +208,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                 return;
             }
 
-            const userData: any = {
+            const userData = {
                 tenant_id: targetTenantId,
                 username: newUser.username,
                 email: newUser.email,
                 password: newUser.password,
-                full_name: newUser.full_name || undefined
+                full_name: newUser.full_name || undefined,
+                // Only include role_id if user selected a custom role
+                ...(newUser.role_id ? { role_id: newUser.role_id } : {}),
             };
-
-            // Only include role_id if user selected a custom role
-            if (newUser.role_id) {
-                userData.role_id = newUser.role_id;
-            }
 
             await gatewayClient.createTenantAdminUser(userData);
 
@@ -248,7 +256,11 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
             // Always sent: the server treats an absent field as "unchanged", so a
             // blanked name would otherwise silently keep the old one.
             updateData.full_name = editUser.full_name;
-            updateData.is_active = editUser.is_active;
+            // Sent only when it changed: the control plane refuses any change of
+            // one's own account's state (`own_account`), and an edit of one's
+            // own name is no such change.
+            const editing = users.find((u) => u.id === userId);
+            if (editing && editing.is_active !== editUser.is_active) updateData.is_active = editUser.is_active;
 
             await gatewayClient.updateTenantAdminUser(userId, updateData);
 
@@ -304,27 +316,93 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
         }
     };
 
-    const handleUnlockUser = async (userId: string, username: string) => {
+    const handleClearFailedSignIns = async (userId: string, username: string) => {
         if (!gatewayClient) return;
 
         if (!(await confirm({
-            title: 'Unlock admin user?',
-            message: `"${username}" will be able to sign in again: the lock and the count of failed sign-ins are cleared.`,
+            title: 'Clear failed sign-ins?',
+            message: `The failed sign-ins of "${username}" are forgotten: the next sign-in needs no proof of work.`,
             variant: 'warning',
-            confirmLabel: 'Unlock',
+            confirmLabel: 'Clear',
         }))) {
             return;
         }
 
         try {
             setError('');
-            await gatewayClient.unlockTenantAdminUser(userId);
+            await gatewayClient.clearTenantAdminFailedSignIns(userId);
             // The row as the control plane now has it.
             await fetchData();
-            setNotice(`"${username}" is unlocked and can sign in again.`);
+            setNotice(`The failed sign-ins of "${username}" are cleared.`);
         } catch (err) {
-            console.error('Failed to unlock user:', errorKind(err));
-            setError(errorMessage(err, 'Failed to unlock user'));
+            console.error('Failed to clear failed sign-ins:', errorKind(err));
+            setError(errorMessage(err, 'Failed to clear the failed sign-ins'));
+        }
+    };
+
+    const handleReactivate = async (user: AdminUser) => {
+        if (!gatewayClient) return;
+        try {
+            setError('');
+            await gatewayClient.updateTenantAdminUser(user.id, { is_active: true });
+            await fetchData();
+            setNotice(`"${user.username}" is active again and can sign in.`);
+        } catch (err) {
+            setError(errorMessage(err, 'Failed to reactivate user'));
+        }
+    };
+
+    const handleRequestReset = async (reason: string) => {
+        if (!gatewayClient || !resetTarget) return;
+        setResetBusy(resetTarget.id);
+        try {
+            setError('');
+            const reset = await gatewayClient.requestMfaReset({
+                admin_type: 'tenant',
+                admin_id: resetTarget.id,
+                reason,
+            });
+            setResetTarget(null);
+            await fetchData();
+            setNotice(
+                reset.status === 'completed'
+                    ? `The second factor of "${reset.target_username}" is reset.`
+                    : `The reset of "${reset.target_username}" waits for a second administrator's approval.`,
+            );
+        } catch (err) {
+            setResetTarget(null);
+            setError(errorMessage(err, 'Failed to request the reset'));
+        } finally {
+            setResetBusy(null);
+        }
+    };
+
+    const handleApproveReset = async (reset: MfaReset) => {
+        if (!gatewayClient) return;
+        setResetBusy(reset.id);
+        try {
+            setError('');
+            await gatewayClient.approveMfaReset(reset.id);
+            await fetchData();
+            setNotice(`The second factor of "${reset.target_username}" is reset; they set it up again at their next sign-in.`);
+        } catch (err) {
+            setError(errorMessage(err, 'Failed to approve the reset'));
+        } finally {
+            setResetBusy(null);
+        }
+    };
+
+    const handleCancelReset = async (reset: MfaReset) => {
+        if (!gatewayClient) return;
+        setResetBusy(reset.id);
+        try {
+            setError('');
+            await gatewayClient.cancelMfaReset(reset.id);
+            await fetchData();
+        } catch (err) {
+            setError(errorMessage(err, 'Failed to cancel the reset'));
+        } finally {
+            setResetBusy(null);
         }
     };
 
@@ -387,6 +465,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                     <CheckCircle className="w-5 h-5 text-green-600 mt-0.5" />
                     <p className="text-sm text-green-800 flex-1 min-h-0 min-w-0">{notice}</p>
                 </div>
+            )}
+
+            {canResetMfa && (
+                <PendingMfaResets
+                    resets={resets}
+                    busy={resetBusy}
+                    onApprove={handleApproveReset}
+                    onCancel={handleCancelReset}
+                />
             )}
 
             {/* Users Table */}
@@ -452,10 +539,9 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                                     Inactive
                                                 </span>
                                         )}
-                                        {user.is_locked && (
-                                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800">
-                                                    <Lock className="w-3 h-3 mr-1" />
-                                                    Locked
+                                        {(user.failed_sign_ins ?? 0) > 0 && (
+                                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
+                                                    {user.failed_sign_ins} failed sign-in{user.failed_sign_ins === 1 ? '' : 's'}
                                                 </span>
                                         )}
                                     </div>
@@ -465,13 +551,31 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                 </td>
                                 <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                     <div className="flex items-center justify-end space-x-2">
-                                        {canUnlock && user.is_locked && (
+                                        {canReactivate && !user.is_active && user.id !== currentAdmin?.id && (
                                             <button
-                                                onClick={asyncHandler(() => handleUnlockUser(user.id, user.username), 'click')}
-                                                className="text-amber-600 hover:text-amber-900"
-                                                title="Unlock User"
+                                                onClick={asyncHandler(() => handleReactivate(user), 'click')}
+                                                className="text-green-600 hover:text-green-900"
+                                                title="Reactivate"
                                             >
-                                                <Unlock className="w-4 h-4" />
+                                                <RotateCcw className="w-4 h-4" />
+                                            </button>
+                                        )}
+                                        {canResetMfa && user.totp_enabled && user.id !== currentAdmin?.id && (
+                                            <button
+                                                onClick={() => setResetTarget(user)}
+                                                className="text-amber-600 hover:text-amber-900"
+                                                title="Reset 2FA"
+                                            >
+                                                <KeyRound className="w-4 h-4" />
+                                            </button>
+                                        )}
+                                        {canClearFailedSignIns && (user.failed_sign_ins ?? 0) > 0 && (
+                                            <button
+                                                onClick={asyncHandler(() => handleClearFailedSignIns(user.id, user.username), 'click')}
+                                                className="text-amber-600 hover:text-amber-900"
+                                                title="Clear failed sign-ins"
+                                            >
+                                                <Eraser className="w-4 h-4" />
                                             </button>
                                         )}
                                         <button
@@ -503,6 +607,15 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                     </tbody>
                 </table>
             </div>
+
+            {resetTarget && (
+                <RequestMfaResetDialog
+                    username={resetTarget.username}
+                    submitting={resetBusy === resetTarget.id}
+                    onSubmit={handleRequestReset}
+                    onClose={() => setResetTarget(null)}
+                />
+            )}
 
             {/* Create User Modal */}
             {showCreateUser && (
@@ -742,6 +855,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                 />
                             </div>
 
+                            {showEditUser !== currentAdmin?.id && (
                             <div>
                                 <label className="flex items-center space-x-2">
                                     <input
@@ -753,6 +867,7 @@ const AdminUserManagement: React.FC<AdminUserManagementProps> = ({ currentUser: 
                                     <span className="text-sm font-medium text-secondary">Active</span>
                                 </label>
                             </div>
+                            )}
                         </div>
 
                         <div className="flex space-x-3 mt-6">

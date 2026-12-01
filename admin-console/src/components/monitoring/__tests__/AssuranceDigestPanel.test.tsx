@@ -42,6 +42,7 @@ const content = (over: Partial<DigestContent> = {}): DigestContent => ({
     { title: 'Check breached: cost', occurrences: 7, severity: 'critical',
       ai_system_id: 'sys-1' },
   ],
+  check_breaches_total: 1,
   systems: [
     {
       ai_system_id: 'sys-1', name: 'Support Copilot',
@@ -75,6 +76,31 @@ describe('AssuranceDigestPanel', () => {
       'Support Copilot'
     );
     expect(body).toHaveTextContent('Check breached: cost');
+  });
+
+  it('says the breaches are the top five of more, never five as if they were all', async () => {
+    const top = Array.from({ length: 5 }, (_, i) => ({
+      title: `Check breached: c${i}`, occurrences: 9 - i, severity: 'warning', ai_system_id: 'sys-1',
+    }));
+    mockListDigests.mockResolvedValue({
+      digests: [{ ...digest(), content: content({ top_check_breaches: top, check_breaches_total: 8 }) }], total: 1,
+    });
+    render(<AssuranceDigestPanel />);
+    fireEvent.click(screen.getByTestId('digest-toggle'));
+    expect(await screen.findByTestId('digest-breaches-heading')).toHaveTextContent('Top check breaches (top 5 of 8)');
+  });
+
+  it('reaches the stored weeks past the first page', async () => {
+    const all = Array.from({ length: 15 }, (_, i) => ({ ...digest(), id: `dig-${i}`, week_start: `2026-0${1 + Math.floor(i / 4)}-${10 + (i % 4)}` }));
+    mockListDigests.mockImplementation((q: { limit: number; offset: number }) =>
+      Promise.resolve({ digests: all.slice(q.offset, q.offset + q.limit), total: 15, limit: q.limit, offset: q.offset }),
+    );
+    render(<AssuranceDigestPanel />);
+    fireEvent.click(screen.getByTestId('digest-toggle'));
+    expect(await screen.findByTestId('assurance-digests-page')).toHaveTextContent('Page 1 of 2');
+    fireEvent.click(screen.getByTestId('assurance-digests-next'));
+    await waitFor(() => expect(mockListDigests).toHaveBeenLastCalledWith({ limit: 12, offset: 12 }));
+    expect(await screen.findByText(all[14].week_start)).toBeInTheDocument();
   });
 
   it('preview computes the current week live', async () => {

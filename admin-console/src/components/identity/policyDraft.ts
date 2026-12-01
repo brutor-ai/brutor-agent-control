@@ -4,12 +4,12 @@
  */
 
 /**
- * An identity policy as a form holds it (numbers as typed), and the tenant's
- * OIDC identity providers a policy may name.
+ * An identity policy as a form holds it (numbers as typed; all eight
+ * members), and the tenant's OIDC identity providers a policy may name.
  */
 
 import { getString, isRecord } from '../../lib/narrow';
-import type { AssuranceLevel, IdentityPolicy, PolicyMode } from '../../lib/identityPolicy';
+import { sortedClasses, type AssuranceLevel, type IdentityPolicy, type NetworkClass, type PolicyMode } from '../../lib/identityPolicy';
 
 export interface PolicyDraft {
     mode: PolicyMode;
@@ -18,6 +18,8 @@ export interface PolicyDraft {
     allowed_issuers: string[] | null;
     max_token_lifetime_s: string;
     max_key_ttl_days: string;
+    network_findings_include_workload: boolean;
+    key_refused_network_classes: NetworkClass[];
 }
 
 export const toDraft = (policy: IdentityPolicy): PolicyDraft => ({
@@ -27,6 +29,8 @@ export const toDraft = (policy: IdentityPolicy): PolicyDraft => ({
     allowed_issuers: policy.allowed_issuers,
     max_token_lifetime_s: String(policy.max_token_lifetime_s),
     max_key_ttl_days: policy.max_key_ttl_days === null ? '' : String(policy.max_key_ttl_days),
+    network_findings_include_workload: policy.network_findings_include_workload,
+    key_refused_network_classes: [...policy.key_refused_network_classes],
 });
 
 /** A number as typed: blank is not a number (the check refuses it). */
@@ -39,6 +43,9 @@ export const fromDraft = (draft: PolicyDraft): IdentityPolicy => ({
     allowed_issuers: draft.allowed_issuers,
     max_token_lifetime_s: typed(draft.max_token_lifetime_s),
     max_key_ttl_days: draft.max_key_ttl_days.trim() === '' ? null : typed(draft.max_key_ttl_days),
+    network_findings_include_workload: draft.network_findings_include_workload,
+    // Sent as the Control Plane stores it: distinct, sorted.
+    key_refused_network_classes: sortedClasses(draft.key_refused_network_classes),
 });
 
 export interface Issuer {

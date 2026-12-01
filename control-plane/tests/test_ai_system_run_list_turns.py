@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -48,13 +47,13 @@ def harness():
         s.add(AISystemRun(
             id="run-asserted", tenant_id=TENANT, root_task_id="root-a", ai_system_id=SYS,
             started_at=now, terminal_state="completed", finalized_by="explicit",
-            is_replay=False, action_count=9, step_count=3, turn_count=3,
+ action_count=9, step_count=3, turn_count=3,
             turn_attribution="client_asserted",
         ))
         s.add(AISystemRun(
             id="run-inferred", tenant_id=TENANT, root_task_id="root-b", ai_system_id=SYS,
             started_at=now - timedelta(minutes=5), terminal_state="completed",
-            finalized_by="idle", is_replay=False, action_count=4, step_count=0,
+            finalized_by="idle", action_count=4, step_count=0,
             turn_count=2, turn_attribution="inferred",
         ))
     h.seed(seed)

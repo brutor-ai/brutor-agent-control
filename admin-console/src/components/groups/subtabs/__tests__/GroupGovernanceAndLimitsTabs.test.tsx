@@ -265,10 +265,11 @@ describe.each(surfaces)('$name tab', (s) => {
         await waitFor(() => expect(s.save).toHaveBeenCalledWith('rg-1', s.tighter));
         await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
         // The effective view moved with the write; the form must not show the old one.
-        expect(jsonOf('form-effective')).toEqual({ fresh: true });
+        // onUpdate fires before the saved response is rendered, so wait on the render.
+        await waitFor(() => expect(jsonOf('form-effective')).toEqual({ fresh: true }));
         expect(jsonOf('form-capacity')).toEqual(s.capacity ? { parent_name: 'Fresh' } : null);
         // Clean again.
-        expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull();
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull());
     });
 
     it('a refused save shows the reason and keeps the edit', async () => {

@@ -32,7 +32,10 @@ from fastapi import APIRouter, FastAPI
 
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.agent_skills import create_agent_skills_admin_router
+from app.api.v1.endpoints.admin.agent_skills_admission import create_agent_skills_admission_router
+from app.api.v1.endpoints.admin.agent_skills_distribution import create_agent_skills_distribution_router
 from app.api.v1.endpoints.admin.agent_skills_export import create_agent_skills_export_router
+from app.api.v1.endpoints.admin.agent_skills_lifecycle import create_agent_skills_lifecycle_router
 from app.api.v1.endpoints.admin.agent_skills_workflow import create_agent_skill_workflows_router
 from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
 from app.api.v1.endpoints.admin.audit_chain import create_audit_chain_router
@@ -107,6 +110,48 @@ def mount_routers(app: FastAPI, services: Services, specs: Iterable[RouterSpec])
 # Build functions for routers that are imported when the application is
 # created, or that need more than one statement.
 # ---------------------------------------------------------------------------
+
+
+def _integrations(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.integrations.findings import create_integrations_router
+
+    return create_integrations_router()
+
+
+def _integrations_internal(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.integrations.internal import create_internal_integrations_router
+
+    return create_internal_integrations_router()
+
+
+def _integration_credentials(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.integration_credentials import create_integration_credentials_router
+
+    return create_integration_credentials_router()
+
+
+def _integration_sources(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.integration_sources import create_integration_sources_router
+
+    return create_integration_sources_router()
+
+
+def _issuer_keys(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.issuer_keys import create_issuer_keys_router
+
+    return create_issuer_keys_router()
+
+
+def _issuers(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.issuers import create_issuers_router
+
+    return create_issuers_router()
+
+
+def _keyring(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.keyring import create_keyring_router
+
+    return create_keyring_router(s.encryption_service, s.logger)
 
 
 def _compliance(s: Services) -> APIRouter:
@@ -234,6 +279,12 @@ def _ai_system_runs(s: Services) -> APIRouter:
     return create_ai_system_runs_router(s.logger)
 
 
+def _run_handles(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.run_handles import create_run_handles_router
+
+    return create_run_handles_router(s.encryption_service, s.logger)
+
+
 def _run_interventions(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.run_interventions import (
         create_run_interventions_router,
@@ -318,6 +369,20 @@ def _identity_policy(s: Services) -> APIRouter:
     return create_identity_policy_router(s.logger)
 
 
+def _currency_rates(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.currency_rates import create_currency_rates_router
+
+    return create_currency_rates_router(s.logger)
+
+
+def _ai_system_gate_exceptions(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.ai_system_gate_exceptions import (
+        create_ai_system_gate_exceptions_router,
+    )
+
+    return create_ai_system_gate_exceptions_router(s.logger)
+
+
 def _ai_system_evidence(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.ai_system_evidence import (
         create_ai_system_evidence_router,
@@ -340,12 +405,28 @@ def _ai_system_response(s: Services) -> APIRouter:
     return create_ai_system_response_router(s.logger)
 
 
+def _ai_system_change_previews(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.ai_system_change_previews import (
+        create_ai_system_change_previews_router,
+    )
+
+    return create_ai_system_change_previews_router(s.logger)
+
+
 def _ai_system_data_scope(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.ai_system_data_scope import (
         create_ai_system_data_scope_router,
     )
 
     return create_ai_system_data_scope_router(s.logger)
+
+
+def _ai_system_run_policies(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.ai_system_run_policies import (
+        create_ai_system_run_policies_router,
+    )
+
+    return create_ai_system_run_policies_router(s.logger)
 
 
 def _iso42001_aims(s: Services) -> APIRouter:
@@ -391,6 +472,42 @@ def _me(s: Services) -> APIRouter:
     from app.api.v1.endpoints.admin.mfa import create_me_router
 
     return create_me_router()
+
+
+def _api_docs(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.api_docs import create_api_docs_router
+
+    return create_api_docs_router()
+
+
+def _csp_reports(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.csp_reports import create_csp_report_router
+
+    return create_csp_report_router()
+
+
+def _admin_session(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.auth.session import create_admin_session_router
+
+    return create_admin_session_router()
+
+
+def _mfa_resets(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.mfa_resets import create_mfa_reset_router
+
+    return create_mfa_reset_router()
+
+
+def _service_accounts(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.admin.service_accounts import create_service_account_router
+
+    return create_service_account_router()
+
+
+def _dcr_admin(s: Services) -> APIRouter:
+    from app.api.v1.endpoints.auth.dcr_admin import create_dcr_admin_router
+
+    return create_dcr_admin_router()
 
 
 def _system_logs_ws(s: Services) -> APIRouter:
@@ -443,9 +560,7 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     RouterSpec("admin_users", lambda s: create_admin_users_router(s.logger)),
     RouterSpec(
         "guardrails",
-        lambda s: create_guardrails_router(
-            s.guardrails_service, s.logger, encryption_service=s.encryption_service
-        ),
+        lambda s: create_guardrails_router(s.logger, encryption_service=s.encryption_service),
     ),
     RouterSpec("argument_policies", lambda s: create_argument_policies_router(s.logger)),
     # Compliance framework export endpoints.
@@ -496,6 +611,7 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     RouterSpec("ai_system_runs", _ai_system_runs),
     # Operator abort of one in-flight run.
     RouterSpec("run_interventions", _run_interventions),
+    RouterSpec("run_handles", _run_handles),
     # Liveness configuration + status. Detection itself
     # runs in the Rust core: it must fire on the ABSENCE of traffic, and
     # every periodic loop lives there with an operator-console beacon.
@@ -527,6 +643,18 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # contract is generated from the resolved RG closure, never authored.
     RouterSpec("ai_system_contracts", _ai_system_contracts),
     RouterSpec("identity_policy", _identity_policy),
+    # Partner integrations: the findings a partner posts with an integration
+    # credential (/v1/integrations/findings), the route the core's mTLS
+    # listener forwards an mTLS partner's findings to (platform service key
+    # only), and the administration of credentials and sources.
+    RouterSpec("integrations", _integrations),
+    RouterSpec("integrations_internal", _integrations_internal),
+    RouterSpec("integration_credentials", _integration_credentials),
+    RouterSpec("integration_sources", _integration_sources),
+    # Exchange rates declared prices are converted to US dollars at.
+    RouterSpec("currency_rates", _currency_rates),
+    # Time-boxed exceptions to an AI System's workload-identity floor.
+    RouterSpec("ai_system_gate_exceptions", _ai_system_gate_exceptions),
     # External assurance evidence: impact assessments, eval / red-team /
     # pen-test reports. Pointers with fingerprints, not a document store;
     # read by the lifecycle gate (high-risk FRIA floor) and the report.
@@ -540,8 +668,13 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # resolves min-wins down the tree, so a policy on a parent restricts
     # every inheriting system below it.
     RouterSpec("ai_system_response", _ai_system_response),
+    # Change previews: a drafted configuration change as a draft contract,
+    # replayed before it is applied; never active, never read live.
+    RouterSpec("ai_system_change_previews", _ai_system_change_previews),
     # Run data scope and cross-run record reach.
     RouterSpec("ai_system_data_scope", _ai_system_data_scope),
+    # Run policies and the fact extractors they read.
+    RouterSpec("ai_system_run_policies", _ai_system_run_policies),
     # ISO/IEC 42001 AIMS: control coverage / SoA + evidence pack.
     RouterSpec("iso42001_aims", _iso42001_aims),
     # Agent Identity: agents as governable principals + per-agent grants.
@@ -566,10 +699,17 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # avatar_url values that the portal renders against the
     # proxy.
     RouterSpec("public_assets", lambda s: create_public_assets_router()),
+    # The API's description, for administrators (`/openapi.json`, `/docs`).
+    RouterSpec("api_docs", _api_docs, prefix=""),
+    # Where the Admin Console's Content-Security-Policy reports violations.
+    RouterSpec("csp_reports", _csp_reports),
     # 2FA / MFA + admin self-service routes.
     RouterSpec("mfa", _mfa),
     RouterSpec("two_factor_login", _two_factor_login),
+    RouterSpec("admin_session", _admin_session),
     RouterSpec("me", _me),
+    RouterSpec("mfa_recovery", _mfa_resets),
+    RouterSpec("service_accounts", _service_accounts),
     RouterSpec(
         "resource_groups",
         lambda s: create_resource_groups_router(s.usage_limit_enforcer, s.logger),
@@ -585,6 +725,14 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # Distinct from `system_dashboard` above, which is
     # PLATFORM-scoped (system-admin only, cross-tenant rollups).
     RouterSpec("system_ops", lambda s: create_system_ops_router(s.logger)),
+    # The installation keyring: its status and its rotation (stage,
+    # activate, retire, re-encrypt), for the installation's operator.
+    RouterSpec("keyring", _keyring),
+    # The token issuers' signing keys: status and audited rotation, for
+    # the installation's operator; and each issuer's public JWK Set, for
+    # anyone who verifies its tokens (no sign-in, no tenant).
+    RouterSpec("issuer_keys", _issuer_keys),
+    RouterSpec("issuers", _issuers),
     # Audit hash-chain verification. Thin pass-through to the
     # Rust core, which owns the canonical row format; see the module docstring
     # for why the check cannot run here.
@@ -612,14 +760,15 @@ ROUTERS: Tuple[RouterSpec, ...] = (
             encryption_service=s.encryption_service, logger=s.logger
         ),
     ),
-    # RFC 7591 Inbound Dynamic Client Registration.
-    # Public, unauthenticated endpoint at /v1/auth/dcr/.../register,
-    # protected by per-tenant quota + audit log. See
+    # RFC 7591 Dynamic Client Registration and RFC 7592 management, at
+    # /v1/auth/dcr/...: off for every identity provider until an
+    # administrator opens it (`dcr_admin`), rate limited and audited. See
     # `app/api/v1/endpoints/auth/dcr.py` for the security posture.
     RouterSpec(
         "dcr",
         lambda s: create_dcr_router(encryption_service=s.encryption_service, logger=s.logger),
     ),
+    RouterSpec("dcr_admin", _dcr_admin),
     # Claude Desktop config export. Admin endpoint
     # that turns a user's resource-group MCP access into a
     # `claude_desktop_config.json` snippet they can paste into
@@ -674,6 +823,12 @@ ROUTERS: Tuple[RouterSpec, ...] = (
         lambda s: create_mcp_catalog_router(s.logger, encryption_service=s.encryption_service),
     ),
     RouterSpec("agent_skills", lambda s: create_agent_skills_admin_router(logger=s.logger)),
+    # Admission: scans, evidence, the decision, the policy and its exceptions.
+    RouterSpec("agent_skills_admission", lambda s: create_agent_skills_admission_router(logger=s.logger)),
+    # Lifecycle: revocation, version pins and the active version.
+    RouterSpec("agent_skills_lifecycle", lambda s: create_agent_skills_lifecycle_router(logger=s.logger)),
+    # Standard distribution: the switch and admission's clearance.
+    RouterSpec("agent_skills_distribution", lambda s: create_agent_skills_distribution_router(logger=s.logger)),
     RouterSpec(
         "agent_skill_workflows",
         lambda s: create_agent_skill_workflows_router(logger=s.logger),
@@ -681,7 +836,10 @@ ROUTERS: Tuple[RouterSpec, ...] = (
     # Git-sourced skill repositories. The sync scheduler walks the
     # registered repos and POSTs discovered skills back via this same
     # router's /{id}/sync-ingest endpoint.
-    RouterSpec("skill_sources", lambda s: create_skill_sources_admin_router(logger=s.logger)),
+    RouterSpec(
+        "skill_sources",
+        lambda s: create_skill_sources_admin_router(logger=s.logger, encryption_service=s.encryption_service),
+    ),
     # SKILL.md-portable export: download a skill as a ZIP that drops
     # cleanly into Claude Desktop / Cursor / Codex / VS Code / Kiro /
     # Goose, anywhere the Anthropic Agent Skills spec is honoured.

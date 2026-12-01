@@ -11,9 +11,11 @@
  * call them on the client, not on this class.
  */
 
-import type { ApiBodyExactly, ApiResponse } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 import type { AgentReleaseListResponse } from '../agentIdentityTypes';
+import { parseCertificateDenial, parseCertificateDenials, type CertificateDenial, type CertificateDenialList } from '../certificateDenials';
 import { GatewayApiBase } from './base';
+import { readCostBreakdown, type CostBreakdown, type CostSeriesDimension } from '../costBreakdown';
 
 export class MetricsApi extends GatewayApiBase {
 
@@ -363,11 +365,6 @@ export class MetricsApi extends GatewayApiBase {
     }
 
     /**
-     * FinOps cost breakdown (by provider/model/team/user + governed/observed split)
-     * GET /v1/admin/metrics/cost/breakdown
-     */
-
-    /**
      * FOCUS-conformant cost export (FinOps Open Cost & Usage Specification).
      * Returns the raw CSV text — the caller downloads it as a file.
      * GET /v1/admin/metrics/cost/export/focus
@@ -399,6 +396,14 @@ export class MetricsApi extends GatewayApiBase {
         return this.request(`/v1/admin/ai-systems/${aiSystemId}/statement?month=${month}`);
     }
 
+    /**
+     * FinOps cost breakdown: by provider / model / team / user, the
+     * governed / observed split, and the model / tool split
+     * (`by_resource_type`: model cost, and declared prices per price kind
+     * with failed and unpriced calls). Governed cost is read from the audit
+     * log, so it equals the run ledger. Read through `readCostBreakdown`.
+     * GET /v1/admin/metrics/cost/breakdown
+     */
     async fetchCostBreakdown(params: {
         period_hours?: number;
         /** Explicit calendar window (ISO) — overrides period_hours. */
@@ -409,7 +414,7 @@ export class MetricsApi extends GatewayApiBase {
         plane?: string;
         top_n?: number;
         group_id?: string;
-    } = {}): Promise<any> {
+    } = {}): Promise<CostBreakdown> {
         const sp = new URLSearchParams();
         if (params.period_hours !== undefined) sp.append('period_hours', params.period_hours.toString());
         if (params.start) sp.append('start', params.start);
@@ -418,15 +423,16 @@ export class MetricsApi extends GatewayApiBase {
         if (params.plane) sp.append('plane', params.plane);
         if (params.top_n !== undefined) sp.append('top_n', params.top_n.toString());
         if (params.group_id) sp.append("group_id", params.group_id);
-        return await this.request(`/v1/admin/metrics/cost/breakdown?${sp}`);
+        return readCostBreakdown(await this.request<unknown>(`/v1/admin/metrics/cost/breakdown?${sp}`));
     }
 
     /**
-     * FinOps cost composition over time (daily; client rolls up the grain)
+     * FinOps cost composition over time (daily; client rolls up the grain),
+     * by provider, model, team, resource type (model / tool) or price kind.
      * GET /v1/admin/metrics/cost/series
      */
     async fetchCostSeries(params: {
-        dimension?: 'provider' | 'model' | 'team';
+        dimension?: CostSeriesDimension;
         period_hours?: number;
         start?: string;
         end?: string;
@@ -542,23 +548,43 @@ export class MetricsApi extends GatewayApiBase {
     }
 
     // ── Agent Identity ──
-    async listAgentIdentities(params: { status?: string; q?: string } = {}): Promise<ApiResponse<'/v1/admin/agent-identities', 'get'>> {
+    /** The tenant's agent identities; the deleted ones (tombstones) only with `include_deleted`. */
+    async listAgentIdentities(params: { status?: string; q?: string; include_deleted?: boolean } = {}): Promise<ApiResponse<'/v1/admin/agent-identities', 'get'>> {
         const sp = new URLSearchParams();
         if (params.status) sp.append('status', params.status);
         if (params.q) sp.append('q', params.q);
+        if (params.include_deleted) sp.append('include_deleted', 'true');
         return await this.request(`/v1/admin/agent-identities?${sp}`);
     }
-    async createAgentIdentity(body: Record<string, unknown>): Promise<ApiResponse<'/v1/admin/agent-identities', 'post'>> {
-        return await this.request(`/v1/admin/agent-identities`, { method: 'POST', body: JSON.stringify(body) });
+    /** Create an identity, its credential binding too. */
+    async createAgentIdentity(body: ApiRequestBody<'/v1/admin/agent-identities', 'post'>): Promise<ApiResponse<'/v1/admin/agent-identities', 'post'>> {
+        return await this.request(`/v1/admin/agent-identities`, { method: 'POST', body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/agent-identities', 'post'>) });
     }
     async getAgentIdentity(id: string): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}', 'get'>> {
         return await this.request(`/v1/admin/agent-identities/${id}`);
     }
-    async updateAgentIdentity<Sent>(id: string, body: ApiBodyExactly<'/v1/admin/agent-identities/{agent_id}', 'patch', Sent>): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}', 'patch'>> {
-        return await this.request(`/v1/admin/agent-identities/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
+    /** Change an identity, its credential binding too. */
+    async updateAgentIdentity(
+        id: string,
+        body: ApiRequestBody<'/v1/admin/agent-identities/{agent_id}', 'patch'>,
+    ): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}', 'patch'>> {
+        return await this.request(`/v1/admin/agent-identities/${id}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/agent-identities/{agent_id}', 'patch'>),
+        });
     }
     async revokeAgentIdentity(id: string): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}/revoke', 'post'>> {
         return await this.request(`/v1/admin/agent-identities/${id}/revoke`, { method: 'POST' });
+    }
+    /** Delete an identity: it becomes a tombstone, its grants and memberships are removed and its keys revoked. Refused (409 `agent_identity_in_use`) while runs or holds of it are open. */
+    async deleteAgentIdentity(id: string): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}', 'delete'>> {
+        return await this.request(`/v1/admin/agent-identities/${id}`, { method: 'DELETE' });
+    }
+    /** The Control Plane's own judgement of a set of pinned claims, for the issuer when one is named: the problems a save would be refused for, and what the issuer's preset needs pinned. Nothing is stored. */
+    async checkRequiredClaims<Sent>(
+        body: ApiBodyExactly<'/v1/admin/agent-identities/required-claims/check', 'post', Sent>,
+    ): Promise<ApiResponse<'/v1/admin/agent-identities/required-claims/check', 'post'>> {
+        return await this.request('/v1/admin/agent-identities/required-claims/check', { method: 'POST', body: JSON.stringify(body) });
     }
     /** Every observed release of the identity's software, most
      *  recently seen first, with trust and derived approval. */
@@ -568,16 +594,38 @@ export class MetricsApi extends GatewayApiBase {
     async listAgentGrants(id: string): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}/grants', 'get'>> {
         return await this.request(`/v1/admin/agent-identities/${id}/grants`);
     }
-    async addAgentGrant(id: string, body: Record<string, unknown>): Promise<any> {
+    async addAgentGrant<Sent>(id: string, body: ApiBodyExactly<'/v1/admin/agent-identities/{agent_id}/grants', 'post', Sent>): Promise<any> {
         return await this.request(`/v1/admin/agent-identities/${id}/grants`, { method: 'POST', body: JSON.stringify(body) });
     }
     async deleteAgentGrant(id: string, grantId: string): Promise<void> {
         await this.request(`/v1/admin/agent-identities/${id}/grants/${grantId}`, { method: 'DELETE' });
     }
+    /** The certificates denied for an agent (by their leaf's x5t#S256), newest first. */
+    async listCertificateDenials(agentId: string): Promise<CertificateDenialList> {
+        return parseCertificateDenials(await this.request<unknown>(`/v1/admin/agent-identities/${encodeURIComponent(agentId)}/certificate-denials?limit=200`));
+    }
+    /**
+     * Deny one certificate of an agent, by its leaf PEM (the Control Plane
+     * computes its thumbprint and checks it names the agent's subject) or by
+     * its x5t#S256; the reason is recorded. Answers the denial.
+     */
+    async createCertificateDenial(agentId: string, body: ApiRequestBody<'/v1/admin/agent-identities/{agent_id}/certificate-denials', 'post'>): Promise<CertificateDenial> {
+        const answer = await this.request<unknown>(`/v1/admin/agent-identities/${encodeURIComponent(agentId)}/certificate-denials`, {
+            method: 'POST',
+            body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/agent-identities/{agent_id}/certificate-denials', 'post'>),
+        });
+        const denial = parseCertificateDenial(answer);
+        if (!denial) throw new Error('The certificate denial could not be read.');
+        return denial;
+    }
+    /** Remove a denial: the certificate authenticates again (if nothing else refuses it). */
+    async deleteCertificateDenial(agentId: string, denialId: string): Promise<void> {
+        await this.request<unknown>(`/v1/admin/agent-identities/${encodeURIComponent(agentId)}/certificate-denials/${encodeURIComponent(denialId)}`, { method: 'DELETE' });
+    }
     async listAgentMemberships(id: string): Promise<ApiResponse<'/v1/admin/agent-identities/{agent_id}/memberships', 'get'>> {
         return await this.request(`/v1/admin/agent-identities/${id}/memberships`);
     }
-    async addAgentMembership(id: string, body: Record<string, unknown>): Promise<any> {
+    async addAgentMembership<Sent>(id: string, body: ApiBodyExactly<'/v1/admin/agent-identities/{agent_id}/memberships', 'post', Sent>): Promise<any> {
         return await this.request(`/v1/admin/agent-identities/${id}/memberships`, { method: 'POST', body: JSON.stringify(body) });
     }
     async removeAgentMembership(id: string, memberId: number): Promise<void> {
@@ -592,7 +640,7 @@ export class MetricsApi extends GatewayApiBase {
         if (params.q) sp.append('q', params.q);
         return await this.request(`/v1/admin/semantic-policies?${sp}`);
     }
-    async createSemanticPolicy(body: Record<string, unknown>): Promise<ApiResponse<'/v1/admin/semantic-policies', 'post'>> {
+    async createSemanticPolicy<Sent>(body: ApiBodyExactly<'/v1/admin/semantic-policies', 'post', Sent>): Promise<ApiResponse<'/v1/admin/semantic-policies', 'post'>> {
         return await this.request(`/v1/admin/semantic-policies`, { method: 'POST', body: JSON.stringify(body) });
     }
     async updateSemanticPolicy<Sent>(id: string, body: ApiBodyExactly<'/v1/admin/semantic-policies/{policy_id}', 'patch', Sent>): Promise<ApiResponse<'/v1/admin/semantic-policies/{policy_id}', 'patch'>> {

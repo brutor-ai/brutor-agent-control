@@ -18,6 +18,14 @@ vi.mock('../configuration/TenantSettingsTab.tsx', () => ({
 vi.mock('../configuration/SearchConfigurationTab.tsx', () => ({ default: () => <div>panel: search</div> }));
 vi.mock('../configuration/NotificationSettingsTab.tsx', () => ({ default: () => <div>panel: notifications</div> }));
 vi.mock('../configuration/AppearanceSettings.tsx', () => ({ default: () => <div>panel: appearance</div> }));
+vi.mock('../configuration/KeysSettingsTab.tsx', () => ({ default: () => <div>panel: keys</div> }));
+vi.mock('../configuration/IntegrationSourcesPanel.tsx', () => ({ default: () => <div>panel: integration sources</div> }));
+vi.mock('../configuration/IntegrationCredentialsPanel.tsx', () => ({
+    default: ({ focusCredentialId }: { focusCredentialId?: string }) => <div>panel: integration credentials {focusCredentialId ?? 'none'}</div>,
+}));
+// The Keys tab is shown to holders of `keyring:read`; the others are everyone's.
+const granted = new Set<string>();
+vi.mock('../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (p: string) => granted.has(p) }) }));
 
 import ConfigurationTab from '../ConfigurationTab';
 import { WithBuiltinSlots } from '../../test/builtinSlots';
@@ -25,6 +33,49 @@ import { SlotProvider } from '../../app/SlotProvider';
 import type { TabSlotItem } from '../../app/slots';
 
 const tabLabels = () => screen.getAllByRole('button').map((b) => b.textContent);
+
+describe('ConfigurationTab — the Keys tab', () => {
+    afterEach(() => {
+        cleanup();
+        granted.clear();
+    });
+
+    it('is shown, after Notifications, only to a holder of keyring:read', () => {
+        render(<ConfigurationTab />);
+        expect(tabLabels()).not.toContain('Keys');
+        cleanup();
+        granted.add('keyring:read');
+        render(<ConfigurationTab />);
+        expect(tabLabels()).toEqual(['Tenant', 'Search Configuration', 'Notifications', 'Keys', 'Appearance']);
+        fireEvent.click(screen.getByRole('button', { name: 'Keys' }));
+        expect(screen.getByText('panel: keys')).toBeInTheDocument();
+    });
+});
+
+describe('ConfigurationTab — the Integrations tab', () => {
+    afterEach(() => {
+        cleanup();
+        granted.clear();
+    });
+
+    it('is shown, after Notifications, only to a holder of integration_credentials:read, with its sources and credentials', () => {
+        render(<ConfigurationTab />);
+        expect(tabLabels()).not.toContain('Integrations');
+        cleanup();
+        granted.add('integration_credentials:read');
+        render(<ConfigurationTab />);
+        expect(tabLabels()).toEqual(['Tenant', 'Search Configuration', 'Notifications', 'Integrations', 'Appearance']);
+        fireEvent.click(screen.getByRole('button', { name: 'Integrations' }));
+        expect(screen.getByText('panel: integration sources')).toBeInTheDocument();
+        expect(screen.getByText('panel: integration credentials none')).toBeInTheDocument();
+    });
+
+    it('opens on the credential an Inbox action names (config:integrations:<id>)', () => {
+        granted.add('integration_credentials:read');
+        render(<ConfigurationTab initialTab="integrations" initialTenantSubTab="int-9" />);
+        expect(screen.getByText('panel: integration credentials int-9')).toBeInTheDocument();
+    });
+});
 
 describe('ConfigurationTab — with the built-in slot items', () => {
     afterEach(cleanup);

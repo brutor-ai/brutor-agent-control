@@ -1,14 +1,23 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+# derived-from: none
+#
 # Checks of the whole repository, on every pull request and every push to
 # main (the first push is the import commit):
 #   - editions.yaml against the code (check_editions.py, public layout);
 #   - the licence header of every source file (scripts/licence_headers.py);
 #   - no reference to a record kept outside this repository in the files no
-#     component's suite scans (control-plane/tests/private_references.py);
-#   - no secret (gitleaks, a pinned release, its checksum verified; the
-#     allow-list is .gitleaks.toml, every entry with its reason).
+#     component's suite scans (control-plane/tests/private_references.py),
+#     and no such record anywhere in the tree (the export's MANIFEST.json,
+#     working notes);
+#   - no secret in the tree or in any commit of the history, on every run
+#     (gitleaks, a pinned release, its checksum verified; the allow-list is
+#     .gitleaks.toml, every entry with its reason);
+#   - every advisory a Rust workspace accepts has its VEX statement
+#     (vex.openvex.json beside its deny.toml), and the reachability holds;
+#   - the npm tree resolves without its lock;
+#   - every Python image's hashed lock pins what its constraints file pins.
 # No repository secret. gitleaks runs as its released binary, not through
 # its GitHub action (the action wants a licence key for an organisation).
 
@@ -41,7 +50,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       # adapted: new; check_editions.py reads editions.yaml with PyYAML
       - name: Check editions.yaml against the code
         run: |
@@ -56,7 +65,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       # adapted: new; every source file carries the Community header and no other
       - name: Every source file carries the Apache-2.0 header
         run: python3 scripts/licence_headers.py check . --edition community
@@ -69,11 +78,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       # adapted: the Control Plane's scanner (the same rules in every component). Each component's own
       # suite runs it over its directory with that component's declarations; this job reads the rest.
+      # --private-records: a private record (the export's MANIFEST.json, working notes) fails the job
+      # wherever it is, left-out directories included.
       - name: Scan what no component's suite scans
-        run: python3 control-plane/tests/private_references.py . --left-out core-gateway/ --left-out control-plane/ --left-out admin-console/ --left-out skill-runner/ --declared scripts/private_references.json
+        run: python3 scripts/private_references.py . --left-out core-gateway/ --left-out control-plane/ --left-out admin-console/ --left-out skill-runner/ --left-out ui-style/ --left-out scripts/private_references.py --declared scripts/private_references.json --private-records
 
   secrets:
     timeout-minutes: 15
@@ -93,14 +104,58 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks version
 
-      # adapted: new; a pull request's own commits, else the whole history (from the import commit on)
-      - name: Scan for secrets
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+      # adapted: new; every commit of the history on every run, a pull request's included:
+      # a secret in any commit is public once pushed, whatever range a change adds
+      - name: Scan the whole history for secrets
+        run: /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --exit-code 1 .
+
+  vex:
+    timeout-minutes: 30
+    name: Advisory exceptions (VEX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # adapted: new; the toolchain rust-toolchain.toml names, for cargo tree
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        working-directory: core-gateway
+        run: rustup toolchain install && rustc -V
+      # adapted: new; every advisory a Rust workspace accepts (deny.toml) has its statement in the
+      # workspace's vex.openvex.json, at the locked version, and the reachability it rests on holds
+      - name: Every accepted advisory has a statement that holds
         run: |
-          if [ -n "$BASE" ]; then
-            /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --exit-code 1 --log-opts="$BASE..$HEAD" .
-          else
-            /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --exit-code 1 .
-          fi
+          python3 scripts/vex_check.py --self-test
+          python3 scripts/vex_check.py . --cargo
+
+  npm-resolve:
+    timeout-minutes: 15
+    name: npm tree resolves
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.13.1
+      # adapted: new; the npm tree resolves without its lock (what every dependency update does):
+      # a peer conflict fails with ERESOLVE. npm is pinned: npm 10.9's resolver crashes on the tree.
+      - name: A fresh resolve of every workspace, without the lock
+        run: |
+          set -euo pipefail
+          fresh="$RUNNER_TEMP/fresh"
+          for f in package.json */package.json; do
+            [ -f "$f" ] || continue
+            mkdir -p "$fresh/$(dirname "$f")" && cp "$f" "$fresh/$f"
+          done
+          cd "$fresh"
+          npx --yes npm@11.6.2 install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+  hashed-installs:
+    timeout-minutes: 10
+    name: Hashed installs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # adapted: new; every Python image installs from a hashed lock (pip --require-hashes), and each
+      # lock (constraints.hashes.txt) pins exactly what its constraints file pins
+      - name: Every hashed lock is in step with its constraints
+        run: python3 scripts/hash_pins.py check .
+

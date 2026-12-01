@@ -227,7 +227,8 @@ async def _probe_bedrock(config: Dict[str, Any]) -> ProbeResult:
 
     def _call() -> ProbeResult:
         try:
-            import boto3  # local import — boto3 is an optional/heavy dep
+            import boto3  # noqa: F401 — boto3 is a heavy dependency: imported where it is needed
+            from app.services.outbound_aws import aws_client
             from botocore.config import Config as BotoConfig
             from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
         except ImportError:
@@ -241,7 +242,7 @@ async def _probe_bedrock(config: Dict[str, Any]) -> ProbeResult:
         if config.get("aws_session_token"):
             kwargs["aws_session_token"] = config["aws_session_token"]
         try:
-            client = boto3.client(
+            client = aws_client(
                 "bedrock",
                 config=BotoConfig(connect_timeout=int(DEFAULT_PROBE_TIMEOUT_S), read_timeout=int(DEFAULT_PROBE_TIMEOUT_S), retries={"max_attempts": 0}),
                 **kwargs,

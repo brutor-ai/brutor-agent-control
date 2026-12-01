@@ -129,7 +129,6 @@ export const OVERLAY_RUN: RunDetail = {
     policy_denial_count: 0,
     chain_integrity: 'intact',
     reopened_count: 0,
-    is_replay: false,
     started_at: '2026-09-29T08:41:30Z',
     ended_at: '2026-09-29T08:41:40Z',
     subject_id: 'APP-1001',

@@ -29,12 +29,13 @@
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
 use crate::services::SharedState;
+use crate::services::url_params::{Path, Query};
 
 /// Minimum photo capability-token length (hex chars). Mirrors the Python
 /// `app/core/photo_token.py` rule so the `?h=` token is enforced identically
@@ -151,19 +152,18 @@ async fn get_end_user_photo(
         if !photo_token_ok(&etag, token) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
-            if let Ok(val) = if_none_match.to_str() {
-                if val.trim_matches('"') == etag || val == format!("\"{etag}\"") {
-                    return (
-                        StatusCode::NOT_MODIFIED,
-                        [
-                            (header::CACHE_CONTROL, "public, max-age=86400"),
-                            (header::ETAG, &format!("\"{etag}\"")),
-                        ],
-                    )
-                        .into_response();
-                }
-            }
+        if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
+            && let Ok(val) = if_none_match.to_str()
+            && (val.trim_matches('"') == etag || val == format!("\"{etag}\""))
+        {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::CACHE_CONTROL, "public, max-age=86400"),
+                    (header::ETAG, &format!("\"{etag}\"")),
+                ],
+            )
+                .into_response();
         }
         return (
             StatusCode::OK,
@@ -213,22 +213,22 @@ async fn get_end_user_photo(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
-        if let Ok(val) = if_none_match.to_str() {
-            if !hash.is_empty() && (val.trim_matches('"') == hash || val == format!("\"{hash}\"")) {
-                state
-                    .icon_cache
-                    .insert(cache_key, data, mime_type, hash.clone());
-                return (
-                    StatusCode::NOT_MODIFIED,
-                    [
-                        (header::CACHE_CONTROL, "public, max-age=86400"),
-                        (header::ETAG, &format!("\"{hash}\"")),
-                    ],
-                )
-                    .into_response();
-            }
-        }
+    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
+        && let Ok(val) = if_none_match.to_str()
+        && !hash.is_empty()
+        && (val.trim_matches('"') == hash || val == format!("\"{hash}\""))
+    {
+        state
+            .icon_cache
+            .insert(cache_key, data, mime_type, hash.clone());
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+                (header::ETAG, &format!("\"{hash}\"")),
+            ],
+        )
+            .into_response();
     }
 
     state
@@ -258,19 +258,18 @@ async fn serve_entity_icon(
     let cache_key = format!("{}:{entity_id}", source.cache_prefix);
 
     if let Some((data, mime_type, etag)) = state.icon_cache.get(&cache_key) {
-        if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
-            if let Ok(val) = if_none_match.to_str() {
-                if val.trim_matches('"') == etag || val == format!("\"{etag}\"") {
-                    return (
-                        StatusCode::NOT_MODIFIED,
-                        [
-                            (header::CACHE_CONTROL, "public, max-age=86400"),
-                            (header::ETAG, &format!("\"{etag}\"")),
-                        ],
-                    )
-                        .into_response();
-                }
-            }
+        if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
+            && let Ok(val) = if_none_match.to_str()
+            && (val.trim_matches('"') == etag || val == format!("\"{etag}\""))
+        {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::CACHE_CONTROL, "public, max-age=86400"),
+                    (header::ETAG, &format!("\"{etag}\"")),
+                ],
+            )
+                .into_response();
         }
         return (
             StatusCode::OK,
@@ -295,7 +294,8 @@ async fn serve_entity_icon(
         source.table,
     );
     let row: Result<Option<(Vec<u8>, Option<String>, Option<String>)>, sqlx::Error> =
-        sqlx::query_as(&sql)
+        // The text is built from constants only; every value is bound.
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(&entity_id)
             .fetch_optional(&state.db)
             .await;
@@ -312,22 +312,22 @@ async fn serve_entity_icon(
     };
 
     // 304 short-circuit before sending the body.
-    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
-        if let Ok(val) = if_none_match.to_str() {
-            if !hash.is_empty() && (val.trim_matches('"') == hash || val == format!("\"{hash}\"")) {
-                state
-                    .icon_cache
-                    .insert(cache_key, data, mime_type, hash.clone());
-                return (
-                    StatusCode::NOT_MODIFIED,
-                    [
-                        (header::CACHE_CONTROL, "public, max-age=86400"),
-                        (header::ETAG, &format!("\"{hash}\"")),
-                    ],
-                )
-                    .into_response();
-            }
-        }
+    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
+        && let Ok(val) = if_none_match.to_str()
+        && !hash.is_empty()
+        && (val.trim_matches('"') == hash || val == format!("\"{hash}\""))
+    {
+        state
+            .icon_cache
+            .insert(cache_key, data, mime_type, hash.clone());
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+                (header::ETAG, &format!("\"{hash}\"")),
+            ],
+        )
+            .into_response();
     }
 
     state

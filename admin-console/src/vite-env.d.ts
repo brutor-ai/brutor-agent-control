@@ -5,8 +5,6 @@
 
 /// <reference types="vite/client" />
 
-declare const __APP_VERSION__: string;
-
 /**
  * What Vite embeds in the bundle at build time. The settings are defined
  * in `envRegistry.json` and read by `env.ts`, which is the only module

@@ -75,7 +75,7 @@ else
 fi
 
 # Check required environment variables
-REQUIRED_VARS=("JWT_SECRET" "DATABASE_URL" "ENCRYPTION_KEY")
+REQUIRED_VARS=("DATABASE_URL" "ENCRYPTION_KEY")
 MISSING_VARS=()
 
 for var in "${REQUIRED_VARS[@]}"; do

@@ -22,11 +22,11 @@
 use crate::services::evidence::heads::{self, IssuedHead};
 use crate::services::evidence::mint::Minted;
 use crate::services::evidence::{chain_head, key};
+use brutor_cose::key::CoseSigner;
 use brutor_cose::merkle::{Hash, leaf_hash};
 use brutor_ctlog::{Log, MemoryStore, NodeStore, RecordingStore, peaks_for};
 use brutor_evidence::record::{Chain, relation};
 use brutor_evidence::statement::seal_record;
-use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::HashMap;
@@ -44,6 +44,9 @@ pub struct Sealed {
     pub statement: Vec<u8>,
     /// The record as stored (a looked-up chain may have been attached).
     pub record: Value,
+    /// The tenant's log already held a record of this `action_id`: this is
+    /// that record, and nothing new was sealed ([`seal`]).
+    pub already_sealed: bool,
 }
 
 /// Seal records that did not come from a proxy-log row — declarations,
@@ -54,12 +57,27 @@ pub struct Sealed {
 /// path; unlike [`write_batch`] the error is returned, because the caller
 /// is an API request that must not claim a declaration was sealed when it
 /// was not. `Minted::row_index` is echoed back in each [`Sealed`].
+///
+/// **One record per action.** A record whose `action_id` the tenant's log
+/// already holds is not sealed again: the record already held is returned
+/// (`already_sealed`). The check runs under the tenant's log lock, so two
+/// requests racing to seal the same action (a seal whose answer was lost
+/// and its late retry) seal it once. Within one request, the first record
+/// of an `action_id` wins too.
 pub async fn seal(pool: &PgPool, tenant: &str, items: &[Minted]) -> Result<Vec<Sealed>, SealError> {
     let signing = key::signing_key_for(pool, tenant)
         .await?
         .ok_or(SealError::Disabled)?;
-    let refs: Vec<Item<'_>> = items.iter().map(Item::record).collect();
-    Ok(write_tenant(pool, tenant, &refs, &signing, false).await?.0)
+    let refs: Vec<Item<'_>> = items
+        .iter()
+        .map(|m| Item {
+            once_per_action: true,
+            ..Item::record(m)
+        })
+        .collect();
+    Ok(write_tenant(pool, tenant, &refs, signing.as_ref(), false)
+        .await?
+        .0)
 }
 
 /// [`seal`] with an explicit key and entry kinds — the rotation record
@@ -68,7 +86,7 @@ pub(crate) async fn seal_items(
     pool: &PgPool,
     tenant: &str,
     items: &[Item<'_>],
-    signing: &SigningKey,
+    signing: &dyn CoseSigner,
 ) -> Result<Vec<Sealed>, SealError> {
     Ok(write_tenant(pool, tenant, items, signing, false).await?.0)
 }
@@ -89,7 +107,9 @@ pub async fn force_head(pool: &PgPool, tenant: &str) -> Result<Option<IssuedHead
     if exists.is_none() {
         return Ok(None);
     }
-    Ok(write_tenant(pool, tenant, &[], &signing, true).await?.1)
+    Ok(write_tenant(pool, tenant, &[], signing.as_ref(), true)
+        .await?
+        .1)
 }
 
 /// One leaf to append: a record and the entry kind it lands as.
@@ -99,6 +119,9 @@ pub(crate) struct Item<'a> {
     pub entry_kind: &'static str,
     /// `evidence_log_entries.ref_id`; defaults to the record id.
     pub ref_id: Option<String>,
+    /// Seal it only when the tenant's log holds no record of its
+    /// `action_id` yet ([`seal`]).
+    pub once_per_action: bool,
 }
 
 impl<'a> Item<'a> {
@@ -107,15 +130,47 @@ impl<'a> Item<'a> {
             minted: m,
             entry_kind: "record",
             ref_id: None,
+            once_per_action: false,
         }
     }
+}
+
+/// The record `tenant`'s log already holds for `action_id`, if any. Read
+/// under the tenant's log lock (`open_log`), so no other seal of the
+/// tenant can add one in between. Served by `ix_action_records_action_id`.
+async fn held_for_action(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    action_id: &str,
+    row_index: usize,
+) -> Result<Option<Sealed>, sqlx::Error> {
+    let row: Option<(String, String, i64, Vec<u8>, Value)> = sqlx::query_as(
+        "SELECT record_id, log_id, seq, statement, record FROM action_records \
+         WHERE tenant_id = $1 AND record->>'action_id' = $2 ORDER BY seq LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(action_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(
+        row.map(|(record_id, log_id, seq, statement, record)| Sealed {
+            row_index,
+            record_id,
+            log_id,
+            seq,
+            statement,
+            record,
+            already_sealed: true,
+        }),
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SealError {
     #[error(
-        "evidence signing key is not configured ({})",
-        crate::env_vars::BRUTOR_EVIDENCE_SIGNING_KEY.name
+        "evidence signing key is not configured ({} or {})",
+        crate::env_vars::BRUTOR_EVIDENCE_SIGNING_KEY.name,
+        crate::env_vars::BRUTOR_EVIDENCE_SIGNING_KEY_REF.name
     )]
     Disabled,
     #[error(transparent)]
@@ -145,7 +200,7 @@ pub async fn write_batch(pool: &PgPool, minted: &[Minted]) -> Vec<(usize, String
             continue;
         };
         let refs: Vec<Item<'_>> = items.iter().map(|m| Item::record(m)).collect();
-        match write_tenant(pool, tenant, &refs, &signing, false).await {
+        match write_tenant(pool, tenant, &refs, signing.as_ref(), false).await {
             Ok((sealed, _)) => {
                 landed.extend(sealed.into_iter().map(|s| (s.row_index, s.record_id)))
             }
@@ -265,13 +320,12 @@ pub(crate) async fn load_nodes(
 }
 
 /// Seal one record into the open log and insert its row and log entry.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn append_record(
     tx: &mut Transaction<'_, Postgres>,
     tenant: &str,
     open: &mut OpenLog,
     item: &Item<'_>,
-    signing: &SigningKey,
+    signing: &dyn CoseSigner,
     kid: &str,
     iss: &str,
 ) -> Result<Sealed, sqlx::Error> {
@@ -298,6 +352,7 @@ pub(crate) async fn append_record(
         None => format!("tenant:{tenant}"),
     };
     let statement = seal_record(&record, iss, &sub, signing)
+        .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     let leaf = leaf_hash(&statement);
     let idx = Log::open(&mut open.store, open.size)
@@ -346,6 +401,7 @@ pub(crate) async fn append_record(
         seq,
         statement,
         record,
+        already_sealed: false,
     })
 }
 
@@ -353,7 +409,7 @@ async fn write_tenant(
     pool: &PgPool,
     tenant: &str,
     items: &[Item<'_>],
-    signing: &SigningKey,
+    signing: &dyn CoseSigner,
     force_head: bool,
 ) -> Result<(Vec<Sealed>, Option<IssuedHead>), sqlx::Error> {
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
@@ -362,6 +418,28 @@ async fn write_tenant(
     let iss = key::issuer();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        let action_id = item.minted.record.get("action_id").and_then(Value::as_str);
+        if item.once_per_action
+            && let Some(action_id) = action_id
+        {
+            // An earlier item of this request, or a record already held.
+            if let Some(first) = out.iter().find(|s: &&Sealed| {
+                s.record.get("action_id").and_then(Value::as_str) == Some(action_id)
+            }) {
+                out.push(Sealed {
+                    row_index: item.minted.row_index,
+                    already_sealed: true,
+                    ..first.clone()
+                });
+                continue;
+            }
+            if let Some(held) =
+                held_for_action(&mut tx, tenant, action_id, item.minted.row_index).await?
+            {
+                out.push(held);
+                continue;
+            }
+        }
         out.push(append_record(&mut tx, tenant, &mut open, item, signing, &kid, &iss).await?);
     }
 

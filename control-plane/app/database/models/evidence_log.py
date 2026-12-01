@@ -99,7 +99,7 @@ class EvidenceLog(Base):
     next_seq = Column(BigInteger, nullable=False, default=0, server_default="0")
     tree_size = Column(BigInteger, nullable=False, default=0, server_default="0")
     root = Column(String(64), nullable=True, comment="Current Merkle root (hex)")
-    kid = Column(String(64), nullable=True, comment="Key id heads are signed with")
+    kid = Column(String(182), nullable=True, comment="Key id heads are signed with")
     last_tree_head_id = Column(String(64), nullable=True)
 
     created_at = Column(

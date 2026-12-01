@@ -1,9 +1,10 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! MCP execution limits, end to end: the server's per-instance concurrency
-//! permit, the cluster-wide concurrency allowances per group and per user
-//! (Redis slots), the payload ceiling and the call timeout.
+//! MCP execution limits, end to end: the server's concurrency allowance and
+//! the concurrency allowances per group and per user (cluster-wide Redis
+//! slots admitted with the call's rate limits), the payload ceiling and the
+//! call timeout.
 //!
 //! Every test drives the MCP proxy route against an upstream started here
 //! (`Upstream`), whose answers a test holds open on a gate, streams, cuts
@@ -17,7 +18,7 @@
 //!
 //! The invariant every exit path is held to: once the call is over (an
 //! answer, a refusal, an upstream error, a timeout, a cut, a hang-up), its
-//! server permit is back and its slots are gone.
+//! slots are gone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -323,7 +324,7 @@ async fn start_upstream() -> Upstream {
 // ---------------------------------------------------------------------------
 
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    common::test_redis_url()
 }
 
 async fn redis_conn() -> redis::aio::ConnectionManager {
@@ -405,9 +406,10 @@ impl Fixture {
     }
 
     async fn set_server(&self, column: &str, value: i32) {
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE mcp_servers SET {column} = $1 WHERE id = $2"
-        ))
+        )))
         .bind(value)
         .bind(SERVER)
         .execute(&self.pool)
@@ -451,21 +453,31 @@ impl Fixture {
         self.send(self.post(key, &call_body(args))).await
     }
 
-    /// Permits of this server's semaphore free right now (`None` before
-    /// the first call created it).
-    fn free_permits(&self) -> Option<usize> {
-        self.state
-            .mcp_concurrency
-            .get(&format!("{}:{SERVER}", self.tenant))
-            .map(|s| s.available_permits())
+    /// Slots of this server's allowance free right now, across every
+    /// gateway instance (`None` while the server states 0, unlimited).
+    async fn free_permits(&self) -> Option<usize> {
+        let max: Option<i32> =
+            sqlx::query_scalar("SELECT max_concurrent_requests FROM mcp_servers WHERE id = $1")
+                .bind(SERVER)
+                .fetch_one(&self.pool)
+                .await
+                .expect("read mcp_servers");
+        let max = max.unwrap_or(mcp_limits::DEFAULT_MAX_CONCURRENT_REQUESTS);
+        let mut c = redis_conn().await;
+        let live: i64 = redis::cmd("ZCARD")
+            .arg(mcp_limits::server_slot_key(&self.tenant, SERVER))
+            .query_async(&mut c)
+            .await
+            .expect("ZCARD");
+        (max > 0).then(|| (i64::from(max) - live).max(0) as usize)
     }
 
     async fn wait_permits(&self, want: usize) {
-        let ok = eventually(|| async { self.free_permits() == Some(want) }).await;
+        let ok = eventually(|| async { self.free_permits().await == Some(want) }).await;
         assert!(
             ok,
-            "the server permits must come back to {want}; free: {:?}",
-            self.free_permits()
+            "the server's slots must come back to {want}; free: {:?}",
+            self.free_permits().await
         );
     }
 
@@ -541,7 +553,7 @@ async fn next_frame(body: &mut Body) -> Option<Bytes> {
 }
 
 // ---------------------------------------------------------------------------
-// The server's concurrency permit (per gateway instance)
+// The server's concurrency allowance (an admitted slot, across instances)
 // ---------------------------------------------------------------------------
 
 /// A POST whose answer is an SSE stream holds its permit until the stream
@@ -562,7 +574,7 @@ async fn the_server_permit_is_held_for_a_streamed_answer_and_its_refusal_is_on_t
         .await;
     assert_eq!(b.status(), StatusCode::OK);
     assert_eq!(
-        f.free_permits(),
+        f.free_permits().await,
         Some(0),
         "two open streams hold both permits"
     );
@@ -581,9 +593,9 @@ async fn the_server_permit_is_held_for_a_streamed_answer_and_its_refusal_is_on_t
     assert_eq!(body["id"], 7);
     assert_eq!(body["error"]["code"], -32000);
     assert_eq!(body["error"]["data"]["code"], "rate_limit_exceeded");
-    assert_eq!(body["error"]["data"]["scope"], "server-instance");
+    assert_eq!(body["error"]["data"]["scope"], "server-total");
     assert_eq!(body["error"]["data"]["limit_type"], "concurrency");
-    let rows = f.rows("rate_limit_server-instance").await;
+    let rows = f.rows("rate_limit_server-total").await;
     assert_eq!(rows.len(), 1, "the refusal writes one row: {rows:?}");
     assert_eq!(rows[0].0, Some(429));
 
@@ -649,7 +661,7 @@ async fn every_exit_path_gives_the_permit_back(pool: PgPool) {
     let mut stream = r.into_body();
     assert!(next_frame(&mut stream).await.is_some());
     assert_eq!(
-        f.free_permits(),
+        f.free_permits().await,
         Some(2),
         "the open stream holds its permit"
     );
@@ -704,7 +716,7 @@ async fn a_hang_up_while_buffering_is_seen(pool: PgPool) {
     let r = f.call(&f.key_a, json!({"reply": "sse_forever"})).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert!(eventually(|| async { f.upstream.open_streams.load(Ordering::SeqCst) == 1 }).await);
-    assert_eq!(f.free_permits(), Some(1));
+    assert_eq!(f.free_permits().await, Some(1));
     drop(r);
     f.wait_permits(2).await;
     assert!(
@@ -713,9 +725,9 @@ async fn a_hang_up_while_buffering_is_seen(pool: PgPool) {
     );
 }
 
-/// A changed `max_concurrent_requests` takes effect without a
-/// restart. A call that holds a permit of the old size finishes normally and
-/// gives it back; the next call is admitted against the new size.
+/// A changed `max_concurrent_requests` takes effect without a restart: the
+/// next call is admitted against the new value, beside the calls in flight
+/// (which keep their slots and finish normally).
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_changed_server_concurrency_takes_effect_without_a_restart(pool: PgPool) {
     let f = fixture(pool).await;
@@ -723,12 +735,12 @@ async fn a_changed_server_concurrency_takes_effect_without_a_restart(pool: PgPoo
     assert_eq!(f.call(&f.key_a, json!({})).await.status(), StatusCode::OK);
     f.wait_permits(1).await;
 
-    // Raised while a call holds the only permit of the old size.
+    // Raised while a call holds the only slot of the old value.
     let held = f
         .call(&f.key_a, json!({"reply": "sse", "gate": true}))
         .await;
     assert_eq!(held.status(), StatusCode::OK);
-    assert_eq!(f.free_permits(), Some(0));
+    assert_eq!(f.free_permits().await, Some(0));
     f.set_server("max_concurrent_requests", 3).await;
     let r = f.call(&f.key_b, json!({})).await;
     assert_eq!(
@@ -736,11 +748,11 @@ async fn a_changed_server_concurrency_takes_effect_without_a_restart(pool: PgPoo
         StatusCode::OK,
         "the raised size admits a call beside the one in flight"
     );
-    f.wait_permits(3).await;
+    f.wait_permits(2).await;
     f.upstream.open_gate();
     assert!(
         body_text(held).await.contains("done"),
-        "the call holding an old permit finishes normally"
+        "the call admitted under the old value finishes normally"
     );
     f.wait_permits(3).await;
 
@@ -758,7 +770,7 @@ async fn a_changed_server_concurrency_takes_effect_without_a_restart(pool: PgPoo
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         body_json(refused).await["error"]["data"]["scope"],
-        "server-instance"
+        "server-total"
     );
     f.upstream.open_gate();
     assert!(body_text(a).await.contains("done"));
@@ -767,10 +779,10 @@ async fn a_changed_server_concurrency_takes_effect_without_a_restart(pool: PgPoo
 }
 
 /// `mcp_servers.max_concurrent_requests` has no default: a server that does
-/// not state it holds NULL, which the gateway reads as ten permits on this
-/// instance. The database refuses a value that is not positive.
+/// not state it holds NULL, which the gateway reads as ten requests in
+/// flight at once, across every instance. The database refuses a value that is not positive.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn an_unset_server_concurrency_is_ten_permits_per_instance(pool: PgPool) {
+async fn an_unset_server_concurrency_is_ten_calls_in_flight(pool: PgPool) {
     let f = fixture(pool).await;
     let stated: Option<i32> =
         sqlx::query_scalar("SELECT max_concurrent_requests FROM mcp_servers WHERE id = $1")
@@ -785,12 +797,26 @@ async fn an_unset_server_concurrency_is_ten_permits_per_instance(pool: PgPool) {
 
     assert_eq!(f.call(&f.key_a, json!({})).await.status(), StatusCode::OK);
     f.wait_permits(10).await;
-    let size = f
-        .state
-        .mcp_concurrency
-        .get(&format!("{}:{SERVER}", f.tenant))
-        .map(|s| s.size());
-    assert_eq!(size, Some(10), "NULL is read as ten permits");
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(f.start_held(&f.key_a).await);
+    }
+    assert_eq!(
+        f.free_permits().await,
+        Some(0),
+        "ten calls hold the ten slots"
+    );
+    let refused = f.call(&f.key_b, json!({})).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(refused).await["error"]["data"]["scope"],
+        "server-total"
+    );
+    f.upstream.open_gate();
+    for h in held {
+        assert_eq!(h.await.expect("task").status(), StatusCode::OK);
+    }
+    f.wait_permits(10).await;
 
     for refused in [0, -1] {
         let r = sqlx::query("UPDATE mcp_servers SET max_concurrent_requests = $1 WHERE id = $2")
@@ -1372,7 +1398,7 @@ async fn a_later_refusal_gives_the_slot_and_the_unit_back(pool: PgPool) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ('ap-exec', $1, 'no-big', 'mcp_input', 'work', '*', 'json', \
+         VALUES ('ap-exec', $1, 'no-big', 'mcp_input', 'ms-exec/work', '*', 'json', \
                  NULL, $2::jsonb, true, 'deny', now(), now())",
     )
     .bind(&f.tenant)
@@ -1466,7 +1492,7 @@ async fn a_crashed_holders_slot_expires_without_the_reaper(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(members.len(), 1);
-    let past = common::db_now().timestamp_millis() - 1_000;
+    let past = common::db_now().unix_millis() - 1_000;
     let _: () = redis::cmd("ZADD")
         .arg(&key)
         .arg("XX")
@@ -1586,7 +1612,7 @@ async fn an_allowance_that_cannot_be_held_refuses(pool: PgPool) {
         .await
         .unwrap();
     let r = f.call(&f.key_a, json!({})).await;
-    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(r).await;
     assert_eq!(
         body["error"]["data"]["limit_type"], "limits_unavailable",
@@ -1602,7 +1628,7 @@ async fn a_malformed_limit_refuses_the_call(pool: PgPool) {
     f.set_group_limits(json!({"execution": {"max_concurrency_per_user": "two"}}))
         .await;
     let r = f.call(&f.key_a, json!({})).await;
-    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(r).await;
     assert_eq!(
         body["error"]["data"]["limit_type"], "limits_unavailable",
@@ -1708,5 +1734,70 @@ async fn a_hang_up_during_the_admission_frees_the_slot(pool: PgPool) {
         ok,
         "slots of admissions nobody owns are left taken: {}",
         f.holders(&key).await
+    );
+}
+
+/// The server's allowance is one across every gateway instance, and is
+/// decided before the action gate: twelve calls held open by the upstream,
+/// spread over two instances sharing the counters, under
+/// `max_concurrent_requests = 3`: exactly three reach the upstream, nine are
+/// refused `429` at `server-total` scope, and none of the nine was booked
+/// as an action of its run (the gate never saw it).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_server_allowance_is_one_across_instances_and_admitted_before_the_gate(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.set_server("max_concurrent_requests", 3).await;
+    let other = common::build_mcp_proxy_app(replica(&f.pool).await);
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let app = if i % 2 == 0 {
+                f.app.clone()
+            } else {
+                other.clone()
+            };
+            let req = f.post(&f.key_a, &call_body(json!({"gate": true})));
+            tokio::spawn(async move { app.oneshot(req).await.expect("router") })
+        })
+        .collect();
+    assert!(
+        eventually(|| async { f.upstream.calls.load(Ordering::SeqCst) == 3 }).await,
+        "three calls reach the upstream"
+    );
+    let rows = f.rows_n("rate_limit_server-total", 9).await;
+    assert_eq!(rows.len(), 9, "nine refusals on the record: {rows:?}");
+    assert_eq!(f.free_permits().await, Some(0));
+    f.upstream.open_gate();
+    let (mut ok, mut refused) = (0, 0);
+    for t in tasks {
+        let r = t.await.expect("task");
+        match r.status() {
+            StatusCode::OK => ok += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert_eq!(body_json(r).await["error"]["data"]["scope"], "server-total");
+                refused += 1;
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!((ok, refused), (3, 9));
+    assert_eq!(
+        f.upstream.calls.load(Ordering::SeqCst),
+        3,
+        "no refused call was sent"
+    );
+    f.wait_permits(3).await;
+    // The refusals left no allowed step behind: every row of the nine is
+    // the concurrency refusal itself, and the run booked three actions.
+    let booked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxy_logs WHERE tenant_id = $1 AND proxy_subtype IS NULL \
+         AND mcp_method = 'tools/call'",
+    )
+    .bind(&f.tenant)
+    .fetch_one(&f.pool)
+    .await
+    .expect("rows");
+    assert!(
+        booked <= 3,
+        "only the dispatched calls wrote a call row: {booked}"
     );
 }

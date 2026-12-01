@@ -144,55 +144,73 @@ describe('unguardedPaths — the omit-the-field bypass', () => {
     });
 });
 
-describe('shadowedRules — ordering is the band', () => {
-    it('is quiet on a correctly ordered band', () => {
-        expect(shadowedRules(BAND)).toEqual([]);
+describe('shadowedRules — the strictest rule decides', () => {
+    it('is quiet on a band', () => {
+        expect(shadowedRules(BAND, 'warn')).toEqual([]);
     });
 
-    it('flags a looser upper threshold placed first', () => {
-        const wrong: ArgumentPolicyRule[] = [
+    it('is quiet on a band whose looser rule is placed first', () => {
+        // The order no longer makes the band: the deny still decides 50,000.
+        const reordered: ArgumentPolicyRule[] = [
             { deny_if: 'field_gt', field: 'amount', value: 1000, severity: 'approval_required' },
             { deny_if: 'field_gt', field: 'amount', value: 10000, severity: 'deny' },
         ];
-        const found = shadowedRules(wrong);
+        expect(shadowedRules(reordered, 'warn')).toEqual([]);
+    });
+
+    it('flags a rule a stricter one always beats', () => {
+        const moot: ArgumentPolicyRule[] = [
+            { deny_if: 'field_gt', field: 'amount', value: 10000, severity: 'warn' },
+            { deny_if: 'field_gt', field: 'amount', value: 1000, severity: 'deny' },
+        ];
+        const found = shadowedRules(moot, 'warn');
         expect(found).toHaveLength(1);
-        expect(found[0].index).toBe(1);
-        expect(found[0].shadowedBy).toBe(0);
-        expect(found[0].message).toContain('can never run');
+        expect(found[0].index).toBe(0);
+        expect(found[0].shadowedBy).toBe(1);
+        expect(found[0].message).toContain('never decides');
     });
 
     it('flags the mirror case for lower thresholds', () => {
-        const wrong: ArgumentPolicyRule[] = [
+        const moot: ArgumentPolicyRule[] = [
             { deny_if: 'field_lt', field: 'amount', value: 100 },
             { deny_if: 'field_lt', field: 'amount', value: 10 },
         ];
-        expect(shadowedRules(wrong)).toHaveLength(1);
+        expect(shadowedRules(moot, 'deny')).toHaveLength(1);
     });
 
     it('does not confuse different fields', () => {
         expect(
-            shadowedRules([
-                { deny_if: 'field_gt', field: 'a', value: 1 },
-                { deny_if: 'field_gt', field: 'b', value: 100 },
-            ]),
+            shadowedRules(
+                [
+                    { deny_if: 'field_gt', field: 'a', value: 1 },
+                    { deny_if: 'field_gt', field: 'b', value: 100 },
+                ],
+                'deny',
+            ),
         ).toEqual([]);
     });
 
     it('does not confuse opposite directions', () => {
         expect(
-            shadowedRules([
-                { deny_if: 'field_gt', field: 'amount', value: 1000 },
-                { deny_if: 'field_lt', field: 'amount', value: 10 },
-            ]),
+            shadowedRules(
+                [
+                    { deny_if: 'field_gt', field: 'amount', value: 1000 },
+                    { deny_if: 'field_lt', field: 'amount', value: 10 },
+                ],
+                'deny',
+            ),
         ).toEqual([]);
     });
 
     it('ignores non-numeric operands', () => {
         expect(
-            shadowedRules([
-                { deny_if: 'field_gt', field: 'amount', value: 'x' },
-                { deny_if: 'field_gt', field: 'amount', value: 10 },
-            ]),
+            shadowedRules(
+                [
+                    { deny_if: 'field_gt', field: 'amount', value: 'x' },
+                    { deny_if: 'field_gt', field: 'amount', value: 10 },
+                ],
+                'deny',
+            ),
         ).toEqual([]);
     });
 });

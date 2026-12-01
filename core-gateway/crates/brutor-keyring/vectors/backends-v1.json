@@ -1,0 +1,132 @@
+{
+  "format": "brutor-keyring-backends/1",
+  "comment": "Shared by the core's crate (tests/backend_vectors.rs) and the Control Plane (tests/test_keyring_providers.py): the variables, and the parts of each backend's wire format that are this product's own.",
+  "env_names": [
+    "BRUTOR_KEYRING_BACKEND",
+    "BRUTOR_KEYRING_REQUIRE_HSM_ENABLED",
+    "BRUTOR_KEYRING_BACKEND_HEALTH_SECS",
+    "BRUTOR_KEYRING_AWS_KMS_KEY_ID",
+    "BRUTOR_KEYRING_AWS_KMS_REGION",
+    "BRUTOR_KEYRING_AWS_KMS_ENDPOINT",
+    "BRUTOR_KEYRING_AWS_KMS_PREVIOUS_KEYS",
+    "BRUTOR_KEYRING_GCP_KMS_KEY",
+    "BRUTOR_KEYRING_GCP_KMS_ENDPOINT",
+    "BRUTOR_KEYRING_GCP_CREDENTIALS_FILE",
+    "BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS",
+    "BRUTOR_KEYRING_AZURE_KEY_ID",
+    "BRUTOR_KEYRING_AZURE_TENANT_ID",
+    "BRUTOR_KEYRING_AZURE_CLIENT_ID",
+    "BRUTOR_KEYRING_AZURE_CLIENT_SECRET",
+    "BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE",
+    "BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE",
+    "BRUTOR_KEYRING_AZURE_AUTHORITY_HOST",
+    "BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS",
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
+    "BRUTOR_KEYRING_VAULT_ADDR",
+    "BRUTOR_KEYRING_VAULT_NAMESPACE",
+    "BRUTOR_KEYRING_VAULT_TRANSIT_MOUNT",
+    "BRUTOR_KEYRING_VAULT_TRANSIT_KEY",
+    "BRUTOR_KEYRING_VAULT_TOKEN",
+    "BRUTOR_KEYRING_VAULT_TOKEN_FILE",
+    "BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID",
+    "BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE",
+    "BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE",
+    "BRUTOR_KEYRING_VAULT_KUBERNETES_TOKEN_FILE",
+    "BRUTOR_KEYRING_VAULT_AUTH_MOUNT",
+    "BRUTOR_KEYRING_VAULT_PREVIOUS_KEYS",
+    "BRUTOR_KEYRING_PKCS11_MODULE",
+    "BRUTOR_KEYRING_PKCS11_KEY",
+    "BRUTOR_KEYRING_PKCS11_PIN",
+    "BRUTOR_KEYRING_PKCS11_PIN_FILE",
+    "BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS"
+  ],
+  "backend_names": [
+    "local",
+    "aws-kms",
+    "gcp-kms",
+    "azure-key-vault",
+    "vault-transit",
+    "pkcs11"
+  ],
+  "root_aad": {
+    "kid": "kr-5c0f2a9e1b7d",
+    "aad_hex": "627275746f722d6b657972696e672f763100000004726f6f740000000f6b722d356330663261396531623764"
+  },
+  "aws_kms": {
+    "context_key": "brutor-keyring",
+    "context_value": "YnJ1dG9yLWtleXJpbmcvdjEAAAAEcm9vdAAAAA9rci01YzBmMmE5ZTFiN2Q"
+  },
+  "azure_key_vault": {
+    "plaintext_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "bound_value_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f87106e0ad6972941a3198e59e79453c3029af58866aab19fae1a87d793764821",
+    "challenges": [
+      {
+        "challenge": "Bearer authorization=\"https://login.microsoftonline.com/t\", resource=\"https://vault.azure.net\"",
+        "vault_host": "acme.vault.azure.net",
+        "scope": "https://vault.azure.net/.default"
+      },
+      {
+        "challenge": "Bearer authorization=\"https://login.microsoftonline.com/t\", scope=\"https://managedhsm.azure.net/.default\"",
+        "vault_host": "acme.managedhsm.azure.net",
+        "scope": "https://managedhsm.azure.net/.default"
+      },
+      {
+        "challenge": "Bearer authorization=\"https://login.microsoftonline.com/t\", resource=\"https://vault.azure.net\"",
+        "vault_host": "evil.example.net",
+        "scope": null
+      },
+      {
+        "challenge": "Bearer resource=\"https://vault.azure.net\"",
+        "vault_host": "notvault.azure.net",
+        "scope": null
+      },
+      {
+        "challenge": "Basic realm=\"x\"",
+        "vault_host": "acme.vault.azure.net",
+        "scope": null
+      }
+    ]
+  },
+  "pkcs11": {
+    "blob_version": 1,
+    "iv_len": 12,
+    "tag_len": 16,
+    "uris": [
+      {
+        "in": "pkcs11:object=brutor%20root;token=prod;type=secret-key",
+        "canonical": "pkcs11:token=prod;object=brutor%20root"
+      },
+      {
+        "in": "pkcs11:token=t;id=%01%FF",
+        "canonical": "pkcs11:token=t;id=%01%ff"
+      },
+      {
+        "in": "pkcs11:token=My%20HSM;object=k~1.a_b-c",
+        "canonical": "pkcs11:token=My%20HSM;object=k~1.a_b-c"
+      }
+    ],
+    "refused": [
+      "token=t;object=o",
+      "pkcs11:object=o",
+      "pkcs11:token=t",
+      "pkcs11:token=t;object=o?pin-value=1234",
+      "pkcs11:token=t;object=o;slot-id=1",
+      "pkcs11:token=t;object=%zz"
+    ]
+  },
+  "crc32c": [
+    {
+      "hex": "313233343536373839",
+      "crc": 3808858755
+    },
+    {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "crc": 2324772522
+    },
+    {
+      "hex": "627275746f722d6b657972696e672f763100000004726f6f740000000f6b722d356330663261396531623764",
+      "crc": 3141590763
+    }
+  ]
+}

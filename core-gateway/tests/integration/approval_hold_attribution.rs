@@ -20,7 +20,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use brutor_gateway_core::middleware;
 use brutor_gateway_core::routes;
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::call_chain::{asserted_root, derive_tenant_key};
 
 use crate::common;
 
@@ -30,6 +29,8 @@ const CARD: &str = "card-holdrun";
 const CARD_NAME: &str = "holdrun-agent";
 const SKILL: &str = "sk-holdrun";
 const TOOL: &str = "send_email";
+/// The grant target of [`TOOL`]: an `mcp_tool` grant names its server.
+const MCP_TARGET: &str = "ms-holdrun/send_email";
 
 #[derive(Clone, Copy, Debug)]
 enum Surface {
@@ -43,7 +44,7 @@ impl Surface {
     /// The agent grant that parks this surface's action on a human.
     fn grant(self) -> (&'static str, &'static str) {
         match self {
-            Surface::Mcp => ("mcp_tool", TOOL),
+            Surface::Mcp => ("mcp_tool", MCP_TARGET),
             Surface::A2aOutbound | Surface::A2aV1 => ("a2a_call", CARD),
             Surface::Skill => ("skill_exec", SKILL),
         }
@@ -78,7 +79,26 @@ async fn topology_with(pool: &PgPool, upstream: &str, surface: Surface, park: Pa
     common::seed_server_config(pool, "sc-holdrun", T, "ms-holdrun").await;
     common::bind_server_config_to_rg(pool, "sc-holdrun", &rg).await;
     common::seed_agent_card(pool, CARD, T, CARD_NAME).await;
+    // A card the outbound route can address: the target is resolved before
+    // the action gate judges the hop, so a card with no usable URL is
+    // answered `400` whatever the run's state.
+    sqlx::query("UPDATE agent_cards SET card_json = $2 WHERE id = $1")
+        .bind(CARD)
+        .bind(json!({"name": CARD_NAME, "url": upstream, "capabilities": [{"name": "echo"}]}))
+        .execute(pool)
+        .await
+        .expect("card url");
     common::bind_agent_card_to_rg(pool, CARD, &rg).await;
+    // The capability the outbound call names: resolved, with the card, before
+    // the action gate judges the hop.
+    sqlx::query(
+        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
+         VALUES ('cap-holdrun', $1, 'echo', 'noop', true) ON CONFLICT DO NOTHING",
+    )
+    .bind(CARD)
+    .execute(pool)
+    .await
+    .expect("capability");
     common::seed_agent_skill(pool, SKILL, T, "holdrun-skill", "# Skill", "A skill").await;
     common::bind_skill_to_rg(pool, SKILL, &rg).await;
     let key = common::seed_api_key(pool, T, &rg, Some(9951), "holdrun-key").await;
@@ -133,17 +153,8 @@ async fn topology_with(pool: &PgPool, upstream: &str, surface: Surface, park: Pa
     key
 }
 
-fn run_root(state: &SharedState, key: &str) -> String {
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), T);
-    let auth = format!("Bearer {key}");
-    let get = |n: &str| match n {
-        "authorization" => Some(auth.clone()),
-        "x-brutor-run-id" => Some(RUN.to_string()),
-        _ => None,
-    };
-    asserted_root(&get, &tenant_key)
-        .expect("an authenticated caller may assert its run")
-        .to_string()
+async fn run_root(state: &SharedState, key: &str) -> String {
+    common::bearer_run_root(state, T, key, RUN).await
 }
 
 async fn raise_hold(state: &SharedState, surface: Surface, key: &str) -> axum::http::StatusCode {
@@ -180,8 +191,10 @@ async fn raise_hold(state: &SharedState, surface: Surface, key: &str) -> axum::h
             .with_state(state.clone()),
     };
     let mut req = common::build_post_request(&path, body, Some(key), Some(T));
-    req.headers_mut()
-        .insert("x-brutor-run-id", RUN.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(RUN).parse().expect("run header"),
+    );
     app.oneshot(req).await.expect("router call").status()
 }
 
@@ -193,7 +206,7 @@ async fn hold_names_its_run(pool: PgPool, surface: Surface) {
         .await;
     let key = topology(&pool, &upstream.uri(), surface).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, &key);
+    let root = run_root(&state, &key).await;
 
     let status = raise_hold(&state, surface, &key).await;
     assert!(
@@ -201,17 +214,24 @@ async fn hold_names_its_run(pool: PgPool, surface: Surface) {
         "{surface:?}: the action must be parked on a human, got {status}"
     );
 
-    let row: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
-        "SELECT originating_trace_root_id, originating_parent_task_id, status \
+    let row: Option<(Option<String>, Option<String>, String, i32)> = sqlx::query_as(
+        "SELECT originating_trace_root_id, originating_parent_task_id, status, \
+                originating_delegation_depth \
          FROM tool_approval_requests WHERE tenant_id = $1",
     )
     .bind(T)
     .fetch_optional(&pool)
     .await
     .expect("approval query");
-    let (hold_root, hold_parent, hold_status) =
+    let (hold_root, hold_parent, hold_status, hold_depth) =
         row.unwrap_or_else(|| panic!("{surface:?}: no hold was raised (status {status})"));
     assert_eq!(hold_status, "pending", "{surface:?}");
+    // The call is the first step of its run: the hold stores the depth it
+    // acted at, 0, and its decision row will sit at 1.
+    assert_eq!(
+        hold_depth, 0,
+        "{surface:?}: the depth of the step that raised the hold"
+    );
     assert_eq!(
         hold_root.as_deref(),
         Some(root.as_str()),
@@ -230,8 +250,8 @@ async fn hold_names_its_run(pool: PgPool, surface: Surface) {
         &pool,
         T,
         &root,
-        crate::common::db_now() - chrono::Duration::hours(1),
-        crate::common::db_now() + chrono::Duration::seconds(1),
+        crate::common::db_now() - brutor_time::SignedDuration::from_hours(1),
+        crate::common::db_now() + brutor_time::SignedDuration::from_secs(1),
     )
     .await
     .expect("held_ms_between");

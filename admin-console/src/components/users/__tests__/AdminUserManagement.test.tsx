@@ -7,8 +7,9 @@
  * Who administers this tenant. The screen's sharp edges are the tenant the new
  * admin lands in (the server 403s a tenant admin naming any tenant but their
  * own), the password checks before anything is sent, and the delete
- * confirmation. A locked administrator is shown as locked, and can be unlocked
- * by a viewer who may update administrators, and by nobody else.
+ * confirmation. An administrator with failed sign-ins is shown with how many,
+ * and a viewer who may update administrators (and nobody else) can clear
+ * them, which lifts the proof of work at its next sign-in. There is no lock.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -21,13 +22,13 @@ const client = {
     updateTenantAdminUser: vi.fn(),
     assignRoleToAdmin: vi.fn(),
     deleteTenantAdminUser: vi.fn(),
-    unlockTenantAdminUser: vi.fn(),
+    clearTenantAdminFailedSignIns: vi.fn(),
 };
 const gateway = { gatewayClient: client, isAuthenticated: true };
-/** What the signed-in administrator may do. Unlocking needs `admin:user:update`, as the control plane's route does. */
+/** What the signed-in administrator may do. Clearing failed sign-ins needs `admin:user:update`, as the control plane's route does. */
 const granted = new Set<string>();
 const auth: {
-    user: { tenant_id?: string; admin_type?: string } | null;
+    user: { tenant_id?: string; admin_type?: string; id?: string } | null;
     hasPermission: (permission: string) => boolean;
 } = {
     user: { tenant_id: 'acme', admin_type: 'tenant' },
@@ -51,7 +52,8 @@ const ALICE = {
     role_name: 'Tenant Admin',
     permissions: ['a:b', 'c:d'],
     is_active: true,
-    is_locked: false,
+    failed_sign_ins: 0,
+    totp_enabled: false,
     last_login: null,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: null,
@@ -63,7 +65,7 @@ const BOB = {
     email: 'bob@acme.test',
     full_name: null,
     is_active: false,
-    is_locked: true,
+    failed_sign_ins: 6,
     last_login: '2026-06-01T10:00:00Z',
 };
 const ROLES = [
@@ -107,7 +109,7 @@ describe('AdminUserManagement', () => {
         client.updateTenantAdminUser.mockResolvedValue({});
         client.assignRoleToAdmin.mockResolvedValue({});
         client.deleteTenantAdminUser.mockResolvedValue({});
-        client.unlockTenantAdminUser.mockResolvedValue({ ...BOB, is_locked: false });
+        client.clearTenantAdminFailedSignIns.mockResolvedValue({ ...BOB, failed_sign_ins: 0 });
     });
 
     afterEach(() => {
@@ -124,7 +126,8 @@ describe('AdminUserManagement', () => {
             expect(within(row('alice')).getByText('Active')).toBeInTheDocument();
             expect(within(row('alice')).getByText('Never')).toBeInTheDocument();
             expect(within(row('bob')).getByText('Inactive')).toBeInTheDocument();
-            expect(within(row('bob')).getByText('Locked')).toBeInTheDocument();
+            expect(within(row('bob')).getByText('6 failed sign-ins')).toBeInTheDocument();
+            expect(screen.queryByText('Locked')).not.toBeInTheDocument();
         });
 
         it('shows why the list could not load', async () => {
@@ -419,85 +422,102 @@ describe('AdminUserManagement', () => {
         });
     });
 
-    describe('unlocking', () => {
-        const unlock = (name: string) => within(row(name)).queryByTitle('Unlock User');
+    describe('clearing failed sign-ins', () => {
+        const clear = (name: string) => within(row(name)).queryByTitle('Clear failed sign-ins');
 
-        it('is offered on a locked admin, and on no other', async () => {
+        it('is offered on an admin with failed sign-ins, and on no other', async () => {
             await renderLoaded();
 
-            expect(unlock('bob')).toBeInTheDocument();
-            expect(within(row('alice')).queryByText('Locked')).not.toBeInTheDocument();
-            expect(unlock('alice')).not.toBeInTheDocument();
+            expect(clear('bob')).toBeInTheDocument();
+            expect(within(row('alice')).queryByText(/failed sign-in/)).not.toBeInTheDocument();
+            expect(clear('alice')).not.toBeInTheDocument();
+            expect(screen.queryByTitle('Unlock User')).not.toBeInTheDocument();
         });
 
         it.each<[string, string[]]>([
             ['no permission at all', []],
             ['every admin-user permission but update', ['admin:user:read', 'admin:user:create', 'admin:user:delete']],
-        ])('is not offered to a viewer with %s; the state still shows', async (_label, permissions) => {
+        ])('is not offered to a viewer with %s; the count still shows', async (_label, permissions) => {
             granted.clear();
             permissions.forEach((permission) => granted.add(permission));
             await renderLoaded();
 
-            expect(within(row('bob')).getByText('Locked')).toBeInTheDocument();
-            expect(unlock('bob')).not.toBeInTheDocument();
-            expect(screen.queryByTitle('Unlock User')).not.toBeInTheDocument();
+            expect(within(row('bob')).getByText('6 failed sign-ins')).toBeInTheDocument();
+            expect(clear('bob')).not.toBeInTheDocument();
         });
 
-        it('unlocks only after confirming, naming the admin; reloads the list and says so', async () => {
+        it('clears only after confirming, naming the admin; reloads the list and says so', async () => {
             await renderLoaded();
-            client.fetchTenantAdminUsers.mockResolvedValue({ admins: [ALICE, { ...BOB, is_locked: false }] });
+            client.fetchTenantAdminUsers.mockResolvedValue({ admins: [ALICE, { ...BOB, failed_sign_ins: 0 }] });
 
-            fireEvent.click(unlock('bob') as HTMLElement);
+            fireEvent.click(clear('bob') as HTMLElement);
 
-            await waitFor(() => expect(client.unlockTenantAdminUser).toHaveBeenCalledWith('u-2'));
-            expect(client.unlockTenantAdminUser).toHaveBeenCalledTimes(1);
+            await waitFor(() => expect(client.clearTenantAdminFailedSignIns).toHaveBeenCalledWith('u-2'));
+            expect(client.clearTenantAdminFailedSignIns).toHaveBeenCalledTimes(1);
             expect(confirm).toHaveBeenCalledWith(
                 expect.objectContaining({
-                    title: 'Unlock admin user?',
+                    title: 'Clear failed sign-ins?',
                     message: expect.stringContaining('"bob"') as string,
-                    confirmLabel: 'Unlock',
+                    confirmLabel: 'Clear',
                 }),
             );
-            expect(await screen.findByText('"bob" is unlocked and can sign in again.')).toBeInTheDocument();
+            expect(await screen.findByText('The failed sign-ins of "bob" are cleared.')).toBeInTheDocument();
             expect(client.fetchTenantAdminUsers).toHaveBeenCalledTimes(2);
-            // The row as the control plane now has it.
-            expect(within(row('bob')).queryByText('Locked')).not.toBeInTheDocument();
-            expect(unlock('bob')).not.toBeInTheDocument();
+            expect(within(row('bob')).queryByText(/failed sign-in/)).not.toBeInTheDocument();
+            expect(clear('bob')).not.toBeInTheDocument();
         });
 
         it('does nothing when the operator backs out', async () => {
             confirm.mockResolvedValue(false);
             await renderLoaded();
 
-            fireEvent.click(unlock('bob') as HTMLElement);
+            fireEvent.click(clear('bob') as HTMLElement);
 
             await waitFor(() => expect(confirm).toHaveBeenCalled());
-            expect(client.unlockTenantAdminUser).not.toHaveBeenCalled();
+            expect(client.clearTenantAdminFailedSignIns).not.toHaveBeenCalled();
             expect(client.fetchTenantAdminUsers).toHaveBeenCalledTimes(1);
-            expect(within(row('bob')).getByText('Locked')).toBeInTheDocument();
         });
 
-        it('shows a refused unlock, and the admin stays locked', async () => {
-            client.unlockTenantAdminUser.mockRejectedValue(new Error('Cannot unlock admin from another tenant'));
+        it('shows a refused clear, and the count stays', async () => {
+            client.clearTenantAdminFailedSignIns.mockRejectedValue(new Error('Cannot act on an administrator of another tenant'));
             await renderLoaded();
 
-            fireEvent.click(unlock('bob') as HTMLElement);
+            fireEvent.click(clear('bob') as HTMLElement);
 
-            expect(await screen.findByText('Cannot unlock admin from another tenant')).toBeInTheDocument();
-            expect(screen.queryByText(/is unlocked/)).not.toBeInTheDocument();
-            expect(within(row('bob')).getByText('Locked')).toBeInTheDocument();
-            expect(unlock('bob')).toBeInTheDocument();
+            expect(await screen.findByText('Cannot act on an administrator of another tenant')).toBeInTheDocument();
+            expect(screen.queryByText(/are cleared/)).not.toBeInTheDocument();
+            expect(within(row('bob')).getByText('6 failed sign-ins')).toBeInTheDocument();
         });
 
-        it('a later action clears the report of the unlock', async () => {
+        it('a later action clears the report', async () => {
             await renderLoaded();
-            fireEvent.click(unlock('bob') as HTMLElement);
-            await screen.findByText('"bob" is unlocked and can sign in again.');
+            fireEvent.click(clear('bob') as HTMLElement);
+            await screen.findByText('The failed sign-ins of "bob" are cleared.');
 
             fireEvent.click(inRow('alice', 'Delete User'));
 
             await waitFor(() => expect(client.deleteTenantAdminUser).toHaveBeenCalledWith('u-1'));
-            await waitFor(() => expect(screen.queryByText(/is unlocked/)).not.toBeInTheDocument());
+            await waitFor(() => expect(screen.queryByText(/are cleared/)).not.toBeInTheDocument());
+        });
+    });
+
+    describe('one\'s own row', () => {
+        it('offers neither reactivating nor an Active switch on one\'s own account', async () => {
+            auth.user = { tenant_id: 'acme', admin_type: 'tenant', id: 'u-2' };
+            await renderLoaded();
+
+            expect(within(row('bob')).queryByTitle('Reactivate')).not.toBeInTheDocument();
+            fireEvent.click(inRow('bob', 'Edit User'));
+            expect(screen.queryByText('Active', { selector: 'span.text-sm' })).not.toBeInTheDocument();
+        });
+
+        it('an edit sends `is_active` only when it changed', async () => {
+            await renderLoaded();
+            fireEvent.click(inRow('alice', 'Edit User'));
+            click('Update User');
+
+            await waitFor(() => expect(client.updateTenantAdminUser).toHaveBeenCalled());
+            expect(client.updateTenantAdminUser.mock.calls[0][1]).not.toHaveProperty('is_active');
         });
     });
 });

@@ -19,9 +19,10 @@
 use crate::services::SharedState;
 use crate::services::evidence::key;
 use crate::services::service_auth::require_service_principal;
+use crate::services::url_params::Path;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -73,17 +74,19 @@ pub fn profile_enabled() -> bool {
 async fn record_capsule(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Path(record_id): Path<String>,
 ) -> Response {
     if !profile_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (_ctx, principal) = match require_service_principal(&state, &headers, "n/a", None).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let (_ctx, principal) =
+        match require_service_principal(&state, &headers, "n/a", &caller.0).await {
+            Ok(p) => p,
+            Err(r) => return r.into(),
+        };
     if let Err(r) = principal.require_system_scope() {
-        return r;
+        return r.into();
     }
     if !brutor_aac::canon::is_hex64(&record_id) {
         return error(
@@ -174,14 +177,16 @@ async fn record_capsule(
         Err(_) => {
             json!({"envelope_b64": null, "error": "this tenant's evidence signing key is unavailable"})
         }
-        Ok(Some(k)) => match brutor_aac::sign_producer_envelope(&target.capsule_id, &k) {
-            Ok(raw) => json!({
-                "envelope_b64": base64::engine::general_purpose::STANDARD.encode(raw),
-                "kid": hex::encode(k.verifying_key().as_bytes()),
-                "content_type": brutor_aac::CAPSULE_ID_MEDIA_TYPE,
-            }),
-            Err(e) => json!({"envelope_b64": null, "error": e.to_string()}),
-        },
+        Ok(Some(k)) => {
+            match brutor_aac::sign_producer_envelope(&target.capsule_id, k.as_ref()).await {
+                Ok(raw) => json!({
+                    "envelope_b64": base64::engine::general_purpose::STANDARD.encode(raw),
+                    "kid": k.public_key().kid_hex(),
+                    "content_type": brutor_aac::CAPSULE_ID_MEDIA_TYPE,
+                }),
+                Err(e) => json!({"envelope_b64": null, "error": e.to_string()}),
+            }
+        }
     };
 
     Json(json!({

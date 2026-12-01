@@ -72,13 +72,13 @@ def test_the_fields_the_gateway_reads_stay():
 
 def test_a_request_naming_a_removed_field_carries_nothing():
     """A removed field is an unknown key like any other: it is not part of
-    the request model, so nothing of it reaches the service or the row. An
-    update refuses it by name; a creation carries nothing of it."""
+    the request model, so nothing of it reaches the service or the row: a
+    creation and an update refuse it by name."""
     from pydantic import ValidationError
 
     for name, value in (("allowed_fails", 3), ("cooldown_window", 30), ("enable_pre_call_checks", True),
                         ("region_filter", "eu"), ("min_context_window", 1000), ("timeout", 30.0)):
         with pytest.raises(ValidationError, match=name):
             RoutingGroupUpdate(**{name: value})
-        created = RoutingGroupCreate(id="g", name="g", mode="chat", **{name: value}).model_dump()
-        assert name not in created
+        with pytest.raises(ValidationError, match=name):
+            RoutingGroupCreate(id="g", name="g", mode="chat", **{name: value})

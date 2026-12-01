@@ -21,7 +21,8 @@ Two request bodies and two response wrappers:
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # The wire-format string for which credential family this row
@@ -30,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 SessionKindWire = Literal["admin", "portal", "api_key"]
 
 
-class SessionEntry(BaseModel):
+class SessionEntry(BrutorModel):
     """One row in the Sessions table.
 
     The shape is deliberately the same across kinds even when a field
@@ -100,7 +101,7 @@ class SessionEntry(BaseModel):
     )
 
 
-class SessionListResponse(BaseModel):
+class SessionListResponse(BrutorModel):
     """GET /v1/admin/system/sessions response body."""
 
     model_config = ConfigDict(extra="forbid")
@@ -109,9 +110,12 @@ class SessionListResponse(BaseModel):
     kind: SessionKindWire
     generated_at: str
     items: List[SessionEntry]
+    total: int = Field(description="Every live session of the kind, not only this page's.")
+    limit: int
+    offset: int
 
 
-class SessionRevokeRequest(BaseModel):
+class SessionRevokeRequest(BrutorModel):
     """Body for POST /v1/admin/system/sessions/revoke.
 
     `reason` is optional but the audit row carries it through verbatim
@@ -148,7 +152,7 @@ class SessionRevokeRequest(BaseModel):
     )
 
 
-class SessionRevokeResponse(BaseModel):
+class SessionRevokeResponse(BrutorModel):
     """POST /v1/admin/system/sessions/revoke response.
 
     Echoes back the exact NOTIFY payload so the UI toast can confirm

@@ -30,7 +30,7 @@ export const mockFetchAllUsageAlerts = vi.fn();
 export const mockAcknowledgeUsageAlert = vi.fn();
 export const mockAcknowledgeSystemAlert = vi.fn();
 export const mockResolveSystemAlert = vi.fn();
-export const mockRebuildTenantKbIndex = vi.fn();
+export const mockStartTenantKbReembedding = vi.fn();
 export const mockInboxCounts = vi.fn().mockResolvedValue({ open: 0, acknowledged: 0, resolved: 0, open_critical: 0, open_warning: 0 });
 
 export const useGatewayModule = () => ({
@@ -44,7 +44,7 @@ export const useGatewayModule = () => ({
         acknowledgeSystemAlert: mockAcknowledgeSystemAlert,
         resolveSystemAlert: mockResolveSystemAlert,
         fetchAssuranceInboxCounts: mockInboxCounts,
-        gatewayClient: { rebuildTenantKbIndex: mockRebuildTenantKbIndex },
+        gatewayClient: { startTenantKbReembedding: mockStartTenantKbReembedding },
     }),
 });
 

@@ -48,7 +48,7 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::PgPool;
 
 pub use crate::constants::drift_resolution::{
@@ -91,7 +91,7 @@ pub fn incident_window_predicate(tenant: &str, ts: &str, systems: &[&str]) -> St
 /// catalogue change — re-learns only that bucket.
 #[derive(Debug, Clone, Default)]
 pub struct Epochs {
-    by_key: BTreeMap<(String, String, String), DateTime<Utc>>,
+    by_key: BTreeMap<(String, String, String), UtcDateTime>,
 }
 
 /// The `bucket` of an epoch that applies to every bucket.
@@ -109,7 +109,7 @@ impl Epochs {
     }
 
     /// Rows without a bucket: every one applies to all buckets.
-    pub fn from_rows(rows: impl IntoIterator<Item = (String, String, DateTime<Utc>)>) -> Self {
+    pub fn from_rows(rows: impl IntoIterator<Item = (String, String, UtcDateTime)>) -> Self {
         Self::from_bucket_rows(
             rows.into_iter()
                 .map(|(m, c, at)| (m, c, EPOCH_ALL_BUCKETS.to_string(), at)),
@@ -117,13 +117,13 @@ impl Epochs {
     }
 
     pub fn from_bucket_rows(
-        rows: impl IntoIterator<Item = (String, String, String, DateTime<Utc>)>,
+        rows: impl IntoIterator<Item = (String, String, String, UtcDateTime)>,
     ) -> Self {
         let mut by_key = BTreeMap::new();
         for (m, c, b, at) in rows {
             by_key
                 .entry((m, c, b))
-                .and_modify(|v: &mut DateTime<Utc>| *v = (*v).max(at))
+                .and_modify(|v: &mut UtcDateTime| *v = (*v).max(at))
                 .or_insert(at);
         }
         Self { by_key }
@@ -139,7 +139,7 @@ impl Epochs {
         ai_system_id: &str,
         basis: &str,
     ) -> Result<Self, sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, String, String, DateTime<Utc>)>(EPOCHS_SQL)
+        let rows = sqlx::query_as::<_, (String, String, String, UtcDateTime)>(EPOCHS_SQL)
             .bind(tenant_id)
             .bind(ai_system_id)
             .bind(basis)
@@ -151,14 +151,14 @@ impl Epochs {
     /// The epoch that governs `metric` for `caller` (the cohort's
     /// `caller_system_id`, [`EPOCH_ALL_CALLERS`] for the aggregate): the
     /// later of the metric's all-callers epoch and the caller's own.
-    pub fn floor(&self, metric_key: &str, caller: &str) -> Option<DateTime<Utc>> {
+    pub fn floor(&self, metric_key: &str, caller: &str) -> Option<UtcDateTime> {
         self.floor_in(metric_key, caller, EPOCH_ALL_BUCKETS)
     }
 
     /// The epoch that governs `metric` for `caller` in `bucket`: the latest
     /// of the all-callers and the caller's own epochs, each either for every
     /// bucket or for this one.
-    pub fn floor_in(&self, metric_key: &str, caller: &str, bucket: &str) -> Option<DateTime<Utc>> {
+    pub fn floor_in(&self, metric_key: &str, caller: &str, bucket: &str) -> Option<UtcDateTime> {
         let mut callers = vec![EPOCH_ALL_CALLERS];
         if caller != EPOCH_ALL_CALLERS {
             callers.push(caller);
@@ -198,7 +198,7 @@ impl Epochs {
 /// Per-metric sample floors for one cohort (its baseline epochs).
 #[derive(Debug, Clone, Default)]
 pub struct MetricFloors {
-    floors: BTreeMap<String, DateTime<Utc>>,
+    floors: BTreeMap<String, UtcDateTime>,
 }
 
 impl MetricFloors {
@@ -206,7 +206,7 @@ impl MetricFloors {
         Self::default()
     }
 
-    pub fn floor(&self, metric_key: &str) -> Option<DateTime<Utc>> {
+    pub fn floor(&self, metric_key: &str) -> Option<UtcDateTime> {
         self.floors.get(metric_key).copied()
     }
 
@@ -225,12 +225,12 @@ impl MetricFloors {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Evidence {
     /// The first sample of the metric's baseline set.
-    pub baseline_from: Option<DateTime<Utc>>,
+    pub baseline_from: Option<UtcDateTime>,
     /// The first and last samples of the observation window.
-    pub observed_from: Option<DateTime<Utc>>,
-    pub observed_to: Option<DateTime<Utc>>,
+    pub observed_from: Option<UtcDateTime>,
+    pub observed_to: Option<UtcDateTime>,
     /// Where the detector located the change, if it did.
-    pub change_point: Option<DateTime<Utc>>,
+    pub change_point: Option<UtcDateTime>,
 }
 
 /// The latest event of one `(metric, caller)` key, when it was closed with a
@@ -242,14 +242,14 @@ pub struct Closure {
     /// NULL for the aggregate, as on the event.
     pub caller_system_id: Option<String>,
     pub kind: String,
-    pub change_point_at: Option<DateTime<Utc>>,
-    pub detected_at: Option<DateTime<Utc>>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub change_point_at: Option<UtcDateTime>,
+    pub detected_at: Option<UtcDateTime>,
+    pub resolved_at: Option<UtcDateTime>,
     /// The epoch the closure wrote (`accepted_change` / `false_positive`).
-    pub epoch_starts_at: Option<DateTime<Utc>>,
+    pub epoch_starts_at: Option<UtcDateTime>,
     /// The incident window the closure declared (`cause_fixed`).
-    pub window_starts_at: Option<DateTime<Utc>>,
-    pub window_ends_at: Option<DateTime<Utc>>,
+    pub window_starts_at: Option<UtcDateTime>,
+    pub window_ends_at: Option<UtcDateTime>,
 }
 
 impl Closure {
@@ -257,7 +257,7 @@ impl Closure {
     /// (else where the kind puts one — the change point for an accepted
     /// change, the detection time for a false positive), or the end of the
     /// window it declared (else the time it was closed).
-    pub fn effect_point(&self) -> Option<DateTime<Utc>> {
+    pub fn effect_point(&self) -> Option<UtcDateTime> {
         match self.kind.as_str() {
             kind::ACCEPTED_CHANGE => self
                 .epoch_starts_at
@@ -326,12 +326,12 @@ type ClosureRow = (
     String,
     Option<String>,
     String,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
+    Option<UtcDateTime>,
+    Option<UtcDateTime>,
+    Option<UtcDateTime>,
+    Option<UtcDateTime>,
+    Option<UtcDateTime>,
+    Option<UtcDateTime>,
 );
 
 impl Closures {
@@ -387,16 +387,13 @@ impl Closures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use brutor_time::{SignedDuration, UtcDateTime};
 
-    fn t(h: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-09-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::hours(h)
+    fn t(h: i64) -> UtcDateTime {
+        UtcDateTime::parse_rfc3339("2026-09-20T00:00:00Z").unwrap() + SignedDuration::from_hours(h)
     }
 
-    fn sample_at(at: DateTime<Utc>) -> Sample {
+    fn sample_at(at: UtcDateTime) -> Sample {
         Sample {
             started_at: at,
             action_count: 1,
@@ -424,6 +421,7 @@ mod tests {
             error_cause: None,
             run_id: None,
             tools_used: None,
+            basis_deviation: None,
         }
     }
 
@@ -535,9 +533,7 @@ mod tests {
             !EPOCHS_SQL.contains("kind"),
             "EPOCHS_SQL must not filter by kind: {EPOCHS_SQL}"
         );
-        let at = chrono::DateTime::parse_from_rfc3339("2026-09-29T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let at = UtcDateTime::parse_rfc3339("2026-09-29T09:00:00Z").unwrap();
         let e = Epochs::from_rows([("client_mix".to_string(), EPOCH_ALL_CALLERS.to_string(), at)]);
         assert_eq!(e.floor("client_mix", EPOCH_ALL_CALLERS), Some(at));
         assert_eq!(e.floor("client_mix", "caller-x"), Some(at));

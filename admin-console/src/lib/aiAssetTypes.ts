@@ -11,6 +11,8 @@
  * (owner, lifecycle stage, risk tier, enforcement mode, tags).
  */
 
+import { getRecord, getString } from './narrow';
+
 export type AssetKind =
     | 'llm_model'
     | 'llm_provider'
@@ -30,6 +32,55 @@ export type LifecycleStage =
 
 /** Nullable on the wire — an asset may have no assigned risk tier yet. */
 export type RiskTier = 'minimal' | 'limited' | 'high' | 'unacceptable';
+
+/**
+ * The EU AI Act risk tiers that carry the high-risk floors: the lifecycle
+ * gate's and the identity policy's. `unacceptable` is stricter than `high` in
+ * the law, so nothing treats it more leniently.
+ */
+export const HIGH_RISK_TIERS: readonly RiskTier[] = ['high', 'unacceptable'];
+
+/**
+ * Other frameworks' classifications that carry them, by framework id: the
+ * field of the compliance profile's framework block and the values that
+ * count. Korea's AI Basic Act `high_impact` counts as high risk.
+ */
+export const HIGH_RISK_CLASSIFICATIONS: Readonly<Record<string, { field: string; values: readonly string[] }>> = {
+    korea: { field: 'classification', values: ['high_impact'] },
+};
+
+/** A compliance profile's framework blocks, as the Control Plane sends them. */
+export type ComplianceFrameworks = Record<string, unknown>;
+
+/**
+ * What makes a system high risk: its EU AI Act tier when that is high or
+ * unacceptable, else the first high-risk classification its profile's
+ * framework blocks declare (lower-cased); null when it is not high risk.
+ */
+export function highRiskClassification(
+    tier: string | null | undefined,
+    frameworks: ComplianceFrameworks | null | undefined,
+): string | null {
+    const high = HIGH_RISK_TIERS.find((t) => t === tier);
+    if (high) return high;
+    for (const [framework, { field, values }] of Object.entries(HIGH_RISK_CLASSIFICATIONS)) {
+        const value = getString(getRecord(frameworks, framework), field)?.toLowerCase();
+        if (value !== undefined && values.includes(value)) return value;
+    }
+    return null;
+}
+
+/**
+ * Whether a system with EU AI Act tier `tier` and profile framework blocks
+ * `frameworks` carries the high-risk floors. The one place the console
+ * decides it; both inputs are always passed.
+ */
+export function isHighRiskTier(
+    tier: string | null | undefined,
+    frameworks: ComplianceFrameworks | null | undefined,
+): boolean {
+    return highRiskClassification(tier, frameworks) !== null;
+}
 
 export type EnforcementMode = 'off' | 'warn' | 'enforce';
 

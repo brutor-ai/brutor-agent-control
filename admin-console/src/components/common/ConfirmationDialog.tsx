@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, HelpCircle, X, Loader2, Info } from 'lucide-react';
 
 // ---------------------------------------------------------------------------
@@ -162,27 +162,82 @@ export const ConfirmationDialog: React.FC<StandaloneProps> = ({
     const cfg = VARIANT_CONFIG[variant];
     const { Icon } = cfg;
 
-    // Keyboard shortcuts: Enter confirms, Escape cancels.
-    React.useEffect(() => {
+    const titleId = useId();
+    const messageId = useId();
+    const panelRef = useRef<HTMLDivElement>(null);
+    const cancelRef = useRef<HTMLButtonElement>(null);
+    const confirmRef = useRef<HTMLButtonElement>(null);
+    // A danger dialog is confirmed only by its own button: it opens with
+    // Cancel focused, and Enter is no shortcut for it.
+    const enterConfirms = variant !== 'danger';
+
+    // Focus goes back to what had it when the dialog closes (this effect
+    // runs before the one below moves focus into the dialog).
+    useEffect(() => {
+        const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        return () => opener?.focus();
+    }, []);
+
+    // Initial focus: Cancel on a danger dialog, the confirm button otherwise.
+    useEffect(() => {
+        (enterConfirms ? confirmRef.current : cancelRef.current)?.focus();
+    }, [enterConfirms]);
+
+    // Escape cancels. Enter confirms a warning or info dialog, except while
+    // another button has focus: its own activation answers (Enter on Cancel
+    // cancels). The browser's click on a focused confirm button is prevented
+    // so the dialog confirms once.
+    useEffect(() => {
         const handler = (e: KeyboardEvent) => {
             if (loading) return;
-            if (e.key === 'Enter') onConfirm();
-            else if (e.key === 'Escape') onCancel();
+            if (e.key === 'Escape') {
+                onCancel();
+                return;
+            }
+            if (e.key !== 'Enter' || !enterConfirms) return;
+            const focused = document.activeElement;
+            if (focused instanceof HTMLButtonElement && focused !== confirmRef.current) return;
+            e.preventDefault();
+            onConfirm();
         };
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
-    }, [loading, onConfirm, onCancel]);
+    }, [loading, enterConfirms, onConfirm, onCancel]);
+
+    // Tab and Shift+Tab stay inside the dialog (it is modal).
+    const trapTab = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (e.key !== 'Tab' || !panelRef.current) return;
+        const focusable = Array.from(panelRef.current.querySelectorAll<HTMLElement>('button:not([disabled])'));
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+        }
+    };
 
     return (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[70] p-4">
-            <div className="bg-surface rounded-lg shadow-xl max-w-md w-full animate-scale-in">
+            <div
+                ref={panelRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                aria-describedby={messageId}
+                onKeyDown={trapTab}
+                className="bg-surface rounded-lg shadow-xl max-w-md w-full animate-scale-in"
+            >
                 {/* Header */}
                 <div className={`flex items-center justify-between p-5 border-b ${cfg.headerBg} ${cfg.headerBorder}`}>
                     <div className="flex items-center gap-3">
                         <div className={`w-10 h-10 rounded-full ${cfg.headerBg} flex items-center justify-center`}>
                             <Icon className={`w-5 h-5 ${cfg.iconColor}`} />
                         </div>
-                        <h2 className={`text-lg font-semibold ${cfg.titleColor}`}>{title}</h2>
+                        <h2 id={titleId} className={`text-lg font-semibold ${cfg.titleColor}`}>{title}</h2>
                     </div>
                     <button
                         onClick={onCancel}
@@ -196,7 +251,7 @@ export const ConfirmationDialog: React.FC<StandaloneProps> = ({
 
                 {/* Body */}
                 <div className="p-5 space-y-3">
-                    <div className="text-sm text-default whitespace-pre-line">{message}</div>
+                    <div id={messageId} className="text-sm text-default whitespace-pre-line">{message}</div>
                     {note && (
                         <div className="flex items-start gap-2 text-xs text-secondary bg-surface-alt p-3 rounded-md">
                             <Info className="w-4 h-4 text-muted mt-0.5 flex-shrink-0" />
@@ -208,6 +263,7 @@ export const ConfirmationDialog: React.FC<StandaloneProps> = ({
                 {/* Footer */}
                 <div className="flex justify-end gap-3 p-4 border-t border-default bg-surface-alt rounded-b-lg">
                     <button
+                        ref={cancelRef}
                         onClick={onCancel}
                         disabled={loading}
                         className="px-4 py-2 text-sm text-secondary bg-surface border border-strong rounded-md hover:bg-surface-alt transition-colors disabled:opacity-50"
@@ -215,6 +271,7 @@ export const ConfirmationDialog: React.FC<StandaloneProps> = ({
                         {cancelLabel}
                     </button>
                     <button
+                        ref={confirmRef}
                         onClick={onConfirm}
                         disabled={loading}
                         className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-colors disabled:opacity-50 ${cfg.confirmClasses}`}

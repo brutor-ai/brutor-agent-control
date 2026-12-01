@@ -8,7 +8,7 @@
 //! in one JSON request, a binary file base64-encoded: 4 bytes for every 3.
 //! So the runner accepts 30,000,000 × 4/3 plus 1 MiB for the JSON around the
 //! files, and the Core Gateway derives its own limit the same way: three
-//! definitions, written the same in both repositories.
+//! definitions, written the same in both components.
 
 use std::fs;
 use std::path::PathBuf;
@@ -51,23 +51,26 @@ fn definitions(source: &str) -> Vec<(String, String)> {
     .collect()
 }
 
+/// The Core Gateway is `core-gateway/` beside this directory, in the public
+/// repository and the Enterprise one alike: not there, the comparison has
+/// nothing to read and fails, so it never passes without reading the file.
 #[test]
 fn the_core_gateway_derives_the_same_limit() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mine = definitions(&fs::read_to_string(root.join("src/config.rs")).unwrap());
-    let core = root.join("../brutor-gateway-core/src/services/skill_limits.rs");
-    match fs::read_to_string(&core) {
-        Ok(theirs) => assert_eq!(
-            mine,
-            definitions(&theirs),
-            "the Core Gateway's limits ({}) differ from the runner's",
+    let core = root.join("../core-gateway/src/services/skill_limits.rs");
+    let theirs = fs::read_to_string(&core).unwrap_or_else(|e| {
+        panic!(
+            "the Core Gateway's limits are not at {}: {e}",
             core.display()
-        ),
-        // A checkout of this repository alone (CI) has no siblings.
-        Err(_) => {
-            eprintln!("SKIPPED: brutor-gateway-core is not checked out beside this repository")
-        }
-    }
+        )
+    });
+    assert_eq!(
+        mine,
+        definitions(&theirs),
+        "the Core Gateway's limits ({}) differ from the runner's",
+        core.display()
+    );
 }
 
 fn router() -> axum::Router {
@@ -78,8 +81,18 @@ fn router() -> axum::Router {
         trusted_timeout_secs: 5,
         workspace_root: std::env::temp_dir().join("brutor-request-limit-test"),
         trusted_env: Default::default(),
+        sandbox_backend: brutor_skill_runner::sandbox::Backend::Native,
+        egress_private_networks: Default::default(),
+        script_limits: brutor_skill_runner::sandbox::ScriptLimits::DEFAULT,
+        workspace_limits: brutor_skill_runner::quota::WorkspaceLimits::defaults(256 << 20),
+        max_concurrent_runs: 4,
+        max_concurrent_runs_per_tenant: 2,
+        pids_limit: None,
     };
-    build_router(AppState::new(config))
+    build_router(AppState::new(
+        config,
+        env!("CARGO_BIN_EXE_brutor-skill-runner").into(),
+    ))
 }
 
 fn token() -> String {

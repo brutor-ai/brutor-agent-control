@@ -18,6 +18,16 @@
 //!   Pattern-based; see `guardrails::pii`.
 //! * `none`     — no body or header text is stored at all.
 //!
+//! Skill content is the exception to "full by default". A row of skill
+//! traffic ([`is_skill_content_row`]) holds the skill's own content in its
+//! bodies: the SKILL.md and manifest a load returns, a resource it reads, a
+//! rendered template, a script's arguments and output. Those bodies are
+//! stored only when the tenant's policy says `store_skill_content: true`
+//! (and then `store_bodies` applies to them as to any row). Off, which is
+//! also the answer with no policy at all, the row keeps its content digests
+//! (sealed before anything is dropped), sizes, ids and verdicts, and no
+//! content (no skill content in the logs unless the tenant stores it).
+//!
 //! Bodies and headers are not covered by the audit hash chain, so nothing
 //! here affects verification. Lookups are cached for 60 s and fall back to
 //! the last-known value on a database error — the failure direction that
@@ -66,6 +76,80 @@ impl StoreBodies {
             Self::None => "none",
         }
     }
+}
+
+/// What the writer does with one tenant's bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BodyPolicy {
+    pub store_bodies: StoreBodies,
+    /// `store_skill_content`: rows of skill traffic keep their bodies.
+    /// Off by default.
+    pub store_skill_content: bool,
+}
+
+/// The tenant's whole body policy (`store_bodies` and
+/// `store_skill_content`) out of its JSONB policy.
+pub fn parse_body_policy(raw: Option<&serde_json::Value>) -> BodyPolicy {
+    BodyPolicy {
+        store_bodies: parse_store_bodies(raw),
+        store_skill_content: parse_store_skill_content(raw),
+    }
+}
+
+/// `store_skill_content`: only an explicit `true` stores skill content.
+/// Missing, null or anything else (logged) stores none — the direction that
+/// never stores more than the tenant asked for.
+pub fn parse_store_skill_content(raw: Option<&serde_json::Value>) -> bool {
+    match raw.and_then(|v| v.get("store_skill_content")) {
+        Option::None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(other) => {
+            tracing::warn!(
+                value = %other,
+                "Unknown tenants.data_retention.store_skill_content — storing no skill content"
+            );
+            false
+        }
+    }
+}
+
+/// Whether a row is skill traffic, whose bodies are the skill's content: a
+/// skill-surface row, a row that names a skill, a call to the Agent Skills
+/// system server (also one refused before the skill was resolved, whose
+/// request body still holds the script's arguments), or a skill-layer
+/// subtype.
+pub fn is_skill_content_row(log: &ProxyLogInsert) -> bool {
+    use crate::constants::proxy_subtype as st;
+    log.proxy_type == crate::constants::proxy::SKILL
+        || log.skill_id.is_some()
+        || log.target_url.as_deref() == Some(crate::constants::system_server::agent_skill::BASE_URL)
+        || matches!(
+            log.proxy_subtype.as_deref(),
+            Some(
+                st::SKILL_LOAD
+                    | st::SKILL_READ
+                    | st::SKILL_RUN
+                    | st::SKILL_RENDER
+                    | st::SKILL_CONTENT_REFUSED
+                    | st::SKILL_CONTRACT_UNDECLARED
+                    | st::SKILL_REVOKED
+                    | st::SKILL_DISTRIBUTION
+            )
+        )
+}
+
+/// Apply a tenant's whole body policy to one row: skill content first (off:
+/// its bodies are dropped), then `store_bodies`. Pure.
+pub fn apply_body_policy(
+    log: &mut ProxyLogInsert,
+    policy: BodyPolicy,
+    key: Option<&crate::services::guardrails::pii::PlaceholderKey>,
+) {
+    if !policy.store_skill_content && is_skill_content_row(log) {
+        log.request_body_preview = Option::None;
+        log.response_body_preview = Option::None;
+    }
+    apply_store_bodies(log, policy.store_bodies, key);
 }
 
 /// Read `store_bodies` out of the tenant's JSONB policy. Anything missing or
@@ -121,8 +205,57 @@ pub fn seal_content_digests(log: &mut ProxyLogInsert) {
     }
 }
 
+/// The tenant's PII placeholder key from `keys` (the writer's keyring), or
+/// `None` (logged) when there is no keyring or the key cannot be derived.
+pub fn placeholder_key(
+    keys: Option<&crate::services::encryption::EncryptionService>,
+    tenant_id: &str,
+) -> Option<crate::services::guardrails::pii::PlaceholderKey> {
+    let keys = keys?;
+    match keys.derive(
+        brutor_keyring::Purpose::PiiPlaceholder,
+        tenant_id.as_bytes(),
+    ) {
+        Ok(k) => Some(std::sync::Arc::new(k)),
+        Err(e) => {
+            tracing::error!(
+                tenant_id,
+                error = %e,
+                "the tenant's PII placeholder key cannot be derived; a body holding PII \
+                 is not stored in store_bodies = redacted"
+            );
+            None
+        }
+    }
+}
+
+/// The key ids the placeholders in the row's stored bodies name, each once
+/// (`None` when there are none), as the JSON array the column holds: the
+/// versions this row cites.
+pub fn cited_placeholder_kids(log: &ProxyLogInsert) -> Option<serde_json::Value> {
+    let mut kids: Vec<String> = Vec::new();
+    for body in [&log.request_body_preview, &log.response_body_preview]
+        .into_iter()
+        .flatten()
+    {
+        for kid in crate::services::guardrails::pii::placeholder_kids(body) {
+            if !kids.contains(&kid) {
+                kids.push(kid);
+            }
+        }
+    }
+    (!kids.is_empty()).then(|| serde_json::json!(kids))
+}
+
 /// Apply a mode to one row. Pure, so it is unit-testable without a pool.
-pub fn apply_store_bodies(log: &mut ProxyLogInsert, mode: StoreBodies) {
+/// `key` is the tenant's placeholder key: in `redacted` mode a body that
+/// holds PII is stored with keyed placeholders, and not at all without a
+/// key.
+pub fn apply_store_bodies(
+    log: &mut ProxyLogInsert,
+    mode: StoreBodies,
+    key: Option<&crate::services::guardrails::pii::PlaceholderKey>,
+) {
     match mode {
         StoreBodies::None => {
             log.request_body_preview = Option::None;
@@ -147,9 +280,11 @@ pub fn apply_store_bodies(log: &mut ProxyLogInsert, mode: StoreBodies) {
                     // would have stored — the stricter policy producing the
                     // bigger row, and one that breaks the cap the column was
                     // sized against.
-                    let (redacted, _) =
-                        crate::services::guardrails::pii::redact_all_pii(&truncate_body(&body));
-                    *slot = Some(truncate_body(&redacted));
+                    *slot = crate::services::guardrails::pii::redact_all_pii(
+                        &truncate_body(&body),
+                        key,
+                    )
+                    .map(|(redacted, _)| truncate_body(&redacted));
                 }
             }
         }
@@ -158,18 +293,18 @@ pub fn apply_store_bodies(log: &mut ProxyLogInsert, mode: StoreBodies) {
                 &mut log.request_body_preview,
                 &mut log.response_body_preview,
             ] {
-                if let Some(body) = slot.as_deref() {
-                    if body.len() > MAX_BODY_BYTES {
-                        *slot = Some(truncate_body(body));
-                    }
+                if let Some(body) = slot.as_deref()
+                    && body.len() > MAX_BODY_BYTES
+                {
+                    *slot = Some(truncate_body(body));
                 }
             }
         }
     }
 }
 
-fn cache() -> &'static Cache<String, StoreBodies> {
-    static CACHE: OnceLock<Cache<String, StoreBodies>> = OnceLock::new();
+fn cache() -> &'static Cache<String, BodyPolicy> {
+    static CACHE: OnceLock<Cache<String, BodyPolicy>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Cache::builder()
             .max_capacity(10_000)
@@ -178,8 +313,8 @@ fn cache() -> &'static Cache<String, StoreBodies> {
     })
 }
 
-fn last_known() -> &'static Cache<String, StoreBodies> {
-    static LAST: OnceLock<Cache<String, StoreBodies>> = OnceLock::new();
+fn last_known() -> &'static Cache<String, BodyPolicy> {
+    static LAST: OnceLock<Cache<String, BodyPolicy>> = OnceLock::new();
     LAST.get_or_init(|| {
         Cache::builder()
             .max_capacity(10_000)
@@ -199,10 +334,11 @@ pub fn invalidate(tenant_id: &str) {
     cache().invalidate(tenant_id);
 }
 
-/// The tenant's `store_bodies`, cached. On a lookup failure the last value
+/// The tenant's body policy, cached. On a lookup failure the last value
 /// this process saw for the tenant is used; a tenant never seen before gets
-/// `Full`, which is the only honest default for a policy we cannot read.
-pub async fn load_store_bodies(pool: &PgPool, tenant_id: &str) -> StoreBodies {
+/// the default: `store_bodies = full` (the only honest default for a policy
+/// we cannot read) and no skill content.
+pub async fn load_body_policy(pool: &PgPool, tenant_id: &str) -> BodyPolicy {
     if let Some(mode) = cache().get(tenant_id) {
         return mode;
     }
@@ -213,7 +349,7 @@ pub async fn load_store_bodies(pool: &PgPool, tenant_id: &str) -> StoreBodies {
             .await;
     match row {
         Ok(row) => {
-            let mode = parse_store_bodies(row.and_then(|(raw,)| raw).as_ref());
+            let mode = parse_body_policy(row.and_then(|(raw,)| raw).as_ref());
             cache().insert(tenant_id.to_string(), mode);
             last_known().insert(tenant_id.to_string(), mode);
             mode
@@ -223,8 +359,9 @@ pub async fn load_store_bodies(pool: &PgPool, tenant_id: &str) -> StoreBodies {
             tracing::warn!(
                 tenant_id,
                 error = %e,
-                using = mode.as_str(),
-                "data_retention lookup failed — using last known store_bodies",
+                using = mode.store_bodies.as_str(),
+                store_skill_content = mode.store_skill_content,
+                "data_retention lookup failed — using the last known body policy",
             );
             mode
         }
@@ -233,6 +370,35 @@ pub async fn load_store_bodies(pool: &PgPool, tenant_id: &str) -> StoreBodies {
 
 #[cfg(test)]
 mod tests {
+    fn key() -> crate::services::guardrails::pii::PlaceholderKey {
+        crate::services::guardrails::pii::test_placeholder_key()
+    }
+
+    #[test]
+    fn redacted_mode_without_a_key_stores_no_body_that_holds_pii() {
+        let mut log = row("contact me at alice@example.com", "nothing personal");
+        apply_store_bodies(&mut log, StoreBodies::Redacted, None);
+        assert_eq!(log.request_body_preview, None, "never stored unkeyed");
+        assert_eq!(
+            log.response_body_preview.as_deref(),
+            Some("nothing personal")
+        );
+    }
+
+    #[test]
+    fn redacted_bodies_carry_keyed_placeholders_and_cite_their_version() {
+        let mut log = row("contact me at alice@example.com", "call +44 20 7946 0000");
+        apply_store_bodies(&mut log, StoreBodies::Redacted, Some(&key()));
+        let req = log.request_body_preview.clone().unwrap();
+        assert!(req.contains("[REDACTED-EMAIL:kr-0123456789ab:"), "{req}");
+        assert_eq!(
+            cited_placeholder_kids(&log),
+            Some(serde_json::json!(["kr-0123456789ab"]))
+        );
+        let mut clean = row("hello", "world");
+        apply_store_bodies(&mut clean, StoreBodies::Full, None);
+        assert_eq!(cited_placeholder_kids(&clean), None);
+    }
 
     // -----------------------------------------------------------------------
     // `redacted` mode must respect the same size cap as `full`
@@ -251,7 +417,7 @@ mod tests {
         assert!(body.len() > MAX_BODY_BYTES);
 
         let mut log = row(&body, &body);
-        apply_store_bodies(&mut log, StoreBodies::Redacted);
+        apply_store_bodies(&mut log, StoreBodies::Redacted, Some(&key()));
 
         for slot in [&log.request_body_preview, &log.response_body_preview] {
             let stored = slot.as_deref().expect("redacted mode keeps a body");
@@ -269,7 +435,7 @@ mod tests {
     #[test]
     fn a_small_body_is_still_fully_redacted() {
         let mut log = row("contact me at alice@example.com", "ok");
-        apply_store_bodies(&mut log, StoreBodies::Redacted);
+        apply_store_bodies(&mut log, StoreBodies::Redacted, Some(&key()));
         let stored = log.request_body_preview.unwrap();
         assert!(
             !stored.contains("alice@example.com"),
@@ -338,7 +504,7 @@ mod tests {
     #[test]
     fn none_drops_bodies_and_headers_but_nothing_else() {
         let mut log = row("prompt", "answer");
-        apply_store_bodies(&mut log, StoreBodies::None);
+        apply_store_bodies(&mut log, StoreBodies::None, Some(&key()));
         assert!(log.request_body_preview.is_none());
         assert!(log.response_body_preview.is_none());
         assert!(log.request_headers.is_none());
@@ -351,7 +517,7 @@ mod tests {
             "my card is 4111-1111-1111-1111 and my email is bob@example.com",
             "thanks bob@example.com",
         );
-        apply_store_bodies(&mut log, StoreBodies::Redacted);
+        apply_store_bodies(&mut log, StoreBodies::Redacted, Some(&key()));
         let req = log.request_body_preview.unwrap();
         assert!(!req.contains("4111"), "{req}");
         assert!(!req.contains("bob@example.com"), "{req}");
@@ -367,7 +533,7 @@ mod tests {
     fn full_only_caps_the_size() {
         let big = "x".repeat(MAX_BODY_BYTES + 10);
         let mut log = row(&big, "short");
-        apply_store_bodies(&mut log, StoreBodies::Full);
+        apply_store_bodies(&mut log, StoreBodies::Full, Some(&key()));
         let req = log.request_body_preview.unwrap();
         assert!(req.ends_with(TRUNCATION_MARKER));
         assert_eq!(req.len(), MAX_BODY_BYTES + TRUNCATION_MARKER.len());
@@ -387,6 +553,10 @@ mod tests {
 mod content_digest_tests {
     use super::*;
 
+    fn key() -> crate::services::guardrails::pii::PlaceholderKey {
+        crate::services::guardrails::pii::test_placeholder_key()
+    }
+
     fn row(req: &str, resp: &str) -> ProxyLogInsert {
         super::tests::row(req, resp)
     }
@@ -400,7 +570,7 @@ mod content_digest_tests {
         for mode in [StoreBodies::None, StoreBodies::Redacted, StoreBodies::Full] {
             let mut l = row(&big, "call me at 555-0100");
             seal_content_digests(&mut l);
-            apply_store_bodies(&mut l, mode);
+            apply_store_bodies(&mut l, mode, Some(&key()));
             assert_eq!(
                 l.request_content_hash.as_deref(),
                 Some(expect_req.as_str()),
@@ -419,7 +589,7 @@ mod content_digest_tests {
         let mut l = row("original", "original");
         seal_content_digests(&mut l);
         let first = l.request_content_hash.clone();
-        apply_store_bodies(&mut l, StoreBodies::None);
+        apply_store_bodies(&mut l, StoreBodies::None, Some(&key()));
         seal_content_digests(&mut l);
         assert_eq!(l.request_content_hash, first);
         assert!(l.request_body_preview.is_none());
@@ -433,5 +603,144 @@ mod content_digest_tests {
         seal_content_digests(&mut l);
         assert_eq!(l.request_content_hash, None);
         assert_eq!(l.response_content_hash, None);
+    }
+}
+
+/// A skill's content is not stored in proxy-log bodies by default.
+#[cfg(test)]
+mod skill_content_tests {
+    use super::*;
+    use crate::constants::proxy_subtype as st;
+    use crate::constants::system_server::agent_skill as ask;
+
+    /// The plant: content a test can find if it was stored.
+    const PLANT: &str = "PLANTED-SKILL-CONTENT-7f3a";
+
+    fn key() -> crate::services::guardrails::pii::PlaceholderKey {
+        crate::services::guardrails::pii::test_placeholder_key()
+    }
+
+    fn row(req: &str, resp: &str) -> ProxyLogInsert {
+        super::tests::row(req, resp)
+    }
+
+    /// Every shape of skill traffic.
+    fn skill_rows() -> Vec<(&'static str, ProxyLogInsert)> {
+        let body = format!("{{\"text\":\"{PLANT}\"}}");
+        let mut out = Vec::new();
+        let mut read = row("{\"skill_name\":\"s\",\"path\":\"notes.md\"}", &body);
+        read.proxy_type = "mcp".into();
+        read.skill_id = Some("sk-1".into());
+        read.proxy_subtype = Some(st::SKILL_READ.into());
+        out.push(("read_resource", read));
+        let mut run = row(&body, "{\"ok\":true}");
+        run.proxy_type = "mcp".into();
+        run.skill_id = Some("sk-1".into());
+        run.proxy_subtype = Some(st::SKILL_RUN.into());
+        out.push(("run_script args", run));
+        // Refused by the MCP route before the system server resolved the
+        // skill: no skill id, but the arguments are in the request body.
+        let mut refused = row(&body, "{\"error\":\"denied\"}");
+        refused.proxy_type = "mcp".into();
+        refused.target_url = Some(ask::BASE_URL.into());
+        refused.proxy_subtype = Some(st::AGENT_AUTHZ_BLOCK.into());
+        out.push(("refused before resolution", refused));
+        let mut rest = row(&body, &body);
+        rest.proxy_type = crate::constants::proxy::SKILL.into();
+        out.push(("REST execute", rest));
+        let mut undeclared = row(&body, &body);
+        undeclared.proxy_type = "mcp".into();
+        undeclared.proxy_subtype = Some(st::SKILL_CONTRACT_UNDECLARED.into());
+        out.push(("contract refusal", undeclared));
+        out
+    }
+
+    #[test]
+    fn with_no_policy_a_skill_rows_content_is_not_stored_but_its_digest_is() {
+        let policy = parse_body_policy(None);
+        assert!(!policy.store_skill_content);
+        for (what, mut l) in skill_rows() {
+            seal_content_digests(&mut l);
+            let digests = (
+                l.request_content_hash.clone(),
+                l.response_content_hash.clone(),
+            );
+            apply_body_policy(&mut l, policy, Some(&key()));
+            for body in [&l.request_body_preview, &l.response_body_preview] {
+                assert!(
+                    !body.as_deref().unwrap_or("").contains(PLANT),
+                    "{what}: skill content stored by default"
+                );
+            }
+            assert_eq!(l.request_body_preview, None, "{what}");
+            assert_eq!(l.response_body_preview, None, "{what}");
+            assert_eq!(
+                (l.request_content_hash, l.response_content_hash),
+                digests,
+                "{what}: the digests prove the content"
+            );
+        }
+    }
+
+    #[test]
+    fn store_bodies_full_alone_does_not_store_skill_content() {
+        let policy = parse_body_policy(Some(&serde_json::json!({"store_bodies": "full"})));
+        for (what, mut l) in skill_rows() {
+            apply_body_policy(&mut l, policy, Some(&key()));
+            assert_eq!(l.response_body_preview, None, "{what}");
+            assert_eq!(l.request_body_preview, None, "{what}");
+        }
+    }
+
+    /// The plant is findable: with the setting on, store_bodies decides, and
+    /// the same assertion that passed above would fail.
+    #[test]
+    fn the_setting_on_stores_skill_content_under_store_bodies() {
+        let on = parse_body_policy(Some(&serde_json::json!({"store_skill_content": true})));
+        assert!(on.store_skill_content);
+        for (what, mut l) in skill_rows() {
+            apply_body_policy(&mut l, on, Some(&key()));
+            let stored = format!(
+                "{}{}",
+                l.request_body_preview.as_deref().unwrap_or(""),
+                l.response_body_preview.as_deref().unwrap_or("")
+            );
+            assert!(stored.contains(PLANT), "{what}: the plant was not stored");
+        }
+        let on_none = parse_body_policy(Some(
+            &serde_json::json!({"store_skill_content": true, "store_bodies": "none"}),
+        ));
+        for (what, mut l) in skill_rows() {
+            apply_body_policy(&mut l, on_none, Some(&key()));
+            assert_eq!(l.request_body_preview, None, "{what}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_true_stores_skill_content() {
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"store_skill_content": null}),
+            serde_json::json!({"store_skill_content": false}),
+            serde_json::json!({"store_skill_content": "true"}),
+            serde_json::json!({"store_skill_content": 1}),
+        ] {
+            assert!(!parse_store_skill_content(Some(&raw)), "{raw}");
+        }
+        assert!(parse_store_skill_content(Some(
+            &serde_json::json!({"store_skill_content": true})
+        )));
+    }
+
+    #[test]
+    fn rows_that_are_not_skill_traffic_keep_store_bodies() {
+        let mut llm = row(PLANT, PLANT);
+        apply_body_policy(&mut llm, parse_body_policy(None), Some(&key()));
+        assert_eq!(llm.request_body_preview.as_deref(), Some(PLANT));
+        let mut mcp = row(PLANT, PLANT);
+        mcp.proxy_type = "mcp".into();
+        mcp.target_url = Some("https://mcp.example.com".into());
+        apply_body_policy(&mut mcp, parse_body_policy(None), Some(&key()));
+        assert_eq!(mcp.response_body_preview.as_deref(), Some(PLANT));
     }
 }

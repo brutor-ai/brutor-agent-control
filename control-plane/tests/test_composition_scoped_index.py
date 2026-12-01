@@ -28,7 +28,6 @@ import itertools
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -108,7 +107,7 @@ def _seed(s):
             s.add(AISystemRun(
                 id=f"run-{n}", tenant_id=T, root_task_id=f"root-{n}", ai_system_id=caller,
                 started_at=at, ended_at=at, terminal_state="completed", finalized_by="explicit",
-                is_replay=False, action_count=2,
+ action_count=2,
             ))
             s.flush()
             s.add(AISystemRunSegment(

@@ -179,7 +179,8 @@ describe('AgentCardImportModal', () => {
             );
             await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Import complete', 'Imported 2 cards.'));
             expect(onImported).toHaveBeenCalledTimes(1);
-            expect(screen.getByText('2/2 imported')).toBeTruthy();
+            // The results view renders after the toast and callback, in a later React commit.
+            expect(await screen.findByText('2/2 imported')).toBeTruthy();
             // A result with no name falls back to the URL it came from.
             expect(screen.getByText('https://flight.test')).toBeTruthy();
             expect(screen.getByRole('button', { name: 'Done' })).toBeTruthy();
@@ -287,7 +288,8 @@ describe('AgentCardImportModal', () => {
             );
             await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Card imported', 'renamed'));
             expect(onImported).toHaveBeenCalledWith([{ source_url: 'https://a.test', success: true, card_id: 'c1', name: 'renamed' }]);
-            expect(screen.getByText('1/1 imported')).toBeTruthy();
+            // The results view renders in a later React commit than the toast and callback.
+            expect(await screen.findByText('1/1 imported')).toBeTruthy();
         });
 
         it('sends a null override when none was given', async () => {

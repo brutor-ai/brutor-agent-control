@@ -7,7 +7,17 @@ The command line of the control plane.
     <entry> [options]        run the server (development: uvicorn)
     <entry> init             create the schema and seed a first install
     <entry> edition-reset    delete the Enterprise Edition's data
-    <entry> admin-unlock     unlock an administrator (the one nobody else can unlock)
+    <entry> edition-upgrade (inventory | verify --against FILE|- | preflight)
+                             the move to the Enterprise Edition, verified: the
+                             inventory before it, the comparison after it
+    <entry> admin-2fa-reset  break glass: remove an administrator's second factor
+                             (USERNAME --reason TEXT --witness NAME)
+    <entry> rotate-token-keys (--tenant ID ... | --all)
+                             rotate the keys that sign Brutor tokens, and retire
+                             the retiring keys whose window has passed
+    <entry> keyring (status | stage | activate | retire --kid KID | reencrypt | verify |
+                     rewrap --new-master-key-file PATH)
+                             the installation keyring: its status and rotation
     <entry> --print-env      print every environment variable of the edition as JSON
 
 `<entry>` is `python main.py` in a source tree or the console script
@@ -67,7 +77,7 @@ def check_environment(enterprise: bool) -> None:
 def require_environment() -> None:
     """For a command that runs or installs the control plane: refuse it
     (exit status 1) when a required variable is not set. `edition-reset`,
-    `admin-unlock` and `--help` serve nothing and ask for nothing here.
+    `admin-2fa-reset` and `--help` serve nothing and ask for nothing here.
 
     The required variables of the Enterprise Edition are its own to ask
     for: its licence check, which runs before this, says more than a line
@@ -75,7 +85,7 @@ def require_environment() -> None:
     from app import env_registry
 
     arguments = sys.argv[1:]
-    if arguments[:1] in (["edition-reset"], ["admin-unlock"]) or "--help" in arguments or "--show-config" in arguments:
+    if arguments[:1] in (["edition-reset"], ["admin-2fa-reset"]) or "--help" in arguments or "--show-config" in arguments:
         return
     enterprise = env_registry.REGISTRY.holds_enterprise_variables()
     view = env_registry.REGISTRY.view(enterprise)
@@ -100,6 +110,48 @@ def prepare() -> Any:
     return launcher
 
 
+def rotate_token_keys(arguments: list) -> int:
+    """`rotate-token-keys`: rotate the named tenants' (or every tenant's)
+    Brutor token signing key, one transaction per tenant. Prints the key ids
+    (public), never a key. Returns the exit status."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="rotate-token-keys",
+        description=(
+            "Rotate the keys that sign Brutor tokens: the active key becomes retiring "
+            "(it still verifies for 20 minutes) and a new active key signs; retiring "
+            "keys past their window become retired."
+        ),
+    )
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--tenant", action="append", metavar="ID", help="a tenant to rotate (repeatable)")
+    which.add_argument("--all", action="store_true", help="every tenant")
+    options = parser.parse_args(arguments)
+
+    from app.database import SessionLocal
+    from app.services import brutor_token_keys
+
+    db = SessionLocal()
+    try:
+        known = brutor_token_keys.all_tenant_ids(db)
+        tenants = known if options.all else list(dict.fromkeys(options.tenant))
+        unknown = [tenant for tenant in tenants if tenant not in known]
+        if unknown:
+            sys.stderr.write(f"rotate-token-keys: no such tenant: {', '.join(unknown)}\n")
+            return 1
+        for result in brutor_token_keys.rotate(db, tenants):
+            sys.stdout.write(
+                f"{result.tenant_id}: active {result.new_kid}"
+                + (f", retiring {result.retiring_kid}" if result.retiring_kid else "")
+                + (f", retired {len(result.retired_kids)}" if result.retired_kids else "")
+                + "\n"
+            )
+        return 0
+    finally:
+        db.close()
+
+
 def dispatch() -> None:
     """Run the command named on the command line, in the edition the entry
     point has launched."""
@@ -118,13 +170,24 @@ def dispatch() -> None:
         from app.services.edition.cli import edition_reset
 
         edition_reset()
-    elif len(sys.argv) > 1 and sys.argv[1] == 'admin-unlock':
-        # The operator's way to lift an administrator's lock: for the
-        # installation whose only administrator is locked.
+    elif len(sys.argv) > 1 and sys.argv[1] == 'admin-2fa-reset':
+        # The operator's break-glass reset of an administrator's second
+        # factor: for the installation where no second administrator is
+        # left to approve one in the console.
         sys.argv.pop(1)
-        from app.services.admin_unlock import cli as admin_unlock_cli
+        from app.services.mfa import break_glass
 
-        admin_unlock_cli.admin_unlock()
+        break_glass.admin_2fa_reset()
+    elif len(sys.argv) > 1 and sys.argv[1] == 'rotate-token-keys':
+        sys.exit(rotate_token_keys(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == 'edition-upgrade':
+        from app.services.edition import upgrade_cli
+
+        sys.exit(upgrade_cli.main(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == 'keyring':
+        from app.services.keyring import cli as keyring_cli
+
+        sys.exit(keyring_cli.main(sys.argv[2:]))
     else:
         # Default to run command
         launcher.run()

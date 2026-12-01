@@ -17,6 +17,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 
+import { COMMUNITY_CHECK_SURFACE_FIELDS } from '../../../test/guardrails/checkSurfaces';
+
 const gateway = {
     listGuardrailConfigs: vi.fn(),
     updateGuardrailConfigById: vi.fn(),
@@ -67,6 +69,7 @@ const STRICT = {
     description: 'Blocks everything risky',
     is_default: true,
     priority: 10,
+    revision: 7,
     streaming_output_mode: 'sync',
     group_ids: [],
     groups: [],
@@ -161,7 +164,7 @@ const BARE = {
 const row = (name: string) => screen.getByText(name).closest('tr') as HTMLElement;
 
 async function renderLoaded(configs: GuardrailConfigResponse[] = [STRICT, BARE]) {
-    gateway.listGuardrailConfigs.mockResolvedValue({ configs, total: configs.length });
+    gateway.listGuardrailConfigs.mockResolvedValue({ configs, total: configs.length, ...COMMUNITY_CHECK_SURFACE_FIELDS });
     render(<GuardrailsTab />);
     await screen.findByRole('heading', { name: 'Guardrails' });
 }
@@ -191,6 +194,9 @@ describe('GuardrailsTab', () => {
             await waitFor(() => expect(gateway.updateGuardrailConfigById).toHaveBeenCalledTimes(1));
             expect(gateway.updateGuardrailConfigById.mock.calls[0][0]).toBe('gr-1');
             expect(sentBody()).toMatchObject({
+                // The revision the row was listed at: a configuration
+                // changed since is not overwritten.
+                revision: 7,
                 enabled: false,
                 surfaces: SURFACES,
                 max_check_timeout_ms: 750,
@@ -401,14 +407,14 @@ describe('GuardrailsTab', () => {
             expect(screen.getByText('db down')).toBeInTheDocument();
             expect(toast.error).toHaveBeenCalledWith('Failed to Load', 'db down');
 
-            gateway.listGuardrailConfigs.mockResolvedValue({ configs: [STRICT], total: 1 });
+            gateway.listGuardrailConfigs.mockResolvedValue({ configs: [STRICT], total: 1, ...COMMUNITY_CHECK_SURFACE_FIELDS });
             fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
             expect(await screen.findByText('Strict')).toBeInTheDocument();
         });
 
         it('fails the load when only the providers cannot be read', async () => {
-            gateway.listGuardrailConfigs.mockResolvedValue({ configs: [STRICT], total: 1 });
+            gateway.listGuardrailConfigs.mockResolvedValue({ configs: [STRICT], total: 1, ...COMMUNITY_CHECK_SURFACE_FIELDS });
             gateway.fetchGuardrailProviders.mockRejectedValue(new Error('providers down'));
             render(<GuardrailsTab />);
 
@@ -506,6 +512,22 @@ describe('GuardrailsTab', () => {
 
             fireEvent.click(screen.getByRole('button', { name: 'Test Content' }));
             expect(screen.getByText('test panel for all')).toBeInTheDocument();
+        });
+    });
+
+    describe('the surfaces a check may run on', () => {
+        it('edits nothing when the Control Plane did not say which surfaces a check may name', async () => {
+            gateway.listGuardrailConfigs.mockResolvedValue({ configs: [STRICT], total: 1 });
+            render(<GuardrailsTab />);
+            expect(await screen.findByTestId('guardrails-surfaces-unknown')).toHaveTextContent('cannot be created or edited');
+            expect(screen.getByTestId('guardrails-new-config')).toBeDisabled();
+            expect(within(row('Strict')).getByTitle('Edit configuration')).toBeDisabled();
+        });
+
+        it('edits when it did', async () => {
+            await renderLoaded();
+            expect(screen.queryByTestId('guardrails-surfaces-unknown')).toBeNull();
+            expect(screen.getByTestId('guardrails-new-config')).toBeEnabled();
         });
     });
 });

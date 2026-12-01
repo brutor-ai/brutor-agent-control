@@ -20,8 +20,6 @@ SQLite, FastAPI TestClient, seeded system admin + tenants.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -36,6 +34,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from ulid import ULID
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.a2a_delegation_graphs import (
     create_a2a_delegation_graphs_router,
 )
@@ -71,7 +70,6 @@ from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -123,6 +121,8 @@ def harness():
         cursor.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -144,7 +144,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid, a2a_on in [("t1", True), ("t2", True), ("t3", False)]:

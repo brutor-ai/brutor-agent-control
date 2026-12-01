@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn step_change_is_located_after_it_happens() {
         let mut series: Vec<f64> = vec![10.0; 100];
-        series.extend(std::iter::repeat(30.0).take(100));
+        series.extend(std::iter::repeat_n(30.0, 100));
         let idx =
             PageHinkley::first_change_index(&series, 0.5, 8.0).expect("a 3x step must be detected");
         assert!(idx >= 100, "change point must not precede the change");
@@ -405,7 +405,7 @@ mod tests {
         // A system that got cheaper because it stopped doing half its work
         // is drift too, and a one-sided detector would miss it entirely.
         let mut series: Vec<f64> = vec![50.0; 100];
-        series.extend(std::iter::repeat(5.0).take(100));
+        series.extend(std::iter::repeat_n(5.0, 100));
         assert!(PageHinkley::first_change_index(&series, 0.5, 8.0).is_some());
     }
 

@@ -83,7 +83,7 @@ fn write_value(out: &mut String, v: &Value) {
 /// RFC 8785 §3.2.2.2 — ECMAScript `JSON.stringify` string escaping: `"` and
 /// `\`, the five short control escapes, `\u00xx` (lower-case hex) for the
 /// other C0 controls, everything else literal UTF-8.
-fn write_string(out: &mut String, s: &str) {
+pub(crate) fn write_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -146,7 +146,7 @@ pub fn es_number(f: f64) -> Option<String> {
         s.push('-');
     }
     if k <= n && n <= 21 {
-        s.push_str(&digits);
+        s.push_str(digits);
         s.extend(std::iter::repeat_n('0', (n - k) as usize));
     } else if 0 < n && n <= 21 {
         s.push_str(&digits[..n as usize]);
@@ -155,7 +155,7 @@ pub fn es_number(f: f64) -> Option<String> {
     } else if -6 < n && n <= 0 {
         s.push_str("0.");
         s.extend(std::iter::repeat_n('0', (-n) as usize));
-        s.push_str(&digits);
+        s.push_str(digits);
     } else {
         let e = n - 1;
         s.push_str(&digits[..1]);

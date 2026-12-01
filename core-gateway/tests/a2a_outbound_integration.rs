@@ -17,9 +17,9 @@
 //!     state.
 //!
 //! The tests require Postgres: the same dev DB `route_tests.rs` uses.
-//! They skip themselves with a printed message when `DATABASE_URL`
-//! can't be reached, so they don't break local `cargo test` runs on
-//! machines without a DB while still running under CI.
+//! Built with the `db-tests` feature (the suite's CI), an unreachable
+//! `DATABASE_URL` fails them; without it they skip themselves with a
+//! `SKIPPED:` line, so a plain local `cargo test` without a database runs.
 //!
 //! Each test seeds its own rows with ULID-keyed tenant/card IDs, then
 //! deletes them in a best-effort cleanup block. We do *not* use a
@@ -86,8 +86,8 @@ async fn ensure_a2a_schema_inner(pool: PgPool) {
             description TEXT,
             source_url VARCHAR(1024),
             card_json JSON NOT NULL,
-            signature TEXT,
-            signature_algorithm VARCHAR(32),
+            signed_card_json JSONB,
+            require_signed_cards BOOLEAN,
             signed_by VARCHAR(255),
             signed_at TIMESTAMPTZ,
             trust_tier VARCHAR(32) NOT NULL DEFAULT 'unsigned',
@@ -468,8 +468,14 @@ async fn seed_tenant_with_card(pool: &PgPool, remote_url: &str) -> Seed {
         "name": "test-card",
         "description": "for integration test",
         "version": "1.0.0",
-        "url": remote_url,
-        "capabilities": [{"name": capability}],
+        // Exactly an A2A v1.0 AgentCard: discovery publishes nothing else.
+        "supportedInterfaces": [{"url": remote_url, "protocolBinding": "JSONRPC",
+                                 "protocolVersion": "1.0"}],
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [{"id": capability, "name": capability, "description": "refunds",
+                    "tags": ["billing"]}],
     });
     sqlx::query(
         r#"INSERT INTO agent_cards
@@ -495,6 +501,19 @@ async fn seed_tenant_with_card(pool: &PgPool, remote_url: &str) -> Seed {
     .execute(pool)
     .await
     .expect("seed capability");
+
+    // Agent cards are denied by default: the card is granted to the key's
+    // group explicitly.
+    sqlx::query(
+        "INSERT INTO resource_group_agent_cards (id, resource_group_id, agent_card_id, created_at) \
+         VALUES ($1, $2, $3, now())",
+    )
+    .bind(format!("rgac-{}", Ulid::new()))
+    .bind(&group_id)
+    .bind(&card_id)
+    .execute(pool)
+    .await
+    .expect("bind the card to the key's group");
 
     Seed {
         tenant_id,
@@ -523,6 +542,12 @@ async fn cleanup_tenant(pool: &PgPool, tenant_id: &str) {
     .bind(tenant_id)
     .execute(pool)
     .await;
+    let _ = sqlx::query(
+        "DELETE FROM resource_group_agent_cards WHERE agent_card_id IN (SELECT id FROM agent_cards WHERE tenant_id = $1)",
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await;
     let _ = sqlx::query("DELETE FROM agent_cards WHERE tenant_id = $1")
         .bind(tenant_id)
         .execute(pool)
@@ -535,6 +560,28 @@ async fn cleanup_tenant(pool: &PgPool, tenant_id: &str) {
         .bind(tenant_id)
         .execute(pool)
         .await;
+}
+
+/// Whether the test database is reachable. Built with `db-tests`, the run
+/// says Postgres is there (the suite's CI), and an unreachable one fails the
+/// test; without the feature the test is skipped, with a `SKIPPED:` line.
+async fn database_or_skip() -> bool {
+    if db_available().await {
+        return true;
+    }
+    #[cfg(feature = "db-tests")]
+    panic!(
+        "built with db-tests and the test database (DATABASE_URL) is not reachable: \
+         this test needs Postgres"
+    );
+    #[cfg(not(feature = "db-tests"))]
+    {
+        eprintln!(
+            "SKIPPED: the test database (DATABASE_URL) is not reachable; built with db-tests \
+             this is a failure"
+        );
+        false
+    }
 }
 
 async fn db_available() -> bool {
@@ -613,14 +660,15 @@ async fn wait_for_proxy_log(db: &sqlx::PgPool, tenant_id: &str) {
 
 #[tokio::test]
 async fn outbound_happy_path_signs_delegation_and_logs() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
     let mock = MockServer::start().await;
+    // The seeded card is an A2A v1.0 card (a `1.0` interface), so the call
+    // is the v1.0 `message:send` at the interface's URL.
     Mock::given(method("POST"))
-        .and(wm_path("/"))
+        .and(wm_path("/message:send"))
         .and(header_exists("x-brutor-delegation-root"))
         .and(header_exists("x-brutor-delegation-parent"))
         .and(header_exists("x-brutor-delegation-depth"))
@@ -680,8 +728,7 @@ async fn outbound_happy_path_signs_delegation_and_logs() {
 
 #[tokio::test]
 async fn outbound_unknown_card_returns_404() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -712,8 +759,7 @@ async fn outbound_unknown_card_returns_404() {
 
 #[tokio::test]
 async fn outbound_with_a2a_feature_disabled_returns_403() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -773,8 +819,7 @@ fn _touch_seed(s: &Seed) -> &str {
 
 #[tokio::test]
 async fn discovery_returns_card_json_for_enabled_card() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -839,8 +884,7 @@ async fn discovery_returns_card_json_for_enabled_card() {
 
 #[tokio::test]
 async fn discovery_returns_404_when_a2a_feature_disabled() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -871,8 +915,7 @@ async fn discovery_returns_404_when_a2a_feature_disabled() {
 
 #[tokio::test]
 async fn discovery_returns_404_when_card_revoked() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -898,8 +941,7 @@ async fn discovery_returns_404_when_card_revoked() {
 
 #[tokio::test]
 async fn discovery_returns_404_for_unknown_card_name() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -918,8 +960,7 @@ async fn discovery_returns_404_for_unknown_card_name() {
 
 #[tokio::test]
 async fn discovery_does_not_require_tenant_header() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -950,15 +991,15 @@ async fn discovery_does_not_require_tenant_header() {
 // ===========================================================================
 
 #[tokio::test]
-async fn inbound_noop_handler_returns_echo() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+async fn inbound_to_a_capability_bound_to_no_handler_is_refused_and_logged() {
+    if !database_or_skip().await {
         return;
     }
 
     let app = spawn_app().await;
     let seed = seed_tenant_with_card(&app.state.db, "https://noop.example/").await;
-    // Default seeded capability has null handler_type → treated as noop.
+    // The seeded capability is bound to no handler: the gateway refuses the
+    // call, never acknowledging work it did not do.
 
     let resp = app
         .post_json_with_headers(
@@ -976,11 +1017,12 @@ async fn inbound_noop_handler_returns_echo() {
         )
         .await;
 
-    assert_eq!(resp.status(), 200);
+    // Only a skill runs on the legacy inbound route: `400`
+    // `UNSUPPORTED_OPERATION`, refused before any gate.
+    assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["handler"], "noop");
-    assert_eq!(body["capability"], seed.capability);
-    assert_eq!(body["received_message"]["ping"], "pong");
+    assert!(body.to_string().contains("UNSUPPORTED_OPERATION"), "{body}");
+    assert!(body.get("received_message").is_none(), "{body}");
 
     // The background writer flushes asynchronously: wait for the row
     // (bounded) instead of a fixed sleep that loses the race under load.
@@ -998,6 +1040,7 @@ async fn inbound_noop_handler_returns_echo() {
     .await
     .expect("proxy_log row present");
     assert_eq!(row.2, "a2a");
+    // The refused call is logged as an inbound step, at the root of its chain.
     assert_eq!(row.3.as_deref(), Some("inbound"));
     assert_eq!(row.1, Some(0), "root hop must log depth=0");
     assert!(row.0.is_some());
@@ -1006,9 +1049,8 @@ async fn inbound_noop_handler_returns_echo() {
 }
 
 #[tokio::test]
-async fn inbound_with_explicit_handler_type_noop() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+async fn inbound_to_a_noop_handler_is_refused() {
+    if !database_or_skip().await {
         return;
     }
 
@@ -1031,17 +1073,19 @@ async fn inbound_with_explicit_handler_type_noop() {
         )
         .await;
 
-    assert_eq!(resp.status(), 200);
+    // `noop` is no handler of this gateway (a row a hand-written schema
+    // could still hold): refused (`400` `UNSUPPORTED_OPERATION`), never
+    // acknowledged.
+    assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["handler"], "noop");
+    assert!(body.get("handler").is_none(), "{body}");
 
     cleanup_tenant(&app.state.db, &seed.tenant_id).await;
 }
 
 #[tokio::test]
 async fn inbound_disabled_card_returns_403() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -1070,8 +1114,7 @@ async fn inbound_disabled_card_returns_403() {
 
 #[tokio::test]
 async fn inbound_unknown_capability_returns_404() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -1099,8 +1142,7 @@ async fn inbound_unknown_capability_returns_404() {
 
 #[tokio::test]
 async fn inbound_with_a2a_feature_disabled_returns_403() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+    if !database_or_skip().await {
         return;
     }
 
@@ -1131,10 +1173,11 @@ async fn inbound_with_a2a_feature_disabled_returns_403() {
     cleanup_tenant(&app.state.db, &seed.tenant_id).await;
 }
 
+/// A handler type no handler of the legacy route runs (only a skill does) is
+/// refused `400` `UNSUPPORTED_OPERATION`, naming the type, and nothing runs.
 #[tokio::test]
-async fn inbound_unknown_handler_type_returns_501() {
-    if !db_available().await {
-        eprintln!("skipping: no DATABASE_URL / no reachable Postgres");
+async fn inbound_unknown_handler_type_is_an_unsupported_operation() {
+    if !database_or_skip().await {
         return;
     }
 
@@ -1160,6 +1203,15 @@ async fn inbound_unknown_handler_type_returns_501() {
         )
         .await;
 
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "UNSUPPORTED_OPERATION", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("`webhook`")),
+        "{body}"
+    );
+    assert!(body.get("received_message").is_none(), "{body}");
     cleanup_tenant(&app.state.db, &seed.tenant_id).await;
 }

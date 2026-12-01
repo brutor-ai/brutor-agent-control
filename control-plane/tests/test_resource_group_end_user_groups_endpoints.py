@@ -25,8 +25,6 @@ import os
 import uuid
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -37,6 +35,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from ulid import ULID
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.resource_group_end_user_groups import (
     create_resource_group_end_user_groups_router,
@@ -70,7 +69,6 @@ from app.database.models.tenant import Tenant
 from app.database.models.usage_log import UsageLog
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 REQUIRED_TABLES = [
@@ -105,6 +103,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -127,7 +126,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         for tid in ("t1", "t2"):

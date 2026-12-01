@@ -37,6 +37,7 @@ vi.mock('../complianceFormat', async (importOriginal) => {
 });
 
 import ReportsPage from '../pages/ReportsPage';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 import { downloadJson } from '../complianceFormat';
 import type { ComplianceFramework } from '../../../lib/complianceEvidenceTypes';
 
@@ -79,7 +80,7 @@ describe('ReportsPage', () => {
     it('lists reports for the framework with status, catalog, seal and countersignature; filters by scope and cadence', async () => {
         render(<ReportsPage {...props()} />);
         await screen.findByTestId('report-row-rep-1');
-        expect(listComplianceReports).toHaveBeenCalledWith({ framework: 'eu-ai-act', ai_system_id: undefined, cadence: undefined, limit: 200 });
+        expect(listComplianceReports).toHaveBeenCalledWith({ framework: 'eu-ai-act', ai_system_id: undefined, cadence: undefined, limit: 50, offset: 0 });
         const row = screen.getByTestId('report-row-rep-1');
         expect(row).toHaveTextContent('2026-08-01 – 2026-08-31');
         expect(row).toHaveTextContent('estate');
@@ -92,6 +93,28 @@ describe('ReportsPage', () => {
         await waitFor(() => expect(listComplianceReports).toHaveBeenLastCalledWith(expect.objectContaining({ ai_system_id: 'estate' })));
         fireEvent.change(screen.getByTestId('reports-cadence'), { target: { value: 'weekly' } });
         await waitFor(() => expect(listComplianceReports).toHaveBeenLastCalledWith(expect.objectContaining({ cadence: 'weekly' })));
+    });
+
+    it('reaches the reports past the first page, and a filter change starts on page 1', async () => {
+        const all = Array.from({ length: 60 }, (_, i) => ({ ...SUMMARY_ROW, id: `rep-p${i}` }));
+        listComplianceReports.mockImplementation((q: { offset: number; limit: number }) =>
+            Promise.resolve({ items: all.slice(q.offset, q.offset + q.limit), total: all.length, limit: q.limit, offset: q.offset }),
+        );
+        render(<ReportsPage {...props()} />);
+        await screen.findByTestId('report-row-rep-p0');
+        expect(screen.queryByTestId('report-row-rep-p59')).toBeNull();
+        expect(screen.getByTestId('reports-page')).toHaveTextContent('Page 1 of 2');
+
+        fireEvent.click(screen.getByTestId('reports-next'));
+
+        expect(await screen.findByTestId('report-row-rep-p59')).toBeInTheDocument();
+        expect(listComplianceReports).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50, limit: 50 }));
+        expect(screen.getByTestId('reports-range')).toHaveTextContent('Showing 51–60 of 60 reports.');
+
+        fireEvent.change(screen.getByTestId('reports-cadence'), { target: { value: 'weekly' } });
+        await waitFor(() =>
+            expect(listComplianceReports).toHaveBeenLastCalledWith(expect.objectContaining({ cadence: 'weekly', offset: 0 })),
+        );
     });
 
     it('generates a report with the chosen cadence, scope, period and force, and shows its seal', async () => {
@@ -186,5 +209,13 @@ describe('ReportsPage', () => {
         listComplianceReports.mockRejectedValueOnce(new Error('reports down'));
         fireEvent.change(screen.getByTestId('reports-cadence'), { target: { value: 'weekly' } });
         expect(await screen.findByTestId('reports-error')).toHaveTextContent('reports down');
+    });
+
+    it('offers every AI System in the system filter, not only the first page', async () => {
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        render(<ReportsPage {...props()} />);
+        const select = await screen.findByTestId('reports-scope');
+        await waitFor(() => expect(select.querySelector('option[value="sys-649"]')).not.toBeNull());
+        expect(select.querySelectorAll('option[value^="sys-"]')).toHaveLength(650);
     });
 });

@@ -15,8 +15,8 @@ from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database.models.guardrail_config import GuardrailConfig
 from app.database.models.semantic_cache_config import SemanticCacheConfig
-from app.services.guardrails.guardrails_service import GuardrailsService
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.guardrail_payloads import surfaces
 
 GR = "/v1/admin/guardrails"
 SC = "/v1/admin/semantic-cache"
@@ -34,8 +34,7 @@ FULL = {
     "enabled": True,
     "streaming_output_mode": "sync",
     "scope_tool_name": " read_file ",
-    "surfaces": {"chat_input": False, "chat_output": True, "mcp_input": False, "mcp_output": False,
-                 "skill_input": False, "a2a_inbound": True, "a2a_outbound": True},
+    "surfaces": surfaces(chat_output=True, skill_output=True, a2a_inbound=True, a2a_outbound=True),
     "builtin": {
         "pii_enabled": True, "pii_action": "block", "pii_threshold": 0.4, "pii_surfaces": ["chat_input"],
         "prompt_injection_enabled": False, "prompt_injection_action": "warn", "prompt_injection_sensitivity": 0.2,
@@ -58,7 +57,7 @@ def harness_with(extra_routers=()):
     log = BrutorLogger("test-config-writes")
     for url in throwaway_pg_database("config_writes"):
         harness = build_admin_harness(
-            [create_guardrails_router(GuardrailsService(logger=log), log), *extra_routers],
+            [create_guardrails_router(log), *extra_routers],
             database_url=url,
         )
         yield harness
@@ -71,7 +70,7 @@ def h():
 
 
 def _gr(h, tenant="t1", **over) -> str:
-    r = h.client.post(f"{GR}/configs", json={"name": f"gr-{_next()}", "enabled": True, **over}, headers=h.headers(tenant))
+    r = h.client.post(f"{GR}/configs", json={"name": f"gr-{_next()}", "enabled": True, "surfaces": surfaces(chat_input=True), **over}, headers=h.headers(tenant))
     assert r.status_code in (200, 201), r.text
     payload = r.json()
     return payload.get("config", payload)["id"]
@@ -92,7 +91,7 @@ def _gr_row(h, cid):
 class TestGuardrailPatch:
     def test_every_section_lands_in_its_column(self, h):
         cid = _gr(h)
-        r = h.client.patch(f"{GR}/configs/{cid}", json=FULL, headers=h.headers("t1"))
+        r = h.client.patch(f"{GR}/configs/{cid}", json={**FULL, "revision": _gr_row(h, cid).revision}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
         row = _gr_row(h, cid)
         assert (row.description, row.priority, row.streaming_output_mode) == ("full", 7, "sync")
@@ -123,22 +122,22 @@ class TestGuardrailPatch:
 
     def test_a_foreign_group_is_not_bound(self, h):
         cid = _gr(h)
-        r = h.client.patch(f"{GR}/configs/{cid}", json={"enabled": True, "group_ids": ["group-default-t2"]}, headers=h.headers("t1"))
+        r = h.client.patch(f"{GR}/configs/{cid}", json={"revision": _gr_row(h, cid).revision, "enabled": True, "group_ids": ["group-default-t2"]}, headers=h.headers("t1"))
         assert r.status_code in (200, 400, 404), r.text
         assert "group-default-t2" not in [g.id for g in _gr_row(h, cid).groups]
 
     def test_own_group_is_bound_and_replaced(self, h):
         cid = _gr(h)
-        r = h.client.patch(f"{GR}/configs/{cid}", json={"enabled": True, "group_ids": ["group-default-t1"]}, headers=h.headers("t1"))
+        r = h.client.patch(f"{GR}/configs/{cid}", json={"revision": _gr_row(h, cid).revision, "enabled": True, "group_ids": ["group-default-t1"]}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
         assert [g.id for g in _gr_row(h, cid).groups] == ["group-default-t1"]
-        r = h.client.patch(f"{GR}/configs/{cid}", json={"enabled": True, "group_ids": []}, headers=h.headers("t1"))
+        r = h.client.patch(f"{GR}/configs/{cid}", json={"revision": _gr_row(h, cid).revision, "enabled": True, "group_ids": []}, headers=h.headers("t1"))
         assert [g.id for g in _gr_row(h, cid).groups] == []
 
     def test_setting_a_default_clears_the_previous_one(self, h):
         a, b = _gr(h), _gr(h)
-        h.client.patch(f"{GR}/configs/{a}", json={"enabled": True, "is_default": True}, headers=h.headers("t1"))
-        h.client.patch(f"{GR}/configs/{b}", json={"enabled": True, "is_default": True}, headers=h.headers("t1"))
+        h.client.patch(f"{GR}/configs/{a}", json={"revision": _gr_row(h, a).revision, "enabled": True, "is_default": True}, headers=h.headers("t1"))
+        h.client.patch(f"{GR}/configs/{b}", json={"revision": _gr_row(h, b).revision, "enabled": True, "is_default": True}, headers=h.headers("t1"))
         assert _gr_row(h, a).is_default is False and _gr_row(h, b).is_default is True
 
     def test_another_tenants_config_looks_absent(self, h):
@@ -146,7 +145,7 @@ class TestGuardrailPatch:
         before = _gr_row(h, cid).description
         for r in (
             h.client.get(f"{GR}/configs/{cid}", headers=h.headers("t1")),
-            h.client.patch(f"{GR}/configs/{cid}", json={"enabled": True, "description": "stolen"}, headers=h.headers("t1")),
+            h.client.patch(f"{GR}/configs/{cid}", json={"revision": _gr_row(h, cid).revision, "enabled": True, "description": "stolen"}, headers=h.headers("t1")),
             h.client.delete(f"{GR}/configs/{cid}", headers=h.headers("t1")),
         ):
             assert r.status_code == 404, r.text
@@ -155,7 +154,7 @@ class TestGuardrailPatch:
     def test_read_permission_cannot_write(self, h):
         cid = _gr(h)
         ro = h.limited_headers("t1", [Permission.GUARDRAIL_READ])
-        assert h.client.patch(f"{GR}/configs/{cid}", json={"enabled": False}, headers=ro).status_code == 403
+        assert h.client.patch(f"{GR}/configs/{cid}", json={"revision": _gr_row(h, cid).revision, "enabled": False}, headers=ro).status_code == 403
         assert _gr_row(h, cid).enabled is True
 
 

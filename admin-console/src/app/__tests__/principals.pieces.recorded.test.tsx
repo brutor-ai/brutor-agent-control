@@ -31,12 +31,6 @@ import TenantAdminProfile from '../../components/users/TenantAdminProfile';
 import { TenantFeaturesProvider, useTenantFeatures } from '../../context/TenantFeaturesContext';
 import { AuthProvider, useAuth } from '../../hooks/useAuth';
 
-function jwt(claims: Record<string, unknown>): string {
-    const part = (value: object) =>
-        btoa(JSON.stringify(value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ ...claims, exp: 4102444800 })}.sig`;
-}
-
 const ADMINS = {
     tenant: {
         id: 'ta-1',
@@ -56,7 +50,7 @@ const ADMINS = {
         email: 'root@platform.test',
         full_name: 'Platform Root',
         is_active: true,
-        is_locked: false,
+        failed_sign_ins: 0,
         roles: ['super_admin'],
         permissions: ['system:admin'],
         last_login: null,
@@ -69,19 +63,17 @@ type Principal = keyof typeof ADMINS;
 
 let requests: string[] = [];
 
-/** A stored session of `principal`, and a control plane that confirms it. */
+/** The browser holds a session of `principal` (its cookie), and the control plane confirms it. */
 function restore(principal: Principal): void {
     const admin = ADMINS[principal];
-    localStorage.setItem('gateway_auth_token', jwt({ sub: admin.id, typ: 'admin', admin_type: principal }));
-    localStorage.setItem('gateway_user', JSON.stringify(admin));
-    localStorage.setItem('gateway_admin_type', principal);
-    if (principal === 'tenant') localStorage.setItem('gateway_tenant_id', 'acme');
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
         const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         const url = new URL(href);
         requests.push(`${(init?.method ?? 'GET').toUpperCase()} ${url.pathname}${url.search}`);
         const payload: unknown =
-            url.pathname === '/v1/admin/users/me'
+            url.pathname === '/v1/admin/session'
+                ? { admin_type: principal, tenant_id: principal === 'tenant' ? 'acme' : null, expires_at: null, csrf_token: 'csrf-1' }
+                : url.pathname === '/v1/admin/users/me'
                 ? admin
                 : url.pathname === '/v1/admin/tenants/current'
                   ? { id: 'acme', display_name: 'Acme Corp', features: { models: false, a2a: true } }

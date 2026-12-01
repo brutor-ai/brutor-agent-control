@@ -22,10 +22,13 @@ import functools
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.api.v1.endpoints.admin._compliance_http import SealRetryState
+from app.core.refusal import Refusal
 from app.core.admin_user.dependencies import (
     resolve_tenant_id,
     get_audit_logger,
@@ -57,6 +60,7 @@ from app.database.models.assurance_check import (
 from app.database.models.assurance_inbox import INBOX_SEVERITIES
 from app.database.models.tenant import Tenant
 from app.services.assurance_checks import core_client
+from app.services.compliance import judged_seal
 
 # Per-tenant cap on enabled checks — a config default, deliberately NOT a
 # tenant quota (the 10-quota set is closed). Overridable via
@@ -64,7 +68,7 @@ from app.services.assurance_checks import core_client
 DEFAULT_MAX_ENABLED_CHECKS = 25
 
 
-class ThresholdInput(BaseModel):
+class ThresholdInput(BrutorModel):
     kind: str = THRESHOLD_KIND_VALUE
     op: str = "eq"
     value: Any = True
@@ -72,7 +76,9 @@ class ThresholdInput(BaseModel):
     window_hours: Optional[int] = Field(None, ge=1, le=168)
 
 
-class CheckCreateRequest(BaseModel):
+class CheckCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     description_nl: Optional[str] = None
     scope: Dict[str, Any] = Field(default_factory=dict)
@@ -84,7 +90,7 @@ class CheckCreateRequest(BaseModel):
     route_to_inbox: bool = True
 
 
-class CheckUpdateRequest(BaseModel):
+class CheckUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = Field(None, min_length=1, max_length=255)
@@ -97,7 +103,7 @@ class CheckUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
-class CheckResponse(BaseModel):
+class CheckResponse(BrutorModel):
     id: str
     tenant_id: str
     name: str
@@ -118,7 +124,7 @@ class CheckResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class CheckVersionResponse(BaseModel):
+class CheckVersionResponse(BrutorModel):
     id: str
     check_id: str
     version: int
@@ -129,7 +135,7 @@ class CheckVersionResponse(BaseModel):
     created_at: Optional[str] = None
 
 
-class CheckResultResponse(BaseModel):
+class CheckResultResponse(BrutorModel):
     id: str
     check_id: str
     check_version: int
@@ -142,23 +148,40 @@ class CheckResultResponse(BaseModel):
     backtest: bool
     tokens_used: Optional[int] = None
     evaluated_at: Optional[str] = None
+    seal: Optional[SealRetryState] = Field(
+        None,
+        description=(
+            "Where the seal of a judged result's assessment record stands; null for a deterministic "
+            "check's result. Under the fail_closed seal policy an unsealed result does not count."
+        ),
+    )
 
 
-class CheckResultListResponse(BaseModel):
+class CheckResultListResponse(BrutorModel):
+    """One page of a check's results, the latest evaluation first."""
+
     results: List[CheckResultResponse]
-    total: int
+    total: int = Field(description="Every result matching the filter, not only this page's.")
+    limit: int
+    offset: int
 
 
-class CompileRequest(BaseModel):
+class CompileRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     expression: str = Field(..., min_length=1, max_length=8192)
     output: Optional[str] = None
 
 
-class BacktestRequest(BaseModel):
+class BacktestRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     window_days: int = Field(7, ge=1, le=90)
 
 
-class CompileAssistRequest(BaseModel):
+class CompileAssistRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(..., min_length=1, max_length=2000)
     scope_hint: Optional[str] = Field(None, max_length=500)
 
@@ -271,12 +294,11 @@ def create_assurance_checks_router(logger: BrutorLogger) -> APIRouter:
             except core_client.CoreUnavailable as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             if not verdict.get("ok"):
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "message": "expression rejected by the evaluator",
-                        "errors": verdict.get("errors", []),
-                    },
+                raise Refusal(
+                    422,
+                    "expression_rejected",
+                    "The evaluator rejected the expression.",
+                    errors=verdict.get("errors", []),
                 )
         else:
             resolved_trigger = trigger or CHECK_TRIGGER_BATCH
@@ -670,6 +692,8 @@ def create_assurance_checks_router(logger: BrutorLogger) -> APIRouter:
                     "evaluated": summary.get("evaluated"),
                     "breaches": summary.get("breaches"),
                     "errors": summary.get("errors"),
+                    # Runs past the core's backtest budget, not evaluated.
+                    "unevaluated": summary.get("unevaluated"),
                     "window_days": summary.get("window_days"),
                 }
             audit.log(
@@ -693,6 +717,7 @@ def create_assurance_checks_router(logger: BrutorLogger) -> APIRouter:
         tenant_id: Optional[str] = Query(None),
         backtest: Optional[bool] = Query(None),
         limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.ASSURANCE_CHECK_READ)),
@@ -708,11 +733,16 @@ def create_assurance_checks_router(logger: BrutorLogger) -> APIRouter:
             q = q.filter(AssuranceCheckResult.backtest.is_(backtest))
         total = q.count()
         rows = (
-            q.order_by(AssuranceCheckResult.evaluated_at.desc()).limit(limit).all()
+            q.order_by(AssuranceCheckResult.evaluated_at.desc(), AssuranceCheckResult.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
         )
         return CheckResultListResponse(
-            results=[CheckResultResponse(**r.to_dict()) for r in rows],
+            results=[CheckResultResponse(**r.to_dict(), seal=judged_seal.seal_view(r)) for r in rows],
             total=total,
+            limit=limit,
+            offset=offset,
         )
 
     return router

@@ -1,0 +1,18 @@
+brutor-agent-auth (Brutor Agent Control)
+Copyright 2026 Brutor AI Ltd.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"Brutor" and the Brutor logos are trademarks of Brutor AI Ltd. The Apache
+License does not grant permission to use them (Section 6).
+
+This package has no runtime dependency. Its optional extras install
+third-party packages, each under its own license:
+
+  spiffe (py-spiffe), with the "spiffe" extra
+    https://github.com/spiffe/py-spiffe
+    Apache License, Version 2.0.
+
+  botocore, with the "aws" extra
+    https://github.com/boto/botocore
+    Apache License, Version 2.0.

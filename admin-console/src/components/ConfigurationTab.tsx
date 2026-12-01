@@ -10,19 +10,31 @@ import {
     Palette,
     Building2,
     Bell,
+    KeyRound,
+    Plug,
 } from 'lucide-react';
 
 import SearchConfigurationTab from './configuration/SearchConfigurationTab.tsx';
 import AppearanceSettings from './configuration/AppearanceSettings.tsx';
 import TenantSettingsTab from './configuration/TenantSettingsTab.tsx';
 import NotificationSettingsTab from './configuration/NotificationSettingsTab.tsx';
+import KeysSettingsTab from './configuration/KeysSettingsTab.tsx';
+import IntegrationSourcesPanel from './configuration/IntegrationSourcesPanel.tsx';
+import IntegrationCredentialsPanel from './configuration/IntegrationCredentialsPanel.tsx';
+import { KEYRING_READ } from '../lib/keyring';
+import { INTEGRATION_CREDENTIALS_READ } from '../lib/integrations';
+import { useAuth } from '../hooks/useAuth';
 import { mergeTabs, useSlot } from '../app/slots';
 
-type ConfigSubTab = 'tenant' | 'search' | 'notifications' | 'appearance';
+type ConfigSubTab = 'tenant' | 'search' | 'notifications' | 'integrations' | 'keys' | 'appearance';
 
 interface ConfigurationTabProps {
     currentUser?: any;
-    /** Deep link `config:<tab>:<tenant sub-tab>` (App.tsx). */
+    /**
+     * Deep link `config:<tab>:<sub>` (App.tsx): the tenant tab's sub-tab, or
+     * for `integrations` the credential to open (`config:integrations:<id>`,
+     * an Inbox item's action).
+     */
     initialTab?: string;
     initialTenantSubTab?: string;
 }
@@ -31,6 +43,10 @@ const CONFIG_SUB_TABS: { id: ConfigSubTab; label: string; icon: React.FC<any> }[
     { id: 'tenant', label: 'Tenant', icon: Building2 },
     { id: 'search', label: 'Search Configuration', icon: Search },
     { id: 'notifications', label: 'Notifications', icon: Bell },
+    // Partner integrations: for holders of `integration_credentials:read`.
+    { id: 'integrations', label: 'Integrations', icon: Plug },
+    // The installation keyring: for holders of `keyring:read`.
+    { id: 'keys', label: 'Keys', icon: KeyRound },
     { id: 'appearance', label: 'Appearance', icon: Palette },
 ];
 
@@ -42,7 +58,16 @@ const ConfigurationTab: React.FC<ConfigurationTabProps> = ({
     // A tab is one of this page's own or one contributed to the
     // `settings.tabs` slot (MCP Registry is contributed).
     const slotTabs = useSlot('settings.tabs');
-    const { tabs, contributed } = useMemo(() => mergeTabs(CONFIG_SUB_TABS, slotTabs), [slotTabs]);
+    const { hasPermission } = useAuth();
+    const canReadKeys = hasPermission(KEYRING_READ);
+    const canReadIntegrations = hasPermission(INTEGRATION_CREDENTIALS_READ);
+    const ownTabs = useMemo(
+        () => CONFIG_SUB_TABS.filter((t) => (t.id !== 'keys' || canReadKeys) && (t.id !== 'integrations' || canReadIntegrations)),
+        [canReadKeys, canReadIntegrations],
+    );
+    const { tabs, contributed } = useMemo(() => mergeTabs(ownTabs, slotTabs), [ownTabs, slotTabs]);
+    // A new credential may create a source: the sources panel reads again.
+    const [integrationsVersion, setIntegrationsVersion] = useState(0);
     const [activeTab, setActiveTab] = useState<string>(
         tabs.find((t) => t.id === initialTab)?.id ?? 'tenant',
     );
@@ -92,6 +117,16 @@ const ConfigurationTab: React.FC<ConfigurationTabProps> = ({
             <div className="scroll-region p-6">
                 {activeTab === 'tenant' && <TenantSettingsTab initialSubTab={initialTenantSubTab} />}
                 {activeTab === 'notifications' && <NotificationSettingsTab />}
+                {activeTab === 'keys' && canReadKeys && <KeysSettingsTab />}
+                {activeTab === 'integrations' && canReadIntegrations && (
+                    <div className="space-y-8" data-testid="settings-integrations">
+                        <IntegrationSourcesPanel refreshKey={integrationsVersion} />
+                        <IntegrationCredentialsPanel
+                            focusCredentialId={initialTab === 'integrations' ? initialTenantSubTab : undefined}
+                            onCreated={() => setIntegrationsVersion((n) => n + 1)}
+                        />
+                    </div>
+                )}
                 {contributed.get(activeTab)?.render()}
                 {activeTab === 'search' && (
                     <SearchConfigurationTab />

@@ -12,6 +12,10 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "fn_scan.rs"]
+mod fn_scan;
+pub use fn_scan::functions;
+
 /// Calls that authenticate a caller.
 pub const AUTH: [&str; 3] = [
     "authenticate_request(",
@@ -30,45 +34,6 @@ pub const JUDGED_BY: [&str; 5] = [
     "multimodal_preflight(",
     "extract_media_caller(",
 ];
-
-/// `(name, body)` of each top-level function before the first test module,
-/// without line comments.
-pub fn functions(src: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let lines: Vec<&str> = src.lines().collect();
-    for (i, line) in lines.iter().copied().enumerate() {
-        if line.starts_with("#[cfg(test)]")
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            break;
-        }
-        if line.trim_start().starts_with("//") {
-            continue;
-        }
-        let top_level = !line.starts_with(' ') && !line.starts_with('\t');
-        if top_level && let Some(at) = line.find("fn ") {
-            let prefix = &line[..at];
-            if prefix
-                .split_whitespace()
-                .all(|w| w == "pub" || w.starts_with("pub(") || w == "async")
-            {
-                let name: String = line[at + 3..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                out.push((name, String::new()));
-                continue;
-            }
-        }
-        if let Some((_, body)) = out.last_mut() {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    out
-}
 
 /// The functions of `src` that authenticate and are not judged, as
 /// `file::function`, leaving out the `exempt` ones.
@@ -121,7 +86,7 @@ pub fn files_that_authenticate(root: &Path, dir: &str) -> Vec<String> {
 pub fn check_the_rule() {
     let leaking = r#"
 pub(crate) async fn proxy(state: S, headers: HeaderMap) -> Response {
-    let auth_ctx = match auth::authenticate_request(&headers, t, s, db, v, ip, true).await {
+    let auth_ctx = match auth::authenticate_request(&headers, t, db, v, caller, true).await {
         Ok(ctx) => ctx,
         Err(e) => return refuse(e),
     };

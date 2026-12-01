@@ -72,9 +72,9 @@ const POOLS_FIXTURE = {
             overflow: null,
             saturation: null,
             client_count: null,
-            recyclable: false,
+            recyclable: true,
             most_recent_latency_ms: null,
-            detail: 'Redis client is opened per-call.',
+            detail: 'Each gateway instance holds one Redis connection.',
             observed_at: '2026-06-07T10:00:00Z',
         },
         {
@@ -190,8 +190,10 @@ describe('SystemConnectionsPane', () => {
             // Second call after recycle:
             .mockResolvedValueOnce(POOLS_FIXTURE);
         mockRecyclePool.mockResolvedValueOnce({
+            kind: 'postgres',
             status: 'recycled',
             detail: 'SQLAlchemy engine pool disposed.',
+            acknowledgement: null,
         });
 
         render(<SystemConnectionsPane />);
@@ -223,5 +225,28 @@ describe('SystemConnectionsPane', () => {
             expect(screen.getByTestId('system-connections-error')).toBeDefined(),
         );
         expect(screen.getByText(/Retry/i)).toBeDefined();
+    });
+
+    it('recycles Redis on every gateway instance and says how many reopened their connection', async () => {
+        grant(['system:operate']);
+        mockListPools.mockResolvedValue(POOLS_FIXTURE);
+        mockRecyclePool.mockResolvedValueOnce({
+            kind: 'redis',
+            status: 'partial',
+            detail: '1 of 2 gateway instances reopened their Redis connection.',
+            acknowledgement: {
+                correlationId: 'c-9', outcome: 'partial', replicas: 2, acknowledged: 1, applied: 1,
+                missing: ['core-b'], failed: [], deadlineMs: 5000, answers: [],
+            },
+        });
+        render(<SystemConnectionsPane />);
+        const btn = await screen.findByTestId('system-connections-recycle-redis');
+        expect((btn as HTMLButtonElement).disabled).toBe(false);
+        fireEvent.click(btn);
+        await waitFor(() => expect(mockRecyclePool).toHaveBeenCalledWith({ kind: 'redis' }));
+        const note = await screen.findByTestId('system-connections-recycle-ack-redis');
+        expect(note).toHaveAttribute('data-outcome', 'partial');
+        expect(note).toHaveTextContent('Redis recycle: 1 of 2 live gateway instances applied it');
+        expect(screen.getByTestId('system-connections-recycle-ack-redis-shortfall')).toHaveTextContent('core-b: did not answer within 5 s');
     });
 });

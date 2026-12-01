@@ -66,6 +66,25 @@ class TestAuthSuggestions:
         assert manager._get_service_specific_suggestions("https://other.example") == []
 
     @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.example/?next=api.githubcopilot.com",
+            "https://openai.com.evil.example/mcp",
+            "https://notopenai.com/mcp",
+            "https://evil.example/openai.com/x",
+            "http://[bad",
+        ],
+    )
+    def test_the_hint_follows_the_host_not_a_substring(self, manager, url):
+        """The service is the URL's host (or a subdomain of it), parsed: a
+        name elsewhere in the URL, or a look-alike host, gets no hint
+        (CodeQL py/incomplete-url-substring-sanitization, alerts 28, 29)."""
+        assert manager._get_service_specific_suggestions(url) == []
+
+    def test_the_service_host_itself_is_hinted(self, manager):
+        assert manager._get_service_specific_suggestions("https://OpenAI.com/v1")
+
+    @pytest.mark.parametrize(
         "url,hinted", [("http://localhost:3000/mcp", True), ("http://127.0.0.1:3000", True),
                        ("https://mcp.example/mcp", False), ("http://[bad", False)],
     )

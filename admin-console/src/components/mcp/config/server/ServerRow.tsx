@@ -30,6 +30,8 @@ import { env } from '../../../../env.ts';
 import ServerIcon from './ServerIcon.tsx';
 import EndpointModal from './EndpointModal.tsx';
 import CapabilityViewerDialog from './CapabilityViewerDialog.tsx';
+import type { ToolPricingTable } from '../../../../lib/declaredPrices';
+import type { ToolPricePreview, ToolPriceQuery } from '../../../../lib/gatewayApi/mcpServers';
 import type { Capabilities } from './CapabilityViewerDialog.tsx';
 import { runBackground } from '../../../../lib/asyncSafe';
 import { oauthPairingOf } from '../../../../lib/oauthPairing';
@@ -70,6 +72,8 @@ interface ServerRowProps {
             uploaded_at: string;
             available_sizes?: string[];
         };
+        /** The server's declared prices (stored), or none. */
+        tool_pricing?: ToolPricingTable | null;
     };
     isSelected: boolean;
     loading: boolean;
@@ -80,6 +84,8 @@ interface ServerRowProps {
     onHealthCheck?: (serverId: string) => Promise<void>;
     onRefreshCapabilities?: (serverId: string) => Promise<void>;
     onShowOAuthInfo?: (serverId: string) => void;
+    /** Prices one item of a server under its stored table (the capability viewer's resource reads). */
+    onResolveToolPrice?: (serverId: string, query: ToolPriceQuery) => Promise<ToolPricePreview>;
     gatewayBaseUrl?: string;
 }
 
@@ -94,6 +100,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
                                                  onHealthCheck,
                                                  onRefreshCapabilities,
                                                  onShowOAuthInfo,
+                                                 onResolveToolPrice,
                                                  // The Core Gateway's address: the MCP endpoint is a
                                                  // route of the gateway, not of the Control Plane.
                                                  // ServersTab passes it; this default is for a
@@ -154,6 +161,7 @@ const ServerRow: React.FC<ServerRowProps> = ({
     const getAuthIcon = (authType: string) => {
         switch (authType) {
             case 'oauth':
+            case 'oauth_client_credentials':
                 return <Shield className="w-4 h-4 text-primary-600" />;
             case 'bearer':
                 return <Key className="w-4 h-4 text-primary-600" />;
@@ -520,6 +528,8 @@ const ServerRow: React.FC<ServerRowProps> = ({
                 serverName={server.name}
                 serverId={server.id}
                 capabilities={server.capabilities || null}
+                toolPricing={server.tool_pricing ?? null}
+                resolvePrice={onResolveToolPrice ? (query) => onResolveToolPrice(server.id, query) : undefined}
             />
         </>
     );

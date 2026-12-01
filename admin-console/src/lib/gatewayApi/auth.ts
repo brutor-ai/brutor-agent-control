@@ -4,15 +4,27 @@
  */
 
 /**
- * Sign-in, sign-out and token validation of a console session.
+ * Sign-in, sign-out and the restoring of a console session. The session is
+ * an HttpOnly cookie the Control Plane sets and the page never reads
+ * (./base.ts); a second step's token is a cookie too.
  *
  * A module of the Admin Console's API client. Its methods are
  * installed on `GatewayApiClient` by the module registry (./modules.ts);
  * call them on the client, not on this class.
  */
 
-import { GatewayApiBase, GatewayAPIError, withServerDetail, type PasswordSignIn, type PasswordSignInAnswer } from './base';
+import {
+    forgetSession,
+    GatewayApiBase,
+    GatewayAPIError,
+    holdSession,
+    SessionEndedError,
+    withServerDetail,
+    type PasswordSignIn,
+    type PasswordSignInAnswer,
+} from './base';
 import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import { withProofOfWork } from '../proofOfWork';
 
 /**
  * What starts an enrolment in 2FA: the secret for the authenticator app, as
@@ -30,29 +42,34 @@ export interface TwoFactorEnrollmentSetup {
  * model, so the contract types each answer `unknown`.
  */
 export interface TwoFactorLoginSession {
-    token?: string;
+    /** The session's CSRF token; the session itself is the cookie the answer set. */
+    csrf_token?: string;
+    session_expires_at?: string;
     [key: string]: unknown;
 }
 export interface TwoFactorStatus {
     enabled: boolean;
     verified_at?: string;
+    /** How many of the administrator's recovery codes are still unused. */
+    recovery_codes_remaining?: number;
 }
 export interface TwoFactorSetupSecret {
     qr_code: string;
     secret: string;
 }
-export interface TwoFactorBackupCodes {
-    backup_codes?: string[];
+/** Recovery codes: each signs in once in place of a code; returned this once, stored hashed. */
+export interface TwoFactorRecoveryCodes {
+    recovery_codes?: string[];
 }
 
 /**
  * What ends an enrolment at sign-in: the response of a tenant admin's
- * password sign-in, plus the backup codes, which are returned this once.
+ * password sign-in, plus the recovery codes, which are returned this once.
  */
 export interface TwoFactorEnrollmentSession {
-    access_token: string;
-    token_type?: string;
-    expires_in?: number;
+    /** The session's CSRF token; the session itself is the cookie the answer set. */
+    csrf_token?: string;
+    session_expires_at?: string;
     admin_type?: string;
     admin: Record<string, unknown>;
     tenant_id?: string;
@@ -61,7 +78,7 @@ export interface TwoFactorEnrollmentSession {
     trial_ends_at?: string | null;
     suspended?: boolean;
     suspension_reason?: string | null;
-    backup_codes: string[];
+    recovery_codes: string[];
 }
 
 export class AuthApi extends GatewayApiBase {
@@ -84,23 +101,26 @@ export class AuthApi extends GatewayApiBase {
         tenant_id?: string;
     }): Promise<PasswordSignIn> {
         try {
-            const requestBody: Record<string, string> = {
+            const requestBody = {
                 username: credentials.username,
                 password: credentials.password,
+                ...(credentials.tenant_id ? { tenant_id: credentials.tenant_id } : {}),
             };
-            if (credentials.tenant_id) {
-                requestBody.tenant_id = credentials.tenant_id;
-            }
-            // Clear any expired token before login — the login endpoint
-            // doesn't require auth, and an expired token would cause the
-            // pre-request check to throw TokenExpiredError.
-            this.clearAuthToken();
+            // A sign-in starts no matter what was held before.
+            forgetSession();
 
-            const response = await this.request<PasswordSignInAnswer>('/v1/admin/users/tenant/login', {
-                method: 'POST',
-                body: JSON.stringify(requestBody),
+            // After too many failed sign-ins of the account the answer is a
+            // challenge (428), answered and sent again (`proofOfWork.ts`).
+            const response = await withProofOfWork((proof) => {
+                const body = (proof ? { ...requestBody, proof_of_work: proof } : requestBody) satisfies ApiRequestBody<'/v1/admin/users/tenant/login', 'post'>;
+                return this.request<PasswordSignInAnswer>('/v1/admin/users/tenant/login', {
+                    method: 'POST',
+                    body: JSON.stringify(body),
+                });
             });
-            return this.acceptPasswordSignIn(response, 'tenant');
+            const signedIn = this.acceptPasswordSignIn(response, 'tenant');
+            await this.confirmSessionKept();
+            return signedIn;
         } catch (error) {
             this.errorReporter(error, {
                 operation: 'tenant_admin_login',
@@ -114,15 +134,15 @@ export class AuthApi extends GatewayApiBase {
 
     /**
      * Enrolment at sign-in, first step: have the control plane generate a
-     * TOTP secret for the admin the temp token names. There is no session
-     * yet, so any stored token is cleared first, as `login` does.
+     * TOTP secret for the admin the second-step cookie names. There is no
+     * session yet.
      */
-    async startTwoFactorEnrollment(tempToken: string): Promise<TwoFactorEnrollmentSetup> {
-        this.clearAuthToken();
+    async startTwoFactorEnrollment(): Promise<TwoFactorEnrollmentSetup> {
+        forgetSession();
         try {
             return await this.request<TwoFactorEnrollmentSetup>('/v1/admin/users/login/2fa/enroll/setup', {
                 method: 'POST',
-                body: JSON.stringify({ temp_token: tempToken }),
+                body: JSON.stringify({} satisfies ApiRequestBody<'/v1/admin/users/login/2fa/enroll/setup', 'post'>),
             });
         } catch (error) {
             throw withServerDetail(error);
@@ -131,35 +151,42 @@ export class AuthApi extends GatewayApiBase {
 
     /**
      * Enrolment at sign-in, second step: verify a code from the
-     * authenticator app. Returns the session and the backup codes. The
-     * session is NOT installed here: the caller shows the backup codes
-     * first (they are returned once) and then hands the response to
+     * authenticator app. The answer sets the session cookie and carries the
+     * recovery codes; the session is held here, and the caller shows the
+     * recovery codes (they are returned once) before it hands the answer to
      * `complete2FALogin`.
      */
-    async completeTwoFactorEnrollment(tempToken: string, code: string): Promise<TwoFactorEnrollmentSession> {
-        this.clearAuthToken();
+    async completeTwoFactorEnrollment(code: string): Promise<TwoFactorEnrollmentSession> {
+        forgetSession();
         try {
-            return await this.request<TwoFactorEnrollmentSession>('/v1/admin/users/login/2fa/enroll/verify', {
+            const answer = await this.request<TwoFactorEnrollmentSession>('/v1/admin/users/login/2fa/enroll/verify', {
                 method: 'POST',
-                body: JSON.stringify({ temp_token: tempToken, code }),
+                body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/login/2fa/enroll/verify', 'post'>),
             });
+            this.holdAnsweredSession(answer);
+            await this.confirmSessionKept();
+            return answer;
         } catch (error) {
             throw withServerDetail(error);
         }
     }
 
     /**
-     * The second step of a sign-in with a second factor: the temporary token
-     * of the password step and a code. Answers with the session, which the
-     * caller hands to `complete2FALogin`. A refusal is thrown as it came:
-     * the form reads an account lock from it.
+     * The second step of a sign-in with a second factor: a code (the
+     * second step's token is the cookie the password step set). The answer
+     * sets the session cookie; the session is held here, and the caller
+     * hands the answer to `complete2FALogin`. A refusal is thrown as it
+     * came: the form reads an account lock from it.
      * POST /v1/admin/users/login/2fa
      */
-    async completeTwoFactorLogin(tempToken: string, code: string): Promise<TwoFactorLoginSession> {
-        return this.request<TwoFactorLoginSession>('/v1/admin/users/login/2fa', {
+    async completeTwoFactorLogin(code: string): Promise<TwoFactorLoginSession> {
+        const answer = await this.request<TwoFactorLoginSession>('/v1/admin/users/login/2fa', {
             method: 'POST',
-            body: JSON.stringify({ temp_token: tempToken, code } satisfies ApiRequestBody<'/v1/admin/users/login/2fa', 'post'>),
+            body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/login/2fa', 'post'>),
         });
+        this.holdAnsweredSession(answer);
+        await this.confirmSessionKept();
+        return answer;
     }
 
     /**
@@ -180,13 +207,26 @@ export class AuthApi extends GatewayApiBase {
 
     /**
      * Verify a code from the authenticator app and switch the second factor
-     * on. Answers with the backup codes, which are returned this once.
+     * on. Answers with the recovery codes, which are returned this once.
      * POST /v1/admin/users/me/2fa/verify
      */
-    async verifyTwoFactorSetup(code: string): Promise<TwoFactorBackupCodes> {
-        return this.request<TwoFactorBackupCodes>('/v1/admin/users/me/2fa/verify', {
+    async verifyTwoFactorSetup(code: string): Promise<TwoFactorRecoveryCodes> {
+        return this.request<TwoFactorRecoveryCodes>('/v1/admin/users/me/2fa/verify', {
             method: 'POST',
             body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/me/2fa/verify', 'post'>),
+        });
+    }
+
+    /**
+     * Replace the signed-in administrator's recovery codes with new ones (the
+     * old ones, used or not, stop working). Takes a current code from the
+     * authenticator app. Answers with the new codes, returned this once.
+     * POST /v1/admin/users/me/2fa/recovery-codes
+     */
+    async regenerateRecoveryCodes(code: string): Promise<TwoFactorRecoveryCodes> {
+        return this.request<TwoFactorRecoveryCodes>('/v1/admin/users/me/2fa/recovery-codes', {
+            method: 'POST',
+            body: JSON.stringify({ code } satisfies ApiRequestBody<'/v1/admin/users/me/2fa/recovery-codes', 'post'>),
         });
     }
 
@@ -216,43 +256,49 @@ export class AuthApi extends GatewayApiBase {
     }
 
     /**
-     * Logout from the gateway
+     * Sign out: the Control Plane ends the session and expires its cookies.
+     * The held session is forgotten whatever the answer.
      */
     async logout(): Promise<void> {
         try {
-            // The unified logout endpoint.
             await this.request('/v1/admin/users/logout', { method: 'POST' });
         } catch (error) {
-            this.errorReporter(error, { operation: 'logout', resource: 'auth' });
-            // Continue with cleanup even if server logout fails
+            if (!(error instanceof SessionEndedError)) {
+                this.errorReporter(error, { operation: 'logout', resource: 'auth' });
+            }
         } finally {
-            this.clearAuthToken();
+            forgetSession();
         }
     }
 
     /**
-     * Validate current authentication token
+     * The session the browser holds, if any: `GET /v1/admin/session` (its
+     * CSRF token and end, which are held from here on) and the administrator
+     * it is of (`GET /v1/admin/users/me`). `{ valid: false }` when there is
+     * none or it has ended.
      */
-    async validateToken(): Promise<{ valid: boolean; user?: any }> {
+    async restoreSession(): Promise<{ valid: boolean; user?: any; admin_type?: string; tenant_id?: string | null }> {
         try {
-            // The session's own user: /v1/admin/users/me.
-            const user = await this.request('/v1/admin/users/me', {
-                method: 'GET'
-            });
-
-            return {
-                valid: true,
-                user: user
-            };
-        } catch (error) {
-            // If we get a 401, token is invalid
-            if (error instanceof GatewayAPIError && error.status === 401) {
-                return {
-                    valid: false
-                };
+            const session = await this.request<{
+                admin_type: string;
+                tenant_id?: string | null;
+                expires_at?: string | null;
+                csrf_token?: string | null;
+            }>('/v1/admin/session', { method: 'GET', retries: 0 });
+            if (!session.csrf_token) {
+                // A session presented as a bearer token: not this browser's.
+                forgetSession();
+                return { valid: false };
             }
-
-            this.errorReporter(error, { operation: 'validate_token', resource: 'auth' });
+            holdSession(session.csrf_token, session.expires_at ?? null);
+            const user = await this.request('/v1/admin/users/me', { method: 'GET' });
+            return { valid: true, user, admin_type: session.admin_type, tenant_id: session.tenant_id ?? null };
+        } catch (error) {
+            if (error instanceof SessionEndedError || (error instanceof GatewayAPIError && error.status === 401)) {
+                forgetSession();
+                return { valid: false };
+            }
+            this.errorReporter(error, { operation: 'restore_session', resource: 'auth' });
             throw error;
         }
     }

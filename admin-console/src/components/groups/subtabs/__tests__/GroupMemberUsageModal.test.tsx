@@ -131,6 +131,27 @@ describe('GroupMemberUsageModal', () => {
         expect(screen.getByText('1 req · 3.5s out')).toBeInTheDocument();
     });
 
+    it('says it is a top 8 with the total when a list is longer than the eight rows it shows', async () => {
+        const many = <T,>(n: number, make: (i: number) => T): T[] => Array.from({ length: n }, (_, i) => make(i));
+        gateway.fetchGroupUsage.mockResolvedValue({
+            ...USAGE,
+            llm: { ...USAGE.llm, top_models: many(11, (i) => ({ model_name: `m${i}`, provider: 'p', request_count: 1, total_tokens: 1, total_cost: 0 })) },
+            mcp: { ...USAGE.mcp, top_tools: many(9, (i) => ({ tool_name: `t${i}`, server_name: 's', call_count: 1, error_count: 0 })) },
+            a2a: { ...USAGE.a2a, top_cards: many(10, (i) => ({ card_id: `c${i}`, card_name: `card${i}`, request_count: 1, error_count: 0 })) },
+        });
+        renderModal();
+        expect(await screen.findByText('Top 8 of 11 models')).toBeInTheDocument();
+        expect(screen.getByText('Top 8 of 9 tools')).toBeInTheDocument();
+        expect(screen.getByText('Top 8 of 10 agent cards')).toBeInTheDocument();
+        expect(screen.queryByText('m8')).not.toBeInTheDocument();
+    });
+
+    it('says nothing about a top 8 when every row is shown', async () => {
+        renderModal();
+        await screen.findByText('gpt-5');
+        expect(screen.queryByText(/^Top 8 of/)).not.toBeInTheDocument();
+    });
+
     it('hides a surface with no activity', async () => {
         gateway.fetchGroupUsage.mockResolvedValue({
             ...USAGE,

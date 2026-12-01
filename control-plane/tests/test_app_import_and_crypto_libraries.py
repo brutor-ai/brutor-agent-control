@@ -57,7 +57,6 @@ def _probe_app_import() -> dict:
         # Match the env vars `conftest.py` sets so app.app can construct
         # without the operator-needed configuration nags.
         "DATABASE_URL": "postgresql://test:test@127.0.0.1:1/test_brutor",
-        "JWT_SECRET": "test-jwt-secret-not-for-production",
         "ENCRYPTION_KEY": "a" * 44 + "=",
         # Ensure the child Python can find our `app/` package.
         "PYTHONPATH": str(Path(__file__).resolve().parents[1]),

@@ -17,7 +17,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -106,18 +105,19 @@ class TestSettings:
 class TestRotate:
     def test_refused_while_per_tenant_key_is_off(self, harness, monkeypatch):
         called = []
-        monkeypatch.setattr(core_client, "rotate_key", lambda t: called.append(t) or {})
+        monkeypatch.setattr(core_client, "rotate_key", lambda t, **kw: called.append(t) or {})
         r = harness.client.post(ROTATE, headers=harness.headers())
         assert r.status_code == 409
-        assert r.json()["detail"]["error"] == "per_tenant_key_disabled"
+        assert r.json()["detail"]["code"] == "per_tenant_key_disabled"
         assert called == []
 
     def test_rotates_through_the_core(self, harness, monkeypatch):
         harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
         called = []
 
-        def fake(tenant_id):
+        def fake(tenant_id, **kw):
             called.append(tenant_id)
+            assert kw == {"key_ref": None, "algorithm": None}
             return {
                 "kid": "ab" * 32,
                 "previous_kid": "cd" * 32,
@@ -143,11 +143,69 @@ class TestRotate:
             ("core_unreachable", 502),
             ("core_error", 502),
             ("invalid_record", 422),
+            ("evidence_key_in_use", 409),
+            ("invalid_request", 422),
+            ("key_backend_error", 502),
         ],
     )
     def test_core_errors_map_to_http(self, harness, monkeypatch, code, status):
         harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
-        monkeypatch.setattr(core_client, "rotate_key", lambda t: {"error": code, "detail": "why"})
+        monkeypatch.setattr(core_client, "rotate_key", lambda t, **kw: {"error": code, "detail": "why"})
         r = harness.client.post(ROTATE, headers=harness.headers())
         assert r.status_code == status
-        assert r.json()["detail"] == {"error": code, "detail": "why"}
+        assert r.json()["detail"] == {"code": code, "message": "why"}
+
+
+class TestRotateKeyChoice:
+    """The body names the new key's algorithm, or a key on the operator's key
+    backend; a tenant administrator of a multi-tenant installation may not
+    name one (the key is the operator's to give)."""
+
+    def _fake(self, calls):
+        def fake(tenant_id, **kw):
+            calls.append((tenant_id, kw))
+            return {"kid": "ab" * 32, "previous_kid": "cd" * 32, "tenant_id": tenant_id,
+                    "rotation_record_id": "ef" * 32, "custody": "referenced", "algorithm": "ES256",
+                    "previous_key_disabled": None}
+        return fake
+
+    def test_the_algorithm_passes_to_the_core(self, harness, monkeypatch):
+        harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
+        calls = []
+        monkeypatch.setattr(core_client, "rotate_key", self._fake(calls))
+        r = harness.client.post(ROTATE, json={"algorithm": "ES256"}, headers=harness.headers())
+        assert r.status_code == 200, r.text
+        assert calls == [(TENANT, {"key_ref": None, "algorithm": "ES256"})]
+        assert r.json()["custody"] == "referenced" and r.json()["algorithm"] == "ES256"
+
+    def test_an_unknown_algorithm_or_member_is_refused(self, harness, monkeypatch):
+        harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
+        calls = []
+        monkeypatch.setattr(core_client, "rotate_key", self._fake(calls))
+        for body in ({"algorithm": "RS256"}, {"seed": "00"}):
+            r = harness.client.post(ROTATE, json=body, headers=harness.headers())
+            assert r.status_code == 422, (body, r.text)
+        assert calls == []
+
+    def test_a_tenant_administrator_names_no_backend_key(self, harness, monkeypatch):
+        from app.api.v1.endpoints.admin import evidence as ep
+
+        harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
+        calls = []
+        monkeypatch.setattr(core_client, "rotate_key", self._fake(calls))
+        monkeypatch.setattr(ep, "composed_edition", lambda: "enterprise")
+        r = harness.client.post(ROTATE, json={"key_ref": "arn:aws:kms:eu-west-1:1:key/x"}, headers=harness.headers())
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["code"] == "key_ref_platform_only"
+        assert calls == []
+
+    def test_the_community_tenant_administrator_runs_the_installation(self, harness, monkeypatch):
+        from app.api.v1.endpoints.admin import evidence as ep
+
+        harness.client.put(SETTINGS, json={"per_tenant_key": True}, headers=harness.headers())
+        calls = []
+        monkeypatch.setattr(core_client, "rotate_key", self._fake(calls))
+        monkeypatch.setattr(ep, "composed_edition", lambda: "community")
+        r = harness.client.post(ROTATE, json={"key_ref": "pkcs11:token=t;object=k"}, headers=harness.headers())
+        assert r.status_code == 200, r.text
+        assert calls[0][1]["key_ref"] == "pkcs11:token=t;object=k"

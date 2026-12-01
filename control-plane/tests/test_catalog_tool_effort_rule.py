@@ -16,9 +16,10 @@ name: the `gpt-6-sol` and `gpt-6-luna` rows and the three `azure/gpt-5.6-*`
 rows.
 
 Held three ways: the seed against the list written here; the list against the
-gateway's rule, read from its source; the list against the notes, when
-`BRUTOR_EDITION_RECORDS_DIR` names the edition records directory (the notes
-are in it, and nowhere else is looked at).
+gateway's rule, read from its source; the list against the notes, in the
+edition records directory (`release/edition-records/` of the repository, or
+where `BRUTOR_EDITION_RECORDS_DIR` says; the notes are in it, and nowhere else
+is looked at).
 """
 
 from __future__ import annotations
@@ -30,8 +31,6 @@ from pathlib import Path
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.database.init_llms import get_default_llm_configurations
@@ -55,8 +54,8 @@ NOTES_NAME = "model-catalog-changes-2026-11-11.md"
 
 def _notes() -> Path:
     """The catalog change notes, in the edition records directory. Skipped
-    without `BRUTOR_EDITION_RECORDS_DIR`; a failure when it is set and the
-    notes are not in it."""
+    where there is none (the public repository); a failure when there is one
+    and the notes are not in it."""
     return edition_record(NOTES_NAME)
 
 
@@ -170,8 +169,8 @@ def test_the_list_is_the_one_the_catalog_notes_give():
 
 
 def test_the_notes_are_read_from_the_records_directory_alone(tmp_path, monkeypatch):
-    """Only `BRUTOR_EDITION_RECORDS_DIR` says where the notes are: notes in
-    the directory that holds it are not read, and their absence fails."""
+    """Given, `BRUTOR_EDITION_RECORDS_DIR` alone says where the notes are:
+    notes in the directory that holds it are not read, and their absence fails."""
     records = tmp_path / "records"
     records.mkdir()
     (tmp_path / NOTES_NAME).write_text("| new | — | add `x` | elsewhere\n", encoding="utf-8")

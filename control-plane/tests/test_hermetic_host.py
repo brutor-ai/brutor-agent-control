@@ -153,6 +153,15 @@ def _since(mark: int) -> list:
     return [(kind, destination, verdict) for _test, kind, destination, verdict in hermetic.NETWORK_CALLS[mark:]]
 
 
+def test_the_session_names_no_redis_of_this_machine():
+    # The rate limiter and the sign-in counters make their store from
+    # `REDIS_URL`; a developer's shell (or a gate script) that sets it would
+    # hand them a Redis the suite did not start. The suite's own Redis is the
+    # throwaway one `TEST_REDIS_URL` names.
+    assert "REDIS_URL" not in os.environ
+    assert "REDIS_URL" in hermetic.REMOVED_SERVICE_ENV
+
+
 def test_the_gateway_of_the_session_is_a_port_nothing_listens_on():
     from app.constants.proxy import DEFAULT_PROXY_INTERNAL_URL, proxy_internal_url
 
@@ -216,14 +225,21 @@ def test_an_http_client_of_the_product_is_stopped_before_anything_is_sent(expect
 def test_a_port_of_this_machine_the_suite_did_not_start_is_refused(expected_violations):
     mark = len(hermetic.NETWORK_CALLS)
     # A gateway, a control plane, a database, a Redis a developer may run.
-    for port in (8100, 5050, 5432, 6379):
+    # The run's own test database may listen on one of them (CI's Postgres
+    # service is on 5432): that port is the one the suite does reach
+    # (test_the_test_database_of_a_run_is_reachable_and_only_on_this_machine),
+    # and every other one is refused.
+    test_database = hermetic._test_database_endpoints()
+    ports = [port for port in (8100, 5050, 5432, 6379) if port not in test_database]
+    assert {8100, 5050, 6379} <= set(ports)
+    for port in ports:
         for host in ("127.0.0.1", "::1", "localhost"):
             family = socket.AF_INET6 if host == "::1" else socket.AF_INET
             with socket.socket(family, socket.SOCK_STREAM) as sock:
                 with pytest.raises(hermetic.HermeticViolation, match="the suite did not start"):
                     sock.connect((host, port))
-    assert len(_since(mark)) == 12 and {verdict for _k, _d, verdict in _since(mark)} == {"refused"}
-    assert len(expected_violations) >= 12
+    assert len(_since(mark)) == 3 * len(ports) and {verdict for _k, _d, verdict in _since(mark)} == {"refused"}
+    assert len(expected_violations) >= 3 * len(ports)
     # A port nothing listens on is the machine's to refuse, at once.
     mark = len(hermetic.NETWORK_CALLS)
     for port in sorted(hermetic.DEAD_PORTS):
@@ -283,10 +299,32 @@ def test_listed_code_may_reach_a_loopback_server_and_other_code_may_not(expected
         )
 
 
+# The opt-ins of the Enterprise suite. The table is the same in every
+# checkout; whether each of these files is there is asserted by the
+# Enterprise suite (`enterprise/tests/test_hermetic_deployment_routes.py`),
+# since this tree may be the public one, which has no `enterprise/`.
+ENTERPRISE_LOOPBACK_OPT_IN = {
+    "enterprise/tests/test_deployer_rules.py",
+    "enterprise/tests/test_portal_end_user_security.py",
+}
+
+
 def test_the_code_that_may_reach_a_loopback_server_is_this():
-    assert set(hermetic.LOOPBACK_OPT_IN) == {"tests/live/", "tests/test_outbound_http.py"}
+    community = {
+        "tests/live/", "tests/test_outbound_http.py", "tests/test_rate_limit.py", "tests/test_extra_ca.py",
+        "tests/test_first_party_tls.py", "tests/test_egress_proxy_live.py", "tests/egress_proxy_stub.py",
+        "tests/test_cost_rollup_watermark_redis.py",
+        "tests/test_integration_abuse_controls.py",
+        "tests/test_keyring_providers.py", "tests/test_keyring_providers_emulated.py",
+    }
+    assert set(hermetic.LOOPBACK_OPT_IN) == community | ENTERPRISE_LOOPBACK_OPT_IN
     for entry, reason in hermetic.LOOPBACK_OPT_IN.items():
-        assert (REPO / entry).exists() and len(reason) > 40, entry
+        assert len(reason) > 40, entry
+    for entry in community:
+        assert (REPO / entry).exists(), entry
+    # An Enterprise entry is a test file of the Enterprise suite, nothing wider.
+    for entry in ENTERPRISE_LOOPBACK_OPT_IN:
+        assert entry.startswith("enterprise/tests/test_") and entry.endswith(".py"), entry
     # What the live suites are deselected by: a plain run does not run them.
     assert "-m 'not live_api and not live_e2e'" in (REPO / "pyproject.toml").read_text(encoding="utf-8")
 

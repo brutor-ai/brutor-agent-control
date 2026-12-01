@@ -107,18 +107,15 @@ class TestTheFullComposition:
 
 
     # -- health --------------------------------------------------------------
-    # The endpoint's detailed branch (components, tenant context) does not
-    # run today: it calls `get_current_admin(request, db)` as a plain
-    # function, which raises, and the exception is swallowed. So what is
-    # held here is what a caller gets: the same
-    # healthy answer whoever asks. The branch's system-administrator probe is
-    # behind the registry all the same.
-    @pytest.mark.parametrize("caller", [*sorted(PRINCIPALS.names()), "anonymous"])  # every registered principal
+    # The endpoint answers the status only: the same healthy answer
+    # whoever asks, signed in or not, and nothing of a tenant.
+    @pytest.mark.parametrize("caller", [*sorted(n for n in PRINCIPALS.names() if PRINCIPALS.get(n).find_admin), "anonymous"])  # every principal with administrator rows
     def test_health_answers_whoever_asks(self, h, caller):
         headers = {"system": h.sys_headers, "tenant": h.headers, "anonymous": dict}[caller]()
         r = h.client.get("/v1/health", headers=headers)
         assert r.status_code == 200
         assert r.json()["status"] == "healthy"
+        assert "components" not in r.json() and "tenant_context" not in r.json()
 
     # -- audit export --------------------------------------------------------
     def _seed_trails(self, h):
@@ -164,6 +161,6 @@ class TestTheCommunityComposition:
         from app.composition.principals import PRINCIPALS
 
         with community_composition():
-            assert [p.name for p in PRINCIPALS.specs()] == ["tenant"]
+            assert [p.name for p in PRINCIPALS.specs()] == ["tenant", "service_account", "integration"]
             assert PRINCIPALS.get("tenant").audit_log_model is None
             assert PRINCIPALS.get("system") is None

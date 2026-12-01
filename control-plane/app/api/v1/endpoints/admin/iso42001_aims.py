@@ -13,7 +13,8 @@ from __future__ import annotations
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import (
@@ -37,7 +38,7 @@ from app.services.iso42001_service import Iso42001Error
 from app.core.admin_user.dependencies import resolve_tenant_id as _resolve_tenant_id
 
 
-class CoverageUpdate(BaseModel):
+class CoverageUpdate(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     status: str

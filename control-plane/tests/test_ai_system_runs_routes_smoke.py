@@ -18,7 +18,6 @@ import re
 from tests.pg_test_url import pg_test_url
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -85,7 +84,7 @@ AGENT = "agent-1"
 #: `report_id` names no snapshot (and `version` no contract): a 404 is an
 #: answer, a 500 is not.
 PATH_VALUES = {"ai_system_id": SYS, "system_id": SVC, "run_id": RUN, "report_id": "asr-none",
-               "agent_id": AGENT, "version": "1"}
+               "agent_id": AGENT, "version": "1", "suite_id": "rps-none"}
 EXT_CARD = "card-smoke-ext"
 
 
@@ -164,11 +163,10 @@ def harness(database_url):
             id=RUN, tenant_id=TENANT, root_task_id=ROOT, ai_system_id=SYS,
             started_at=now - timedelta(minutes=2), ended_at=now, duration_ms=120_000,
             awaiting_human_ms=90_000, active_duration_ms=30_000,
-            terminal_state="completed", finalized_by="explicit", is_replay=False,
-            actor_type="agent_identity", actor_id=AGENT, agent_id=AGENT,
+            terminal_state="completed", finalized_by="explicit", actor_type="agent_identity", actor_id=AGENT, agent_id=AGENT,
             agent_impl_name="smoke-agent", agent_impl_version="2.0.0",
             agent_impl_build="sha256:" + "e" * 64, agent_impl_trust="verified",
-            implementation_fingerprint="sha256:" + "f" * 64, client_label="python-httpx",
+            implementation_fingerprints={"instructions": ["sha256:" + "f" * 64]}, client_label="python-httpx",
             action_count=9, step_count=3, turn_count=3, turn_attribution="client_asserted",
             llm_call_count=3, tool_call_count=4, skill_call_count=1, a2a_call_count=1,
             max_delegation_depth=1, distinct_tools=4, total_tokens=4200,
@@ -359,7 +357,7 @@ def test_agent_implementation_fields_reach_the_console(harness):
         assert (body["agent_impl_name"], body["agent_impl_version"], body["agent_impl_trust"]) == (
             "smoke-agent", "2.0.0", "verified")
         assert body["agent_impl_build"] == "sha256:" + "e" * 64
-        assert body["implementation_fingerprint"] == "sha256:" + "f" * 64
+        assert body["implementation_fingerprints"] == {"instructions": ["sha256:" + "f" * 64]}
         # The normalised client label is on the LIST row as well as the detail.
         assert body["client_label"] == "python-httpx"
     identity = get(f"/v1/admin/agent-identities/{AGENT}").json()

@@ -1,0 +1,94 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+# Pinned: the release build is byte-for-byte reproducible (build-requirements.in).
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brutor-agent-auth"
+version = "0.2.0"
+description = "Workload identity for agents calling Brutor Agent Control: a short-lived token from the platform the agent runs on, bound to a key (DPoP) or presented over mutual TLS"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Brutor AI Ltd." }]
+keywords = ["workload identity", "spiffe", "oauth", "token exchange", "agents", "dpop", "mtls"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+# No runtime dependency: HTTP is the standard library's urllib.
+dependencies = []
+
+[project.optional-dependencies]
+# py-spiffe, for the SPIFFE Workload API (the JWT-SVID, and the X.509-SVID of mtls=True).
+spiffe = ["spiffe>=0.4,<0.5"]
+# botocore, for the default AWS credential chain and SigV4 signing.
+aws = ["botocore>=1.34,<2"]
+# cryptography, for proof of possession: the DPoP key pair and its proofs (dpop=True).
+pop = ["cryptography>=42,<51"]
+
+[project.urls]
+Documentation = "https://docs.brutor.ai/build-an-agent/identity/sdk-python/"
+Source = "https://github.com/brutor-ai/brutor-agent-control/tree/main/sdk/python/brutor-agent-auth"
+
+[tool.hatch.build.targets.wheel]
+# `brutor` is a namespace package: there is no brutor/__init__.py.
+packages = ["src/brutor"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/brutor", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "pyproject.toml"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF", "PT", "C4", "PL"]
+ignore = [
+    "PLR0913",  # WorkloadAuth takes its documented keyword arguments
+    "PLR2004",  # status codes and seconds read better as numbers
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["brutor"]
+known-local-folder = ["conftest"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S310", "PLR0917", "PLC0415"]
+"scripts/**" = ["S603", "T201"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+explicit_package_bases = true
+namespace_packages = true
+
+[[tool.mypy.overrides]]
+# The optional extras: botocore ships no type information; py-spiffe does, and is checked when installed.
+module = ["botocore", "botocore.*", "spiffe", "spiffe.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-ra --strict-markers --cov=brutor.auth --cov-report=term-missing --cov-fail-under=95"
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true

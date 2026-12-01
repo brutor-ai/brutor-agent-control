@@ -72,6 +72,13 @@ const ENTERPRISE_NOT_THE_LLM_PATH: &[&str] = &[
     "enterprise/src/routes.rs",
     "enterprise/src/portal.rs",
     "enterprise/src/portal_session.rs",
+    // The Portal's browser-session layer: it wraps only the `/v1/portal/*`
+    // routes, makes no model call, and its refusals (a missing CSRF token,
+    // an unlisted origin, a session it cannot check) come before sign-in.
+    "enterprise/src/portal_browser_session.rs",
+    // Portal sign-in backoff, proof of work and rate limits, with no model
+    // call: its refusals come before any sign-in, never on the LLM path.
+    "enterprise/src/portal_sign_in_guard.rs",
     "enterprise/src/system_admin.rs",
     "enterprise/src/licence.rs",
     "enterprise/src/main.rs",
@@ -126,6 +133,9 @@ struct Allowed {
     /// When set, the enclosing function must also contain this — the thing
     /// that actually writes the evidence the exemption relies on.
     requires: Option<&'static str>,
+    /// When set, only a construction whose own source line is exactly this
+    /// (trimmed) is covered: one site, not its neighbours in the statement.
+    line_is: Option<&'static str>,
     #[allow(dead_code)]
     why: &'static str,
 }
@@ -137,6 +147,7 @@ const ALLOWED: &[Allowed] = &[
         func: "usage_limit_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "429 body builder; every call sits inside refuse()",
     },
     Allowed {
@@ -144,6 +155,7 @@ const ALLOWED: &[Allowed] = &[
         func: "anthropic_usage_limit_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "Anthropic-shaped 429 body builder",
     },
     Allowed {
@@ -151,6 +163,7 @@ const ALLOWED: &[Allowed] = &[
         func: "llm_rate_limit_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "rate-limit 429 body builder",
     },
     Allowed {
@@ -158,6 +171,7 @@ const ALLOWED: &[Allowed] = &[
         func: "guardrail_violation_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "guardrail 403 body builder; every call sits inside \
               record_guardrail_block(), which refuses through refuse_with()",
     },
@@ -166,6 +180,7 @@ const ALLOWED: &[Allowed] = &[
         func: "anthropic_guardrail_violation_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "Anthropic-shaped guardrail 403 body builder",
     },
     Allowed {
@@ -173,6 +188,7 @@ const ALLOWED: &[Allowed] = &[
         func: "gemini_guardrail_violation_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "Gemini-shaped guardrail 403 body builder",
     },
     Allowed {
@@ -180,15 +196,31 @@ const ALLOWED: &[Allowed] = &[
         func: "gate_rejection_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "resilience-gate body builder; 429s reach it through refuse()",
     },
     Allowed {
         file: "src/services/llm_resilience.rs",
-        func: "gate_dispatch",
+        func: "concurrency_rejection",
         marker: Some("ConcurrencySaturated"),
         requires: None,
-        why: "constructs the rejection VALUE; the multimodal gate records it \
-              through refuse(), the router maps it to ConcurrencyLimitReached",
+        line_is: None,
+        why: "constructs the rejection VALUE for gate_dispatch and acquire_concurrency; the \
+              multimodal gate and acquire_concurrency record it through refuse(), the router \
+              maps it to ConcurrencyLimitReached",
+    },
+    // --- The model list: what a caller may call, not a refused call. -----
+    Allowed {
+        file: "src/services/llm_preflight.rs",
+        func: "callable_models",
+        marker: None,
+        requires: None,
+        line_is: None,
+        why: "the model list's and a model's retrieval's answer: listing calls no model and \
+              writes no row of its own, so its refusals (the Models switch, an unreadable \
+              grant, a group the caller is not a member of) write none either; the call \
+              each one stands for is refused through refuse() by run_preflight and \
+              enforce_actor_planes",
     },
     // --- Downstream classification: the router's error, the surface's row.
     Allowed {
@@ -196,6 +228,7 @@ const ALLOWED: &[Allowed] = &[
         func: "chat_completions",
         marker: Some("LlmRouterError::"),
         requires: Some("router_limit_subtype("),
+        line_is: None,
         why: "maps a router error to the client status; the surface's error \
               row carries router_limit_subtype for the gateway's own limits",
     },
@@ -204,6 +237,7 @@ const ALLOWED: &[Allowed] = &[
         func: "router_error_response",
         marker: None,
         requires: None,
+        line_is: None,
         why: "maps a router error to the client status; its callers write the \
               row with router_limit_subtype",
     },
@@ -212,8 +246,20 @@ const ALLOWED: &[Allowed] = &[
         func: "messages",
         marker: Some("LlmRouterError::"),
         requires: Some("router_limit_subtype("),
+        line_is: None,
         why: "maps a router error to the client status; the error row carries \
               router_limit_subtype",
+    },
+    // --- Recorded elsewhere: the status a row stores, not a response. ----
+    Allowed {
+        file: "enterprise/src/runtime_hooks/evidence.rs",
+        func: "status",
+        marker: None,
+        requires: None,
+        line_is: Some("Outcome::Refused(_) => StatusCode::FORBIDDEN,"),
+        why: "the status a runtime hook decision's evidence row stores for a refused point; \
+              the host is answered 200 with the deny in the decision body, and the row is \
+              the refusal's evidence (written by the evidence writer of this module)",
     },
 ];
 
@@ -454,6 +500,8 @@ struct Site {
     func: String,
     needle: &'static str,
     statement: String,
+    /// The construction's own source line, trimmed.
+    source_line: String,
 }
 
 /// Every 403/429 construction in `src` that does not go through `refuse`.
@@ -464,6 +512,9 @@ fn unrefused(file: &str, raw: &str) -> Vec<Site> {
     for needle in [
         "StatusCode::FORBIDDEN",
         "StatusCode::TOO_MANY_REQUESTS",
+        // A limit refusal's status decided by the one rule (429 when a
+        // limit was reached, 503 when it cannot be checked).
+        "refusal_status(",
         "usage_limit_response(",
         "usage_limit_response)(",
         // The guardrail 403 builders (OpenAI, Anthropic and Gemini shapes):
@@ -499,6 +550,12 @@ fn unrefused(file: &str, raw: &str) -> Vec<Site> {
                 func: enclosing_fn(s, at),
                 needle,
                 statement: stmt.split_whitespace().collect::<Vec<_>>().join(" "),
+                source_line: s[s[..at].rfind('\n').map_or(0, |n| n + 1)..]
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
             });
         }
     }
@@ -511,6 +568,7 @@ fn allowed_for<'a>(site: &Site, src: &str) -> Option<&'a Allowed> {
             && a.func == site.func
             && a.marker.is_none_or(|m| site.statement.contains(m))
             && a.requires.is_none_or(|r| fn_body(src, a.func).contains(r))
+            && a.line_is.is_none_or(|l| site.source_line == l)
     })
 }
 
@@ -788,4 +846,70 @@ fn the_scanner_catches_a_silent_refusal_and_passes_a_recorded_one() {
         vec!["a", "b"],
         "{found:#?}"
     );
+}
+
+/// The runtime hooks' row status is allowed at its one site only: a 403
+/// built anywhere else in the runtime hooks (another file, another function
+/// of the evidence module, another arm of the status) is still caught.
+#[test]
+fn the_runtime_hooks_row_status_is_allowed_at_its_one_site_only() {
+    let at = |file: &str, src: &str| -> Vec<String> {
+        let clean = sanitize(src);
+        unrefused(file, src)
+            .iter()
+            .filter(|site| allowed_for(site, &clean).is_none())
+            .map(|site| format!("{}::{}", site.file, site.func))
+            .collect()
+    };
+    let evidence = "enterprise/src/runtime_hooks/evidence.rs";
+    let the_site = r#"
+        impl Outcome {
+            fn status(self) -> StatusCode {
+                match self {
+                    Outcome::Allowed | Outcome::ExecutedWithError => StatusCode::OK,
+                    Outcome::Refused(_) => StatusCode::FORBIDDEN,
+                    Outcome::Held => StatusCode::ACCEPTED,
+                    Outcome::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                }
+            }
+        }
+    "#;
+    assert_eq!(unrefused(evidence, the_site).len(), 1);
+    assert!(at(evidence, the_site).is_empty());
+    // Another arm of the same function answering 403.
+    let another_arm = the_site.replace(
+        "Outcome::Unavailable => StatusCode::SERVICE_UNAVAILABLE",
+        "Outcome::Unavailable => StatusCode::FORBIDDEN",
+    );
+    assert_eq!(
+        at(evidence, &another_arm),
+        vec![format!("{evidence}::status")]
+    );
+    // Another function of the evidence module.
+    let another_fn = r#"
+        fn answer(reason: &str) -> Response {
+            error_response(StatusCode::FORBIDDEN, reason)
+        }
+    "#;
+    assert_eq!(
+        at(evidence, another_fn),
+        vec![format!("{evidence}::answer")]
+    );
+    // The same shape in another file of the runtime hooks.
+    for file in [
+        "enterprise/src/runtime_hooks/points.rs",
+        "enterprise/src/runtime_hooks/mod.rs",
+    ] {
+        assert_eq!(at(file, the_site), vec![format!("{file}::status")]);
+    }
+    // And the runtime hooks are on the scanned path where the workspace is.
+    if roots::tree("enterprise").is_some() {
+        let scanned = surfaces();
+        assert!(scanned.iter().any(|f| f == evidence), "{scanned:?}");
+        assert!(
+            scanned
+                .iter()
+                .any(|f| f == "enterprise/src/runtime_hooks/points.rs")
+        );
+    }
 }

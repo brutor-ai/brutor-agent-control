@@ -20,7 +20,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { GatewayApiClient } from '../../gatewayApiClient';
-import { GatewayApiBase } from '../base';
+import { forgetSession, GatewayApiBase, holdSession } from '../base';
 import { BUILTIN_API_MODULES, installApiModules } from '../modules';
 
 // The client here is the Community console's: the built-in modules. That an
@@ -46,13 +46,8 @@ installApiModules(
     BUILTIN_API_MODULES.filter((m) => m.feature === null),
 );
 
-function jwt(): string {
-    const part = (value: object) =>
-        btoa(JSON.stringify(value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ sub: 'admin-1', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
-}
-
-const TOKEN = jwt();
+/** The CSRF token of the session held in these cases. */
+const CSRF = 'csrf-of-the-session';
 
 const CLIENTS: Array<[string, () => GatewayApiBase & Partial<ProviderMethods>]> = [
     ['the client with every module', () => new GatewayApiClient('http://cp.test/')],
@@ -87,11 +82,12 @@ function method<K extends keyof ProviderMethods>(client: Partial<ProviderMethods
 describe.each(CLIENTS)('the provider methods on %s', (_name, build) => {
     afterEach(() => {
         vi.restoreAllMocks();
+        forgetSession();
     });
 
     const signedIn = () => {
         const client = build();
-        client.setAuthToken(TOKEN);
+        holdSession(CSRF, null);
         return client;
     };
 
@@ -111,7 +107,7 @@ describe.each(CLIENTS)('the provider methods on %s', (_name, build) => {
         expect(sent[0].url).toBe('http://cp.test/v1/admin/providers/prov%201%2Fx/icon');
         expect(sent[0].method).toBe('POST');
         // No Content-Type: the browser sets it, with the multipart boundary.
-        expect(sent[0].headers).toEqual({ Accept: 'application/json', Authorization: `Bearer ${TOKEN}` });
+        expect(sent[0].headers).toEqual({ Accept: 'application/json', 'X-CSRF-Token': CSRF });
         const body = sent[0].body;
         expect(body).toBeInstanceOf(FormData);
         const entries = body instanceof FormData ? [...body.entries()] : [];
@@ -137,7 +133,7 @@ describe.each(CLIENTS)('the provider methods on %s', (_name, build) => {
                 method: 'DELETE',
                 headers: {
                     Accept: 'application/json',
-                    Authorization: `Bearer ${TOKEN}`,
+                    'X-CSRF-Token': CSRF,
                     'Content-Type': 'application/json',
                 },
                 body: undefined,
@@ -162,7 +158,7 @@ describe.each(CLIENTS)('the provider methods on %s', (_name, build) => {
                 method: 'POST',
                 headers: {
                     Accept: 'application/json',
-                    Authorization: `Bearer ${TOKEN}`,
+                    'X-CSRF-Token': CSRF,
                     'Content-Type': 'application/json',
                 },
                 body: undefined,

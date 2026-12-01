@@ -20,7 +20,6 @@ anything else on the row (seeds are create-once for user-visible state).
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -36,6 +35,7 @@ from app.database.models.end_user_group import (
     resource_group_end_user_groups,
 )
 from app.database.models.llm_model import LLModel
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
 from app.database.models.mcp_server import MCPServer
 from app.database.models.resource_group import (
     ResourceGroup,
@@ -50,6 +50,7 @@ REQUIRED_TABLES = [
     Tenant.__table__,
     ResourceGroup.__table__,
     MCPServer.__table__,
+    MCPServerToolFactTrust.__table__,
     ServerConfig.__table__,
     resource_group_server_configs,
     EndUserGroup.__table__,

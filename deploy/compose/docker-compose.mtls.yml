@@ -1,0 +1,113 @@
+# =============================================================================
+# Brutor Agent Control Community Edition - mutual TLS (optional, with SPIRE)
+#
+#   ./start.sh --with-spire --with-mtls     (.\start.ps1 -WithSpire -WithMtls)
+#
+# An override of docker-compose.yml, valid only with the spire profile (it
+# needs the SPIRE Agent; without the profile Compose refuses it): the core
+# gateway gains its mTLS listener on 8443, where agents present their SPIFFE
+# X.509-SVID as their credential (the level workload_pop: the certificate's
+# key was proven in the handshake). The start scripts refuse the override
+# without --with-spire.
+#
+# The listener's server certificate is the gateway's own X.509-SVID,
+# spiffe://brutor.local/brutor-core (DNS names core and localhost), issued by
+# the package's SPIRE Server and renewed at half its one-hour life: no
+# long-lived certificate, no CA file to hand to agents. spire-tls-helper
+# (spiffe-helper) fetches it from the SPIRE Agent's Workload API and writes it
+# to the volume brutor-mtls-server; the gateway reads it from there and picks
+# up each renewal by itself (it checks the files every 60 seconds), with no
+# restart. Agents verify the gateway against the trust bundle their own
+# Workload API gives them, so a rotation of SPIRE's CA needs nothing on the
+# agent either. For curl, `./start.sh --with-spire --print-bundle` writes the
+# current bundle to stdout (valid until SPIRE's next CA rotation); use
+# https://localhost:8443 (127.0.0.1 is not a name of the certificate).
+#
+# No Docker socket anywhere: the helper is attested like the sample agent, by
+# its user id, in the SPIRE Agent's process namespace.
+#
+# The gateway's proxy listener (forwarded client certificates from a
+# terminating proxy) is not enabled here: no proxy stands in front of this
+# package.
+# =============================================================================
+
+services:
+
+  # The gateway's server certificate, from SPIRE. Built from
+  # spire/tls-helper/ (spiffe-helper of the image spire/README.md records,
+  # with a health check), never pulled. uid 10202, the one the brutor-core
+  # registration entry names; no network (the Workload API is a unix socket);
+  # a read-only root; no capability. Healthy once the three files are there,
+  # the certificate is valid now and spiffe-helper reports itself ready.
+  spire-tls-helper:
+    image: brutor-agent-control-local/spire-tls-helper:source
+    pull_policy: build
+    build:
+      context: ./spire/tls-helper
+      dockerfile: Dockerfile
+    profiles: ["spire"]
+    restart: unless-stopped
+    pid: "service:spire-agent"
+    network_mode: none
+    configs:
+      - source: spire-helper-conf
+        target: /opt/spire/helper.conf
+    volumes:
+      - spire-agent-socket:/tmp/spire-agent/public:ro
+      - brutor-mtls-server:/run/brutor/mtls
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      spire-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-I", "/opt/tls-helper/healthcheck.py"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 5s
+
+  core:
+    environment:
+      # The mTLS listener: TLS 1.3, a client certificate required, verified
+      # against the trust bundles of the tenant's SPIFFE issuers.
+      BRUTOR_GATEWAY_MTLS_LISTEN_ADDR: 0.0.0.0:8443
+      BRUTOR_GATEWAY_MTLS_CERT_FILE: /run/brutor/mtls/svid.pem
+      BRUTOR_GATEWAY_MTLS_KEY_FILE: /run/brutor/mtls/svid_key.pem
+      # The address agents use for it: the base of the URL in their DPoP
+      # proofs on this listener. https://localhost, a name of the certificate.
+      BRUTOR_GATEWAY_MTLS_PUBLIC_URL: ${BRUTOR_GATEWAY_MTLS_PUBLIC_URL:-https://localhost:${BRUTOR_GATEWAY_MTLS_PORT:-8443}}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${BRUTOR_GATEWAY_MTLS_PORT:-8443}:8443"
+    volumes:
+      - brutor-mtls-server:/run/brutor/mtls:ro
+    # The group of the helper's files: the gateway reads the key, no one else.
+    group_add:
+      - "10202"
+    depends_on:
+      spire-tls-helper:
+        condition: service_healthy
+
+  # The sample agent's second call, over mTLS with its X.509-SVID, verifying
+  # the gateway's certificate against the Workload API's trust bundle and
+  # its SPIFFE ID. The SDK keeps the SVID's files in a private directory of
+  # its own, on a memory-backed one here (the root is read-only).
+  spire-sample-agent:
+    environment:
+      BRUTOR_GATEWAY_MTLS_URL: https://core:8443
+      BRUTOR_GATEWAY_SPIFFE_ID: spiffe://brutor.local/brutor-core
+      TMPDIR: /run/sample-agent
+    tmpfs:
+      - /run/sample-agent:size=4m,mode=0700,uid=10201,gid=10201
+
+configs:
+  spire-helper-conf:
+    file: ./spire/helper.conf
+
+volumes:
+  # The gateway's X.509-SVID, its key and the trust bundle, as spire-tls-helper
+  # writes them. Nothing to back up: SPIRE issues them again.
+  brutor-mtls-server:

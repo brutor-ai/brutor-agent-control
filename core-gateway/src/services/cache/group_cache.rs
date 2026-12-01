@@ -556,7 +556,7 @@ impl ResourceGroupCache {
         //     ancestor only while every node from this group up to (but not
         //     including) that ancestor has `inherit_from_parent = true`. This
         //     mirrors `usage::model_in_group_chain` /
-        //     `mcp_server_in_group_chain` EXACTLY, so the materialized cache
+        //     `server_in_group_chain` EXACTLY, so the materialized cache
         //     agrees with the authoritative per-request access checks. (Before
         //     this, the cache walked unconditionally — leaking a parent's agent
         //     cards / models to a child with `inherit_from_parent = false`.)
@@ -665,49 +665,35 @@ impl ResourceGroupCache {
         .await?;
         let effective_skill_ids: HashSet<String> = skill_rows.into_iter().map(|(id,)| id).collect();
 
-        // 6b. Effective agent card IDs (A2A). Guarded select — on a
-        // DB without it (e.g. a test harness that seeds a partial
-        // schema only) the association table doesn't exist; fall back
-        // to an empty set rather than crashing the cache load.
-        let agent_card_rows: Result<Vec<(String,)>, _> = sqlx::query_as(
+        // 6b. Effective agent card IDs (A2A): the cards the group and the
+        // ancestors it inherits from are bound to. Agent cards are denied by
+        // default, so this set is the whole of what the group may call. A
+        // read that fails (a missing table included) fails the load: never
+        // "no binding", never cached.
+        let agent_card_rows: Vec<(String,)> = sqlx::query_as(
             "SELECT DISTINCT agent_card_id \
              FROM resource_group_agent_cards \
              WHERE resource_group_id = ANY($1)",
         )
         .bind(&resource_group_ids)
         .fetch_all(&self.db)
-        .await;
-        let effective_agent_card_ids: HashSet<String> = match agent_card_rows {
-            Ok(rows) => rows.into_iter().map(|(id,)| id).collect(),
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => HashSet::new(),
-            Err(e) => return Err(e),
-        };
+        .await?;
+        let effective_agent_card_ids: HashSet<String> =
+            agent_card_rows.into_iter().map(|(id,)| id).collect();
 
-        // 6c. Effective A2A limits + governance. Guarded against the
-        // pre-a011 schema the same way as the agent-card bindings —
-        // if the columns don't exist yet we treat the group as having
-        // no A2A rule at all.
-        let a2a_settings: Result<Vec<(Option<serde_json::Value>, Option<serde_json::Value>)>, _> =
+        // 6c. Effective A2A limits + governance. A failed read of these
+        // RESTRICTIVE settings (a missing column included) fails the load:
+        // it never caches as "no A2A rule".
+        let a2a_settings: Vec<(Option<serde_json::Value>, Option<serde_json::Value>)> =
             sqlx::query_as(
                 "SELECT a2a_global_limits, a2a_global_governance \
              FROM resource_groups WHERE id = ANY($1)",
             )
             .bind(&all_group_ids)
             .fetch_all(&self.db)
-            .await;
-        let (effective_a2a_limits, a2a_governance_levels) = match a2a_settings {
-            Ok(rows) => merge_a2a_settings_along_chain(&all_group_ids, rows),
-            Err(sqlx::Error::ColumnNotFound(_)) => (None, Vec::new()),
-            Err(sqlx::Error::Database(e))
-                if e.code().as_deref() == Some("42703") // undefined_column
-                    || e.code().as_deref() == Some("42P01") =>
-            {
-                (None, Vec::new())
-            }
-            // Not a missing column: a failed read of RESTRICTIVE settings must
-            // not cache as "no A2A rule".
-            Err(e) => return Err(e),
-        };
+            .await?;
+        let (effective_a2a_limits, a2a_governance_levels) =
+            merge_a2a_settings_along_chain(&all_group_ids, a2a_settings);
 
         // 7. Direct member user IDs (not inherited)
         let member_rows: Vec<(i32,)> =
@@ -842,6 +828,11 @@ impl ResourceCache for ResourceGroupCache {
         self.groups.run_pending_tasks().await;
         self.user_groups.run_pending_tasks().await;
         self.api_key_groups.run_pending_tasks().await;
+        // The tenant's verified workload and Brutor tokens: they name agents
+        // and their identity providers, and a tenant-wide group flush is what
+        // an identity provider's or an agent identity's change notification
+        // runs (no handler of its own answers those types).
+        crate::services::verified_token_cache::invalidate_tenant(tenant_id);
         tracing::debug!(tenant_id, "ResourceGroupCache tenant invalidated");
     }
 
@@ -851,6 +842,7 @@ impl ResourceCache for ResourceGroupCache {
         self.user_groups.invalidate_all();
         self.api_key_groups.invalidate_all();
         self.card_services.invalidate_all();
+        crate::services::verified_token_cache::invalidate_all();
         tracing::debug!("ResourceGroupCache fully invalidated");
     }
 }

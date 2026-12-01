@@ -32,6 +32,10 @@ import MCPCatalogImportModal from './MCPCatalogImportModal';
 import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmationModal';
 import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { Pagination } from '../../ui/Pagination';
+
+/** Entries per page: the route's default (`limit` 100, at most 500). */
+const PAGE_SIZE = 100;
 
 const MCPCatalogTab: React.FC = () => {
     const toast = useToast();
@@ -44,10 +48,16 @@ const MCPCatalogTab: React.FC = () => {
     const [loadedOnce, setLoadedOnce] = useState(false);
 
     // Filters
-    const [searchTerm, setSearchTerm] = useState('');
-    const [filterRuntime, setFilterRuntime] = useState<'all' | 'remote' | 'containerized'>('all');
-    const [filterSource, setFilterSource] = useState<'all' | 'system' | 'custom'>('all');
-    const [filterAuth, setFilterAuth] = useState<'all' | 'oauth' | 'api_key' | 'header' | 'none'>('all');
+    const [searchTerm, setSearchTermState] = useState('');
+    const [filterRuntime, setFilterRuntimeState] = useState<'all' | 'remote' | 'containerized'>('all');
+    const [filterSource, setFilterSourceState] = useState<'all' | 'system' | 'custom'>('all');
+    const [filterAuth, setFilterAuthState] = useState<'all' | 'oauth' | 'api_key' | 'header' | 'none'>('all');
+    // The page on screen; a filter change starts again at the first.
+    const [offset, setOffset] = useState(0);
+    const setSearchTerm = (next: string) => { setSearchTermState(next); setOffset(0); };
+    const setFilterRuntime = (next: typeof filterRuntime) => { setFilterRuntimeState(next); setOffset(0); };
+    const setFilterSource = (next: typeof filterSource) => { setFilterSourceState(next); setOffset(0); };
+    const setFilterAuth = (next: typeof filterAuth) => { setFilterAuthState(next); setOffset(0); };
 
     // Modals
     const [showForm, setShowForm] = useState(false);
@@ -72,10 +82,19 @@ const MCPCatalogTab: React.FC = () => {
             if (filterRuntime !== 'all') params.runtime = filterRuntime;
             if (filterSource !== 'all') params.source = filterSource;
             if (filterAuth !== 'all') params.auth_pattern = filterAuth;
+            params.limit = PAGE_SIZE;
+            params.offset = offset;
 
             const data: CatalogEntryListResponse = await gatewayClient.fetchMCPCatalogEntries(params);
-            setEntries(data.entries || []);
-            setTotal(data.total || 0);
+            const rows = data.entries || [];
+            const count = data.total || 0;
+            // A page left empty (its last entry deleted) steps back to the
+            // last page that has entries.
+            if (rows.length === 0 && offset > 0) {
+                setOffset(Math.max(0, Math.ceil(count / PAGE_SIZE) - 1) * PAGE_SIZE);
+            }
+            setEntries(rows);
+            setTotal(count);
         } catch (err) {
             console.error('Failed to load catalog entries:', errorKind(err));
             toast.error('Load Failed', errorMessage(err, 'Could not load catalog entries.'));
@@ -84,7 +103,7 @@ const MCPCatalogTab: React.FC = () => {
             setLoading(false);
             setLoadedOnce(true);
         }
-    }, [gatewayClient, searchTerm, filterRuntime, filterSource, filterAuth]);
+    }, [gatewayClient, searchTerm, filterRuntime, filterSource, filterAuth, offset]);
 
     useEffect(() => {
         runBackground(loadEntries(), 'entries');
@@ -433,6 +452,17 @@ const MCPCatalogTab: React.FC = () => {
                             </tbody>
                         </table>
                     </div>
+                )}
+                {total > PAGE_SIZE && (
+                    <Pagination
+                        className="px-6 py-3 border-t border-default"
+                        offset={offset}
+                        pageSize={PAGE_SIZE}
+                        total={total}
+                        onChange={setOffset}
+                        testIdPrefix="catalog-pager"
+                        noun="entries"
+                    />
                 )}
             </div>
 

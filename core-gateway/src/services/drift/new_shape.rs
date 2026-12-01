@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sha2::{Digest, Sha256};
 
 use super::{MIN_RUNS_FOR_BASELINE, baseline::Sample, metric::SHAPE_PREFIX};
@@ -50,7 +50,7 @@ pub struct ShapeFinding {
     pub metric_key: String,
     /// The new tool, or every tool in the new set.
     pub tools: Vec<String>,
-    pub first_seen: DateTime<Utc>,
+    pub first_seen: UtcDateTime,
     pub run_count: i64,
     /// Oldest first, capped at [`MAX_NAMED_RUNS`].
     pub run_ids: Vec<String>,
@@ -148,14 +148,12 @@ pub fn detect(reference: &[&Sample], observed: &[&Sample]) -> Vec<ShapeFinding> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use brutor_time::{SignedDuration, UtcDateTime};
     use serde_json::json;
 
-    fn t(minute: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-07T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::minutes(minute)
+    fn t(minute: i64) -> UtcDateTime {
+        UtcDateTime::parse_rfc3339("2026-11-07T00:00:00Z").unwrap()
+            + SignedDuration::from_mins(minute)
     }
 
     fn run(id: &str, minute: i64, tools: &[&str]) -> Sample {
@@ -186,6 +184,7 @@ mod tests {
             error_cause: None,
             run_id: Some(id.into()),
             tools_used: Some(json!(tools)),
+            basis_deviation: None,
         }
     }
 

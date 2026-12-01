@@ -13,7 +13,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { printAssuranceReport, printContractDocument } from '../printableDocuments';
+import { esc, identityAssuranceHtml, printAssuranceReport, printContractDocument } from '../printableDocuments';
+import { DEVELOPMENT_DEFAULT, identityAssuranceSectionOf } from '../identityPolicy';
 import { baselineValue, distributionSummary } from '../baselineFormat';
 
 interface FakeWindow {
@@ -23,20 +24,39 @@ interface FakeWindow {
 }
 
 let opened: FakeWindow[];
+/** The documents handed to the browser as `blob:` addresses, by address. */
+let documents: Map<string, string>;
+let revoked: string[];
 
 beforeEach(() => {
     opened = [];
-    vi.spyOn(window, 'open').mockImplementation(() => {
-        const w: FakeWindow = { title: '', html: '', printed: 0 };
+    documents = new Map();
+    revoked = [];
+    // The page is a document of its own: a Blob of HTML at a `blob:` address.
+    vi.stubGlobal(
+        'Blob',
+        class {
+            readonly text: string;
+            constructor(parts: string[]) {
+                this.text = parts.join('');
+            }
+        },
+    );
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob: Blob | MediaSource) => {
+        const address = `blob:test/${documents.size + 1}`;
+        documents.set(address, (blob as unknown as { text: string }).text);
+        return address;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((address: string) => {
+        revoked.push(address);
+    });
+    vi.spyOn(window, 'open').mockImplementation((address?: string | URL) => {
+        const page = documents.get(String(address)) ?? '';
+        const w: FakeWindow = { title: /<title>(.*?)<\/title>/.exec(page)?.[1] ?? '', html: page, printed: 0 };
         opened.push(w);
         const fake = {
-            document: {
-                write: (html: string) => {
-                    w.html += html;
-                    w.title = /<title>(.*?)<\/title>/.exec(html)?.[1] ?? '';
-                },
-                close: () => undefined,
-            },
+            // The page has loaded: the real code waits for it.
+            addEventListener: (_event: string, fn: () => void) => fn(),
             // The real code defers print() by a tick; run it immediately so
             // the test can assert the dialog was asked for.
             setTimeout: (fn: () => void) => {
@@ -53,6 +73,7 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
 });
 
 const html = () => opened[0].html;
@@ -157,10 +178,18 @@ describe('printContractDocument', () => {
         expect(html()).toContain('max_usd');
     });
 
-    it('writes nothing when the browser blocks the popup', () => {
+    it('writes nothing when the browser blocks the popup, and lets the page go', () => {
         vi.spyOn(window, 'open').mockReturnValue(null);
         expect(() => printContractDocument(contractDoc())).not.toThrow();
         expect(opened).toHaveLength(0);
+        expect(revoked).toEqual(['blob:test/1']);
+    });
+
+    it('opens the page at its own address, lets it go once loaded, and never writes markup into a document', () => {
+        printContractDocument(contractDoc());
+        expect(opened).toHaveLength(1);
+        expect(revoked).toEqual(['blob:test/1']);
+        expect(opened[0].printed).toBe(1);
     });
 });
 
@@ -239,6 +268,66 @@ const reportDoc = () => ({
             independent_evidence: { status: 'missing', detail: 'no external replay' },
         },
     },
+});
+
+describe('printAssuranceReport, commits that relied on a delegate\'s verdict', () => {
+    const entry = {
+        policy_id: 'recommend', action: 'mcp:apps/set_recommendation', dependency_id: 'dep1', outcome_id: 'screening_completed',
+        mode: 'enforce', effect: 'deny', consumed: 41, refused_by_reason: { expired: 3 }, held_by_reason: {}, audit_would_refuse_by_reason: {},
+        consumed_age_seconds: { count: 41, p50: 120, p95: 840 },
+    };
+    it('prints the section with the same words as the panel, escaped', () => {
+        const r = { ...reportDoc(), consumptions: [{ ...entry, policy_id: 'a<b', audit_would_refuse_by_reason: { 'x<y': 1 } }] };
+        printAssuranceReport(r);
+        expect(html()).toContain('<h2>Commits that relied on a delegate&#39;s verdict</h2>');
+        expect(html()).toContain('the system of record keeps its own version check');
+        expect(html()).toContain('41 commits relied on the delegate');
+        expect(html()).toContain('median 2 min, 95th percentile 14 min');
+        expect(html()).toContain('a&lt;b');
+        expect(html()).not.toContain('a<b');
+        expect(html()).not.toContain('x<y');
+    });
+    it('prints a policy deleted since as such', () => {
+        printAssuranceReport({ ...reportDoc(), consumptions: [{ ...entry, mode: null, effect: null }] });
+        expect(html()).toContain('deleted since');
+    });
+    it('prints none for a report without the section', () => {
+        printAssuranceReport(reportDoc());
+        expect(html()).not.toContain('relied on a delegate');
+    });
+});
+
+describe('printAssuranceReport — extension sections and level caps (1.13)', () => {
+    it('prints a report without sections or caps with neither', () => {
+        printAssuranceReport(reportDoc());
+        expect(html()).not.toContain('limits the level');
+        expect(html()).not.toContain('Sample extension check');
+    });
+
+    it('prints a section, a placeholder section and the cap with its reason', () => {
+        const r = reportDoc() as Record<string, unknown>;
+        r.extension_sections = [
+            {
+                key: 'sample_ext', title: 'Sample extension check', feature: 'f', summary: 'Two of three passed.',
+                facts: [{ label: 'Median age', value: 12, unit: 'days' }], body: { available: true },
+            },
+            { key: 'broken_ext', title: 'Unreachable check', feature: 'f', summary: 'Not produced.', facts: [], body: { available: false } },
+        ];
+        r.assurance_summary = {
+            status: { code: 'assured', label: 'Assured' }, conclusion: 'ok', dimensions: {},
+            level: {
+                level: 1, label: 'Observed', uncapped_level: 3,
+                caps: [{ section: 'sample_ext', title: 'Sample extension check', rule: 'sample_ext/1', max_level: 1, reason: 'One record failed.', applied: true }],
+                capped_by: { section: 'sample_ext', title: 'Sample extension check', rule: 'sample_ext/1', max_level: 1, reason: 'One record failed.' },
+            },
+        };
+        printAssuranceReport(r);
+        expect(html()).toContain('<h2>Sample extension check</h2>');
+        expect(html()).toContain('<th>Median age</th><td>12 days</td>');
+        expect(html()).toContain('could not be produced for this report');
+        expect(html()).toContain('Capped at level 1 (the evidence earned 3) by Sample extension check: One record failed.');
+        expect(html()).toContain('limits the level to 1 (applied): One record failed.');
+    });
 });
 
 describe('printAssuranceReport', () => {
@@ -649,5 +738,148 @@ describe('excluded from judgement in print', () => {
         // No number on the page carries more than four decimals.
         const baselinesHtml = out.slice(out.indexOf('<h2>Learned baselines</h2>'), out.indexOf('<h2>Exceptions in the period</h2>'));
         expect(baselinesHtml).not.toMatch(/\d\.\d{5,}/);
+    });
+});
+
+describe('printAssuranceReport: the identity assurance section', () => {
+    const SECTION = {
+        effective: { mode: 'enforce', min_assurance: 'bound_key', allow_user_keys: false, allowed_issuers: null, max_token_lifetime_s: 3600, max_key_ttl_days: 90 },
+        sources: { min_assurance: { kind: 'lifecycle', group_id: 'sys-1', group_name: 'Loan Pre-screening', stage: 'active', lowered_by_tenant_setting: true } },
+        calls_by_level: { key: 0, bound_key: 90, workload: 10, workload_pop: 0, outside_ladder: 2 },
+        network_attributed_share: 0.9,
+        exceptions: [
+            {
+                id: 'gx-1', ai_system_id: 'sys-1', requirement: 'workload_identity_enforced', granted_level: 'bound_key',
+                justification: 'The appliance gets <workload> identity in March.', granted_by: 'ops', granted_at: '2026-11-01T00:00:00Z',
+                expires_at: '2027-01-01T00:00:00Z', active: true, revoked_at: null, revoked_by: null,
+            },
+        ],
+        network_bound_keys_in_production: { min_ipv4_prefix_length: 28, min_ipv6_prefix_length: 64, enabled_at: '2026-11-01T00:00:00Z', enabled_by: 'admin' },
+    };
+
+    it('prints the level and its source, calls by level, the share, the exceptions, the setting and the statement', () => {
+        printAssuranceReport({ ...reportDoc(), identity_assurance: SECTION });
+        const out = html();
+        expect(out).toContain('<h2>Identity assurance</h2>');
+        expect(out).toContain('Bound key');
+        expect(out).toContain('network-bound keys accepted (tenant setting)');
+        expect(out).toMatch(/Bound key \(network-attributed\)<\/td><td>90</);
+        expect(out).toContain('90% of the calls on the ladder were network-attributed (bound_key).');
+        expect(out).toContain('granted by ops');
+        expect(out).toContain('On, turned on by admin');
+        expect(out).toContain('/28');
+        expect(out).toContain(
+            'Traffic at bound_key is attributed by network and key, not by workload: any process inside the allowed ranges holding a copy of the key is counted as this AI System.',
+        );
+    });
+
+    it('escapes what the section carries', () => {
+        printAssuranceReport({ ...reportDoc(), identity_assurance: SECTION });
+        expect(html()).toContain('&lt;workload&gt;');
+        expect(html()).not.toContain('<workload>');
+    });
+
+    it('says when no exception or setting applied', () => {
+        printAssuranceReport({ ...reportDoc(), identity_assurance: { calls_by_level: { workload: 4 }, network_attributed_share: 0 } });
+        expect(html()).toContain('No gate exception was in force during the period.');
+        expect(html()).toContain('Off during the period.');
+    });
+
+    it('a report without the section prints none', () => {
+        printAssuranceReport(reportDoc());
+        expect(html()).not.toContain('Identity assurance');
+    });
+});
+
+
+describe('the identity assurance section, printed', () => {
+    const hostile = '<script>alert(1)</script>';
+    const section = identityAssuranceSectionOf({
+        identity_assurance: {
+            effective: DEVELOPMENT_DEFAULT,
+            statement: 's',
+            findings: {
+                by_finding: { 'identity.concurrent_networks': { raised: 1, open: 1, resolved: {} } },
+                open: [{ inbox_item_id: 'i', finding: 'identity.concurrent_networks', credential_ref: `api_key:${hostile}`, severity: 'critical', last_seen_at: null, guarded_key: true }],
+            },
+            networks: { calls_by_class: { cloud: 2 }, distinct_source_networks: 1, top_cloud_labels: [{ label: `"onmouseover="x`, calls: 2 }], runs_source_network_count: { p50: null, max: null }, classification: null, classification_error: 'down' },
+            network_findings_guardrail: { applies: true, statement: 'Network findings run for every network-bound key of this system in production and cannot be switched off.' },
+            external_findings: { by_source: { [`external:${hostile}`]: { raised: 1, open: 0, affects_health: true, max_severity: 'critical', capped: 0 } }, statement: 'Reported by external sources and not verified by Brutor; they never change enforcement.' },
+        },
+    });
+
+    it('escapes every value: partners\u2019 names, labels and references never become markup', () => {
+        const html = identityAssuranceHtml(section!);
+        expect(html).not.toContain('<script>');
+        expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+        expect(html).not.toContain('"onmouseover="');
+        expect(html).toContain('&quot;onmouseover=&quot;x');
+        expect(html).toContain('Concurrent networks');
+        expect(html).toContain('always on');
+        expect(html).toContain('cannot be switched off');
+        expect(html).toContain('not known (down)');
+        expect(html).toContain('affects health');
+        expect(html).toContain('not verified by Brutor');
+    });
+
+    it('esc escapes what could open markup or end an attribute', () => {
+        expect(esc(`<a href='x' title="y">&`)).toBe('&lt;a href=&#39;x&#39; title=&quot;y&quot;&gt;&amp;');
+    });
+});
+
+// ------------------------------------------------- delegate outcome basis
+
+describe('printAssuranceReport: delegate outcome basis and edge figures', () => {
+    const report = (over: Record<string, unknown> = {}) => ({
+        spec: 'brutor.ai-system-assurance-report',
+        spec_version: '1.14',
+        generated_at: '2026-11-23T10:00:00Z',
+        tenant_id: 'acme',
+        system: { id: 'sys-1', name: 'Fraud Screener' },
+        period: { hours: 168 },
+        not_covered: [],
+        ...over,
+    });
+    const BLOCK = {
+        title: 'Delegate outcomes missing a required basis',
+        statement: 'Brutor records and judges what the delegate asserts; it does not check the system of record.',
+        segments_judged: 412,
+        requiring_basis: 400,
+        by_conformance: { none: 12, ok: 390, capped: 4, missing: 5, invalid: 1 },
+        deviations: 6,
+        key_unavailable: 0,
+        by_outcome: [{ outcome_id: 'screening_completed.clear', ok: 300, capped: 3, missing: 4, invalid: 1 }],
+        health_dimension: { enabled: true, measured_segments: 400, deviation_share: 0.015, score: 0.5 },
+        inbox_findings: { open: 2, raised_in_period: 3 },
+    };
+
+    it('prints the section with its figures and the scope sentence', () => {
+        printAssuranceReport(report({ delegate_outcome_basis: BLOCK }));
+        expect(html()).toContain('Delegate outcomes missing a required basis');
+        expect(html()).toContain('390 Basis ok');
+        expect(html()).toContain('screening_completed.clear');
+        expect(html()).toContain('does not check the system of record');
+    });
+
+    it('prints no section when the report has none', () => {
+        printAssuranceReport(report());
+        expect(html()).not.toContain('Delegate outcomes missing a required basis');
+    });
+
+    it('escapes every document text', () => {
+        printAssuranceReport(
+            report({
+                delegate_outcome_basis: {
+                    ...BLOCK,
+                    title: '<script>alert(1)</script>',
+                    statement: '<img src=x onerror=alert(2)>',
+                    by_outcome: [{ outcome_id: '<b>x</b>', ok: 1, capped: 0, missing: 0, invalid: 0 }],
+                },
+            }),
+        );
+        expect(html()).not.toContain('<script>alert(1)');
+        expect(html()).not.toContain('<img src=x');
+        expect(html()).not.toContain('<b>x</b>');
+        expect(html()).toContain('&lt;script&gt;');
     });
 });

@@ -11,6 +11,7 @@
 //! Each case therefore writes a genuine chain through the writer, then mutates
 //! Postgres directly — not the in-memory structs.
 
+use brutor_time::UtcDateTime;
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -309,9 +310,40 @@ async fn a_checkpoint_signed_by_an_untrusted_key_is_reported_as_forged(pool: PgP
 // Declared prunes
 // ---------------------------------------------------------------------------
 
-/// Delete `seq` and, when `declare` is set, record it the way the control
-/// plane's retention sweeper does.
-async fn prune_row(pool: &PgPool, chain: &str, seq: i64, declare: bool, tail_hash: Option<&str>) {
+/// The audit key the prune tests seal with: installed as the process signer,
+/// so it is trusted like a deployment's own key.
+pub(crate) fn audit_key() {
+    use brutor_gateway_core::services::audit_chain::{AuditSigner, install_signer};
+    let _ = install_signer(AuditSigner::Local(Box::new(
+        ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]),
+    )));
+}
+
+/// How a test declares a deletion.
+#[derive(Clone, Copy, PartialEq)]
+enum Declare {
+    No,
+    /// Sealed by the gateway, as the control plane's prunes are.
+    Sealed,
+    /// Stored without a seal.
+    Unsealed,
+    /// Sealed by a key the deployment never trusted.
+    RogueKey,
+}
+
+/// Delete `seq` and declare it as `declare` says. Returns the prune id.
+async fn prune_row(
+    pool: &PgPool,
+    chain: &str,
+    seq: i64,
+    declare: Declare,
+    tail_hash: Option<&str>,
+) -> Option<String> {
+    use brutor_gateway_core::services::audit_chain;
+    use brutor_gateway_core::services::audit_chain::{
+        PruneRecord, PrunedRun, canonical_prune_bytes,
+    };
+    audit_key();
     let hash: (Option<String>,) =
         sqlx::query_as("SELECT row_hash FROM proxy_logs WHERE chain_id = $1 AND chain_seq = $2")
             .bind(chain)
@@ -325,22 +357,43 @@ async fn prune_row(pool: &PgPool, chain: &str, seq: i64, declare: bool, tail_has
         .execute(pool)
         .await
         .expect("delete");
-    if declare {
-        let tail = tail_hash.map(String::from).or(hash.0).unwrap_or_default();
-        let runs = serde_json::json!([{"from": seq, "to": seq, "tail_hash": tail}]);
-        sqlx::query(
-            "INSERT INTO audit_chain_prunes \
-             (id, chain_id, tenant_id, seq_min, seq_max, row_count, runs, reason, actor) \
-             VALUES ($1, $2, NULL, $3, $3, 1, $4, 'retention', 'test')",
-        )
-        .bind(format!("prune-{}", Ulid::new()))
-        .bind(chain)
-        .bind(seq)
-        .bind(runs)
-        .execute(pool)
+    if declare == Declare::No {
+        return None;
+    }
+    let tail = tail_hash.map(String::from).or(hash.0).unwrap_or_default();
+    let record = PruneRecord {
+        id: format!("prune-{}", Ulid::new()),
+        chain_id: chain.to_string(),
+        tenant_id: None,
+        seq_min: seq,
+        seq_max: seq,
+        row_count: 1,
+        runs: vec![PrunedRun {
+            from: seq,
+            to: seq,
+            tail_hash: tail,
+        }],
+        reason: "retention".into(),
+        actor: "retention-sweeper".into(),
+        pruned_at: audit_chain::seal_time(crate::common::db_now()),
+    };
+    let seal = match declare {
+        Declare::Sealed => Some(audit_chain::seal_prune(&record).await.expect("seal")),
+        Declare::RogueKey => {
+            let rogue = ed25519_dalek::SigningKey::from_bytes(&[43u8; 32]);
+            Some((
+                hex::encode(
+                    ed25519_dalek::Signer::sign(&rogue, &canonical_prune_bytes(&record)).to_bytes(),
+                ),
+                hex::encode(rogue.verifying_key().to_bytes()),
+            ))
+        }
+        _ => None,
+    };
+    audit_chain::insert_prune(pool, &record, seal.as_ref())
         .await
         .expect("declare");
-    }
+    Some(record.id)
 }
 
 async fn second_seq(pool: &PgPool, chain: &str) -> i64 {
@@ -362,7 +415,7 @@ async fn a_declared_deletion_is_pruned_not_a_gap(pool: PgPool) {
     let chain = seed_chain(&pool, t, 4).await;
     let seq = second_seq(&pool, &chain).await;
 
-    prune_row(&pool, &chain, seq, true, None).await;
+    prune_row(&pool, &chain, seq, Declare::Sealed, None).await;
 
     let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
     assert_eq!(r.verdict, ChainVerdict::Pruned, "{r:?}");
@@ -382,7 +435,7 @@ async fn an_undeclared_deletion_is_still_a_gap(pool: PgPool) {
     let chain = seed_chain(&pool, t, 4).await;
     let seq = second_seq(&pool, &chain).await;
 
-    prune_row(&pool, &chain, seq, false, None).await;
+    prune_row(&pool, &chain, seq, Declare::No, None).await;
 
     let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
     assert_eq!(r.verdict, ChainVerdict::Gap);
@@ -400,10 +453,92 @@ async fn a_prune_whose_tail_the_survivor_does_not_link_to_is_a_gap(pool: PgPool)
     let chain = seed_chain(&pool, t, 4).await;
     let seq = second_seq(&pool, &chain).await;
 
-    prune_row(&pool, &chain, seq, true, Some("0000not-the-hash")).await;
+    prune_row(&pool, &chain, seq, Declare::Sealed, Some(&"ab".repeat(32))).await;
 
     let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
     assert_eq!(r.verdict, ChainVerdict::Gap, "{r:?}");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_edited_prune_record_is_forged_and_declares_nothing(pool: PgPool) {
+    // Someone with SQL access deletes a row nobody declared, then edits a
+    // sealed prune record to cover it (or relabels a writer's loss as
+    // retention). The seal covers every field: the record is forged, the
+    // verdict says so, and the gap stays undeclared.
+    let t = "t-av-prune-forged";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_chain(&pool, t, 4).await;
+    let seq = second_seq(&pool, &chain).await;
+    let id = prune_row(&pool, &chain, seq, Declare::Sealed, None)
+        .await
+        .expect("declared");
+    let original: (String, String, UtcDateTime, serde_json::Value) = sqlx::query_as(
+        "SELECT actor, reason, pruned_at, runs FROM audit_chain_prunes WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .expect("record");
+    for edit in [
+        "UPDATE audit_chain_prunes SET actor = 'someone-else' WHERE id = $1",
+        "UPDATE audit_chain_prunes SET reason = 'manual' WHERE id = $1",
+        "UPDATE audit_chain_prunes SET pruned_at = pruned_at - interval '1 day' WHERE id = $1",
+        "UPDATE audit_chain_prunes SET runs = jsonb_set(runs, '{0,tail_hash}', to_jsonb(repeat('cd', 32))) WHERE id = $1",
+    ] {
+        sqlx::query(edit)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .expect("edit");
+        let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+        assert_eq!(r.verdict, ChainVerdict::Forged, "{edit}: {r:?}");
+        assert_eq!(r.forged_prunes, vec![id.clone()], "{edit}");
+        assert_eq!(r.pruned_rows, 0, "{edit}: a forged record declares nothing");
+        assert_eq!(r.undeclared_gaps, r.gaps, "{edit}");
+        sqlx::query(
+            "UPDATE audit_chain_prunes SET actor = $2, reason = $3, pruned_at = $4, runs = $5 \
+             WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(&original.0)
+        .bind(&original.1)
+        .bind(original.2)
+        .bind(&original.3)
+        .execute(&pool)
+        .await
+        .expect("restore");
+    }
+    // Untouched, the same record is a declared prune.
+    let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+    assert_eq!(r.verdict, ChainVerdict::Pruned, "{r:?}");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_prune_sealed_by_an_untrusted_key_is_forged(pool: PgPool) {
+    let t = "t-av-prune-rogue";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_chain(&pool, t, 4).await;
+    let seq = second_seq(&pool, &chain).await;
+    let id = prune_row(&pool, &chain, seq, Declare::RogueKey, None)
+        .await
+        .expect("declared");
+    let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+    assert_eq!(r.verdict, ChainVerdict::Forged, "{r:?}");
+    assert_eq!(r.forged_prunes, vec![id]);
+    assert_eq!(r.pruned_rows, 0);
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_unsealed_prune_declares_nothing(pool: PgPool) {
+    let t = "t-av-prune-unsealed";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_chain(&pool, t, 4).await;
+    let seq = second_seq(&pool, &chain).await;
+    prune_row(&pool, &chain, seq, Declare::Unsealed, None).await;
+    let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+    assert_eq!(r.verdict, ChainVerdict::Gap, "{r:?}");
+    assert_eq!(r.unsealed_prunes, 1);
+    assert_eq!(r.undeclared_gaps, r.gaps);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -412,7 +547,7 @@ async fn a_tamper_still_outranks_a_declared_prune(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     let chain = seed_chain(&pool, t, 5).await;
     let seq = second_seq(&pool, &chain).await;
-    prune_row(&pool, &chain, seq, true, None).await;
+    prune_row(&pool, &chain, seq, Declare::Sealed, None).await;
     sqlx::query(
         "UPDATE proxy_logs SET success = false WHERE chain_id = $1 AND chain_seq = \
          (SELECT MAX(chain_seq) FROM proxy_logs WHERE chain_id = $1)",
@@ -455,12 +590,13 @@ async fn a_chain_sealed_under_another_format_does_not_verify(pool: PgPool) {
     let sql = format!(
         "SELECT {COVERED_SELECT}, chain_seq FROM proxy_logs WHERE chain_id = $1 ORDER BY chain_seq"
     );
-    let rows: Vec<ScanRow> = sqlx::query_as(&sql)
+    // The test's own SQL text.
+    let rows: Vec<ScanRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
         .bind(&chain)
         .fetch_all(&pool)
         .await
         .expect("rows");
-    for label in ["v1", "v2", "v3", "v4"] {
+    for label in ["v1", "v2", "v3", "v4", "v5", "v7"] {
         let refused = sqlx::query(
             "UPDATE proxy_logs SET chain_version = $2 WHERE chain_id = $1 AND chain_seq = $3",
         )
@@ -618,8 +754,15 @@ fn oversized_subtype() -> String {
     "x".repeat(200)
 }
 
+/// A row the database refused is declared by the writer: never an
+/// undeclared deletion, and never a retention prune either. It is evidence
+/// the chain does not hold, so the verdict is `gap`, with the hole listed
+/// under `unwritten_gaps`.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_row_the_database_rejected_is_declared_not_reported_as_a_gap(pool: PgPool) {
+async fn a_row_the_database_rejected_is_declared_as_unwritten_not_as_a_deletion(pool: PgPool) {
+    // The writer seals its declaration with the audit key; unsealed it
+    // would declare nothing (`an_unsealed_prune_declares_nothing`).
+    audit_key();
     let t = "t-av-writefail";
     common::seed_tenant(&pool, t).await;
 
@@ -686,20 +829,22 @@ async fn a_row_the_database_rejected_is_declared_not_reported_as_a_gap(pool: PgP
         "an infrastructure failure must never read as an undeclared deletion; got {:?}",
         r.undeclared_gaps
     );
-    assert_ne!(
+    assert_eq!(
         r.verdict,
         ChainVerdict::Gap,
-        "a write that never happened is declared, so the chain is `pruned`, not `gap`"
+        "a write that never happened is missing evidence: `gap`, not `pruned`: {r:?}"
     );
     assert_ne!(
         r.verdict,
         ChainVerdict::Broken,
         "the surviving rows must still link through the declared tail hash"
     );
+    assert_eq!(r.unwritten_gaps.len(), 1, "{r:?}");
     assert!(
-        r.pruned_rows >= 1,
-        "the burned sequence should be counted as accounted-for, not merely absent"
+        r.unwritten_rows >= 1,
+        "the burned sequence is accounted for as unwritten, not merely absent: {r:?}"
     );
+    assert_eq!(r.pruned_rows, 0, "no policy removed it: {r:?}");
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -817,17 +962,19 @@ async fn every_release_field_and_the_deciding_model_is_tamper_evident(pool: PgPo
         ("agent_impl_version", "NULL"),
         ("deciding_model", "NULL"),
     ] {
-        let original: (Option<String>,) = sqlx::query_as(&format!(
+        // The test's own SQL text.
+        let original: (Option<String>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {column} FROM proxy_logs WHERE chain_id = $1 AND chain_seq = $2"
-        ))
+        )))
         .bind(&chain)
         .bind(seq)
         .fetch_one(&pool)
         .await
         .expect("read");
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE proxy_logs SET {column} = {edit} WHERE chain_id = $1 AND chain_seq = $2"
-        ))
+        )))
         .bind(&chain)
         .bind(seq)
         .execute(&pool)
@@ -842,9 +989,10 @@ async fn every_release_field_and_the_deciding_model_is_tamper_evident(pool: PgPo
         );
         assert_eq!(r.first_bad_seq, Some(seq), "{column}: wrong row named");
 
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE proxy_logs SET {column} = $3 WHERE chain_id = $1 AND chain_seq = $2"
-        ))
+        )))
         .bind(&chain)
         .bind(seq)
         .bind(original.0)
@@ -867,11 +1015,12 @@ async fn changing_a_rows_format_label_is_detected(pool: PgPool) {
     let t = "t-av-v3-label";
     common::seed_tenant(&pool, t).await;
     let chain = seed_release_chain(&pool, t, 3).await;
-    for edit in ["'v4'", "'v3'", "'v2'", "'v1'"] {
-        let refused = sqlx::query(&format!(
+    for edit in ["'v5'", "'v4'", "'v3'", "'v2'", "'v1'", "'v7'"] {
+        // The test's own SQL text.
+        let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE proxy_logs SET chain_version = {edit} WHERE chain_id = $1 AND chain_seq = \
              (SELECT MAX(chain_seq) FROM proxy_logs WHERE chain_id = $1)"
-        ))
+        )))
         .bind(&chain)
         .execute(&pool)
         .await
@@ -887,10 +1036,11 @@ async fn changing_a_rows_format_label_is_detected(pool: PgPool) {
     }
     {
         let edit = "NULL";
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE proxy_logs SET chain_version = {edit} WHERE chain_id = $1 AND chain_seq = \
              (SELECT MAX(chain_seq) FROM proxy_logs WHERE chain_id = $1)"
-        ))
+        )))
         .bind(&chain)
         .execute(&pool)
         .await
@@ -979,9 +1129,10 @@ async fn set_json_column(
     ty: &str,
     value: &str,
 ) {
-    sqlx::query(&format!(
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE proxy_logs SET {column} = $3::text::{ty} WHERE chain_id = $1 AND chain_seq = $2"
-    ))
+    )))
     .bind(chain)
     .bind(seq)
     .bind(value)
@@ -1030,9 +1181,10 @@ async fn every_json_record_is_tamper_evident_and_survives_the_database_round_tri
     .expect("victim");
 
     for (column, ty) in V4_JSON_COLUMNS {
-        let (original,): (Option<String>,) = sqlx::query_as(&format!(
+        // The test's own SQL text.
+        let (original,): (Option<String>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {column}::text FROM proxy_logs WHERE chain_id = $1 AND chain_seq = $2"
-        ))
+        )))
         .bind(&chain)
         .bind(seq)
         .fetch_one(&pool)
@@ -1063,9 +1215,10 @@ async fn every_json_record_is_tamper_evident_and_survives_the_database_round_tri
         }
         // Removing the document — SQL NULL or a JSON null — is one too.
         for removed in ["NULL", "'null'"] {
-            sqlx::query(&format!(
+            // The test's own SQL text.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE proxy_logs SET {column} = {removed} WHERE chain_id = $1 AND chain_seq = $2"
-            ))
+            )))
             .bind(&chain)
             .bind(seq)
             .execute(&pool)
@@ -1111,8 +1264,8 @@ async fn a_nanosecond_clock_read_still_verifies_after_the_database_round_trip(po
     // and the verifier recomputed from what was stored. macOS clocks tick in
     // microseconds, which is why it only ever failed on Linux. Pinned here
     // with an explicit nanosecond timestamp so it fails on every platform.
-    use chrono::Timelike;
     let t = "t-av-nanos";
+
     common::seed_tenant(&pool, t).await;
     let writer = BackgroundWriter::new();
     for _ in 0..3 {
@@ -1130,7 +1283,9 @@ async fn a_nanosecond_clock_read_still_verifies_after_the_database_round_trip(po
             None,
             &format!("corr-{}", Ulid::new()),
         );
-        log.timestamp = log.timestamp.with_nanosecond(123_456_789).unwrap();
+        log.timestamp = log.timestamp
+            - brutor_time::SignedDuration::from_nanos(i64::from(log.timestamp.subsec_nanos()))
+            + brutor_time::SignedDuration::from_nanos(123_456_789);
         writer.write_proxy_log(pool.clone(), log);
     }
     let mut chain = None;
@@ -1234,4 +1389,317 @@ async fn an_integer_beyond_2_pow_53_in_a_sealed_column_cannot_be_nudged(pool: Pg
     .expect("tamper");
     let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
     assert_eq!(r.verdict, ChainVerdict::Broken, "the edit went undetected");
+}
+
+// ---------------------------------------------------------------------------
+// Canonical format v6: what a delegate reported, and the run-policy
+// decisions, through the database.
+// ---------------------------------------------------------------------------
+
+/// A delegate's basis in its sealed form: the record id and the raw text
+/// only as keyed hashes.
+const SEALED_BASIS: &str = r#"{"carrier":"header","received_at":"2026-11-18T10:02:12.000000Z","raw_hmac":"rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e","records":[{"kind":"application","id_hmac":"rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f","version":"14"}],"as_of":"2026-11-18T10:02:11.000000Z","ruleset":"fc-rules@2026.11.3","expires_effective":"2026-11-18T10:17:11.000000Z"}"#;
+const ID_HMAC: &str =
+    "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f";
+
+/// Write `n` outbound delegate rows with a sealed basis, its clear values,
+/// a run-policy decision, a declared price and a client network.
+async fn seed_v6_chain(pool: &PgPool, tenant: &str, n: usize) -> String {
+    let writer = BackgroundWriter::new();
+    for i in 0..n {
+        let auth = test_auth(tenant);
+        let mut log = proxy_logger::build_proxy_log(
+            "a2a",
+            &auth,
+            "POST",
+            "/v1/a2a/outbound",
+            None,
+            None,
+            200,
+            2.0,
+            true,
+            None,
+            &format!("corr-{}", Ulid::new()),
+        );
+        log.outcome_id = Some("screening_completed.clear".into());
+        log.outcome_basis = Some(serde_json::from_str(SEALED_BASIS).unwrap());
+        log.outcome_basis_conformance = Some("ok".into());
+        log.outcome_basis_clear = Some(serde_json::json!({
+            "raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3",
+            "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]
+        }));
+        log.run_policy_decisions = Some(serde_json::json!([{
+            "seq": i + 1, "policy_id": "kyc-before-credit", "policy_version": 3,
+            "ai_system_id": "sys-loans", "kind": "requires", "mode": "enforce", "verdict": "pass",
+            "relied_on_seqs": [], "decided_at": "2026-11-20T10:00:00.000000Z"
+        }]));
+        log.tool_cost_usd = Some(0.25);
+        log.priced_kind = Some("a2a_task".into());
+        log.tool_list_currency = Some("EUR".into());
+        log.tool_list_price = Some("0.23".into());
+        log.tool_fx_rate = Some("1.0823".into());
+        log.client_ip = Some("203.0.113.40".into());
+        log.network = brutor_gateway_core::services::source_network::NetworkStamp::Facts(
+            brutor_gateway_core::services::source_network::NetworkFacts {
+                source_network: "203.0.113.0/24".into(),
+                network_class: brutor_gateway_core::services::source_network::NetworkClass::Other,
+                network_label: Some(std::sync::Arc::from("as64500:DE")),
+            },
+        );
+        writer.write_proxy_log(pool.clone(), log);
+    }
+    for _ in 0..60 {
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT chain_id, COUNT(*) FROM proxy_logs \
+             WHERE tenant_id = $1 AND chain_id IS NOT NULL \
+             GROUP BY chain_id LIMIT 1",
+        )
+        .bind(tenant)
+        .fetch_optional(pool)
+        .await
+        .expect("query");
+        if let Some((chain, count)) = row
+            && count as usize >= n
+        {
+            return chain;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the chain never reached {n} rows");
+}
+
+async fn second_row(pool: &PgPool, chain: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT chain_seq FROM proxy_logs WHERE chain_id = $1 ORDER BY chain_seq OFFSET 1 LIMIT 1",
+    )
+    .bind(chain)
+    .fetch_one(pool)
+    .await
+    .expect("victim")
+}
+
+async fn edit_row(pool: &PgPool, chain: &str, seq: i64, set: &str) {
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE proxy_logs SET {set} WHERE chain_id = $1 AND chain_seq = $2"
+    )))
+    .bind(chain)
+    .bind(seq)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("SET {set}: {e}"));
+}
+
+/// Each sealed v6 value is tamper-evident on the stored row: the outcome,
+/// one hex digit of a record's keyed hash, its key version, the raw digest,
+/// the conformance, a run-policy verdict; and NULLing any of them.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn every_v6_field_is_tamper_evident_on_the_stored_row(pool: PgPool) {
+    let t = "t-av-v6";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_v6_chain(&pool, t, 3).await;
+    let clean = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+    assert_eq!(
+        clean.verdict,
+        ChainVerdict::Unattested,
+        "an honest v6 row read back through jsonb must verify: {clean:?}"
+    );
+    // No clear record id is in a sealed column.
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxy_logs WHERE chain_id = $1 \
+           AND (position('APP-20261118-0001' in outcome_basis::text) > 0 \
+             OR position('APP-20261118-0001' in run_policy_decisions::text) > 0)",
+    )
+    .bind(&chain)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+
+    let seq = second_row(&pool, &chain).await;
+    // Dropping the outcome a basis qualifies cannot even be stored.
+    let refused = sqlx::query(
+        "UPDATE proxy_logs SET outcome_id = NULL WHERE chain_id = $1 AND chain_seq = $2",
+    )
+    .bind(&chain)
+    .bind(seq)
+    .execute(&pool)
+    .await
+    .expect_err("a basis without its outcome is refused");
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
+    let flipped = format!("{}0", &ID_HMAC[..ID_HMAC.len() - 1]);
+    let k2 = ID_HMAC.replacen("rid1:kr-000000000001:", "rid1:kr-000000000002:", 1);
+    for set in [
+        "outcome_id = 'screening_completed.hit'".to_string(),
+        format!("outcome_basis = jsonb_set(outcome_basis, '{{records,0,id_hmac}}', '\"{flipped}\"')"),
+        format!("outcome_basis = jsonb_set(outcome_basis, '{{records,0,id_hmac}}', '\"{k2}\"')"),
+        "outcome_basis = jsonb_set(outcome_basis, '{raw_hmac}', '\"rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb910\"')".to_string(),
+        "outcome_basis = jsonb_set(outcome_basis, '{records,0,version}', '\"15\"')".to_string(),
+        "outcome_basis_conformance = 'capped'".to_string(),
+        "outcome_basis_conformance = NULL".to_string(),
+        "run_policy_decisions = jsonb_set(run_policy_decisions, '{0,verdict}', '\"deny\"')".to_string(),
+        "run_policy_decisions = jsonb_set(run_policy_decisions, '{0,mode}', '\"audit\"')".to_string(),
+        "run_policy_decisions = NULL".to_string(),
+    ] {
+        let (before_basis, before_decisions, before_outcome, before_conf): (
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT outcome_basis, run_policy_decisions, outcome_id, outcome_basis_conformance \
+               FROM proxy_logs WHERE chain_id = $1 AND chain_seq = $2",
+        )
+        .bind(&chain)
+        .bind(seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        edit_row(&pool, &chain, seq, &set).await;
+        let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+        assert_eq!(r.verdict, ChainVerdict::Broken, "{set} went undetected");
+        assert_eq!(r.first_bad_seq, Some(seq), "{set}: wrong row named");
+        sqlx::query(
+            "UPDATE proxy_logs SET outcome_basis = $3, run_policy_decisions = $4, outcome_id = $5, \
+                    outcome_basis_conformance = $6 WHERE chain_id = $1 AND chain_seq = $2",
+        )
+        .bind(&chain)
+        .bind(seq)
+        .bind(before_basis)
+        .bind(before_decisions)
+        .bind(before_outcome)
+        .bind(before_conf)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+        assert_eq!(r.verdict, ChainVerdict::Unattested, "{set}: restore did not heal");
+    }
+}
+
+/// An erasure of the clear basis, of the client's network and of the bodies
+/// (what erasure by person and by record do to a row) leaves the chain
+/// verifying, with the sealed keyed hash unchanged; so do edits of the
+/// metering columns outside the chain.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn erasing_the_clear_basis_leaves_the_chain_verifying(pool: PgPool) {
+    let t = "t-av-v6-erasure";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_v6_chain(&pool, t, 3).await;
+    let seq = second_row(&pool, &chain).await;
+    edit_row(
+        &pool,
+        &chain,
+        seq,
+        "outcome_basis_clear = NULL, source_network = NULL, network_label = NULL, client_ip = NULL, \
+         request_body_preview = NULL, response_body_preview = NULL, request_headers = NULL, \
+         response_headers = NULL, erased_at = now()",
+    )
+    .await;
+    // Erasure by record finds the row through the sealed keyed hash.
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxy_logs WHERE outcome_basis IS NOT NULL AND outcome_basis @> $1",
+    )
+    .bind(serde_json::json!({"records": [{"kind": "application", "id_hmac": ID_HMAC}]}))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(found, 3, "the sealed keyed hash stays after the erasure");
+    for set in [
+        "tool_cost_usd = 99",
+        "priced_kind = NULL, tool_cost_usd = NULL, tool_list_currency = NULL, \
+         tool_list_price = NULL, tool_fx_rate = NULL",
+        "network_class = 'cloud'",
+    ] {
+        edit_row(&pool, &chain, seq, set).await;
+    }
+    let r = verify_chain(&pool, &chain, 0, 100).await.expect("verify");
+    assert_eq!(
+        r.verdict,
+        ChainVerdict::Unattested,
+        "an erasure of excluded columns broke the chain: {r:?}"
+    );
+    let (clear, basis): (Option<serde_json::Value>, serde_json::Value) = sqlx::query_as(
+        "SELECT outcome_basis_clear, outcome_basis FROM proxy_logs WHERE chain_id = $1 AND chain_seq = $2",
+    )
+    .bind(&chain)
+    .bind(seq)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(clear.is_none());
+    assert_eq!(basis["records"][0]["id_hmac"], ID_HMAC);
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_gateway_seals_only_a_prune_of_rows_that_exist_with_the_declared_tail(pool: PgPool) {
+    // `POST /v1/audit/prunes/seal` is not a signing oracle: before it seals,
+    // every declared row must exist on the chain, be the tenant's, and each
+    // run must end in its stored row hash.
+    use brutor_gateway_core::services::audit_chain::{PruneRecord, PrunedRun};
+    use brutor_gateway_core::services::audit_verify::declared_rows_exist;
+    let t = "t-av-seal-check";
+    common::seed_tenant(&pool, t).await;
+    let chain = seed_chain(&pool, t, 4).await;
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT chain_seq, row_hash FROM proxy_logs WHERE chain_id = $1 ORDER BY chain_seq",
+    )
+    .bind(&chain)
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    let (first, last) = (rows[0].0, rows[1].0);
+    let record = |tenant: Option<&str>, to: i64, tail: &str| PruneRecord {
+        id: "prune-check".into(),
+        chain_id: chain.clone(),
+        tenant_id: tenant.map(String::from),
+        seq_min: first,
+        seq_max: to,
+        row_count: to - first + 1,
+        runs: vec![PrunedRun {
+            from: first,
+            to,
+            tail_hash: tail.into(),
+        }],
+        reason: "manual".into(),
+        actor: "admin-1".into(),
+        pruned_at: "2026-11-23T19:10:00.000000Z".into(),
+    };
+    assert_eq!(
+        declared_rows_exist(&pool, &record(Some(t), last, &rows[1].1))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        declared_rows_exist(&pool, &record(None, last, &rows[1].1))
+            .await
+            .unwrap(),
+        None
+    );
+    // The wrong tail, another tenant, rows that are not there.
+    assert!(
+        declared_rows_exist(&pool, &record(Some(t), last, &rows[0].1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        declared_rows_exist(&pool, &record(Some("t-other"), last, &rows[1].1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        declared_rows_exist(&pool, &record(Some(t), last + 1000, &rows[1].1))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

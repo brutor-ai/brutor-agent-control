@@ -254,6 +254,9 @@ const MCPCatalogEntryDetail: React.FC<MCPCatalogEntryDetailProps> = ({ entry, on
                         {entry.containerized_config.args && entry.containerized_config.args.length > 0 && (
                             <div><span className="font-medium text-default">Args:</span> <span className="text-secondary font-mono">{entry.containerized_config.args.join(' ')}</span></div>
                         )}
+                        {entry.containerized_config.writable_paths && entry.containerized_config.writable_paths.length > 0 && (
+                            <div><span className="font-medium text-default">Writable directories:</span> <span className="text-secondary font-mono">{entry.containerized_config.writable_paths.join(' ')}</span></div>
+                        )}
                     </div>
                 </div>
             )}

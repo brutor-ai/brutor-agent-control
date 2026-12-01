@@ -191,6 +191,8 @@ describe('AssuranceBand', () => {
     it('reads its verdicts once: left alone, it neither fetches nor renders again', async () => {
         render(<AssuranceBand systemId="sys-1" system={system()} stats={runStats()} onOpenAiSystems={() => {}} />);
         await screen.findByText('Copilot');
+        // The name is the prop; the verdicts are read once the strip has its health.
+        await screen.findByTestId('health-basis');
         expect(await callsWhileIdle([asked])).toBe(0);
     });
 

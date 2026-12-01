@@ -27,6 +27,7 @@ Pydantic validator suite + the `_set_if_changed` infrastructure.
 from __future__ import annotations
 
 import pytest
+from tests.guardrail_payloads import toggles
 
 from app.api.v1.endpoints.admin.guardrails import _config_to_response
 from app.api.v1.models.admin.guardrail import (
@@ -60,7 +61,6 @@ def _bare_config(**overrides) -> GuardrailConfig:
         priority=0,
         mcp_input_enabled=True,
         mcp_output_enabled=True,
-        mcp_registration_enabled=True,
         skill_input_enabled=True,
         skill_output_enabled=True,
         a2a_inbound_enabled=False,
@@ -195,7 +195,6 @@ class TestSurfaceEnablesRoundTrip:
         "moderation_input": True,
         "mcp_input": True,
         "mcp_output": True,
-        "mcp_registration": True,
         "skill_input": True,
         "skill_output": True,
         "a2a_inbound": False,
@@ -242,6 +241,7 @@ class TestCreateRequestCarriesSurfaces:
 
     def test_create_request_round_trips_explicit_surfaces(self):
         req = GuardrailConfigCreateRequest(
+            surfaces=toggles(),
             name="probe",
             is_default=True,
             builtin=GuardrailBuiltinConfig(
@@ -268,6 +268,7 @@ class TestCreateRequestCarriesSurfaces:
         # would burn the placeholder into the DB and prevent a
         # future migration from changing the default.
         req = GuardrailConfigCreateRequest(
+            surfaces=toggles(),
             name="probe",
             builtin=GuardrailBuiltinConfig(),  # nothing set
         )

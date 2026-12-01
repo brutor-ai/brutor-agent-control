@@ -6,7 +6,7 @@
 //! Caches the two DB lookups the tenant middleware does on every
 //! request:
 //!
-//! 1. `api_keys.key_hash → tenant_id` (when the request comes in
+//! 1. `api_keys.key_hash → (tenant_id, shared)` (when the request comes in
 //!    with an `Authorization: Bearer …` or `X-API-Key` header).
 //! 2. `tenants.id → (suspended, suspension_reason)` — needed to
 //!    short-circuit suspended tenants.
@@ -45,12 +45,30 @@ pub struct TenantStatus {
     /// The tenant's identity policy default (`tenants.identity_policy_default`),
     /// read fail closed; `None` when the tenant set none.
     pub identity_policy_default: Option<crate::services::identity_policy::IdentityPolicyDefault>,
+    /// The tenant's maximum price per call (`tenants.max_price_per_call_micros`),
+    /// micro-USD: a priced call above it (or above the installation's
+    /// ceiling) is refused.
+    pub max_price_per_call_micros: i64,
+    /// Beta: the tenant's Agent Skills server offers the MCP Skills
+    /// extension (`tenants.skills_mcp_extension`, default off;
+    /// `services::mcp_skills_server`).
+    pub skills_mcp_extension: bool,
 }
 
-/// Cached api-key → tenant resolution. `None` means "we hit the DB,
+/// The tenant an API key belongs to, and whether it is a shared
+/// (`global`-scope) key, which may act for a tenant other than its own
+/// where authentication allows it (`auth::resolve_effective_tenant`).
+/// Any other key is bound to its own tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyOwner {
+    pub tenant_id: String,
+    pub shared: bool,
+}
+
+/// Cached api-key → owner resolution. `None` means "we hit the DB,
 /// the key wasn't found / was disabled / was revoked" — caching
 /// negative results blocks credential-stuffing at line rate.
-pub type ApiKeyResolution = Option<String>;
+pub type ApiKeyResolution = Option<ApiKeyOwner>;
 
 /// TTL for tenant status. 5 s — see module docs.
 pub const TENANT_TTL_SECS: u64 = 5;
@@ -70,7 +88,12 @@ pub struct TenantCache {
     api_keys: Cache<String, ApiKeyResolution>,
     /// `tenant_id → status`.
     tenants: Cache<String, TenantStatus>,
+    /// `tenant_id → the "network-bound keys accepted in production"
+    /// setting` (`None`: off). Same TTL and invalidation as the status.
+    network_bound: Cache<String, Option<NetworkBoundSetting>>,
 }
+
+use crate::services::identity_policy::NetworkBoundSetting;
 
 impl Default for TenantCache {
     fn default() -> Self {
@@ -86,6 +109,10 @@ impl TenantCache {
                 .time_to_live(Duration::from_secs(KEY_TTL_SECS))
                 .build(),
             tenants: Cache::builder()
+                .max_capacity(MAX_ENTRIES)
+                .time_to_live(Duration::from_secs(TENANT_TTL_SECS))
+                .build(),
+            network_bound: Cache::builder()
                 .max_capacity(MAX_ENTRIES)
                 .time_to_live(Duration::from_secs(TENANT_TTL_SECS))
                 .build(),
@@ -119,6 +146,7 @@ impl TenantCache {
     /// the next call rather than waiting out the 5 s TTL.
     pub fn invalidate_tenant(&self, tenant_id: &str) {
         self.tenants.invalidate(tenant_id);
+        self.network_bound.invalidate(tenant_id);
     }
 
     pub fn invalidate_api_key(&self, key_hash: &str) {
@@ -129,7 +157,35 @@ impl TenantCache {
     /// (re)subscribes, a change published while it was away is not missed.
     pub fn invalidate_all_tenants(&self) {
         self.tenants.invalidate_all();
+        self.network_bound.invalidate_all();
     }
+}
+
+/// The tenant's "network-bound keys accepted in production" setting:
+/// cached, or read (and cached). `None`: off, or no such tenant. A stored
+/// value that is not the setting is read as off
+/// ([`NetworkBoundSetting::from_stored`]). A read that fails is an error,
+/// never "off" cached.
+pub async fn network_bound_setting(
+    state: &crate::services::AppState,
+    tenant_id: &str,
+) -> Result<Option<NetworkBoundSetting>, sqlx::Error> {
+    if let Some(cached) = state.tenant_cache.network_bound.get(tenant_id) {
+        return Ok(cached);
+    }
+    let stored: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT network_bound_keys_in_production FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let setting = stored
+        .flatten()
+        .and_then(|value| NetworkBoundSetting::from_stored(Some(&value), tenant_id));
+    state
+        .tenant_cache
+        .network_bound
+        .insert(tenant_id.to_string(), setting);
+    Ok(setting)
 }
 
 /// Helper used by tests / the saturation monitor — returns the
@@ -152,12 +208,21 @@ pub fn _make_test_status(suspended: bool) -> TenantStatus {
         suspension_reason: None,
         features: Default::default(),
         identity_policy_default: None,
+        max_price_per_call_micros: 1_000_000_000,
+        skills_mcp_extension: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owner(tenant: &str) -> ApiKeyOwner {
+        ApiKeyOwner {
+            tenant_id: tenant.into(),
+            shared: false,
+        }
+    }
 
     #[test]
     fn api_key_miss_returns_none() {
@@ -168,8 +233,8 @@ mod tests {
     #[test]
     fn api_key_hit_returns_resolution() {
         let c = TenantCache::new();
-        c.insert_api_key("hash-1".into(), Some("tenant-a".into()));
-        assert_eq!(c.get_api_key("hash-1"), Some(Some("tenant-a".into())));
+        c.insert_api_key("hash-1".into(), Some(owner("tenant-a")));
+        assert_eq!(c.get_api_key("hash-1"), Some(Some(owner("tenant-a"))));
     }
 
     #[test]
@@ -208,11 +273,11 @@ mod tests {
         // An "api_key hash that happens to match a tenant_id"
         // shouldn't see cross-cache pollution.
         let c = TenantCache::new();
-        c.insert_api_key("collision".into(), Some("api-key-tenant".into()));
+        c.insert_api_key("collision".into(), Some(owner("api-key-tenant")));
         c.insert_tenant("collision".into(), _make_test_status(true));
         let api_resolution = c.get_api_key("collision").unwrap();
         let tenant_status = c.get_tenant("collision").unwrap();
-        assert_eq!(api_resolution, Some("api-key-tenant".into()));
+        assert_eq!(api_resolution, Some(owner("api-key-tenant")));
         assert!(tenant_status.suspended);
     }
 }

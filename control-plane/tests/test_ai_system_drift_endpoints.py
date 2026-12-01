@@ -29,8 +29,6 @@ SQLite, FastAPI TestClient, seeded system admin + tenants.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -44,6 +42,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.ai_system_drift import create_ai_system_drift_router
 from app.core.admin_user.permissions import Permission
@@ -85,7 +84,6 @@ from app.database.models.llm_model import LLModel
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     # tenants carries FKs to llm_model (default embedding/judge model).
@@ -182,6 +180,8 @@ def harness(monkeypatch):
         cursor.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -203,7 +203,7 @@ def harness(monkeypatch):
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -464,14 +464,28 @@ class TestTenantWideFeed:
         body = harness.feed("t1", drift_class=DRIFT_COST).json()
         assert [e["id"] for e in body["events"]] == ["c"]
 
-    def test_limit_caps_the_feed(self, harness):
+    def test_every_finding_of_the_feed_is_reachable_page_by_page(self, harness):
+        from tests.page_walk import refuses_out_of_range, walk
+
         def seed(s):
             _add_system(s, "sys", "t1")
-            for i in range(5):
-                _add_event(s, f"d{i}", "t1", "sys", hours_ago=i + 1)
+            # Seven open findings, three detected in one hour (the id ends the
+            # order), two of them unexplained, one acknowledged; and a closed one.
+            for i in range(7):
+                _add_event(s, f"d{i}", "t1", "sys", hours_ago=1 if i < 3 else i,
+                           cause=CAUSE_UNEXPLAINED if i in (2, 5) else "model_change",
+                           status=DRIFT_ACKNOWLEDGED if i == 4 else DRIFT_ACTIVE)
+            _add_event(s, "closed", "t1", "sys", status=DRIFT_FALSE_POSITIVE)
 
         _seed(harness, seed)
-        assert len(harness.feed("t1", limit=2).json()["events"]) == 2
+        headers = harness.login("t1")
+        active, total = walk(harness.client, "/v1/admin/drift", headers, items="events", limit=2)
+        assert total == 6 and not {"d4", "closed"} & set(active)
+        page = harness.feed("t1", limit=1).json()
+        assert (page["open_count"], page["unexplained_count"]) == (6, 2), "counted over every match, not the page"
+        acked, atotal = walk(harness.client, "/v1/admin/drift?status=acknowledged", headers, items="events", limit=3)
+        assert (atotal, acked) == (1, ["d4"])
+        refuses_out_of_range(harness.client, "/v1/admin/drift", headers, max_limit=500)
 
 
 class TestBadFiltersAreRejected:

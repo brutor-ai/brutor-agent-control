@@ -16,7 +16,7 @@
  *     facade derives from the registry hook's state.
  *
  * `recorded/useGateway.surface.json` is the two tables of the hooks' API
- * surface (269 rows).
+ * surface (279 rows).
  *
  * The records are held from both sides: the Community facade returns the
  * recorded keys less the Enterprise ones and is tested with the recorded
@@ -76,21 +76,21 @@ const fakeCore = () => ({
 });
 
 describe('the record of the one hook', () => {
-    it('reads as expected: every key once, 21 domain hooks, four of them Enterprise', () => {
+    it('reads as expected: every key once, 23 domain hooks, six of them Enterprise', () => {
         expect(new Set(record.all).size).toBe(record.all.length);
-        expect(record.all).toHaveLength(309);
-        expect(Object.keys(record.modules)).toHaveLength(21);
+        expect(record.all).toHaveLength(347);
+        expect(Object.keys(record.modules)).toHaveLength(23);
         expect(
             Object.entries(record.modules)
                 .filter(([, m]) => m.feature !== null)
                 .map(([name, m]) => `${name}: ${m.feature}`),
-        ).toEqual(['portal: portal', 'multiTenant: multi_tenant', 'mcpRegistry: mcp_registry', 'knowledgeBase: knowledge_base']);
+        ).toEqual(['portal: portal', 'multiTenant: multi_tenant', 'mcpRegistry: mcp_registry', 'knowledgeBase: knowledge_base', 'runtimeHooks: runtime_hooks', 'acsAttachments: runtime_hooks']);
         expect(record.facade).toEqual([
             'clearErrors', 'dismissError', 'enabledRegistries', 'errors', 'gatewayClient', 'gatewayUrl',
             'getErrorsBySeverity', 'hasCriticalErrors', 'hasEnabledRegistries', 'hasErrors', 'initialLoading',
             'isAuthenticated', 'llmProxyUrl',
         ]);
-        expect(enterpriseKeys.size).toBe(48);
+        expect(enterpriseKeys.size).toBe(74);
     });
 });
 
@@ -99,7 +99,7 @@ describe('useGateway, the Community hook', () => {
 
     it('returns the recorded keys less the ones of the Enterprise domain hooks, and nothing else', () => {
         expect(now).toEqual(record.all.filter((key) => !enterpriseKeys.has(key)));
-        expect(now).toHaveLength(261);
+        expect(now).toHaveLength(273);
     });
 
     it('returns no key of an Enterprise domain hook', () => {
@@ -123,6 +123,6 @@ describe('useGateway, the Community hook', () => {
         expect(PASS_THROUGH).toEqual(mine(surface.PASS_THROUGH));
         expect(REPORTING).toEqual(mine(surface.REPORTING));
         expect([...RESOLVES_EMPTY]).toEqual(surface.RESOLVES_EMPTY.filter((method) => !enterpriseKeys.has(method)));
-        expect(PASS_THROUGH.length + REPORTING.length).toBe(239);
+        expect(PASS_THROUGH.length + REPORTING.length).toBe(249);
     });
 });

@@ -83,11 +83,12 @@ pub trait LlmAdapter: Send + Sync {
     fn chat_endpoint(&self, model: &LlmModel, default: &str, stream: bool) -> String;
     fn auth_headers_for_endpoint(&self, model: &LlmModel, endpoint: &str) -> Vec<(String, String)>;
     fn auth_headers(&self, model: &LlmModel) -> Vec<(String, String)>;
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel);
-    fn unsupported_params(&self) -> &'static [&'static str];
+    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel)
+        -> Result<(), UnsupportedParameter>;
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])];
     fn needs_stream_normalization(&self) -> bool;
     fn create_stream_normalizer(&self) -> Box<dyn StreamNormalizer>;
-    fn normalize_response(&self, body: &mut Value);
+    fn normalize_response(&self, body: &mut Value) -> Result<(), UnmappableResponse>;
 }
 ```
 
@@ -99,14 +100,34 @@ Only `provider_name` is required. Defaults:
 | `auth_headers_for_endpoint` | calls `auth_headers` |
 | `auth_headers` | `Authorization: Bearer <api_key>` when the row has a key |
 | `transform_request` | no-op |
-| `unsupported_params` | empty |
+| `translated_params` | empty |
 | `needs_stream_normalization` | `false` |
 | `create_stream_normalizer` | pass-through normalizer |
 | `normalize_response` | no-op |
 
-`unsupported_params` is not read by the pipeline. Parameter dropping is driven
-by the database (next section). Only `CloudflareAdapter` still overrides it,
-and that list has no effect on a request.
+### No parameter is dropped silently
+
+`transform_request` does one of four things with each caller parameter: sends
+it as it came, translates it (and declares where it went in
+`translated_params`, as JSON pointers into the translated body), leaves it out
+where that loses nothing, or refuses the request with `UnsupportedParameter`
+(the route answers `400 unsupported_parameter` with `param`; the router does
+not retry, fall back or count it against the model). "Loses nothing" is
+`drop_or_refuse` (`mod.rs`): a value that has no effect (an `inert`
+predicate: `n: 1`, `logprobs: false`, a zero penalty), one of the
+`NO_EFFECT_PARAMS` (`user`, `stream_options`), or a value the gateway filled in
+from the model's defaults. `prepare_request` names those in the body
+(`INJECTED_PARAMS_MARKER`, removed before the send) and applies the
+operator's drop lists before the adapter as well as after it.
+`parameter_guard.rs` drives every adapter with every known chat parameter and
+fails on a silent drop; `tests/adapter_parameter_guard.rs` keeps its provider
+list equal to `get_adapter`'s.
+
+A provider's own `400` that names a parameter (`rejected_parameter`) becomes
+the same `unsupported_parameter` in `llm_router`. `normalize_response`
+returns `UnmappableResponse` for an answer the OpenAI shape cannot carry (the
+router answers `502`); a stream normalizer ends the stream with an error
+chunk (code `unsupported_response_part`) instead.
 
 ```rust
 pub trait StreamNormalizer: Send {
@@ -128,15 +149,22 @@ pub trait StreamNormalizer: Send {
 3. `temperature` and `top_p` for provider `anthropic` when
    `anthropic_sampling_params_retired(model_name)` is true (Claude 4.8 and
    later).
-4. `temperature` when `capabilities.temperature_locked` is true.
+4. `temperature` when `capabilities.temperature_locked` is true, and
 5. `tools`, `tool_choice`, `functions`, `function_call` when
-   `capabilities.supports_function_calling` is `false`.
+   `capabilities.supports_function_calling` is `false`: what remains after
+   `providers::refuse_what_the_row_rules_out`, which runs before the adapter
+   and refuses (`unsupported_parameter`) the caller's own value, leaving out
+   only a default of the row or a value with no effect.
 
-Both lists are JSON arrays of parameter names; non-string items are ignored.
-The provider-wide defaults are seeded by the control plane
-(`PROVIDER_SEED_CATALOG` in
-`brutor-gateway-control/app/database/init_llm_providers.py`). A provider that
-rejects a parameter gets it added there, not in an adapter.
+Both lists are JSON arrays of drop paths (`drop_paths.rs`): `logit_bias`, a
+key of a nested object `metadata.trace`, a key of every element of an array
+`tools[*].input_examples`. The Control Plane refuses any other entry at save;
+one that is not a path anyway (or not a string) is named in an error log and
+removes nothing. `providers::remove_operator_dropped` is the one place a list
+is applied. No seed fills a model's (chat, image or any other) or a provider's list.
+A provider that rejects a parameter gets a rule in its adapter (translate,
+or refuse with `UnsupportedParameter`), never a seeded drop list: the lists
+are the administrator's escape hatch.
 
 ## Adapter registry
 
@@ -149,16 +177,16 @@ rejects a parameter gets it added there, not in an adapter.
 | `azure`, `azure_ai` | `AzureAdapter` (`azure.rs`) | `api-key` auth header; `transform_request` = `openai_family::apply` |
 | `anthropic` | `AnthropicAdapter` (`anthropic.rs`) | endpoint, auth, full request and response translation, stream normalizer |
 | `gemini`, `google_ai_studio`, `vertex_ai` | `GeminiAdapter` (`gemini.rs`) | endpoint, auth, full request and response translation to the native Gemini REST API, stream normalizer |
-| `cohere` | `CohereAdapter` (`cohere.rs`) | `n` to `num_generations`, `top_p` to `p`, `stop` to `stop_sequences`; removes `logprobs`, `top_logprobs`, `logit_bias`, `parallel_tool_calls`, `suffix`, `user`, `stream_options` |
-| `mistral`, `codestral` | `MistralAdapter` (`mistral.rs`) | `max_completion_tokens` to `max_tokens`; `tool_choice` `required` or an object becomes `any`; removes `strict`, `$id`, `$schema`, `additionalProperties` from tools; removes `name` from non-tool messages; removes empty assistant messages |
-| `xai` | `XaiAdapter` (`xai.rs`) | `max_completion_tokens` to `max_tokens`; removes `name` from messages and `strict` from tools; response: empty `finish_reason` with tool calls becomes `tool_calls` |
+| `cohere` | `CohereAdapter` (`cohere.rs`) | `n` to `num_generations`, `top_p` to `p`, `stop` to `stop_sequences`; `logprobs`, `top_logprobs`, `logit_bias`, `parallel_tool_calls`, `suffix` left out at their no-effect value, else refused; `user`, `stream_options` left out |
+| `mistral`, `codestral` | `MistralAdapter` (`mistral.rs`) | `max_completion_tokens` to `max_tokens`; `tool_choice` `required` becomes `any` (a named function is kept); removes `strict`, `$id`, `$schema`, `additionalProperties` from tools; removes `name` from non-tool messages; removes empty assistant messages |
+| `xai` | `XaiAdapter` (`xai.rs`) | `max_completion_tokens` to `max_tokens`; removes `name` from messages and `strict` from tools; the reasoning models (Grok 3 Mini, Grok 4 and later, Grok Code) refuse `stop` and the penalties (`drop_or_refuse`); response: empty `finish_reason` with tool calls becomes `tool_calls` |
 | `ollama`, `lm_studio` | `OllamaAdapter` (`ollama.rs`) | endpoint is `/v1` + default; `max_tokens` / `max_completion_tokens` to `num_predict` |
-| `bedrock` | `BedrockAdapter` (`bedrock.rs`) | `reasoning_effort` to `thinking {type: enabled, budget_tokens}` (low/minimal 1024, medium 10000, high 15000, other 10000); `budget_tokens` raised to at least 1024. The Converse translation that follows sends neither (see "Amazon Bedrock") |
+| `bedrock`, `bedrock_converse` | `BedrockAdapter` (`bedrock.rs`) | A Converse row (`bedrock_runtime::serves_chat`): `converse::converse_parameters` and nothing else (see "Amazon Bedrock"). Claude: `reasoning_effort` to `thinking {type: enabled, budget_tokens}` (low/minimal 1024, medium 10000, high 15000; another value refused); `budget_tokens` raised to at least 1024 |
 | `replicate` | `ReplicateAdapter` (`replicate.rs`) | `Authorization: Token <key>`; `max_tokens` to `max_length` (name contains `vicuna` or `flan`), kept (contains `codellama`), else `max_new_tokens`; `stop` to `stop_sequences` |
 | `databricks` | `DatabricksAdapter` (`databricks.rs`) | `max_completion_tokens` to `max_tokens`; removes `name` from user messages |
 | `openrouter` | `OpenRouterAdapter` (`openrouter.rs`) | `max_completion_tokens` to `max_tokens` |
 | `groq` | `GroqAdapter` (`groq.rs`) | response and stream: `reasoning` renamed to `reasoning_content` |
-| `cloudflare` | `CloudflareAdapter` (`cloudflare.rs`) | `unsupported_params` only (unused, see above) |
+| `cloudflare` | `CloudflareAdapter` (`cloudflare.rs`) | nothing |
 | `perplexity` | `PerplexityAdapter` (`perplexity.rs`) | nothing |
 | `deepseek` | `DeepseekAdapter` (`deepseek.rs`) | nothing |
 | `together_ai`, `fireworks_ai`, `deepinfra` | `TogetherFireworksAdapter` (`together.rs`) | nothing; `provider_name()` is `together_ai` for all three |
@@ -226,9 +254,11 @@ Request (`transform_request`):
   removed; `thinking_blocks` (`thinking` / `redacted_thinking` only) are put
   back first in the assistant content; consecutive messages of one role are
   merged.
-- Removed: `n`, `logprobs`, `top_logprobs`, `logit_bias`,
+- Left out at their no-effect value, refused at any other (`drop_or_refuse`): `n`, `logprobs`, `top_logprobs`, `logit_bias`,
   `frequency_penalty`, `presence_penalty`, `parallel_tool_calls`,
-  `response_format`, `seed`, `suffix`, `stream_options`.
+  `seed`, `suffix`; `stream_options` is left out. `parallel_tool_calls: false`
+  becomes `tool_choice.disable_parallel_tool_use`; a function's `strict` is
+  kept on the tool; an unknown `tool_choice` is refused.
 
 Sampling parameters and thinking. The version is parsed from the model name
 by `providers::claude_version` on the first-party form of the id
@@ -268,24 +298,25 @@ maps `end_turn` / `stop_sequence` to `stop`, `max_tokens` to `length`,
 
 ## Structured output for Claude
 
-A caller's `response_format: {type: "json_schema", json_schema: {schema}}`
-is sent as the Messages API's `output_config.format: {type: "json_schema",
-schema}` (`AnthropicAdapter::transform_request`), the schema without the
-constraints the API does not take (`filter_schema_constraints` moves them
-into the descriptions). A caller's own `output_config` is kept. A row whose
-capabilities say `supports_response_schema: false` gets none, and
-`{type: "json_object"}` has no equivalent: both are dropped, with a
-warning in the log.
+`AnthropicAdapter::apply_response_format`, run last in `transform_request`
+(once thinking is settled):
 
-Why `json_object` has none: Claude's JSON output is
-`output_config.format` with `type: "json_schema"` and a schema in which
-`additionalProperties` must be `false`; an object with no listed keys can
-only come back as `{}`
-(<https://platform.claude.com/docs/en/build-with-claude/structured-outputs>,
-"Objects with arbitrary keys"). There is no request that
-means "any JSON object", so the rule below for a parameter a provider has
-no field for applies: it is not sent. The caller's answer is not
-constrained to JSON; a caller that needs that sends a `json_schema`.
+- `json_schema` is sent as the Messages API's `output_config.format:
+  {type: "json_schema", schema}`, the schema without the constraints the API
+  does not take (`filter_schema_constraints`). A caller's own `output_config`
+  is kept; a caller's own `output_config.format` beside it is refused.
+- `json_object` has no structured-output form (every object must list its
+  keys: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs>,
+  "Objects with arbitrary keys"). It is answered through a forced tool,
+  `JSON_OUTPUT_TOOL` (`brutor_json_output`, input schema `{type: object}`);
+  `normalize_response` and `AnthropicStreamNormalizer` return the tool's input
+  as `content` with `finish_reason: stop`. A `json_schema` on a row with
+  `supports_response_schema: false` takes the same route.
+- The forced tool needs a model that accepts one (`accepts_forced_tool_choice`:
+  not Fable / Mythos 5.1+, Opus 5.5+, Sonnet 5.5+, any later major), thinking
+  off (`thinking_off`: Claude 5 thinks when the request says nothing), and no
+  caller tools. Otherwise `response_format` is refused. A `response_format`
+  the model row injected is left out with a warning instead.
 
 ## Amazon Bedrock: what is served and what is refused
 
@@ -348,12 +379,17 @@ account) is not read: such a row has no credential
   The credential is never put in a header.
 - **Chat.** `forward_chat_completion{,_streaming}` run `prepare_request` as
   for every provider, then `converse::to_converse` turns the prepared body
-  into the Converse body (the table in `converse.rs`). A parameter Converse
-  has no field for is not sent. A feature AWS does not document for the
-  model (`bedrock_runtime::features`: tools, a forced tool choice, tools
-  with streaming, images, structured output) is refused with 400 naming it
-  (`converse::request_conflict`, called by the chat route); as a fallback or
-  a routing-group member such a candidate is skipped. The reply comes back
+  into the Converse body (the table in `converse.rs`). Every parameter is
+  carried or refused (`converse::converse_parameters`, run by the Bedrock
+  adapter while the row's defaults are noted and again by `to_converse`): a
+  parameter Converse has no field for, or one the model does not have there
+  (`bedrock_runtime::features`: tools, a forced tool choice, tools with
+  streaming, structured output, `top_k`, reasoning), is `400
+  unsupported_parameter` naming it, left out only where its value has no
+  effect or the row's default put it there. `converse::TRANSLATED` declares
+  the Converse fields for the parameter guard, which drives the Converse
+  rows. The chat route answers what sending would (`converse::request_conflict`
+  prepares the request first). The reply comes back
   through `converse::response_to_openai`; a stream through
   `converse::openai_sse_response`, which decodes the event stream and hands
   the route the SSE of an OpenAI-compatible provider (usage from the
@@ -469,15 +505,29 @@ Targets the native REST API, not Google's OpenAI-compatible endpoint.
 - Request: `messages` to `contents` and `systemInstruction`; `tools` to
   `functionDeclarations`; `tool_choice` to `toolConfig.functionCallingConfig`;
   `response_format` to `responseMimeType` / `responseSchema`; `temperature`,
-  `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `n`, `stop` to
-  `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`,
-  `candidateCount`, `stopSequences`); `thinking_config`, or the row's
-  `thinking_enabled` (`thinkingBudget: 10000`), to
+  `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `n`, `stop`,
+  `seed`, `presence_penalty`, `frequency_penalty`, `logprobs`, `top_logprobs`
+  to `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`,
+  `candidateCount`, `stopSequences`, `seed`, `presencePenalty`,
+  `frequencyPenalty`, `responseLogprobs`, `logprobs`); `thinking_config`, or
+  the row's `thinking_enabled` (`thinkingBudget: 10000`), to
   `generationConfig.thinkingConfig`; `web_search_options` to a `googleSearch`
-  tool; `audio.voice` to `speechConfig` and `responseModalities`. `model`,
-  `stream` and the OpenAI-only parameters are removed from the body.
-- Response: `candidates` become `choices`; `functionCall` parts become
-  `tool_calls` with a synthesised id; `finishReason` maps `STOP` to `stop`,
+  tool; `modalities` and `audio.voice` to `generationConfig.responseModalities`
+  and `generationConfig.speechConfig`. `model` and `stream` are removed (the
+  URL carries them); `logit_bias`, `parallel_tool_calls`, `suffix` are left
+  out at their no-effect value, else refused; `user`, `stream_options` left
+  out. A `response_format` type other than `text`, `json_object`,
+  `json_schema` is refused.
+- Response: every part goes through `part_kind` (the one classifier the
+  stream guard uses too): text to `content`; `thought` text to
+  `reasoning_content`; `functionCall` to `tool_calls` (Gemini's id when it
+  sends one, else a synthesised one); `executableCode` and
+  `codeExecutionResult` to fenced blocks in `content` (so output checks read
+  them); `inlineData` images to `message.images` (`image_url` data URLs),
+  audio to `message.audio` (`data`, `mime_type`), `text/*` to `content`;
+  `fileData` images to `message.images`. Any other part (another inline or
+  file type, a `functionResponse`, an unknown kind) is `UnmappableResponse`.
+  `finishReason` maps `STOP` to `stop`,
   `MAX_TOKENS` to `length`, `SAFETY` / `RECITATION` to `content_filter`;
   `usageMetadata` maps to `usage` and is also kept on the body.
 
@@ -487,8 +537,8 @@ Three adapters return `needs_stream_normalization() == true`:
 
 | Adapter | Normalizer | What it does |
 |---|---|---|
-| `AnthropicAdapter` | `AnthropicStreamNormalizer` | Stateful. `message_start` to a role chunk (with usage if present); `text_delta` to `delta.content`; `tool_use` / `server_tool_use` blocks and `input_json_delta` to `delta.tool_calls`; `thinking_delta` to `delta.reasoning_content`; at `content_block_stop` the rebuilt thinking block (text and signature) is emitted as `delta.thinking_blocks`; `message_delta` to a chunk with `finish_reason` and usage; `message_stop` to `[DONE]`. Unparseable or unknown events produce nothing. |
-| `GeminiAdapter` | `GeminiStreamNormalizer` | Stateful. Native `candidates` chunks to `chat.completion.chunk`; a usage chunk when `usageMetadata` is present. Unparseable payloads are forwarded unchanged. |
+| `AnthropicAdapter` | `AnthropicStreamNormalizer` | Stateful. `message_start` to a role chunk (with usage if present); `text_delta` to `delta.content`; a JSON-mode `brutor_json_output` block's `input_json_delta` to `delta.content` (and its `tool_use` stop to `stop`); `tool_use` / `server_tool_use` blocks and `input_json_delta` to `delta.tool_calls`; `thinking_delta` to `delta.reasoning_content`; at `content_block_stop` the rebuilt thinking block (text and signature) is emitted as `delta.thinking_blocks`; `message_delta` to a chunk with `finish_reason` and usage; `message_stop` to `[DONE]`. Unparseable or unknown events produce nothing. |
+| `GeminiAdapter` | `GeminiStreamNormalizer` | Stateful. Native `candidates` chunks to `chat.completion.chunk`, parts mapped as in the response (`delta.content`, `delta.reasoning_content`, `delta.tool_calls`, `delta.images`, `delta.audio`); a part that cannot be mapped ends the stream with one `{"error": …}` chunk (`unsupported_response_part`) and nothing after it but `[DONE]`. A usage chunk when `usageMetadata` is present. Unparseable payloads are forwarded unchanged. |
 | `GroqAdapter` | `GroqStreamNormalizer` | Renames `choices[].delta.reasoning` to `reasoning_content`. Everything else is forwarded unchanged. |
 
 All other adapters use the pass-through normalizer.

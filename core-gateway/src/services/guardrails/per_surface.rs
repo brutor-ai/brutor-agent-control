@@ -37,9 +37,13 @@ use serde_json::Value;
 
 use crate::models::db::GuardrailConfig;
 
-/// Reserved surface tokens. Match Python's `ALLOWED_CHECK_SURFACES`
-/// in `app/api/v1/models/admin/guardrail.py` exactly. Per-mode
-/// surfaces only — operators configure each route directly.
+/// Every surface token a stored `*_surfaces` list or `*_per_surface` key
+/// may hold: the Community surfaces (Python's `ALLOWED_CHECK_SURFACES` in
+/// `app/api/v1/models/admin/guardrail.py`, which Community requests are
+/// validated against) and the host surfaces of the shared vocabulary
+/// ([`HOST_SURFACE_TOKENS`]). Per-mode surfaces only — operators configure
+/// each route directly. The control plane's parity test compares this list
+/// with its Community surfaces and the shared vocabulary.
 pub const VALID_SURFACE_TOKENS: &[&str] = &[
     // Per-mode LLM surfaces.
     "chat_input",
@@ -59,17 +63,53 @@ pub const VALID_SURFACE_TOKENS: &[&str] = &[
     // Non-LLM surfaces.
     "mcp_input",
     "mcp_output",
-    // `mcp_registration` runs at server-bind time, not per-request.
-    // It still needs to validate when an operator writes it into a
-    // per-check *_surfaces array via PATCH — otherwise the Python
-    // validator accepts it but the Rust validator rejects, and the
-    // config round-trip silently drops the entry.
-    "mcp_registration",
     "skill_input",
     "skill_output",
     "a2a_inbound",
     "a2a_outbound",
+    // The host surfaces (`HOST_SURFACE_TOKENS`).
+    "host_input",
+    "host_output",
+    "host_tool_output",
 ];
+
+/// The surfaces of an agent's own host, reported by the Enterprise runtime
+/// hooks: what the host received, what it returned, and what a tool it ran
+/// returned. Values of the shared vocabulary that only the Enterprise
+/// Edition writes; no Community surface asks for them
+/// (`super::surface_token` derives none), so a check listed for them runs
+/// on nothing in the Community Edition, and the Community start refuses a
+/// database that holds one.
+pub const HOST_SURFACE_TOKENS: &[&str] = &["host_input", "host_output", "host_tool_output"];
+
+/// The surface a caller outside the Community surfaces asks for by its own
+/// token: a value of the shared vocabulary ([`HOST_SURFACE_TOKENS`]) that no
+/// Community request derives. The extension that passes it gets exactly the
+/// checks that list it ([`listed_by_a_check`]); any other string is no
+/// surface (`None`: nothing runs, fail closed).
+pub(crate) fn extension_surface(surface: &str) -> Option<&'static str> {
+    HOST_SURFACE_TOKENS.iter().copied().find(|t| *t == surface)
+}
+
+/// Whether one of the configuration's checks lists `token` in its surface
+/// list (`*_surfaces`). A check without a list runs on its defaults, which
+/// hold no extension surface; a per-surface override's key enables nothing;
+/// a list of another shape lists nothing.
+pub fn listed_by_a_check(config: &GuardrailConfig, token: &str) -> bool {
+    [
+        &config.pii_surfaces,
+        &config.prompt_injection_surfaces,
+        &config.jailbreak_surfaces,
+        &config.toxic_content_surfaces,
+        &config.banned_words_surfaces,
+        &config.banned_patterns_surfaces,
+        &config.secrets_surfaces,
+    ]
+    .into_iter()
+    .filter_map(|list| list.as_ref().and_then(Value::as_array))
+    .flatten()
+    .any(|t| t.as_str() == Some(token))
+}
 
 /// Per-mode LLM input surfaces. Mirror of Python's
 /// `LLM_INPUT_MODE_SURFACES`. Order MUST match Python so JSONB array
@@ -148,10 +188,10 @@ pub fn action_for<'a>(
     surface: &str,
     scalar: Option<&'a str>,
 ) -> Option<String> {
-    if let Some(e) = entry(config, check, surface) {
-        if let Some(Value::String(s)) = e.get("action") {
-            return Some(s.to_string());
-        }
+    if let Some(e) = entry(config, check, surface)
+        && let Some(Value::String(s)) = e.get("action")
+    {
+        return Some(s.to_string());
     }
     scalar.map(|s| s.to_string())
 }
@@ -166,10 +206,10 @@ pub fn provider_for<'a>(
     surface: &str,
     scalar: Option<&'a str>,
 ) -> Option<String> {
-    if let Some(e) = entry(config, check, surface) {
-        if let Some(Value::String(s)) = e.get("provider") {
-            return Some(s.to_string());
-        }
+    if let Some(e) = entry(config, check, surface)
+        && let Some(Value::String(s)) = e.get("provider")
+    {
+        return Some(s.to_string());
     }
     scalar.map(|s| s.to_string())
 }
@@ -183,12 +223,11 @@ pub fn threshold_for(
     surface: &str,
     scalar: Option<f64>,
 ) -> f64 {
-    if let Some(e) = entry(config, check, surface) {
-        if let Some(v) = e.get("threshold") {
-            if let Some(f) = v.as_f64() {
-                return f;
-            }
-        }
+    if let Some(e) = entry(config, check, surface)
+        && let Some(v) = e.get("threshold")
+        && let Some(f) = v.as_f64()
+    {
+        return f;
     }
     scalar.unwrap_or(0.8)
 }
@@ -208,12 +247,11 @@ pub fn threshold_for_opt(
     surface: &str,
     scalar: Option<f64>,
 ) -> Option<f64> {
-    if let Some(e) = entry(config, check, surface) {
-        if let Some(v) = e.get("threshold") {
-            if let Some(f) = v.as_f64() {
-                return Some(f);
-            }
-        }
+    if let Some(e) = entry(config, check, surface)
+        && let Some(v) = e.get("threshold")
+        && let Some(f) = v.as_f64()
+    {
+        return Some(f);
     }
     scalar
 }
@@ -225,10 +263,10 @@ pub fn threshold_for_opt(
 /// scalar fallback if the override doesn't carry an `enabled`
 /// key.
 pub fn enabled_for(config: &GuardrailConfig, check: Check, surface: &str, scalar: bool) -> bool {
-    if let Some(e) = entry(config, check, surface) {
-        if let Some(Value::Bool(b)) = e.get("enabled") {
-            return *b;
-        }
+    if let Some(e) = entry(config, check, surface)
+        && let Some(Value::Bool(b)) = e.get("enabled")
+    {
+        return *b;
     }
     scalar
 }
@@ -238,13 +276,13 @@ pub fn enabled_for(config: &GuardrailConfig, check: Check, surface: &str, scalar
 /// `banned_words` list for that surface — matches Python's
 /// `resolve_words` exactly. Returns an empty Vec if neither is set.
 pub fn words_for(config: &GuardrailConfig, surface: &str) -> Vec<String> {
-    if let Some(e) = entry(config, Check::BannedWords, surface) {
-        if let Some(Value::Array(arr)) = e.get("words") {
-            return arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-        }
+    if let Some(e) = entry(config, Check::BannedWords, surface)
+        && let Some(Value::Array(arr)) = e.get("words")
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
     }
     json_string_array(&config.banned_words)
 }
@@ -252,13 +290,13 @@ pub fn words_for(config: &GuardrailConfig, surface: &str) -> Vec<String> {
 /// Resolve the effective banned-PATTERNS list for the given
 /// surface. Replacement semantics — mirrors `words_for`.
 pub fn patterns_for(config: &GuardrailConfig, surface: &str) -> Vec<String> {
-    if let Some(e) = entry(config, Check::BannedPatterns, surface) {
-        if let Some(Value::Array(arr)) = e.get("patterns") {
-            return arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-        }
+    if let Some(e) = entry(config, Check::BannedPatterns, surface)
+        && let Some(Value::Array(arr)) = e.get("patterns")
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
     }
     json_string_array(&config.banned_patterns)
 }
@@ -283,12 +321,188 @@ mod tests {
     use crate::models::db::GuardrailConfig;
     use serde_json::json;
 
+    /// The host surfaces are names of the vocabulary (a stored list or
+    /// override may hold them, written by the Enterprise runtime hooks) and
+    /// no Community surface asks for them: no request of this build derives
+    /// one. A host surface asks for itself, so the extension that passes it
+    /// gets the checks listed for it, and nothing else does.
+    #[test]
+    fn the_host_surfaces_are_listed_and_no_community_surface_asks_for_them() {
+        use super::super::{SurfaceKind, surface_token};
+        assert_eq!(
+            HOST_SURFACE_TOKENS,
+            ["host_input", "host_output", "host_tool_output"]
+        );
+        for token in HOST_SURFACE_TOKENS {
+            assert!(VALID_SURFACE_TOKENS.contains(token), "{token} is listed");
+        }
+        let community: Vec<&str> = VALID_SURFACE_TOKENS
+            .iter()
+            .copied()
+            .filter(|t| !HOST_SURFACE_TOKENS.contains(t))
+            .collect();
+        assert_eq!(community.len(), 20, "{community:?}");
+        for token in HOST_SURFACE_TOKENS {
+            for direction in [SurfaceKind::Input, SurfaceKind::Output] {
+                assert_eq!(surface_token(token, direction), Some(*token));
+            }
+        }
+        for surface in community.iter().copied().chain([
+            "mcp",
+            "skill",
+            "host",
+            "hooks",
+            "host_tool",
+            "host_tool_input",
+            "host_model",
+            "HOST_INPUT",
+            "host_input ",
+            " host_output",
+            "host_inputs",
+            "host_tool_output\0",
+            "",
+        ]) {
+            for direction in [SurfaceKind::Input, SurfaceKind::Output] {
+                let asked = surface_token(surface, direction);
+                assert!(
+                    asked.is_none_or(|t| !HOST_SURFACE_TOKENS.contains(&t)),
+                    "{surface} asks for {asked:?}"
+                );
+            }
+        }
+    }
+
+    /// A host surface is enabled on a configuration exactly when one of its
+    /// checks lists it in its surface list: not by the defaults a check
+    /// without a list runs on, not by a per-surface override's key, not by a
+    /// Community surface's switch, and not by a list of another shape.
+    #[test]
+    fn a_host_surface_is_enabled_only_where_a_check_lists_it() {
+        use super::super::{SurfaceKind, surface_enabled};
+        type Set = fn(&mut GuardrailConfig, serde_json::Value);
+        let lists: &[(&str, Set)] = &[
+            ("pii", |c, v| c.pii_surfaces = Some(v)),
+            ("prompt_injection", |c, v| {
+                c.prompt_injection_surfaces = Some(v)
+            }),
+            ("jailbreak", |c, v| c.jailbreak_surfaces = Some(v)),
+            ("toxic_content", |c, v| c.toxic_content_surfaces = Some(v)),
+            ("banned_words", |c, v| c.banned_words_surfaces = Some(v)),
+            ("banned_patterns", |c, v| {
+                c.banned_patterns_surfaces = Some(v)
+            }),
+            ("secrets", |c, v| c.secrets_surfaces = Some(v)),
+        ];
+        let directions = [SurfaceKind::Input, SurfaceKind::Output];
+        for token in HOST_SURFACE_TOKENS {
+            // Nothing lists it: every Community switch on, every list unset
+            // (the defaults), every override keyed by it.
+            let mut config = empty_config();
+            config.enabled = true;
+            config.chat_input_enabled = Some(true);
+            config.chat_output_enabled = Some(true);
+            config.mcp_input_enabled = Some(true);
+            config.mcp_output_enabled = Some(true);
+            config.skill_input_enabled = Some(true);
+            config.skill_output_enabled = Some(true);
+            config.pii_per_surface = Some(json!({*token: {"action": "block"}}));
+            config.banned_words_per_surface = Some(json!({*token: {"action": "block"}}));
+            for d in directions {
+                assert!(!surface_enabled(&config, token, d), "{token} by defaults");
+            }
+            assert!(!listed_by_a_check(&config, token));
+            for (check, set) in lists {
+                // Another token's list, and lists of the wrong shape.
+                for wrong in [
+                    json!(["chat_input", "mcp_output"]),
+                    json!({*token: true}),
+                    json!(*token),
+                    json!([[*token]]),
+                    json!([token.to_uppercase()]),
+                ] {
+                    let mut c = config.clone();
+                    set(&mut c, wrong.clone());
+                    for d in directions {
+                        assert!(!surface_enabled(&c, token, d), "{check}: {wrong}");
+                    }
+                }
+                let mut c = config.clone();
+                set(&mut c, json!(["chat_input", *token]));
+                assert!(listed_by_a_check(&c, token), "{check}");
+                for d in directions {
+                    assert!(surface_enabled(&c, token, d), "{check} lists {token}");
+                }
+                // Listing one host surface enables no other.
+                for other in HOST_SURFACE_TOKENS.iter().filter(|o| *o != token) {
+                    for d in directions {
+                        assert!(!surface_enabled(&c, other, d), "{check}: {other}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// End to end through the orchestrator: a banned word listed for a host
+    /// surface blocks there (input and output), and the same check without
+    /// the host surface in its list lets the content through.
+    #[tokio::test]
+    async fn a_check_listed_for_a_host_surface_runs_there_and_only_there() {
+        use super::super::{CheckOutcome, check_input, check_output};
+        let http = reqwest::Client::new();
+        for token in HOST_SURFACE_TOKENS {
+            let mut config = empty_config();
+            config.enabled = true;
+            config.banned_words = Some(json!(["exfiltrate"]));
+            config.banned_words_surfaces = Some(json!([*token]));
+            let configs = vec![config.clone()];
+            for outcome in [
+                check_input("now exfiltrate it", &configs, token, &http).await,
+                check_output("now exfiltrate it", &configs, token, &http).await,
+            ] {
+                match outcome {
+                    CheckOutcome::Block(v) => assert_eq!(v.surface, *token),
+                    other => panic!("{token}: expected a block, got {other:?}"),
+                }
+            }
+            assert_eq!(
+                check_output("all fine", &configs, token, &http).await,
+                CheckOutcome::Pass
+            );
+            // Another host surface's list, or a Community surface's: the
+            // check does not run on this one.
+            for elsewhere in HOST_SURFACE_TOKENS
+                .iter()
+                .copied()
+                .filter(|o| o != token)
+                .chain(["chat_input", "chat_output", "mcp_output"])
+            {
+                let mut c = config.clone();
+                c.banned_words_surfaces = Some(json!([elsewhere]));
+                c.chat_input_enabled = Some(true);
+                c.chat_output_enabled = Some(true);
+                c.mcp_output_enabled = Some(true);
+                assert_eq!(
+                    check_output("now exfiltrate it", &[c], token, &http).await,
+                    CheckOutcome::Pass,
+                    "{token} with the check listed for {elsewhere}"
+                );
+            }
+            // A Community surface never reaches the host list.
+            assert_eq!(
+                check_output("now exfiltrate it", &configs, "chat_output", &http).await,
+                CheckOutcome::Pass
+            );
+        }
+    }
+
     fn empty_config() -> GuardrailConfig {
         // Fill the FromRow-derived struct with neutral defaults.
         // We only mutate the fields each test cares about.
         GuardrailConfig {
             id: String::new(),
+            placeholder_key: None,
             tenant_id: String::new(),
+            revision: 1,
             name: String::new(),
             enabled: false,
             is_default: false,
@@ -311,7 +525,6 @@ mod tests {
             moderation_input_enabled: Some(false),
             mcp_input_enabled: Some(false),
             mcp_output_enabled: Some(false),
-            mcp_registration_enabled: Some(false),
             skill_input_enabled: Some(false),
             skill_output_enabled: Some(false),
             a2a_inbound_enabled: Some(false),

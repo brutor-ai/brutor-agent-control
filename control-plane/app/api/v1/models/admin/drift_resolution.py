@@ -15,7 +15,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 from app.api.v1.endpoints.admin._compliance_http import SealStatus
 
@@ -28,9 +29,11 @@ IncidentResourceType = Literal["model", "provider", "mcp_server", "skill", "know
 EpochKind = Literal["accepted_change", "false_positive", "measurement_change", "catalogue_change"]
 
 
-class CloseDriftRequest(BaseModel):
+class CloseDriftRequest(BrutorModel):
     """Close a drift finding. `kind` and `note` are required — the platform
     decides nothing silently."""
+
+    model_config = ConfigDict(extra="forbid")
 
     kind: HumanResolutionKind = Field(
         ...,
@@ -71,7 +74,7 @@ class CloseDriftRequest(BaseModel):
     )
 
 
-class BaselineEpochResponse(BaseModel):
+class BaselineEpochResponse(BrutorModel):
     id: str
     ai_system_id: str
     metric_key: str
@@ -100,12 +103,12 @@ class BaselineEpochResponse(BaseModel):
     sealed_at: Optional[str] = None
 
 
-class BaselineEpochListResponse(BaseModel):
+class BaselineEpochListResponse(BrutorModel):
     epochs: List[BaselineEpochResponse]
     total: int
 
 
-class IncidentWindowResponse(BaseModel):
+class IncidentWindowResponse(BrutorModel):
     id: str
     ai_system_id: Optional[str] = Field(None, description="NULL = every AI System in the tenant")
     ai_system_name: Optional[str] = None
@@ -136,12 +139,14 @@ class IncidentWindowResponse(BaseModel):
     )
 
 
-class IncidentWindowListResponse(BaseModel):
+class IncidentWindowListResponse(BrutorModel):
     windows: List[IncidentWindowResponse]
     total: int
 
 
-class IncidentWindowCreate(BaseModel):
+class IncidentWindowCreate(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     ai_system_id: Optional[str] = Field(
         None,
         description=(
@@ -157,7 +162,7 @@ class IncidentWindowCreate(BaseModel):
     resource_id: Optional[str] = Field(None, max_length=255)
 
 
-class IncidentWindowUpdate(BaseModel):
+class IncidentWindowUpdate(BrutorModel):
     """Every edit is a new sealed declaration. The scope (system /
     tenant-wide) is not editable: withdraw and declare again."""
 
@@ -175,7 +180,7 @@ class IncidentWindowWriteResponse(IncidentWindowResponse):
     seal: SealStatus
 
 
-class IncidentWindowDeleteResponse(BaseModel):
+class IncidentWindowDeleteResponse(BrutorModel):
     id: str
     deleted: bool = True
     seal: SealStatus

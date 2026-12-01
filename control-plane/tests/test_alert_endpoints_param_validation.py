@@ -52,6 +52,15 @@ class _EmptyQuery:
     def limit(self, *a, **k):
         return self
 
+    def offset(self, *a, **k):
+        return self
+
+    def with_entities(self, *a, **k):
+        return self
+
+    def group_by(self, *a, **k):
+        return self
+
     def all(self):
         return []
 

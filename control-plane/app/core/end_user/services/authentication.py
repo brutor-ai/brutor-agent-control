@@ -17,6 +17,7 @@ session token: the Core Gateway signs end users in.
 from typing import Optional, Dict, Any, List, Tuple
 
 import bcrypt
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database.models.end_user import EndUser
@@ -45,12 +46,17 @@ class EndUserAuthentication:
 
     def _hash_password(self, password: str) -> str:
         """Hash password using bcrypt"""
+        from app.core.password_rule import check_password
+
+        check_password(password)
         return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
     def _verify_password(self, password: str, password_hash: str) -> bool:
         """Verify password against hash"""
+        from app.core.password_rule import password_matches
+
         try:
-            return bcrypt.checkpw(password.encode(), password_hash.encode())
+            return password_matches(password, password_hash)
         except Exception as e:
             self.logger.error("Password verification error", context={
                 "error": str(e)
@@ -88,10 +94,18 @@ class EndUserAuthentication:
         )
 
         if search:
-            search_filter = f"%{search}%"
+            # A case-insensitive substring of the username, the email or the
+            # display name, the same on every dialect (Postgres LIKE is
+            # case-sensitive, SQLite's is not): ILIKE on the username and the
+            # email, and LIKE on the lowered display name (NULL read as
+            # empty) against the lowered term. The term's own `%`, `_` and
+            # `\` are literal, not wildcards.
+            escaped = search.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            needle = f"%{escaped}%"
             query = query.filter(
-                (EndUser.username.like(search_filter)) |
-                (EndUser.email.like(search_filter))
+                EndUser.username.ilike(needle, escape="\\")
+                | EndUser.email.ilike(needle, escape="\\")
+                | func.lower(func.coalesce(EndUser.display_name, "")).like(needle, escape="\\")
             )
 
         if active_only:
@@ -104,7 +118,7 @@ class EndUserAuthentication:
         total = query.count()
 
         # Apply pagination
-        users = query.order_by(EndUser.created_at.desc()).limit(limit).offset(offset).all()
+        users = query.order_by(EndUser.created_at.desc(), EndUser.id.desc()).limit(limit).offset(offset).all()
 
         return [user.to_dict() for user in users], total
 
@@ -136,7 +150,10 @@ class EndUserAuthentication:
             if not user:
                 return False
 
-            user.is_active = is_active
+            if is_active:
+                user.activate()
+            else:
+                user.deactivate()
             db.flush()
 
             self.logger.info("User status updated", context={

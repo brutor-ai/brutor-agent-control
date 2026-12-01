@@ -44,8 +44,9 @@ def test_the_service_names_itself(document):
 
     assert service_info.SERVICE_NAME == SERVICE
     source = (REPO / "app/api/v1/endpoints/service_info.py").read_text(encoding="utf-8")
-    # `/`, `/version` and `/health` all answer the one constant.
-    assert source.count('"service": SERVICE_NAME') == 3
+    # The signed-in `/` and `/version` answer the one constant (`/health`
+    # names no service: tests/test_unauthenticated_service_answers.py).
+    assert source.count('"service": SERVICE_NAME') == 2
     assert '"service": "' not in source
 
 
@@ -93,7 +94,7 @@ def test_the_default_tenant_is_branded_with_the_product():
 
 def test_the_image_is_labelled_with_the_company_not_a_person():
     """The vendor label names the company; no label names a maintainer (the
-    labels are `scripts/image-names.txt`'s, `tests/test_image_names.py`)."""
+    labels are those of the image's edition, `tests/test_image_names.py`)."""
     lines = [line.strip() for line in (REPO / "Dockerfile").read_text(encoding="utf-8").splitlines()]
     assert f'LABEL org.opencontainers.image.vendor="{COMPANY}"' in lines
     assert not [line for line in lines if line.lower().startswith("label maintainer")]

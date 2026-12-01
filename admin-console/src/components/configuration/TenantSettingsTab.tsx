@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { STORE_SKILL_CONTENT_HELP } from '../../lib/skillAdmission';
 import { ownTenantOf, type CurrentTenant } from '../../lib/gatewayApi/tenant';
 import { mergeTabs, useSlot, type SlotIcon, type TenantModelField } from '../../app/slots';
 import { errorMessage, errorStatus, getString } from '../../lib/narrow';
@@ -25,17 +26,20 @@ import {
     Info,
     FileSignature,
     Fingerprint,
+    Puzzle,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import TenantEvidencePanel from './TenantEvidencePanel';
 import TenantIdentityDefaultPanel from './TenantIdentityDefaultPanel';
+import TenantPriceLimitPanel from './TenantPriceLimitPanel';
+import TenantSkillsMcpExtensionPanel from './TenantSkillsMcpExtensionPanel';
 import { useToast } from '../common/Toast';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import type { ApiSendableBody } from '../../lib/api/controlPlaneTypes';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 
-type SubTabId = 'identity' | 'profile' | 'security' | 'embedding' | 'residency' | 'retention' | 'assurance' | 'workload-identity' | 'evidence';
+type SubTabId = 'identity' | 'profile' | 'security' | 'embedding' | 'residency' | 'retention' | 'assurance' | 'workload-identity' | 'evidence' | 'agent-skills';
 
 /** A sub-tab of the strip: one of this page's own or a contributed one. */
 /** The two-factor policies the Control Plane accepts for a tenant. */
@@ -69,6 +73,8 @@ interface DataResidencyProfile {
 // `DataRetentionPolicy`; null means store and keep everything.
 interface DataRetentionPolicy {
     store_bodies: 'full' | 'redacted' | 'none';
+    /** Whether skill traffic keeps the skill's content in its bodies. Off by default. */
+    store_skill_content?: boolean;
     body_days?: number | null;
     log_days?: number | null;
     run_days?: number | null;
@@ -115,6 +121,9 @@ const SUB_TABS: (SubTab & { id: SubTabId })[] = [
     { id: 'residency', label: 'Data Residency', icon: Globe, editable: true },
     { id: 'retention', label: 'Data Retention', icon: Database, editable: true },
     { id: 'assurance', label: 'AI System Assurance', icon: ShieldCheck, editable: true },
+    // The MCP Skills extension (Beta). It saves itself (its own field of
+    // the tenant update), so no save bar.
+    { id: 'agent-skills', label: 'Agent Skills', icon: Puzzle, editable: false, savesItself: true },
     // The tenant identity default. It saves itself (it needs its own
     // permission), so no save bar.
     { id: 'workload-identity', label: 'Workload Identity', icon: Fingerprint, editable: false },
@@ -728,7 +737,7 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                             onChange={(e) =>
                                 setPolicy(
                                     e.target.checked
-                                        ? { store_bodies: 'full', body_days: null, log_days: null, run_days: null }
+                                        ? { store_bodies: 'full', store_skill_content: false, body_days: null, log_days: null, run_days: null }
                                         : null,
                                 )
                             }
@@ -743,6 +752,12 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                         </div>
                     </label>
                 </div>
+
+                {!enabled && (
+                    <p className="text-xs text-secondary" data-testid="retention-skill-content-off">
+                        Skill content is not stored in log rows while no retention policy is set: only digests, sizes, ids and verdicts are kept.
+                    </p>
+                )}
 
                 {enabled && retention && (
                     <div className="space-y-5 pl-7 border-l-2 border-indigo-100">
@@ -773,6 +788,22 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                             </p>
                         </div>
 
+                        <div data-testid="retention-skill-content-block">
+                            <label className="flex items-center gap-3 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={retention.store_skill_content === true}
+                                    onChange={(e) => setPolicy({ ...retention, store_skill_content: e.target.checked })}
+                                    data-testid="retention-store-skill-content"
+                                    className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-strong rounded"
+                                />
+                                <span className="font-medium text-default">Store skill content in log rows</span>
+                            </label>
+                            <p className="text-xs text-secondary mt-1 ml-7" data-testid="retention-skill-content-help">
+                                {STORE_SKILL_CONTENT_HELP}
+                            </p>
+                        </div>
+
                         {dayField(
                             'body_days',
                             'Remove bodies after',
@@ -797,15 +828,29 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     </div>
                 )}
 
-                <div className="text-xs text-secondary border-t border-default pt-4">
-                    <p className="font-medium text-default">Erasing a data subject</p>
-                    <p className="mt-1">
-                        <code className="bg-surface-alt px-1 rounded">POST /v1/admin/data-erasure</code>{' '}
-                        (permission <code className="bg-surface-alt px-1 rounded">data:erasure</code>) removes
-                        stored bodies, headers and direct identifiers for one person and deletes their user
-                        record, keeping the hashed record layer. Every request is logged as an erasure event.
-                        See <em>https://docs.brutor.ai/governance/data-handling/</em>.
-                    </p>
+                <div className="text-xs text-secondary border-t border-default pt-4 space-y-3" data-testid="erasure-paragraph">
+                    <div>
+                        <p className="font-medium text-default">Erasing a data subject</p>
+                        <p className="mt-1">
+                            <code className="bg-surface-alt px-1 rounded">POST /v1/admin/data-erasure</code>{' '}
+                            (permission <code className="bg-surface-alt px-1 rounded">data:erasure</code>) removes
+                            stored bodies, headers and direct identifiers for one person and deletes their user
+                            record, keeping the hashed record layer. It also clears the clear record ids of the
+                            outcome bases on that person’s rows. Every request is logged as an erasure event.
+                            See <em>https://docs.brutor.ai/governance/data-handling/</em>.
+                        </p>
+                    </div>
+                    <div data-testid="erasure-by-record">
+                        <p className="font-medium text-default">Erasing a business record</p>
+                        <p className="mt-1">
+                            The same request takes <code className="bg-surface-alt px-1 rounded">records</code>: the
+                            kind and id of up to 100 business records a delegate named in an outcome basis. Send a
+                            dry run first to see the counts. The calls that reported those records are erased like a
+                            person’s rows, and their clear record ids are removed; the sealed keyed hash stays, so
+                            the audit chain still verifies and the outcome can still be relied on. This is done through
+                            the API only.
+                        </p>
+                    </div>
                 </div>
             </div>
         );
@@ -1061,6 +1106,8 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                     </p>
                 </div>
 
+                {tenant && <TenantPriceLimitPanel tenant={tenant} />}
+
                 <div className="pt-4 border-t border-default space-y-2">
                     <label className="block text-sm font-medium text-secondary">
                         Lifecycle gate policy
@@ -1148,6 +1195,8 @@ const TenantSettingsTab: React.FC<TenantSettingsTabProps> = ({ initialSubTab }) 
                 return renderAssurance();
             case 'evidence':
                 return <TenantEvidencePanel />;
+            case 'agent-skills':
+                return <TenantSkillsMcpExtensionPanel tenant={tenant} onSaved={(enabled) => setTenant({ ...tenant, skills_mcp_extension: enabled } as TenantRecord)} />;
             case 'workload-identity':
                 return <TenantIdentityDefaultPanel tenant={tenant} onSaved={(value) => setTenant({ ...tenant, identity_policy_default: value } as TenantRecord)} />;
             default:

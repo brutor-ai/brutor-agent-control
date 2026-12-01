@@ -30,6 +30,19 @@ const SERVER: &str = "ms-mcptoken";
 const THIS_KEY: &str = "test-encryption-key-32-chars-ok!";
 const PLAIN: &str = "mcp-static-made-up";
 
+/// The row a server's static token is sealed for.
+fn server_row<'a>(
+    server: &'a str,
+    tenant: &'a str,
+) -> brutor_gateway_core::services::encryption::Row<'a> {
+    brutor_gateway_core::services::encryption::Row::new(
+        "mcp_servers",
+        "auth_token",
+        server,
+        Some(tenant),
+    )
+}
+
 /// An MCP server at `upstream` whose stored token is `stored`, bound to the
 /// caller's group. Returns the caller's key.
 async fn seed(pool: &PgPool, upstream: &MockServer, stored: &str) -> String {
@@ -117,15 +130,33 @@ async fn the_upstream_receives(pool: PgPool, stored: &str, expected: &str) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_token_encrypted_under_another_master_key_is_never_sent(pool: PgPool) {
     let stored = EncryptionService::new("another-installations-master-key")
-        .encrypt(PLAIN)
+        .encrypt_row(server_row(SERVER, T), PLAIN)
         .expect("encrypt");
     a_stored_token_that_does_not_decrypt_is_never_sent(pool, stored).await;
+}
+
+/// A token of this installation sealed for another server's row, or for
+/// this server under another tenant, is not this server's token.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_token_sealed_for_another_row_is_never_sent(pool: PgPool) {
+    let copied = EncryptionService::new(THIS_KEY)
+        .encrypt_row(server_row("ms-another", T), PLAIN)
+        .expect("encrypt");
+    a_stored_token_that_does_not_decrypt_is_never_sent(pool, copied).await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_token_sealed_for_another_tenants_row_is_never_sent(pool: PgPool) {
+    let copied = EncryptionService::new(THIS_KEY)
+        .encrypt_row(server_row(SERVER, "tenant-another"), PLAIN)
+        .expect("encrypt");
+    a_stored_token_that_does_not_decrypt_is_never_sent(pool, copied).await;
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_token_in_an_envelope_the_gateway_cannot_unwrap_is_never_sent(pool: PgPool) {
     let inner = EncryptionService::new("a-data-key-the-gateway-never-sees")
-        .encrypt(PLAIN)
+        .encrypt_row(server_row(SERVER, T), PLAIN)
         .expect("encrypt");
     a_stored_token_that_does_not_decrypt_is_never_sent(
         pool,
@@ -137,7 +168,7 @@ async fn a_token_in_an_envelope_the_gateway_cannot_unwrap_is_never_sent(pool: Pg
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_token_encrypted_under_this_master_key_is_sent_in_clear(pool: PgPool) {
     let stored = EncryptionService::new(THIS_KEY)
-        .encrypt(PLAIN)
+        .encrypt_row(server_row(SERVER, T), PLAIN)
         .expect("encrypt");
     the_upstream_receives(pool, &stored, &format!("Bearer {PLAIN}")).await;
 }
@@ -189,12 +220,26 @@ async fn a_server_with_no_authentication_is_never_sent_the_stored_token(pool: Pg
     the_stored_token_is_not_sent(pool, Some("none"), PLAIN).await;
 }
 
+/// A per-user OAuth server is called with the caller's own token or not at
+/// all: without one (here it has no identity provider either) the call is
+/// refused, and neither the stored static token nor anything else is sent.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_oauth_server_is_never_sent_the_stored_token(pool: PgPool) {
     let stored = EncryptionService::new(THIS_KEY)
-        .encrypt(PLAIN)
+        .encrypt_row(server_row(SERVER, T), PLAIN)
         .expect("encrypt");
-    the_stored_token_is_not_sent(pool, Some("oauth"), &stored).await;
+    let upstream = MockServer::start().await;
+    let key = seed(&pool, &upstream, &stored).await;
+    set_auth_type(&pool, Some("oauth")).await;
+    let (status, body) = tools_list(pool, &key).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        upstream
+            .received_requests()
+            .await
+            .expect("recording")
+            .is_empty()
+    );
 }
 
 /// No `auth_type`, and one the gateway does not know: the most restrictive
@@ -229,7 +274,7 @@ async fn a_server_with_no_or_an_unknown_auth_type_is_never_sent_the_stored_token
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_token_that_is_not_used_is_not_read(pool: PgPool) {
     let stored = EncryptionService::new("another-installations-master-key")
-        .encrypt(PLAIN)
+        .encrypt_row(server_row(SERVER, T), PLAIN)
         .expect("encrypt");
     the_stored_token_is_not_sent(pool, Some("none"), &stored).await;
 }

@@ -33,9 +33,10 @@
 //! the ledger needs — and nothing a data subject could be identified from
 //! beyond what the exporter put in `gen_ai.conversation.id`.
 
+use brutor_time::SignedDurationExt as _;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde_json::{Value, json};
 
 use crate::models::auth::AuthContext;
@@ -119,8 +120,8 @@ pub struct GenAiSpan {
     pub name: String,
     pub operation: String,
     pub kind: StepKind,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: UtcDateTime,
+    pub end: UtcDateTime,
     pub error: bool,
     pub error_type: Option<String>,
     pub provider: Option<String>,
@@ -352,7 +353,6 @@ fn identity(span: &Value) -> Option<(String, String, Option<String>)> {
     Some((trace_id, span_id, parent))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_genai(
     span: &Value,
     trace_id: String,
@@ -477,7 +477,7 @@ fn as_i64(v: &Value) -> Option<i64> {
 }
 
 /// `startTimeUnixNano` is a uint64 — JSON encoders emit it as a string.
-fn nanos(v: Option<&Value>) -> Option<DateTime<Utc>> {
+fn nanos(v: Option<&Value>) -> Option<UtcDateTime> {
     let n: i64 = match v? {
         Value::String(s) => s.trim().parse().ok()?,
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
@@ -486,7 +486,7 @@ fn nanos(v: Option<&Value>) -> Option<DateTime<Utc>> {
     if n < 0 {
         return None;
     }
-    DateTime::<Utc>::from_timestamp(n / 1_000_000_000, (n % 1_000_000_000) as u32)
+    UtcDateTime::from_unix(n / 1_000_000_000, (n % 1_000_000_000) as u32)
 }
 
 /// What every row of one export shares.
@@ -505,7 +505,7 @@ pub fn span_to_log(
     export: &ParsedExport,
     ctx: &IngestContext<'_>,
 ) -> ProxyLogInsert {
-    let duration_ms = (span.end - span.start).num_milliseconds().max(0) as f64;
+    let duration_ms = (span.end - span.start).as_millis_i64().max(0) as f64;
     let status = if span.error { 500 } else { 200 };
     // The export's HTTP request is the collector's, not the
     // agent's: its User-Agent, baggage and Brutor headers describe the
@@ -874,7 +874,7 @@ mod tests {
             root.request_body_preview.is_none() && root.response_body_preview.is_none(),
             "never any content"
         );
-        assert_eq!(root.timestamp.timestamp(), 1_725_000_000);
+        assert_eq!(root.timestamp.unix_seconds(), 1_725_000_000);
 
         let tool = span_to_log(&export.spans[1], &export, &ctx);
         assert_eq!(tool.proxy_type, "mcp");

@@ -31,15 +31,13 @@ use serde_json::Value;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use tokio::sync::OwnedSemaphorePermit;
-
 use crate::models::auth::AuthContext;
 use crate::services::cache::usage_state::{Dim, HoldGuard};
 use crate::services::limits::{DimRefusal, LimitDim, RateRetry};
 use crate::services::usage::McpRateLimitBlock;
 
 /// `mcp_servers.max_concurrent_requests` when it is NULL: requests to one
-/// server in flight at once on one gateway instance.
+/// server in flight at once, across every gateway instance.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: i32 = 10;
 
 /// What the gateway reads of one call's MCP limits.
@@ -314,20 +312,20 @@ pub async fn read_capped(
     limit: Option<usize>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<bytes::Bytes, BodyReadError> {
-    if let (Some(limit), Some(len)) = (limit, resp.content_length()) {
-        if len > limit as u64 {
-            return Err(BodyReadError::TooLarge(limit));
-        }
+    if let (Some(limit), Some(len)) = (limit, resp.content_length())
+        && len > limit as u64
+    {
+        return Err(BodyReadError::TooLarge(limit));
     }
     let read = async {
         let mut buf = bytes::BytesMut::new();
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    if let Some(limit) = limit {
-                        if buf.len() + chunk.len() > limit {
-                            return Err(BodyReadError::TooLarge(limit));
-                        }
+                    if let Some(limit) = limit
+                        && buf.len() + chunk.len() > limit
+                    {
+                        return Err(BodyReadError::TooLarge(limit));
                     }
                     buf.extend_from_slice(&chunk);
                 }
@@ -364,65 +362,56 @@ pub fn payload_too_large_error(id: Option<&Value>, limit: usize) -> Value {
     })
 }
 
-/// The permits of one MCP server on this gateway instance
-/// (`mcp_servers.max_concurrent_requests`), and the size they were made
-/// with.
-#[derive(Debug)]
-pub struct ServerPermits {
-    size: usize,
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+/// The in-flight slots of one MCP server, across every gateway instance
+/// (`mcp_servers.max_concurrent_requests`): the key of the server's
+/// [`server_slot_dim`].
+pub fn server_slot_key(tenant_id: &str, mcp_server_id: &str) -> String {
+    format!("brutor:mcp_slot:t:{tenant_id}:s:{mcp_server_id}")
 }
 
-impl ServerPermits {
-    fn new(size: usize) -> Self {
-        Self {
-            size,
-            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(size)),
-        }
-    }
+/// The scope of a call refused for want of one of its server's slots.
+pub const SERVER_TOTAL_SCOPE: &str = "server-total";
 
-    /// Permits free right now.
-    pub fn available_permits(&self) -> usize {
-        self.semaphore.available_permits()
-    }
-
-    /// The size the permits were made with.
-    pub fn size(&self) -> usize {
-        self.size
-    }
+/// The server's own concurrency allowance (`max_concurrent_requests`, `max`
+/// requests to the server in flight at once, whichever gateway instance
+/// serves them) as an in-flight slot of the call's admission: decided and
+/// taken together with the call's frequency limits and its other slots, on
+/// the shared counters, before anything about the call is written. A
+/// changed value applies to the next call; the calls in flight keep their
+/// slots until they end. `None` when the server is unlimited (`max` 0).
+pub fn server_slot_dim(tenant_id: &str, mcp_server_id: &str, max: i32) -> Option<LimitDim> {
+    (max > 0).then(|| LimitDim {
+        dim: Dim::slot(server_slot_key(tenant_id, mcp_server_id), i64::from(max)),
+        refusal: DimRefusal::Rate {
+            scope: SERVER_TOTAL_SCOPE,
+            limit_type: "concurrency",
+            what: format!(
+                "MCP concurrency limit reached at {SERVER_TOTAL_SCOPE} scope ({max} simultaneous \
+                 requests to this server)"
+            ),
+            retry: RateRetry::Bucket {
+                cooldown_secs: None,
+            },
+        },
+    })
 }
 
-/// The permits of the server at `key` with `size` permits. A size that
-/// differs from the one they were made with (the administrator changed
-/// `max_concurrent_requests`) makes new ones of the new size: a changed
-/// value takes effect without a restart. A call holding a permit of the old
-/// ones keeps it until it ends, and gives it back to them.
-pub fn server_permits(
-    map: &dashmap::DashMap<String, ServerPermits>,
-    key: &str,
-    size: usize,
-) -> std::sync::Arc<tokio::sync::Semaphore> {
-    let mut entry = map
-        .entry(key.to_string())
-        .or_insert_with(|| ServerPermits::new(size));
-    if entry.size != size {
-        *entry = ServerPermits::new(size);
-    }
-    entry.semaphore.clone()
-}
+/// This instance's calls in flight to each server (`{tenant}:{server}`):
+/// the retry budget's estimate of the server's load. Never a limit (the
+/// server's allowance is its admitted slot, [`server_slot_dim`]).
+#[derive(Debug, Default)]
+pub struct InFlightGauge(dashmap::DashMap<String, std::sync::Arc<AtomicI64>>);
 
-/// The refusal of a call for want of a permit of the server's
-/// `max_concurrent_requests` on this gateway instance (scope
-/// `server-instance`).
-pub fn server_instance_block(max: i32) -> McpRateLimitBlock {
-    McpRateLimitBlock {
-        scope: "server-instance",
-        limit_type: "concurrency",
-        message: format!(
-            "MCP concurrency limit reached at server-instance scope ({max} simultaneous \
-             requests to this server on this gateway instance) — retry in 1s"
-        ),
-        retry_after_secs: 1,
+impl InFlightGauge {
+    fn entry(&self, key: &str) -> std::sync::Arc<AtomicI64> {
+        self.0.entry(key.to_string()).or_default().clone()
+    }
+
+    /// Calls of this instance in flight to the server at `key` now.
+    pub fn current(&self, key: &str) -> i64 {
+        self.0
+            .get(key)
+            .map_or(0, |n| n.load(Ordering::Acquire).max(0))
     }
 }
 
@@ -441,49 +430,65 @@ fn count_slot_hold(delta: i64) {
     metrics::gauge!("mcp_concurrency_slot_holds").set(now as f64);
 }
 
-/// What one dispatched MCP call holds while it is in flight: the server's
-/// permit on this instance and the `mcp-rate` hold when it carries
-/// concurrency slots. Moved by value to whoever finishes the call (the
+/// What one dispatched MCP call holds while it is in flight: the hold of
+/// its admitted concurrency slots (the server's own and the group's), and
+/// its place in this instance's [`InFlightGauge`]. Moved by value to whoever finishes the call (the
 /// handler for a buffered answer, the relay task for a stream); never
 /// cloned. Every way it ends gives both back: [`McpInFlight::finish`] ends
 /// the hold as a completed count; dropping it (a hang-up, an error, a
 /// panic) abandons the hold, which keeps its counts and frees its slots.
 pub struct McpInFlight {
-    permit: Option<OwnedSemaphorePermit>,
+    gauge: Option<std::sync::Arc<AtomicI64>>,
     slots: Option<HoldGuard>,
 }
 
 impl McpInFlight {
-    /// The call is dispatched holding `permit` and `slots`. From here a
-    /// dropped hold is abandoned, never released: the call ran.
-    pub fn new(permit: Option<OwnedSemaphorePermit>, slots: Option<HoldGuard>) -> Self {
+    /// The call is dispatched holding `slots`, counted in `gauge` under
+    /// `key`. From here a dropped hold is abandoned, never released: the
+    /// call ran.
+    pub fn new(gauge: &InFlightGauge, key: &str, slots: Option<HoldGuard>) -> Self {
         if let Some(hold) = &slots {
             hold.mark_dispatched();
             count_slot_hold(1);
         }
-        Self { permit, slots }
+        let n = gauge.entry(key);
+        n.fetch_add(1, Ordering::AcqRel);
+        Self {
+            gauge: Some(n),
+            slots,
+        }
     }
 
-    /// Give the server permit back now (a GET listener, at headers: a
-    /// listener never ends, and open listeners must not starve the
-    /// server's calls).
-    pub fn release_permit(&mut self) {
-        self.permit = None;
+    /// A GET listener, at headers: it never ends, and open listeners must
+    /// not starve the server's calls, so its slots are given back now (its
+    /// counts stay spent).
+    pub fn release_listener(&mut self) {
+        self.leave_gauge();
+        if let Some(hold) = self.slots.take() {
+            count_slot_hold(-1);
+            tokio::spawn(hold.commit());
+        }
     }
 
-    /// The call is over: its permit is back, its slots are freed and its
-    /// counts stay spent.
+    /// The call is over: its slots are freed and its counts stay spent.
     pub async fn finish(mut self) {
-        self.permit = None;
+        self.leave_gauge();
         if let Some(hold) = self.slots.take() {
             count_slot_hold(-1);
             hold.commit().await;
+        }
+    }
+
+    fn leave_gauge(&mut self) {
+        if let Some(n) = self.gauge.take() {
+            n.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
 
 impl Drop for McpInFlight {
     fn drop(&mut self) {
+        self.leave_gauge();
         // The hold's own Drop abandons it (it was marked dispatched).
         if self.slots.take().is_some() {
             count_slot_hold(-1);
@@ -724,29 +729,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_servers_allowance_is_an_admitted_slot_of_every_instance() {
+        use crate::services::cache::usage_state::{Shape, UsageState};
+        assert!(server_slot_dim("t", "s", 0).is_none(), "0 is unlimited");
+        let dim = server_slot_dim("t", "s", 2).expect("a slot");
+        assert_eq!(dim.dim, Dim::slot(server_slot_key("t", "s"), 2));
+        // Two replicas share one keyspace (here the in-memory twin standing
+        // for it; the real-Redis race is `mcp_execution_limits`).
+        let us = std::sync::Arc::new(UsageState::new(None));
+        let admit = |h: &'static str| {
+            let us = us.clone();
+            let dim = dim.clone();
+            async move {
+                let id = crate::services::limits::HoldId::for_test(h);
+                crate::services::limits::admit(&us, Some(&id), vec![dim], Shape::count())
+                    .await
+                    .expect("store")
+            }
+        };
+        let a = admit("slot-a").await.expect("first");
+        let b = admit("slot-b").await.expect("second");
+        let refused = admit("slot-c").await.expect_err("third");
+        assert_eq!(
+            refused.rate_block().expect("a rate refusal").scope,
+            SERVER_TOTAL_SCOPE
+        );
+        // A call that ends gives its slot back.
+        us.adopt_hold(a.hold.expect("held")).commit().await;
+        admit("slot-d").await.expect("a freed slot");
+        drop(b);
+    }
+
     #[test]
-    fn server_permits_follow_a_changed_size() {
-        let map = dashmap::DashMap::new();
-        let one = server_permits(&map, "t:s", 1);
-        let held = one.clone().try_acquire_owned().expect("a permit");
-        assert!(std::sync::Arc::ptr_eq(
-            &one,
-            &server_permits(&map, "t:s", 1)
-        ));
-        let three = server_permits(&map, "t:s", 3);
-        assert_eq!(
-            three.available_permits(),
-            3,
-            "the new size, without a restart"
-        );
-        assert_eq!(map.get("t:s").unwrap().size(), 3);
-        drop(held);
-        assert_eq!(
-            one.available_permits(),
-            1,
-            "an old permit goes back to its own"
-        );
-        assert_eq!(three.available_permits(), 3);
+    fn the_in_flight_gauge_counts_every_way_a_call_ends() {
+        let gauge = InFlightGauge::default();
+        let a = McpInFlight::new(&gauge, "t:s", None);
+        let mut b = McpInFlight::new(&gauge, "t:s", None);
+        assert_eq!(gauge.current("t:s"), 2);
+        b.release_listener();
+        assert_eq!(gauge.current("t:s"), 1, "a listener leaves at headers");
+        drop(b);
+        assert_eq!(gauge.current("t:s"), 1, "once");
+        drop(a);
+        assert_eq!(gauge.current("t:s"), 0);
     }
 
     #[test]

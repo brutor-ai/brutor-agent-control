@@ -1,0 +1,16 @@
+# Build output and caches of every component (each component keeps its own .gitignore too)
+target/
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# The Discovery SDK wheel the download service stages into the Enterprise
+# package (deploy/compose/enterprise/discovery/sdk.txt pins it); never committed.
+deploy/compose/enterprise/discovery/*.whl
+
+# The runs, logs and caches of scripts/ci-local.sh
+.scratch/ci-local/

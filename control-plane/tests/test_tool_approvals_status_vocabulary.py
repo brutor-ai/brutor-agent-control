@@ -18,7 +18,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -61,6 +60,7 @@ def harness():
         for i, (rid, (status, expires_in)) in enumerate(ROWS.items()):
             expires_at = now + expires_in
             s.add(ToolApprovalRequest(
+                originating_delegation_depth=0,
                 id=rid, tenant_id=TENANT, server_config_id=None, server_name="apps",
                 capability_type="tool", capability_name="applications_set_recommendation",
                 requester_type="agent", requester_group_id="g1", requester_display="agent-1",
@@ -139,6 +139,7 @@ def decide_harness():
         now = _now()
         for rid in ("d-approve", "d-reject"):
             s.add(ToolApprovalRequest(
+                originating_delegation_depth=0,
                 id=rid, tenant_id=TENANT, server_config_id=None, server_name="apps",
                 capability_type="tool", capability_name="applications_set_recommendation",
                 requester_type="agent", requester_group_id="g1", requester_display="agent-1",

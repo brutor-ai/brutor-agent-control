@@ -4,8 +4,8 @@
 """
 Reading the edition boundary out of the source tree.
 
-The boundary file (`editions.yaml`, in the directory
-`BRUTOR_EDITION_RECORDS_DIR` names; `control_plane.enterprise_modules`) says which modules of this tree are the
+The boundary file (`editions.yaml`, at the repository root above this
+directory; `control_plane.enterprise_modules`) says which modules of this tree are the
 Enterprise Edition's. Everything else is Community. The functions here answer,
 by parsing the source and importing nothing of it:
 
@@ -32,37 +32,51 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
-# The edition records (the boundary file `editions.yaml` and the
-# edition-install contract) are kept outside this repository, and only this
-# variable says where: it names the directory that holds them. It has no
-# default. Not set: a test that needs them is skipped, and the reason names
-# the variable. Set to something that is not a directory: the test fails.
+# The edition records (the edition-install contract and the catalog change
+# notes) are `release/edition-records/` of the repository, above this
+# directory (the private repository keeps them there; the public one has no
+# `release/`). This variable names another directory instead. Not there: a
+# test that needs them is skipped (or fails, where every sibling is required:
+# `tests/siblings.py`), and the reason names the place and the variable. Set
+# to something that is not a directory: the test fails.
 EDITION_RECORDS_ENV = "BRUTOR_EDITION_RECORDS_DIR"
+EDITION_RECORDS_PLACE = Path("release") / "edition-records"
 
 
-def edition_records_dir() -> Optional[Path]:
-    """The directory `BRUTOR_EDITION_RECORDS_DIR` names, or None when it is
-    not set. A value that is not a directory fails the calling test: a guard
-    pointed at nothing must not pass by skipping."""
+def edition_records_place(repo: Path = REPO) -> Path:
+    """Where the edition records are when the variable is not set."""
+    return Path(repo).parent / EDITION_RECORDS_PLACE
+
+
+def edition_records_dir(repo: Path = REPO) -> Optional[Path]:
+    """The directory `BRUTOR_EDITION_RECORDS_DIR` names, else
+    `release/edition-records/` of the repository when it is there, else
+    None. A value of the variable that is not a directory fails the calling
+    test: a guard pointed at nothing must not pass by skipping."""
     value = os.environ.get(EDITION_RECORDS_ENV, "").strip()
     if not value:
-        return None
+        place = edition_records_place(repo)
+        return place if place.is_dir() else None
     path = Path(value)
     assert path.is_dir(), f"{EDITION_RECORDS_ENV}={value} is not a directory"
     return path
 
 
-def edition_record(name: str) -> Path:
-    """The file `name` in the edition records directory. Skips the calling
-    test when `BRUTOR_EDITION_RECORDS_DIR` is not set; fails when it is set
-    and the file is not there."""
-    records = edition_records_dir()
+def edition_record(name: str, repo: Path = REPO) -> Path:
+    """The file `name` in the edition records directory. When it is not
+    there the calling test is absent (`tests/siblings.py`: skipped, or failed
+    where every sibling is required); fails when the directory is there and
+    the file is not."""
+    records = edition_records_dir(repo)
     if records is None:
-        import pytest
+        from tests import siblings
 
-        pytest.skip(f"{EDITION_RECORDS_ENV} is not set: the edition records are not available")
+        siblings.absent(
+            f"the edition records are not at {edition_records_place(repo)} "
+            f"(set {EDITION_RECORDS_ENV} to where they are)"
+        )
     path = records / name
-    assert path.is_file(), f"{name} is not in {EDITION_RECORDS_ENV}={records}"
+    assert path.is_file(), f"{name} is not in the edition records at {records}"
     return path
 
 
@@ -99,11 +113,13 @@ TABLE_MAP_NAMES = ("ENTERPRISE_ONLY_TABLES", "enterprise_only_tables")
 
 
 def edition_boundary_file() -> dict:
-    """The whole boundary file, from the edition records directory (see
-    `edition_record`: skipped without `BRUTOR_EDITION_RECORDS_DIR`)."""
+    """The whole boundary file, from the repository root above this
+    directory (`tests/siblings.py`, `repository_file`)."""
     import yaml
 
-    return yaml.safe_load(edition_record(EDITIONS_YAML_NAME).read_text(encoding="utf-8"))
+    from tests import siblings
+
+    return yaml.safe_load(siblings.repository_file(EDITIONS_YAML_NAME).read_text(encoding="utf-8"))
 
 
 def control_plane_boundary() -> dict:

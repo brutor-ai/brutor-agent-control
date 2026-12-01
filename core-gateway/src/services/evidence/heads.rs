@@ -94,7 +94,7 @@ pub async fn due(
     let (cad_entries, cad_secs) = cadence();
     let mut is_due = force || new_records >= cad_entries;
     if !is_due {
-        let first: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
+        let first: Option<(brutor_time::UtcDateTime,)> = sqlx::query_as(
             "SELECT created_at FROM evidence_log_entries WHERE log_id = $1 AND seq = $2",
         )
         .bind(log_id)
@@ -102,7 +102,7 @@ pub async fn due(
         .fetch_optional(&mut **tx)
         .await?;
         if let Some((at,)) = first {
-            is_due = (chrono::Utc::now() - at).num_seconds() >= cad_secs;
+            is_due = (brutor_time::UtcDateTime::now() - at).as_secs() >= cad_secs;
         }
     }
     Ok(is_due.then_some(DueHead {
@@ -114,12 +114,11 @@ pub async fn due(
 /// Issue a head if one is due. Runs inside the caller's transaction with
 /// the log already advanced to `size` in `store`; on issue it appends the
 /// stamp entry (so the store's size grows by one) and returns the head.
-#[allow(clippy::too_many_arguments)]
 pub async fn maybe_issue(
     tx: &mut Transaction<'_, Postgres>,
     log_id: &str,
     tenant: &str,
-    signing: &ed25519_dalek::SigningKey,
+    signing: &dyn brutor_cose::key::CoseSigner,
     store: &mut RecordingStore<MemoryStore>,
     size: u64,
     force: bool,
@@ -138,7 +137,7 @@ pub async fn issue(
     tx: &mut Transaction<'_, Postgres>,
     log_id: &str,
     tenant: &str,
-    signing: &ed25519_dalek::SigningKey,
+    signing: &dyn brutor_cose::key::CoseSigner,
     store: &mut RecordingStore<MemoryStore>,
     size: u64,
     d: DueHead,
@@ -184,18 +183,19 @@ pub async fn issue(
     } else {
         vec![]
     };
-    let issued_at = chrono::Utc::now();
+    let issued_at = brutor_time::UtcDateTime::now();
     let head = TreeHead {
         log_id: log_id.to_string(),
         tree_size: size,
         root,
         prev_size,
         prev_root,
-        issued_at: issued_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        issued_at: issued_at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
         consistency_proof: proof,
     };
     let statement = head
         .sign(signing)
+        .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     let id = format!("thd-{}", ulid::Ulid::new());
     sqlx::query(

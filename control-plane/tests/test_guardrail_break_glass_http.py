@@ -20,8 +20,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -31,6 +29,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.guardrails import create_guardrails_router
 from app.core.admin_user.permissions import Permission
@@ -58,9 +57,7 @@ from app.database.models.guardrail_config import (
 )
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
-from app.services.guardrails.guardrails_service import GuardrailsService
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 BG = "/v1/admin/guardrails/break-glass"
 
 REQUIRED_TABLES = [
@@ -131,6 +128,7 @@ def h():
         future=True,
     )
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -148,14 +146,13 @@ def h():
     logger = BrutorLogger("test")
     app.include_router(create_admin_users_router(logger), prefix="/v1")
     app.include_router(
-        create_guardrails_router(
-            GuardrailsService(logger=logger), logger, encryption_service=None
+        create_guardrails_router(logger, encryption_service=None
         ),
         prefix="/v1",
     )
     app.dependency_overrides[get_db] = override_get_db
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = factory()
     try:
         setup.add(
@@ -397,3 +394,49 @@ def test_break_glass_is_per_tenant(h):
     assert h.client.get(BG, headers=h.token()).json()["active"] is True
     other = h.client.get(BG, headers=h.token("adm2", "t2")).json()
     assert other["active"] is False
+
+
+# ---------------------------------------------------------------------------
+# Nothing cut silently
+# ---------------------------------------------------------------------------
+
+
+def _seed_windows(h, windows):
+    s = h.factory()
+    try:
+        for i, (activated, expires, deactivated) in enumerate(windows):
+            s.add(GuardrailBreakGlass(
+                id=f"gbg-{i:03d}", tenant_id="t1", reason=REASON, activated_by="adm1",
+                activated_at=activated, expires_at=expires, deactivated_at=deactivated,
+            ))
+        s.commit()
+    finally:
+        s.close()
+
+
+def test_the_live_window_is_found_however_many_lapsed_ones_are_newer(h):
+    """The live window was looked for among the newest 20 windows not ended
+    by hand: 20 newer lapsed ones hid it, and the tenant read 'enforcing'
+    while checks were degraded. The database finds the window in force."""
+
+
+    now = datetime.now(timezone.utc)
+    live = (now - timedelta(hours=3), now + timedelta(hours=1), None)
+    lapsed = [(now - timedelta(minutes=100 - i), now - timedelta(minutes=50), None) for i in range(25)]
+    _seed_windows(h, [live, *lapsed])
+    state = h.client.get(BG, headers=h.token()).json()
+    assert state["active"] is True and state["current"]["id"] == "gbg-000"
+
+
+def test_the_history_says_how_many_windows_there_are(h):
+    """The state shows the latest windows as a preview; it says how many
+    exist, so the screen never shows ten as if they were all."""
+
+
+    now = datetime.now(timezone.utc)
+    ended = [(now - timedelta(hours=40 - i), now - timedelta(hours=39 - i), now - timedelta(hours=39 - i))
+             for i in range(13)]
+    _seed_windows(h, ended)
+    state = h.client.get(BG, headers=h.token()).json()
+    assert len(state["history"]) == 10 and state["history_total"] == 13
+    assert state["history"][0]["id"] == "gbg-012", "newest first"

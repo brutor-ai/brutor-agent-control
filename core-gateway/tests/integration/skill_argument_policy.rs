@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 use brutor_gateway_core::constants::system_server::agent_skill;
 use brutor_gateway_core::middleware;
@@ -55,7 +55,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn runner() -> MockServer {
     let runner = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(common::runner_answer(json!({
             "success": true,
             "output": "ran",
             "error": null,
@@ -90,7 +90,7 @@ async fn topology(pool: &PgPool) -> String {
     common::seed_resource_group(pool, RG, T).await;
     common::seed_end_user(pool, 9730, T).await;
     common::add_direct_membership(pool, 9730, RG, T).await;
-    common::seed_agent_skill(
+    common::seed_agent_skill_draft(
         pool,
         SKILL_ID,
         T,
@@ -111,6 +111,7 @@ async fn topology(pool: &PgPool) -> String {
     .execute(pool)
     .await
     .expect("seed script");
+    common::publish_seeded_skill(pool, SKILL_ID).await;
 
     common::seed_agent_card(pool, CARD, T, CARD_NAME).await;
     common::bind_agent_card_to_rg(pool, CARD, RG).await;
@@ -532,7 +533,7 @@ async fn a_band_on_a_system_server_tool_holds_the_call_for_a_person(pool: PgPool
         &pool,
         "tool-payments-threshold",
         "mcp_input",
-        agent_skill::TOOL_RUN_SCRIPT,
+        &format!("{SKILLS_SERVER}/{}", agent_skill::TOOL_RUN_SCRIPT),
         json!([
             {"deny_if": "field_gt", "field": "args.amount", "value": 10000,
              "severity": "deny", "message": "Transfers over 10,000 are not permitted"},
@@ -685,7 +686,7 @@ async fn a_system_server_tool_is_held_under_a_policy_level_approval_required(poo
         &pool,
         "tool-payments-supervised",
         "mcp_input",
-        agent_skill::TOOL_RUN_SCRIPT,
+        &format!("{SKILLS_SERVER}/{}", agent_skill::TOOL_RUN_SCRIPT),
         "approval_required",
         json!([{"deny_if": "field_gt", "field": "args.amount", "value": 1000,
                 "message": "Transfers over 1,000 need a person"}]),
@@ -1150,4 +1151,147 @@ async fn a_failed_group_lookup_refuses_as_unavailable_not_as_no_group(pool: PgPo
         err.message
     );
     assert_eq!(err.refusal, Some("engine_failure"));
+}
+
+// ---------------------------------------------------------------------------
+// Several policies on one input: the strictest effect decides, on every
+// surface. Their names sort warn, then hold, then deny, so a judgement that
+// stopped at the first violation would only ever warn.
+// ---------------------------------------------------------------------------
+
+/// `a-<prefix>-warn` warns on any amount, `m-<prefix>-hold` holds over
+/// 1,000, `z-<prefix>-deny` refuses over 10,000, all on `field`.
+async fn seed_sorted_policies(
+    pool: &PgPool,
+    prefix: &str,
+    surface: &str,
+    target: &str,
+    field: &str,
+) {
+    for (initial, name, value, severity) in [
+        ("a", "warn", 0, "warn"),
+        ("m", "hold", 1000, "approval_required"),
+        ("z", "deny", 10000, "deny"),
+    ] {
+        let id = format!("{initial}-{prefix}-{name}");
+        seed_policy_with_severity(
+            pool,
+            &id,
+            surface,
+            target,
+            severity,
+            json!([{"deny_if": "field_gt", "field": field, "value": value,
+                    "message": format!("{id} over {value}")}]),
+        )
+        .await;
+    }
+}
+
+async fn seed_sorted_skill_policies(pool: &PgPool) {
+    seed_sorted_policies(pool, "skill", "skill_input", SKILL_NAME, "amount").await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn rest_a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let key = topology(&pool).await;
+    seed_sorted_skill_policies(&pool).await;
+
+    let (status, body) = rest(&pool, &key, 50_000).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["policy"], json!("z-skill-deny"), "{body}");
+    assert_eq!(executions(&pool).await, 0);
+
+    let (status, body) = rest(&pool, &key, 8_000).await;
+    assert!(
+        status == StatusCode::ACCEPTED || status == StatusCode::PRECONDITION_REQUIRED,
+        "the hold decides, not the warning: {status} {body}"
+    );
+    assert_eq!(executions(&pool).await, 0, "held, not executed");
+    assert_band_metadata(&approvals(&pool).await, "m-skill-hold");
+
+    let (status, body) = rest(&pool, &key, 500).await;
+    assert!(
+        status.is_success(),
+        "a warning alone passes: {status} {body}"
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a2a_legacy_a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let runner = runner().await;
+    let key = topology(&pool).await;
+    seed_sorted_skill_policies(&pool).await;
+
+    let (status, body) = a2a_legacy(&pool, &key, 50_000).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("z-skill-deny"), "{body}");
+    let (status, body) = a2a_legacy(&pool, &key, 8_000).await;
+    assert_eq!(runner_calls(&runner).await, 0, "{status} {body}");
+    assert_eq!(executions(&pool).await, 0);
+    assert_band_metadata(&approvals(&pool).await, "m-skill-hold");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a2a_v1_a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let runner = runner().await;
+    let key = topology(&pool).await;
+    seed_sorted_skill_policies(&pool).await;
+
+    let (_, body) = a2a_v1(&pool, &key, 50_000).await;
+    assert_eq!(
+        find(&body, "state").and_then(Value::as_str),
+        Some("TASK_STATE_FAILED"),
+        "{body}"
+    );
+    assert!(body.to_string().contains("z-skill-deny"), "{body}");
+    let (status, body) = a2a_v1(&pool, &key, 8_000).await;
+    assert_eq!(runner_calls(&runner).await, 0, "{status} {body}");
+    assert_eq!(executions(&pool).await, 0);
+    assert_band_metadata(&approvals(&pool).await, "m-skill-hold");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn run_script_a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let runner = runner().await;
+    let key = topology(&pool).await;
+    seed_sorted_skill_policies(&pool).await;
+
+    let (_, body) = run_script(&pool, &key, 50_000, None).await;
+    assert!(
+        body.to_string()
+            .contains("Argument policy (z-skill-deny/field_gt)"),
+        "{body}"
+    );
+    let (_, body) = run_script(&pool, &key, 8_000, None).await;
+    assert!(body.to_string().contains("approval_required"), "{body}");
+    assert_eq!(runner_calls(&runner).await, 0);
+    assert_eq!(executions(&pool).await, 0);
+    assert_band_metadata(&approvals(&pool).await, "m-skill-hold");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn system_server_a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let _serial = SERIAL.lock().await;
+    let runner = runner().await;
+    let key = topology(&pool).await;
+    seed_sorted_policies(
+        &pool,
+        "tool",
+        "mcp_input",
+        &format!("{SKILLS_SERVER}/{}", agent_skill::TOOL_RUN_SCRIPT),
+        "args.amount",
+    )
+    .await;
+
+    let (status, body) = run_script(&pool, &key, 50_000, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("z-tool-deny"), "{body}");
+    let (status, body) = run_script(&pool, &key, 8_000, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(runner_calls(&runner).await, 0);
+    assert_band_metadata(&approvals(&pool).await, "m-tool-hold");
 }

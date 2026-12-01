@@ -264,7 +264,7 @@ async fn a_refused_workload_token_leaves_the_same_record(pool: PgPool) {
         &format!("{}/jwks", jwks.uri()),
     )
     .await;
-    let exp = (common::db_now().timestamp() + 3600) as usize;
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
     let state = common::build_test_state(pool.clone());
     let t0 = Instant::now();
     let interval = Duration::from_secs(refused::RECORD_INTERVAL_SECS);
@@ -304,6 +304,10 @@ async fn a_refused_workload_token_leaves_the_same_record(pool: PgPool) {
             .execute(&pool)
             .await
             .expect("fall");
+        // Stands in for the `agent_identity` change notification the
+        // control plane publishes, which clears the tenant's verified tokens
+        // (the token above is cached since its first call).
+        brutor_gateway_core::services::verified_token_cache::invalidate_tenant(T);
         let unknown = mint_token(issuer, "spiffe://acme/nobody-611204999", "kid-f497", exp);
         let unknown_answer = ask(&state, &unknown).await;
         for _ in 0..5 {
@@ -342,6 +346,52 @@ async fn a_refused_workload_token_leaves_the_same_record(pool: PgPool) {
     );
 }
 
+/// Without the change notification, a fallen agent's cached token is served
+/// no longer than the verified-token cache keeps it: once its 60 s are over,
+/// the next call verifies again and is refused.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_fallen_agents_cached_token_stops_at_the_cache_lifetime(pool: PgPool) {
+    use super::workload_identity::{mint_token, mock_jwks, seed_agent_with_idp, seed_idp};
+    use brutor_gateway_core::services::verified_token_cache;
+
+    common::seed_tenant(&pool, T).await;
+    common::seed_resource_group(&pool, RG, T).await;
+    let jwks = mock_jwks("kid-ttl").await;
+    let issuer = "https://idp.ttl.example/";
+    seed_idp(&pool, "idp-ttl", T, issuer, &format!("{}/jwks", jwks.uri())).await;
+    let agent = "agent-ttl-1";
+    let sub = "spiffe://acme/agent-ttl-1";
+    seed_agent_with_idp(&pool, agent, T, "idp-ttl", sub).await;
+    sqlx::query(
+        "INSERT INTO resource_group_agent_members (tenant_id, agent_id, group_id, joined_at) \
+         VALUES ($1, $2, $3, clock_timestamp())",
+    )
+    .bind(T)
+    .bind(agent)
+    .bind(RG)
+    .execute(&pool)
+    .await
+    .expect("membership");
+    let state = common::build_test_state(pool.clone());
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
+    let token = mint_token(issuer, sub, "kid-ttl", exp);
+    assert_eq!(ask(&state, &token).await.0, StatusCode::OK, "stands");
+
+    sqlx::query("UPDATE agent_identities SET enabled = false WHERE id = $1")
+        .bind(agent)
+        .execute(&pool)
+        .await
+        .expect("fall");
+    // No notification: the cached principal still answers, inside its 60 s.
+    assert_eq!(ask(&state, &token).await.0, StatusCode::OK, "cached");
+    verified_token_cache::advance_clock_for_tests(verified_token_cache::MAX_TTL_S);
+    assert_eq!(
+        ask(&state, &token).await.0,
+        StatusCode::UNAUTHORIZED,
+        "past the cache lifetime the fallen agent is refused"
+    );
+}
+
 /// A verified token of an agent that is a member of no active group: 403
 /// `AGENT_NOT_BOUND`, and a record of the refusal, bounded like the others.
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -363,7 +413,7 @@ async fn an_unbound_agents_token_is_refused_and_recorded(pool: PgPool) {
     let agent = "agent-unbound-611205001";
     let sub = format!("spiffe://acme/{agent}");
     seed_agent_with_idp(&pool, agent, T, "idp-unbound", &sub).await;
-    let exp = (common::db_now().timestamp() + 3600) as usize;
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, &sub, "kid-unbound", exp);
     let state = common::build_test_state(pool.clone());
     let t0 = Instant::now();
@@ -618,21 +668,18 @@ async fn a_refused_agent_key_is_a_sealed_denied_record_on_every_family(pool: PgP
     );
 }
 
-/// The MCP proxy route lets a request with no
-/// credential in (it goes on as anonymous and is answered by the server's
-/// access rule). A request that PRESENTS an API key which is not valid
-/// (unknown, revoked, or the key of an agent identity that does not stand)
-/// is not such a request: the credential is invalid, and the answer is 401,
-/// what every other surface answers and what the MCP authorization
-/// specification requires ("Invalid or expired tokens MUST receive a HTTP
-/// 401 response", revision 2025-11-25, Token Handling). It was 403, the
-/// answer of the access rule to an anonymous caller, and where a server is
-/// open to anonymous callers the dead key was served. A request with no
-/// credential is answered as before.
+/// A request to the MCP proxy route that PRESENTS an API key which is not
+/// valid (unknown, revoked, or the key of an agent identity that does not
+/// stand) is refused for its credential: 401, what every other surface
+/// answers and what the MCP authorization specification requires ("Invalid
+/// or expired tokens MUST receive a HTTP 401 response", revision 2025-11-25,
+/// Token Handling). It was 403, the answer of the access rule to an
+/// anonymous caller, and where a server was open to anonymous callers the
+/// dead key was served. A request with no credential at all is a 401 too,
+/// for want of one (no group grants an anonymous caller a server), with a
+/// challenge that names no error.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn an_api_key_that_is_not_valid_is_401_on_the_mcp_route_and_no_key_is_anonymous(
-    pool: PgPool,
-) {
+async fn an_api_key_that_is_not_valid_is_401_on_the_mcp_route_and_so_is_no_key(pool: PgPool) {
     common::seed_tenant(&pool, T).await;
     common::seed_resource_group(&pool, RG, T).await;
     common::seed_end_user(&pool, KEY_USER, T).await;
@@ -681,15 +728,11 @@ async fn an_api_key_that_is_not_valid_is_401_on_the_mcp_route_and_no_key_is_anon
             "one answer for every key that is not valid, byte for byte"
         );
     }
-    // The 401 carries the RFC 6750 challenge and no
-    // `resource_metadata`. The parameter has nothing correct to point at:
-    // the protected-resource document the gateway serves for a server and
-    // its identity provider declares the upstream's URL as `resource`, and
-    // RFC 9728 section 3.3 has a client discard a document reached through
-    // the header whose `resource` is not the URL it called; and the token
-    // that flow ends in is not a credential of this route (a gateway
-    // credential is), so the flow does not cure this 401. Change this
-    // assertion together with those two facts, not before.
+    // The 401 carries the RFC 6750 challenge, and no `resource_metadata`:
+    // this server has no authorization server (it does not use per-user
+    // OAuth), so the route has no protected-resource metadata to point at
+    // (`mcp_credential_wiring` holds the route of a per-user server, whose
+    // 401 points at its own).
     let challenge: Vec<&str> = answers[0]
         .1
         .iter()
@@ -706,7 +749,7 @@ async fn an_api_key_that_is_not_valid_is_401_on_the_mcp_route_and_no_key_is_anon
     let llm = told(Family::Llm.app(&state), Family::Llm.request(&revoked_key)).await;
     assert_eq!(llm.0, StatusCode::UNAUTHORIZED);
 
-    // No credential at all: anonymous, answered by the access rule.
+    // No credential at all: refused for want of one, not by the access rule.
     let anonymous = common::build_post_request(
         "/v1/proxy/mcp/ms-f497-611204991",
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -716,8 +759,8 @@ async fn an_api_key_that_is_not_valid_is_401_on_the_mcp_route_and_no_key_is_anon
     let anonymous = told(Family::Mcp.app(&state), anonymous).await;
     assert_eq!(
         anonymous.0,
-        StatusCode::FORBIDDEN,
-        "no credential is not an invalid credential: {}",
+        StatusCode::UNAUTHORIZED,
+        "no credential: {}",
         String::from_utf8_lossy(&anonymous.2)
     );
 }
@@ -741,7 +784,7 @@ async fn a_refused_workload_token_is_a_sealed_denied_record(pool: PgPool) {
         &format!("{}/jwks", jwks.uri()),
     )
     .await;
-    let exp = (common::db_now().timestamp() + 3600) as usize;
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
     let agent = "agent-f497-wl-sealed-611204996";
     let sub = format!("spiffe://acme/{agent}");
     seed_agent_with_idp(&pool, agent, T, "idp-f497s", &sub).await;

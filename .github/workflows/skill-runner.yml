@@ -1,9 +1,12 @@
 # Copyright 2026 Brutor AI Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-# The Skill Runner (skill-runner/): tests, Clippy, format, the RustSec audit,
-# cargo-deny against its deny.toml, and the image built and started. No
-# repository secret.
+# The Skill Runner (skill-runner/): tests (one compares the request limit with
+# the Core Gateway's, core-gateway/src/services/skill_limits.rs), Clippy,
+# format, the RustSec audit, cargo-deny against its deny.toml, the
+# third-party licence file, the image built and started, and the sandbox
+# under gVisor (the gvisor backend: runsc pinned by checksum, the sandbox
+# tests and the self-test inside it). No repository secret.
 
 name: Skill Runner
 
@@ -12,11 +15,13 @@ on:
     branches: [main]
     paths:
       - "skill-runner/**"
+      - "core-gateway/src/services/skill_limits.rs"
       - ".github/workflows/skill-runner.yml"
       - "package/docker-bake.hcl"
   pull_request:
     paths:
       - "skill-runner/**"
+      - "core-gateway/src/services/skill_limits.rs"
       - ".github/workflows/skill-runner.yml"
       - "package/docker-bake.hcl"
   workflow_dispatch:
@@ -32,6 +37,12 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # A test that cannot find a sibling directory fails here instead of
+  # skipping: in the private repository every sibling is in this checkout.
+  # This workflow ships to the public repository, which has no Enterprise-only
+  # component (kb-uploader/, kb-connectors/): there the copies kept in those
+  # are skipped, and each skip is printed.
+  BRUTOR_TEST_SIBLINGS: ${{ github.event.repository.private && 'required' || 'optional' }}
 
 defaults:
   run:
@@ -41,26 +52,149 @@ jobs:
   test:
     timeout-minutes: 45
     name: Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: skill-runner
+      # The sandbox tests run scripts with the runtimes the image ships, where
+      # the runner looks for them: a sandbox's PATH is fixed
+      # (/usr/local/bin:/usr/bin:/bin, src/executor.rs). Node at the image's
+      # release (the Dockerfile's node stage), linked into /usr/local/bin over
+      # the runner image's own; tsx as the Dockerfile installs it, npm ci from
+      # tsx/package-lock.json into /opt/tsx (no install script), linked as
+      # /usr/local/bin/tsx. Python and bash are the host's.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+      - name: Node and tsx where the sandbox looks for them
+        run: |
+          set -eu
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          test "$(/usr/local/bin/node --version)" = "v26.13.1"
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/tsx
+          cp tsx/package.json tsx/package-lock.json /opt/tsx/
+          npm ci --prefix /opt/tsx --omit=dev --ignore-scripts --no-audit --no-fund
+          sudo ln -sf /opt/tsx/node_modules/.bin/tsx /usr/local/bin/tsx
+          PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/tsx --version
+      # The sandbox tests start real sandboxes: user namespaces must be allowed
+      # (Ubuntu 24.04 restricts them through AppArmor by default).
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The allowed-egress test reaches this server through the proxy: an
+      # HTTP server on a private address, which a skill reaches only with a
+      # cidr rule naming it and the operator opening its network. Not the
+      # runner host's own address: the proxy never connects to the runner's
+      # interface addresses whatever a rule says. So the server is another
+      # host on a private link: a network namespace of its own, reached over
+      # a veth pair (10.203.0.1 the runner's end, 10.203.0.2 the server's),
+      # serving an empty directory as the runner's user.
+      - name: An HTTP server on a private address
+        run: |
+          set -eu
+          addr=10.203.0.2
+          sudo ip netns add egress-target
+          sudo ip link add egress-host type veth peer name egress-peer
+          sudo ip link set egress-peer netns egress-target
+          sudo ip addr add 10.203.0.1/30 dev egress-host
+          sudo ip link set egress-host up
+          sudo ip netns exec egress-target ip addr add "$addr/30" dev egress-peer
+          sudo ip netns exec egress-target ip link set egress-peer up
+          mkdir "$RUNNER_TEMP/egress-www"
+          (cd "$RUNNER_TEMP/egress-www" && sudo -b ip netns exec egress-target \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+            python3 -m http.server 18080 --bind "$addr" > "$RUNNER_TEMP/http.log" 2>&1)
+          # Ready once it accepts a connection (bash's /dev/tcp: nothing is fetched); the step
+          # fails if it never does.
+          for _ in 1 2 3 4 5 6 7 8 9 10; do (exec 3<>"/dev/tcp/$addr/18080") 2>/dev/null && break; sleep 1; done
+          (exec 3<>"/dev/tcp/$addr/18080")
+          echo "BRUTOR_TEST_EGRESS_TARGET=$addr:18080" >> "$GITHUB_ENV"
+      # The sandbox tests run in a cgroup v2 subtree delegated to their user,
+      # as a runner deployed with one (systemd Delegate=yes) does: the kernel
+      # then caps each sandbox's memory (memory.max, no swap). The tests run in
+      # its child "tests" (with cargo and this shell), so the runner makes its
+      # sandboxes' cgroups in the delegated parent. Without the delegation the
+      # runner reports its fallback (rlimit) and the memory tests fail.
       - name: Run tests
-        run: cargo test --all-targets --verbose
+        env:
+          BRUTOR_TEST_SANDBOX: required
+          BRUTOR_TEST_SANDBOX_BACKEND: native
+          BRUTOR_TEST_MEMORY_LIMIT: cgroup
+        run: |
+          set -eu
+          cg=/sys/fs/cgroup/brutor-skill-runner-ci
+          sudo mkdir "$cg" "$cg/tests"
+          echo +memory | sudo tee "$cg/cgroup.subtree_control" > /dev/null
+          for d in "$cg" "$cg/tests"; do
+            sudo chown "$(id -u):$(id -g)" "$d" "$d/cgroup.procs" "$d/cgroup.threads" "$d/cgroup.subtree_control"
+          done
+          echo "$$" | sudo tee "$cg/tests/cgroup.procs" > /dev/null
+          cargo test --all-targets --verbose
+
+  # The gvisor backend (both editions), on the image the image job built (one
+  # build, tested under both runtimes): gVisor installed at a pinned release
+  # whose archive must match its SHA-512, registered as Docker's runsc
+  # runtime; then scripts/gvisor-tests.sh: the sandbox tests inside the
+  # runner's image under runsc (no Landlock there: the sandbox's own root,
+  # the network namespace and the proxy, seccomp, no capability), the image's
+  # self-test under runsc, and both wrong pairings failing closed. A missing
+  # or mismatched runsc fails the job: nothing is skipped.
+  gvisor:
+    timeout-minutes: 60
+    name: Sandbox under gVisor
+    needs: image
+    runs-on: ubuntu-24.04
+    env:
+      GVISOR_RELEASE: "20261102.0"
+      GVISOR_SHA512: 2e6671bb2d033b871c5811ab57e16ac570988b0e0054c525f911cfaf191bab3ca4efb08e0a98daa4b9e7d248f9e5776ef2ef2f8a6b82d829646a42924c98bb05
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install gVisor (pinned, checksum verified)
+        working-directory: .
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/gvisor.tar.bz2" \
+            "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_SHA512}  $RUNNER_TEMP/gvisor.tar.bz2" | sha512sum -c -
+          sudo mkdir -p /opt/gvisor
+          sudo tar -xjf "$RUNNER_TEMP/gvisor.tar.bz2" -C /opt/gvisor
+          /opt/gvisor/runsc --version | grep -q "release-${GVISOR_RELEASE}"
+          sudo /opt/gvisor/runsc install
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
+
+      - name: The image the image job built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: skill-runner-image
+          path: ${{ runner.temp }}
+
+      - name: Load the image
+        run: docker load -i "$RUNNER_TEMP/skill-runner-image.tar"
+
+      - name: The sandbox suite and the self-test under gVisor
+        run: scripts/gvisor-tests.sh test-image:latest
+
+      - name: Runner logs
+        if: always()
+        run: cat target/gvisor/runner-*.log 2>/dev/null || true
 
   clippy:
     timeout-minutes: 30
     name: Clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: skill-runner
       - name: Run Clippy
@@ -69,11 +203,12 @@ jobs:
   fmt:
     timeout-minutes: 30
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -81,13 +216,15 @@ jobs:
   audit:
     timeout-minutes: 30
     name: Dependency audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: cargo audit (RustSec advisories)
         run: |
-          cargo install cargo-audit --locked
+          cargo install --locked cargo-audit@0.23.0
           cargo audit
 
   # The skill runner has its own deny.toml (the Core Gateway's policy); its
@@ -95,51 +232,101 @@ jobs:
   deny:
     timeout-minutes: 30
     name: Deny
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: Install cargo-deny
-        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
         run: cargo deny --locked check
 
+  # Third-party licences (shipped in the image): the committed
+  # THIRD_PARTY_LICENSES is the one cargo-about writes from Cargo.lock, and a
+  # crate under a licence outside about.toml's accepted list fails it.
+  third-party-licenses:
+    timeout-minutes: 30
+    name: Third-party licences
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: THIRD_PARTY_LICENSES is current
+        run: scripts/third-party-licenses.sh --check
+
   # A single required variable and /health on port 8210: no database.
   image:
     timeout-minutes: 60
     name: Image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # adapted: the image is built through package/docker-bake.hcl, as publish-images.yml builds it, under a local tag (the bake file is the one place the published names are written)
+      # The image is built through package/docker-bake.hcl, as publish-images.yml builds it, under a
+      # local tag (the bake file is the one place the published names are written).
       - name: Build the image
         working-directory: .
         run: docker buildx bake -f package/docker-bake.hcl skill-runner --load --set skill-runner.tags=test-image:latest
 
-      - name: Start the image
+      # Ubuntu 23.10 and later restrict unprivileged user namespaces through
+      # AppArmor: under that restriction the self-test must fail closed and
+      # name the setting. The restriction binds a process AppArmor leaves
+      # unconfined (the runner on the host, or a container run without an
+      # AppArmor profile); under Docker's docker-default profile the runner's
+      # user namespaces are not restricted and its self-test passes. So the
+      # container runs unconfined by AppArmor here.
+      - name: The self-test names the AppArmor restriction
         run: |
-          echo "Starting container with a dummy JWT secret..."
-          docker run -d --name test-runner \
-            -p 8210:8210 \
-            -e BRUTOR_SKILL_RUNNER_JWT_SECRET=test-jwt-secret-at-least-32-characters-long-xxx \
-            test-image:latest || true
-
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if docker exec test-runner wget -qO- http://localhost:8210/health 2>/dev/null; then
-              echo "Health check OK"
-              break
-            fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          docker run -d --name restricted --read-only --tmpfs /tmp:size=256m,mode=1777 --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=../deploy/compose/skill-runner-seccomp.json \
+            -e BRUTOR_SKILL_RUNNER_JWT_SECRET="$(openssl rand -hex 32)" \
+            test-image:latest
+          body=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            body=$(docker exec restricted wget -q --content-on-error -O- http://localhost:8210/health 2>/dev/null || true)
+            case $body in *'"checked_at":"'*) break ;; esac
             sleep 1
           done
+          docker rm -f restricted
+          echo "$body"
+          # The body's fields are read as JSON, not matched in an order: the
+          # status is unavailable and a check names the setting.
+          printf '%s' "$body" | jq -e --arg why 'kernel.apparmor_restrict_unprivileged_userns = 1' \
+            '.status == "unavailable" and any(.sandbox.checks[]; contains($why))' > /dev/null \
+            || { echo "the self-test did not name the AppArmor restriction"; exit 1; }
 
-          echo "--- Container logs ---"
-          docker logs test-runner 2>&1 || true
-          docker rm -f test-runner || true
-          echo "Docker image test complete"
+      # Hardened as the packages run it (their seccomp profile, and user
+      # namespaces as the packages' hosts allow them): /health answers (the
+      # sandbox self-test passed), and a script of each language runs and
+      # reports its runtime (the pinned Node, the Control Plane's Python).
+      - name: Start the image and run a script of each language
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          scripts/image-smoke.sh test-image:latest
+
+      # The same image, for the gVisor job.
+      - name: Save the image
+        run: docker save test-image:latest -o "$RUNNER_TEMP/skill-runner-image.tar"
+
+      - name: Keep the image for the gVisor job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skill-runner-image
+          path: ${{ runner.temp }}/skill-runner-image.tar
+          retention-days: 1
+          if-no-files-found: error

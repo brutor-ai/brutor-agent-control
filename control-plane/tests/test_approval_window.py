@@ -4,9 +4,9 @@
 """
 # a193_approval_window_epochs — the default approval window (control-plane half)
 
-When only a tool's capability filter can name a window, every other hold
-expires after 300 s. The window is a Resource Group setting (min-wins down the tree),
-with a tenant default and the platform's 300 s behind it; the core resolves
+The window of a hold that no policy names is a Resource Group setting
+(min-wins down the tree), with a tenant default and the platform's day
+behind it (a person's response time, not a script's); the core resolves
 every hold through one function (`services/approval_window.rs`, guarded by
 `tests/approval_hold_attribution_guard.rs` there).
 
@@ -23,6 +23,8 @@ Pinned here:
 """
 
 from __future__ import annotations
+
+import re
 
 
 import pytest
@@ -78,7 +80,8 @@ class TestWireContract:
 
     def test_constants_match_the_core(self):
         src = core_source("services", "approval_window.rs").read_text()
-        assert f"pub const PLATFORM_DEFAULT_SECONDS: i32 = {PLATFORM_DEFAULT_SECONDS};" in src
+        (expr,) = re.findall(r"pub const PLATFORM_DEFAULT_SECONDS: i32 = ([0-9 *_]+);", src)
+        assert eval(expr.replace("_", ""), {"__builtins__": {}}) == PLATFORM_DEFAULT_SECONDS == 86_400
         assert "pub const MAX_SECONDS: i32 = 7 * 24 * 3600;" in src
         assert MAX_SECONDS == 7 * 24 * 3600 == 604_800
         for s in SOURCES:

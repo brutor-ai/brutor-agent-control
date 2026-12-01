@@ -32,7 +32,7 @@ use brutor_gateway_core::services::cache::usage_state::{QuotaWindow, UsageState}
 use crate::common;
 
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    common::test_redis_url()
 }
 
 async fn redis_conn() -> redis::aio::ConnectionManager {
@@ -71,7 +71,7 @@ fn chat_fixture(prompt: i64, completion: i64) -> Value {
     })
 }
 
-async fn slow_upstream(prompt: i64, completion: i64) -> MockServer {
+pub(crate) async fn slow_upstream(prompt: i64, completion: i64) -> MockServer {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(wm_path("/chat/completions"))
@@ -85,7 +85,12 @@ async fn slow_upstream(prompt: i64, completion: i64) -> MockServer {
     mock
 }
 
-fn chat_request(key: &str, tenant: &str, extra: Value, session: Option<&str>) -> Request<Body> {
+pub(crate) fn chat_request(
+    key: &str,
+    tenant: &str,
+    extra: Value,
+    session: Option<&str>,
+) -> Request<Body> {
     let mut body = json!({"model_id": "m-lim", "messages": [{"role": "user", "content": "hi"}]});
     if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -132,7 +137,7 @@ async fn forget_redis_state(tenant: &str) {
 /// token), one group bound to it, its user and key. Ids are prefixed by the
 /// tenant — the shared Redis is shared by every test running in parallel —
 /// and the tenant starts with no Redis state.
-async fn topology(pool: &PgPool, tenant: &str, mock: &MockServer) -> (String, String) {
+pub(crate) async fn topology(pool: &PgPool, tenant: &str, mock: &MockServer) -> (String, String) {
     forget_redis_state(tenant).await;
     common::seed_tenant(pool, tenant).await;
     common::seed_llm_provider(pool, "prov-openai", tenant, "openai").await;
@@ -273,7 +278,7 @@ async fn a_redis_that_cannot_hold_a_limit_refuses_the_call(pool: PgPool) {
     common::set_llm_global_limits(&pool, &rg, json!({"budget": {"daily_limit_usd": 100.0}})).await;
     // Fault injection: the group's cost counter holds the wrong type, so the
     // admission script errors on it.
-    let day = crate::common::db_now().timestamp() / 86_400;
+    let day = crate::common::db_now().unix_seconds() / 86_400;
     let mut c = redis_conn().await;
     let _: () = redis::cmd("HSET")
         .arg(format!("brutor:uq:d:cost:grp:{rg}:{day}"))
@@ -289,9 +294,10 @@ async fn a_redis_that_cannot_hold_a_limit_refuses_the_call(pool: PgPool) {
         .unwrap();
     let status = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
+    // Not a limit reached: the gateway cannot check it. 503, not 429.
     assert_eq!(
         status,
-        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
         "{}",
         String::from_utf8_lossy(&body)
     );
@@ -369,9 +375,13 @@ async fn acquire_in(
             brutor_gateway_core::services::usage::acquire_llm_concurrency(
                 &state.usage_state,
                 pool,
-                group,
-                "m-lim",
-                None,
+                Some(group),
+                brutor_gateway_core::services::usage::LlmSlotTarget {
+                    tenant_id: &group.tenant_id,
+                    model_id: "m-lim",
+                    max_concurrent_requests: None,
+                    routed_via_group_id: None,
+                },
             ),
         )
         .await
@@ -429,6 +439,160 @@ async fn the_layers_of_one_request_hold_each_slot_once(pool: PgPool) {
     assert!(
         a.lock().unwrap().is_empty(),
         "the request's claims are gone with its layers"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LLM: a model's own concurrency allowance is one slot set across replicas
+// ---------------------------------------------------------------------------
+
+/// The shared key of model `m-lim`'s own in-flight slots in `tenant`.
+fn model_slots(tenant: &str) -> String {
+    format!("brutor:llm_slot:llm:m:{tenant}:m-lim")
+}
+
+async fn set_model_cap(pool: &PgPool, cap: i32) {
+    sqlx::query("UPDATE llm_model SET max_concurrent_requests = $1 WHERE id = 'm-lim'")
+        .bind(cap)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn until_slots(key: &str, n: i64, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while std::time::Instant::now() < deadline {
+        if slots_in_use(key).await == n {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// `max_concurrent_requests` counts the model's calls in flight on every
+/// replica: two replicas, a cap of 2, six calls at once: two are served,
+/// whichever replica took them. (A per-replica semaphore served four, or
+/// all six once the first ones finished within its wait.)
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_models_own_concurrency_cap_holds_across_replicas(pool: PgPool) {
+    let mock = slow_upstream(20, 5).await;
+    let t = "t-lim-mconc";
+    let (_rg, key) = topology(&pool, t, &mock).await;
+    set_model_cap(&pool, 2).await;
+    let statuses = burst(&pool, 6, || {
+        chat_request(&key, t, json!({"max_tokens": 10}), None)
+    })
+    .await;
+    let served = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    assert!(
+        statuses
+            .iter()
+            .all(|s| *s == StatusCode::OK || *s == StatusCode::TOO_MANY_REQUESTS),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        served, 2,
+        "a cap of 2 serves two calls at once across the cluster: {statuses:?}"
+    );
+    settled().await;
+    assert_eq!(
+        slots_in_use(&model_slots(t)).await,
+        0,
+        "every slot is released when its call ends"
+    );
+}
+
+/// A client that goes away mid-call frees the model's slot at once, not when
+/// the upstream would have answered.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_call_the_client_abandons_releases_its_models_slot(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(chat_fixture(20, 5))
+                .set_delay(std::time::Duration::from_secs(20)),
+        )
+        .mount(&mock)
+        .await;
+    let t = "t-lim-mdisc";
+    let (_rg, key) = topology(&pool, t, &mock).await;
+    set_model_cap(&pool, 1).await;
+    let state = replica(&pool).await;
+    let app = common::build_llm_app(state.clone());
+    let req = chat_request(&key, t, json!({"max_tokens": 10}), None);
+    let call = tokio::spawn(async move { app.oneshot(req).await });
+    assert!(
+        until_slots(&model_slots(t), 1, std::time::Duration::from_secs(10)).await,
+        "the call holds the model's one slot while it waits on the upstream"
+    );
+    // Another replica is refused meanwhile.
+    let other = replica(&pool).await;
+    let refused = common::build_llm_app(other)
+        .oneshot(chat_request(&key, t, json!({"max_tokens": 10}), None))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    // The client disconnects: the request's future is dropped.
+    call.abort();
+    assert!(
+        until_slots(&model_slots(t), 0, std::time::Duration::from_secs(3)).await,
+        "the slot is released when the client goes, long before the upstream's 20 s"
+    );
+}
+
+/// A streamed call holds its slot until the stream ends; a call the
+/// upstream fails releases it too.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_streamed_or_failed_call_releases_its_models_slot(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": true}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+                ),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(wm_path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream broke"))
+        .mount(&mock)
+        .await;
+    let t = "t-lim-mstream";
+    let (_rg, key) = topology(&pool, t, &mock).await;
+    set_model_cap(&pool, 1).await;
+    let state = replica(&pool).await;
+
+    let res = common::build_llm_app(state.clone())
+        .oneshot(chat_request(&key, t, json!({"stream": true}), None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        until_slots(&model_slots(t), 0, std::time::Duration::from_secs(3)).await,
+        "the stream ended: its slot is free"
+    );
+
+    let res = common::build_llm_app(state.clone())
+        .oneshot(chat_request(&key, t, json!({"max_tokens": 10}), None))
+        .await
+        .unwrap();
+    assert!(res.status().is_server_error(), "{}", res.status());
+    assert!(
+        until_slots(&model_slots(t), 0, std::time::Duration::from_secs(3)).await,
+        "the failed call's slot is free"
     );
 }
 

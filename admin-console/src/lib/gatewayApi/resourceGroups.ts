@@ -21,6 +21,7 @@ import type {
     RunTimeseriesResponse,
     RunDetail,
     RunIntervention,
+    LiveRunsQuery,
     LiveRunsResponse,
     AbortRunResponse,
     TrajectoryResponse,
@@ -38,22 +39,30 @@ import type {
 } from '../aiSystemTypes';
 import type {
     BaselineEpochListResponse,
-    CloseDriftRequest,
+    HumanResolutionKind,
     DriftResolution,
-    IncidentWindowCreate,
     IncidentWindowDeleteResponse,
     IncidentWindowListResponse,
     IncidentWindowWriteResponse,
 } from '../driftResolutionTypes';
 import { MissionControlCardsParams, MissionControlCardsResponse, MissionControlExplainersResponse } from '../missionControlCardTypes';
-import {
+import type {
     ResourceGroup,
     GroupHierarchyResponse,
-    CreateResourceGroupRequest,
     GroupMemberListResponse,
 } from '../groupTypes';
+import { identityFloorChangesOf, type IdentityFloorChange } from '../identityFloorChange';
+import { getBoolean } from '../narrow';
 import { GatewayApiBase } from './base';
-import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import { everyPage, pageQuery } from '../paging';
+
+/** The largest page the trajectory and consequence routes answer. */
+export const TRAJECTORY_PAGE_MAX = 500;
+
+/** The tenant drift feed's largest page. */
+const DRIFT_FEED_PAGE_MAX = 500;
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
+import { parseHandleInspection, type HandleInspection } from '../runContinuity';
 
 export class ResourceGroupsApi extends GatewayApiBase {
 
@@ -66,6 +75,17 @@ export class ResourceGroupsApi extends GatewayApiBase {
      */
     async fetchGroupHierarchyTree(): Promise<GroupHierarchyResponse> {
         return this.request<GroupHierarchyResponse>('/v1/admin/resource-groups/hierarchy-tree');
+    }
+
+    /**
+     * The active AI Systems of the tenant whose name or ID contains `query`
+     * (case-insensitive), at most `limit`, by name: what a picker offers.
+     * The Control Plane scopes the list to the caller's tenant.
+     */
+    async searchAISystems(query: string, limit = 20): Promise<ApiResponse<'/v1/admin/resource-groups', 'get'>> {
+        const params = new URLSearchParams({ group_type: 'ai_system', is_active: 'true', page_size: String(limit) });
+        if (query.trim()) params.set('q', query.trim());
+        return this.request<ApiResponse<'/v1/admin/resource-groups', 'get'>>(`/v1/admin/resource-groups?${params.toString()}`);
     }
 
     /**
@@ -106,7 +126,6 @@ export class ResourceGroupsApi extends GatewayApiBase {
         if (filters?.terminal_state) params.append('terminal_state', filters.terminal_state);
         if (filters?.run_class) params.append('run_class', filters.run_class);
         if (filters?.period_hours !== undefined) params.append('period_hours', String(filters.period_hours));
-        if (filters?.include_replays) params.append('include_replays', 'true');
         if (filters?.limit !== undefined) params.append('limit', String(filters.limit));
         if (filters?.offset !== undefined) params.append('offset', String(filters.offset));
         if (filters?.q) params.append('q', filters.q);
@@ -179,9 +198,14 @@ export class ResourceGroupsApi extends GatewayApiBase {
      * because that would put a write on the hot path for every run and
      * almost no run is ever intervened on.
      */
-    async fetchLiveRuns(windowSeconds?: number): Promise<LiveRunsResponse> {
-        const q = windowSeconds ? `?window_seconds=${windowSeconds}` : '';
-        return this.request<LiveRunsResponse>(`/v1/admin/ai-systems/runs/live${q}`);
+    async fetchLiveRuns(query: LiveRunsQuery = {}): Promise<LiveRunsResponse> {
+        const params = new URLSearchParams();
+        if (query.windowSeconds) params.set('window_seconds', String(query.windowSeconds));
+        if (query.aiSystemId) params.set('ai_system_id', query.aiSystemId);
+        if (query.limit !== undefined) params.set('limit', String(query.limit));
+        if (query.offset !== undefined) params.set('offset', String(query.offset));
+        const q = params.toString();
+        return this.request<LiveRunsResponse>(`/v1/admin/ai-systems/runs/live${q ? `?${q}` : ''}`);
     }
 
     /**
@@ -192,10 +216,41 @@ export class ResourceGroupsApi extends GatewayApiBase {
      * completes. That limit is stated in the response and must be stated in
      * the confirm dialog too.
      */
-    async abortRun(rootTaskId: string, reason: string): Promise<AbortRunResponse> {
+    async abortRun(rootTaskId: string, reason: string, options: { holdPrincipal?: boolean } = {}): Promise<AbortRunResponse> {
+        const body = {
+            reason,
+            hold_principal: options.holdPrincipal ?? false,
+        } satisfies ApiRequestBody<'/v1/admin/ai-systems/runs/{root_task_id}/abort', 'post'>;
         return this.request<AbortRunResponse>(
             `/v1/admin/ai-systems/runs/${encodeURIComponent(rootTaskId)}/abort`,
-            { method: 'POST', body: JSON.stringify({ reason }) },
+            {
+                method: 'POST',
+                body: JSON.stringify(body),
+            },
+        );
+    }
+
+    /**
+     * Restore the principal a stop held: its side-effecting steps are
+     * allowed again. 409 `principal_not_held` / `principal_already_restored`.
+     */
+    async restoreRunPrincipal(rootTaskId: string): Promise<{ intervention: RunIntervention | null }> {
+        return this.request<{ intervention: RunIntervention | null }>(
+            `/v1/admin/ai-systems/runs/${encodeURIComponent(rootTaskId)}/restore-principal`,
+            { method: 'POST' },
+        );
+    }
+
+    /**
+     * Read a run handle: what it holds when it decrypts for the tenant, or
+     * which check it failed. Audited; the handle itself is not stored.
+     */
+    async inspectRunHandle(handle: string): Promise<HandleInspection> {
+        return parseHandleInspection(
+            await this.request<unknown>('/v1/admin/runs/handles/inspect', {
+                method: 'POST',
+                body: JSON.stringify({ handle } satisfies ApiRequestBody<'/v1/admin/runs/handles/inspect', 'post'>),
+            }),
         );
     }
 
@@ -208,16 +263,30 @@ export class ResourceGroupsApi extends GatewayApiBase {
 
     /** Step → Turn → Action rollup for one run. */
     async fetchRunTrajectory(runId: string, stepId?: string): Promise<TrajectoryResponse> {
-        const q = stepId ? `?step_id=${encodeURIComponent(stepId)}` : '';
-        return this.request<TrajectoryResponse>(`/v1/admin/runs/${runId}/trajectory${q}`);
+        // Every turn of the run: every page of the route (at most 500 a page).
+        const filter = stepId ? `step_id=${encodeURIComponent(stepId)}&` : '';
+        const { rows, last } = await everyPage(
+            (page) => this.request<TrajectoryResponse>(
+                `/v1/admin/runs/${runId}/trajectory?${filter}limit=${page.limit}&offset=${page.offset}`,
+            ),
+            (r) => r.turns,
+            TRAJECTORY_PAGE_MAX,
+        );
+        return { ...last, turns: rows, limit: rows.length, offset: 0 };
     }
 
     /** Tool actions that ran within `within` actions of a guardrail/policy trip.
      *  Co-occurrence in execution order — not a causal claim. */
     async fetchRunConsequences(runId: string, within = 10): Promise<ConsequenceResponse> {
-        return this.request<ConsequenceResponse>(
-            `/v1/admin/runs/${runId}/consequences?within=${within}`,
+        // Every pair: every page of the route (at most 500 a page).
+        const { rows, last } = await everyPage(
+            (page) => this.request<ConsequenceResponse>(
+                `/v1/admin/runs/${runId}/consequences?within=${within}&limit=${page.limit}&offset=${page.offset}`,
+            ),
+            (r) => r.pairs,
+            TRAJECTORY_PAGE_MAX,
         );
+        return { ...last, pairs: rows, limit: rows.length, offset: 0 };
     }
 
     /** Fleet-wide action search — the entry point into a trajectory. */
@@ -228,7 +297,10 @@ export class ResourceGroupsApi extends GatewayApiBase {
         step_name?: string;
         only_blocked?: boolean;
         period_hours?: number;
+        /** Actions per page (1 to 2000). */
         limit?: number;
+        /** Actions to skip (the page's start). */
+        offset?: number;
     } = {}): Promise<ActionSearchResponse> {
         const q = new URLSearchParams();
         Object.entries(params).forEach(([k, v]) => {
@@ -250,15 +322,23 @@ export class ResourceGroupsApi extends GatewayApiBase {
         status?: string;
         drift_class?: string;
         period_hours?: number;
-        limit?: number;
     }): Promise<DriftListResponse> {
-        const q = new URLSearchParams();
-        if (params?.status) q.append('status', params.status);
-        if (params?.drift_class) q.append('drift_class', params.drift_class);
-        if (params?.period_hours !== undefined) q.append('period_hours', String(params.period_hours));
-        if (params?.limit !== undefined) q.append('limit', String(params.limit));
-        const qs = q.toString();
-        return this.request<DriftListResponse>(`/v1/admin/drift${qs ? `?${qs}` : ''}`);
+        const filter = new URLSearchParams();
+        if (params?.status) filter.append('status', params.status);
+        if (params?.drift_class) filter.append('drift_class', params.drift_class);
+        if (params?.period_hours !== undefined) filter.append('period_hours', String(params.period_hours));
+        // Every page: the alert drawer holds every finding matching.
+        const { rows, last } = await everyPage(
+            (page) => {
+                const q = new URLSearchParams(filter);
+                q.append('limit', String(page.limit));
+                q.append('offset', String(page.offset));
+                return this.request<DriftListResponse>(`/v1/admin/drift?${q.toString()}`);
+            },
+            (r) => r.events,
+            DRIFT_FEED_PAGE_MAX,
+        );
+        return { ...last, events: rows, limit: rows.length, offset: 0 };
     }
 
     /**
@@ -303,7 +383,7 @@ export class ResourceGroupsApi extends GatewayApiBase {
     async acknowledgeDriftEvent(eventId: string, note?: string): Promise<DriftEvent> {
         return this.request<DriftEvent>(`/v1/admin/drift/${encodeURIComponent(eventId)}/ack`, {
             method: 'POST',
-            body: JSON.stringify({ note }),
+            body: JSON.stringify({ note } satisfies ApiRequestBody<'/v1/admin/drift/{event_id}/ack', 'post'>),
         });
     }
 
@@ -313,10 +393,18 @@ export class ResourceGroupsApi extends GatewayApiBase {
      * carries it with its seal. `false_positive` goes to its own route (it
      * feeds detector tuning); the other kinds to `/resolve`.
      */
-    async closeDriftEvent(eventId: string, request: CloseDriftRequest): Promise<DriftResolution> {
-        const action = request.kind === 'false_positive' ? 'false-positive' : 'resolve';
+    async closeDriftEvent<Sent extends { kind: HumanResolutionKind }>(
+        eventId: string,
+        request: ApiBodyExactly<'/v1/admin/drift/{event_id}/resolve', 'post', Sent> & ApiBodyExactly<'/v1/admin/drift/{event_id}/false-positive', 'post', Sent>,
+    ): Promise<DriftResolution> {
+        if (request.kind === 'false_positive') {
+            return this.request<DriftResolution>(
+                `/v1/admin/drift/${encodeURIComponent(eventId)}/false-positive`,
+                { method: 'POST', body: JSON.stringify(request) }
+            );
+        }
         return this.request<DriftResolution>(
-            `/v1/admin/drift/${encodeURIComponent(eventId)}/${action}`,
+            `/v1/admin/drift/${encodeURIComponent(eventId)}/resolve`,
             { method: 'POST', body: JSON.stringify(request) }
         );
     }
@@ -359,8 +447,8 @@ export class ResourceGroupsApi extends GatewayApiBase {
 
     /** Declare a window: for `aiSystemId`, else as the body says (no
      *  `ai_system_id` = every system in the tenant). Sealed. */
-    async createIncidentWindow(
-        body: IncidentWindowCreate,
+    async createIncidentWindow<Sent>(
+        body: ApiBodyExactly<'/v1/admin/incident-windows', 'post', Sent>,
         aiSystemId?: string
     ): Promise<IncidentWindowWriteResponse> {
         const path = aiSystemId
@@ -416,13 +504,14 @@ export class ResourceGroupsApi extends GatewayApiBase {
     ): Promise<unknown> {
         return this.request<unknown>(
             `/v1/admin/ai-systems/${aiSystemId}/assurance`,
-            { method: 'POST', body: JSON.stringify({ period_hours: periodHours }) }
+            { method: 'POST', body: JSON.stringify({ period_hours: periodHours } satisfies ApiRequestBody<'/v1/admin/ai-systems/{ai_system_id}/assurance', 'post'>) }
         );
     }
 
-    async fetchAssuranceHistory(aiSystemId: string): Promise<AssuranceHistory> {
+    /** One page of the captured snapshots (limit 1 to 200), the latest first. */
+    async fetchAssuranceHistory(aiSystemId: string, page?: { limit?: number; offset?: number }): Promise<AssuranceHistory> {
         return this.request<AssuranceHistory>(
-            `/v1/admin/ai-systems/${aiSystemId}/assurance/history`
+            `/v1/admin/ai-systems/${aiSystemId}/assurance/history${pageQuery(page)}`
         );
     }
 
@@ -462,12 +551,18 @@ export class ResourceGroupsApi extends GatewayApiBase {
     }
 
     /**
-     * Traffic not yet organised into an AI System — the adoption funnel.
+     * Traffic not yet organised into an AI System — the adoption funnel:
+     * every cluster (read page after page of 100) with the totals of every run.
      */
     async fetchUnattributedRuns(periodHours = 168): Promise<UnattributedRunsResponse> {
-        return this.request<UnattributedRunsResponse>(
-            `/v1/admin/runs/unattributed?period_hours=${periodHours}`
+        const { rows, last } = await everyPage(
+            (page) => this.request<UnattributedRunsResponse>(
+                `/v1/admin/runs/unattributed?period_hours=${periodHours}&limit=${page.limit}&offset=${page.offset}`
+            ),
+            (r) => r.groups,
+            100,
         );
+        return { ...last, groups: rows, limit: rows.length, offset: 0 };
     }
 
     /**
@@ -495,10 +590,40 @@ export class ResourceGroupsApi extends GatewayApiBase {
     /**
      * Create a new resource group
      */
-    async createResourceGroup(data: CreateResourceGroupRequest): Promise<ResourceGroup> {
+    async createResourceGroup<Sent>(data: ApiBodyExactly<'/v1/admin/resource-groups', 'post', Sent>): Promise<ResourceGroup> {
         return this.request<ResourceGroup>('/v1/admin/resource-groups', {
             method: 'POST',
             body: JSON.stringify(data),
+        });
+    }
+
+    /**
+     * Switch the opt-in delegate_basis health signal of an AI System: count
+     * the outcomes it returns as a delegate without a valid basis in its
+     * health. Takes effect at the next health computation.
+     */
+    async setDelegateBasisHealth(groupId: string, enabled: boolean): Promise<ResourceGroup> {
+        const body = {
+            delegate_basis_health: enabled,
+        } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}', 'patch'>;
+        return this.request<ResourceGroup>(`/v1/admin/resource-groups/${encodeURIComponent(groupId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body),
+        });
+    }
+
+    /**
+     * Switch `enforce_declared_skills` of an AI System: the gateway refuses a
+     * skill whose resolved version or content hash the active contract does
+     * not declare, instead of flagging it on the record.
+     */
+    async setEnforceDeclaredSkills(groupId: string, enabled: boolean): Promise<ResourceGroup> {
+        const body = {
+            enforce_declared_skills: enabled,
+        } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}', 'patch'>;
+        return this.request<ResourceGroup>(`/v1/admin/resource-groups/${encodeURIComponent(groupId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body),
         });
     }
 
@@ -513,6 +638,25 @@ export class ResourceGroupsApi extends GatewayApiBase {
             method: 'PATCH',
             body: JSON.stringify(data),
         });
+    }
+
+    /**
+     * What an update of a resource group would change, without writing it: the
+     * Control Plane validates the same body as the update and answers the
+     * credential floor it would raise for an AI System in production
+     * (`identity_floor_change`), every AI System it raises (empty when none). An answer that is not a dry run is
+     * refused, so a preview never passes for a write.
+     */
+    async previewResourceGroupUpdate<Sent>(
+        groupId: string,
+        data: ApiBodyExactly<'/v1/admin/resource-groups/{group_id}', 'patch', Sent>
+    ): Promise<IdentityFloorChange[]> {
+        const answer = await this.request<unknown>(`/v1/admin/resource-groups/${encodeURIComponent(groupId)}?dry_run=true`, {
+            method: 'PATCH',
+            body: JSON.stringify(data),
+        });
+        if (getBoolean(answer, 'dry_run') !== true) throw new Error('The Control Plane answered something that is not a preview: nothing is assumed about the update.');
+        return identityFloorChangesOf(answer);
     }
 
     /**
@@ -566,7 +710,7 @@ export class ResourceGroupsApi extends GatewayApiBase {
     }> {
         return this.request(`/v1/admin/resource-groups/${groupId}/members`, {
             method: 'POST',
-            body: JSON.stringify({ user_ids: userIds, role, make_primary: makePrimary }),
+            body: JSON.stringify({ user_ids: userIds, role, make_primary: makePrimary } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}/members', 'post'>),
         });
     }
 

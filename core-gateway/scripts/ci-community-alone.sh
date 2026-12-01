@@ -28,10 +28,9 @@
 # (scripts/third-party-licenses.sh), python3.
 #
 # Every step runs even when an earlier one failed, and the summary at the end
-# names each. A sibling repository is looked for beside this one under its
-# repository name and then under its directory in the public monorepo
-# (../brutor-gateway-control, else ../control-plane; tests/support/roots.rs),
-# so in the monorepo the cross-repository tests run. A test that needs a
+# names each. Another component is its directory beside this one
+# (../control-plane; tests/support/roots.rs), so in the repository the
+# cross-component tests run. A test that needs a
 # sibling which is not there (the control plane's interoperability fixtures,
 # the edition boundary file) is skipped, and the summary lists every such
 # test with where it was looked for: a skip is never silent.

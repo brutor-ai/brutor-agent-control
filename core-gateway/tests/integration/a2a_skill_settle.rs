@@ -68,7 +68,7 @@ async fn ok_runner() -> MockServer {
     let runner = MockServer::start().await;
     Mock::given(method("POST"))
         .and(wm_path("/v1/runner/execute"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(common::runner_answer(json!({
             "success": true,
             "output": "# Hello World\nThe assembled SKILL.md prompt.",
             "error": null,

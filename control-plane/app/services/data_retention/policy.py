@@ -17,6 +17,7 @@ from typing import Optional
 
 from pydantic import ValidationError
 
+from app.core import validation_errors
 from app.api.v1.models.admin.retention import DataRetentionPolicy
 from app.database.models.tenant import Tenant
 
@@ -31,10 +32,11 @@ def effective_policy(tenant: Tenant) -> Optional[DataRetentionPolicy]:
     try:
         policy = DataRetentionPolicy.model_validate(raw)
     except ValidationError as exc:
+        # Where and what, never the stored values (app/core/validation_errors.py).
         log.error(
             "tenant %s has a malformed data_retention policy — enforcing nothing: %s",
             tenant.id,
-            exc,
+            "; ".join(f"{validation_errors.dotted(e['loc'])}: {e['msg']}" for e in validation_errors.problems(exc, raw, DataRetentionPolicy)),
         )
         return None
     if policy.body_days is None and policy.log_days is None and policy.run_days is None:

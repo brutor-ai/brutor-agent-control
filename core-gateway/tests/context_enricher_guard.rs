@@ -44,13 +44,16 @@ fn here(file: &str) -> bool {
 /// The feature's own files (`enterprise_modules.knowledge_base` in the
 /// editions manifest). The two portal route files are the end user's
 /// knowledge-base pages (collections, uploads and their status, identity
-/// links): not the request path, and already the feature's.
-const FEATURE_FILES: [&str; 5] = [
+/// links): not the request path, and already the feature's. The retrieval
+/// preview is the administrator's view of what the feature would retrieve
+/// for an asker: the feature's own route, outside the request path.
+const FEATURE_FILES: [&str; 6] = [
     "enterprise/src/knowledge_base.rs",
     "enterprise/src/bm25.rs",
     "enterprise/src/qdrant_auth.rs",
     "enterprise/src/routes/portal_kb.rs",
     "enterprise/src/routes/portal_kb_identities.rs",
+    "enterprise/src/routes/kb_retrieval_preview.rs",
 ];
 
 /// What retrieves, resolves an asker's permissions, words the context,

@@ -4,10 +4,12 @@
  */
 
 import React, { useState } from 'react';
-import { Users, Shield, Activity } from 'lucide-react';
+import { Users, Shield, Activity, Bot } from 'lucide-react';
 import AdminUserManagement from './AdminUserManagement';
 import RoleManagement from './RoleManagement';
 import TenantAdminSessions from './TenantAdminSessions';
+import ServiceAccounts, { SERVICE_ACCOUNT_READ } from './ServiceAccounts';
+import { useAuth } from '../../hooks/useAuth';
 
 interface AdminUserAndRoleManagementProps {
     currentUser?: any;
@@ -22,9 +24,14 @@ interface AdminUserAndRoleManagementProps {
  * live in `TenantAdminProfile`, a sibling tab under User Management.
  * The split is intentional: a "Security" tab next to "Admin Users"
  * would conflate "manage other admins" with "my own 2FA".
+ *
+ * Service accounts (automation's principal for the admin API) are here too,
+ * for a viewer who holds `service_account:read`.
  */
 const AdminUserAndRoleManagement: React.FC<AdminUserAndRoleManagementProps> = ({ currentUser }) => {
-    const [activeSubTab, setActiveSubTab] = useState<'users' | 'roles' | 'sessions'>('users');
+    const [activeSubTab, setActiveSubTab] = useState<'users' | 'roles' | 'sessions' | 'service-accounts'>('users');
+    const { hasPermission } = useAuth();
+    const canSeeServiceAccounts = hasPermission(SERVICE_ACCOUNT_READ);
 
     const tabButtonCls = (active: boolean) =>
         `flex items-center space-x-2 px-4 py-3 border-b-2 transition-colors ${
@@ -58,6 +65,15 @@ const AdminUserAndRoleManagement: React.FC<AdminUserAndRoleManagementProps> = ({
                     <Activity className="w-4 h-4" />
                     <span className="font-medium">Tenant Admin Sessions</span>
                 </button>
+                {canSeeServiceAccounts && (
+                    <button
+                        onClick={() => setActiveSubTab('service-accounts')}
+                        className={tabButtonCls(activeSubTab === 'service-accounts')}
+                    >
+                        <Bot className="w-4 h-4" />
+                        <span className="font-medium">Service Accounts</span>
+                    </button>
+                )}
             </div>
 
             {/* Sub-tab Content */}
@@ -65,6 +81,7 @@ const AdminUserAndRoleManagement: React.FC<AdminUserAndRoleManagementProps> = ({
                 {activeSubTab === 'users' && <AdminUserManagement currentUser={currentUser} />}
                 {activeSubTab === 'roles' && <RoleManagement />}
                 {activeSubTab === 'sessions' && <TenantAdminSessions />}
+                {activeSubTab === 'service-accounts' && canSeeServiceAccounts && <ServiceAccounts />}
             </div>
         </div>
     );

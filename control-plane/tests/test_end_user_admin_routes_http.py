@@ -10,7 +10,6 @@ row. The Control Plane mints no end-user session token.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 
 import bcrypt
 import pytest
@@ -101,6 +100,9 @@ class TestIsolation:
             ("patch", "/primary-group", {"json": {"group_id": "group-default-t1"}}),
             ("delete", "", {}),
             ("delete", "/photo", {}),
+            ("get", "/federation-links", {}),
+            ("post", "/federation-links", {"json": {"idp_server_id": "idp-iso", "idp_subject": "s"}}),
+            ("delete", "/federation-links/00000000-0000-0000-0000-000000000000", {}),
         ],
     )
     def test_another_tenants_user_looks_absent_and_is_unchanged(self, h, method, suffix, kw):
@@ -166,6 +168,9 @@ class TestPermissions:
             ("get", "/export/csv", {}, Permission.END_USER_UPDATE),
             ("get", "/export/json", {}, Permission.END_USER_UPDATE),
             ("delete", "/1/photo", {}, Permission.END_USER_READ),
+            ("get", "/1/federation-links", {}, Permission.END_USER_UPDATE),
+            ("post", "/1/federation-links", {"json": {"idp_server_id": "i", "idp_subject": "s"}}, Permission.END_USER_READ),
+            ("delete", "/1/federation-links/x", {}, Permission.END_USER_READ),
         ],
     )
     def test_the_wrong_permission_is_403(self, h, method, suffix, kw, held):
@@ -214,6 +219,9 @@ class TestCreate:
         assert h.client.post(BASE, json=_create_body(password="short"), headers=h.headers("t1")).status_code == 422
 
 
+_SEARCH_SEEDED: list = []  # the module's harness keeps rows between cases
+
+
 class TestReadAndStatus:
     def test_detail_has_no_hash(self, h):
         target = _user(h)
@@ -241,6 +249,29 @@ class TestReadAndStatus:
         assert must in names and must_not not in names
         assert r.json()["pagination"]["total"] == len(names)
 
+    @pytest.mark.parametrize(
+        "needle,expected",
+        [
+            ("GRACE", {"grace_h"}),  # username, either case
+            ("hopper@navy", {"grace_h"}),  # email, either case
+            ("rear admiral", {"grace_h"}),  # the display name
+            ("Admiral", {"grace_h"}),
+            ("50%_", {"pct_user"}),  # LIKE wildcards are literal
+        ],
+    )
+    def test_search_is_case_insensitive_over_username_email_and_display_name(self, h, needle, expected):
+        if not _SEARCH_SEEDED:
+            _SEARCH_SEEDED.append(True)
+            _user(h, username="grace_h", email="Grace.Hopper@Navy.example", display_name="Rear Admiral Hopper")
+            _user(h, username="pct_user", email="pct@t1.example", display_name="Up 50%_ today")
+            _user(h, username="plain_user", email="plain@t1.example", display_name="Plain")
+            _user(h, "t2", username="grace_other", email="grace@t2.example", display_name="Rear Admiral Other")
+        r = h.client.get(f"{BASE}", params={"search": needle, "limit": 1000}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        names = {u["username"] for u in r.json()["users"]}
+        assert names == expected
+        assert r.json()["pagination"]["total"] == len(expected)
+
     def test_pagination_reports_the_total_not_the_page(self, h):
         _user(h), _user(h)
         r = h.client.get(f"{BASE}?limit=1", headers=h.headers("t1"))
@@ -264,6 +295,35 @@ class TestReadAndStatus:
             assert (details["old_status"], details["new_status"]) == (True, False)
         finally:
             s.close()
+
+
+class TestDeactivationEndsSessions:
+    """Deactivating a person ends their sessions and facade MCP tokens:
+    `sessions_valid_after` moves to now, so a reactivation
+    does not bring them back. The gateway reads the person on every use, so
+    it needs no notice."""
+
+    def test_deactivating_moves_the_cutoff(self, h):
+        from datetime import datetime, timezone
+
+        target = _user(h)
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": False}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        cutoff = _row(h, target).sessions_valid_after
+        assert cutoff is not None
+        if cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+        assert cutoff >= before
+
+    def test_reactivating_does_not_bring_old_sessions_back(self, h):
+        target = _user(h)
+        h.client.patch(f"{BASE}/{target}/status", json={"is_active": False}, headers=h.headers("t1"))
+        cutoff = _row(h, target).sessions_valid_after
+        r = h.client.patch(f"{BASE}/{target}/status", json={"is_active": True}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert _row(h, target).is_active is True
+        assert _row(h, target).sessions_valid_after == cutoff
 
 
 class TestPrimaryGroup:
@@ -310,6 +370,187 @@ class TestDelete:
         assert h.client.delete(f"{BASE}/999999", headers=h.headers("t1")).status_code == 404
         assert h.client.get(f"{BASE}/999999", headers=h.headers("t1")).status_code == 404
         assert h.client.patch(f"{BASE}/999999/status", json={"is_active": False}, headers=h.headers("t1")).status_code == 404
+
+
+def _idp(h, idp_id: str, tenant: str = "t1") -> str:
+    from app.database.models.idp_server import IdPServer
+
+    s = h.Factory()
+    try:
+        if s.get(IdPServer, idp_id) is None:
+            s.add(IdPServer(id=idp_id, tenant_id=tenant, name=idp_id, issuer=f"https://{idp_id}.test",
+                            protocol="oidc", type="manual"))
+            s.commit()
+        return idp_id
+    finally:
+        s.close()
+
+
+def _audit_rows(h, action: str, target: int):
+    s = h.Factory()
+    try:
+        rows = (
+            s.query(TenantAdminAuditLog)
+            .filter(TenantAdminAuditLog.action == action, TenantAdminAuditLog.resource_id == str(target))
+            .order_by(TenantAdminAuditLog.id)
+            .all()
+        )
+        return [
+            (r.tenant_id, r.success, r.details if isinstance(r.details, dict) else json.loads(r.details))
+            for r in rows
+        ]
+    finally:
+        s.close()
+
+
+def _link(h, target: int, idp: str, subject: str, tenant: str = "t1"):
+    return h.client.post(
+        f"{BASE}/{target}/federation-links",
+        json={"idp_server_id": idp, "idp_subject": subject},
+        headers=h.headers(tenant),
+    )
+
+
+class TestFederationLinks:
+    def test_the_person_row_has_no_link_columns(self):
+        for gone in ("idp_server_id", "idp_subject", "idp_linked_at"):
+            assert gone not in EndUser.__table__.c, gone
+
+    def test_an_administrator_links_a_person_and_the_detail_lists_it_audited(self, h):
+        idp = _idp(h, "idp-fl-1")
+        target = _user(h)
+        r = _link(h, target, idp, "sub-fl-1")
+        assert r.status_code == 201, r.text
+        link = r.json()
+        assert link["idp_server_id"] == idp and link["idp_subject"] == "sub-fl-1"
+        assert link["end_user_id"] == target
+        assert link["linked_by"] == "administrator" and link["linked_by_admin"] == "admin_t1"
+        assert link["linked_at"] and link["id"]
+
+        detail = h.client.get(f"{BASE}/{target}", headers=h.headers("t1")).json()
+        assert [l["id"] for l in detail["federation_links"]] == [link["id"]]
+        listed = h.client.get(f"{BASE}/{target}/federation-links", headers=h.headers("t1"))
+        assert listed.status_code == 200 and listed.json()["links"] == detail["federation_links"]
+
+        [(tenant, ok, details)] = _audit_rows(h, "end_user_federation_link_create", target)
+        assert (tenant, ok) == ("t1", True)
+        assert details["before"] is None
+        assert details["after"]["idp_subject"] == "sub-fl-1" and details["after"]["idp_server_id"] == idp
+
+    def test_a_person_links_several_identity_providers(self, h):
+        a, b = _idp(h, "idp-fl-2a"), _idp(h, "idp-fl-2b")
+        target = _user(h)
+        assert _link(h, target, a, "same-sub").status_code == 201
+        assert _link(h, target, b, "same-sub").status_code == 201
+        links = h.client.get(f"{BASE}/{target}/federation-links", headers=h.headers("t1")).json()["links"]
+        assert sorted(l["idp_server_id"] for l in links) == [a, b]
+
+    def test_a_subject_linked_to_another_person_is_409_nothing_written_refusal_audited(self, h):
+        idp = _idp(h, "idp-fl-3")
+        first, second = _user(h), _user(h)
+        assert _link(h, first, idp, "sub-fl-3").status_code == 201
+        r = _link(h, second, idp, "sub-fl-3")
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"]["code"] == "federation_link_subject_taken"
+        assert h.client.get(f"{BASE}/{second}/federation-links", headers=h.headers("t1")).json()["links"] == []
+        [(_, ok, details)] = _audit_rows(h, "end_user_federation_link_create", second)
+        assert ok is False and details["outcome"] == "failed"
+        assert details["reason"] == "federation_link_subject_taken"
+
+    def test_a_second_subject_of_the_same_provider_for_one_person_is_409(self, h):
+        idp = _idp(h, "idp-fl-4")
+        target = _user(h)
+        assert _link(h, target, idp, "sub-fl-4").status_code == 201
+        for subject in ("sub-fl-4", "sub-fl-4-other"):
+            r = _link(h, target, idp, subject)
+            assert r.status_code == 409, r.text
+            assert r.json()["detail"]["code"] == "federation_link_exists"
+        links = h.client.get(f"{BASE}/{target}/federation-links", headers=h.headers("t1")).json()["links"]
+        assert [l["idp_subject"] for l in links] == ["sub-fl-4"]
+
+    def test_another_tenants_or_an_unknown_provider_is_404(self, h):
+        other = _idp(h, "idp-fl-5-t2", tenant="t2")
+        target = _user(h)
+        for idp in (other, "idp-does-not-exist"):
+            r = _link(h, target, idp, "sub-fl-5")
+            assert r.status_code == 404, r.text
+        assert h.client.get(f"{BASE}/{target}/federation-links", headers=h.headers("t1")).json()["links"] == []
+
+    @pytest.mark.parametrize("subject", ["", "   ", "x" * 501])
+    def test_an_unstorable_subject_is_422(self, h, subject):
+        idp = _idp(h, "idp-fl-6")
+        assert _link(h, _user(h), idp, subject).status_code == 422
+
+    def test_removal_ends_one_link_keeps_the_others_and_is_audited(self, h):
+        a, b = _idp(h, "idp-fl-7a"), _idp(h, "idp-fl-7b")
+        target = _user(h)
+        la = _link(h, target, a, "sub-fl-7").json()
+        _link(h, target, b, "sub-fl-7")
+        r = h.client.delete(f"{BASE}/{target}/federation-links/{la['id']}", headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert r.json()["removed"]["idp_server_id"] == a
+        links = h.client.get(f"{BASE}/{target}/federation-links", headers=h.headers("t1")).json()["links"]
+        assert [l["idp_server_id"] for l in links] == [b]
+        [(tenant, ok, details)] = _audit_rows(h, "end_user_federation_link_delete", target)
+        assert (tenant, ok) == ("t1", True)
+        assert details["before"]["idp_subject"] == "sub-fl-7" and details["after"] is None
+        # Gone is gone: a second removal is 404 and writes no row.
+        again = h.client.delete(f"{BASE}/{target}/federation-links/{la['id']}", headers=h.headers("t1"))
+        assert again.status_code == 404
+        assert len(_audit_rows(h, "end_user_federation_link_delete", target)) == 1
+        # The removed subject can be linked again, to anyone.
+        assert _link(h, _user(h), a, "sub-fl-7").status_code == 201
+
+    def test_another_persons_link_is_not_removable_through_this_person(self, h):
+        idp = _idp(h, "idp-fl-8")
+        owner, other = _user(h), _user(h)
+        link = _link(h, owner, idp, "sub-fl-8").json()
+        r = h.client.delete(f"{BASE}/{other}/federation-links/{link['id']}", headers=h.headers("t1"))
+        assert r.status_code == 404
+        assert len(h.client.get(f"{BASE}/{owner}/federation-links", headers=h.headers("t1")).json()["links"]) == 1
+
+    def test_the_schema_holds_one_person_per_subject_and_one_subject_per_provider(self, h):
+        from sqlalchemy.exc import IntegrityError
+        from app.database.models.end_user_idp_link import EndUserIdpLink
+
+        idp = _idp(h, "idp-fl-9")
+        first, second = _user(h), _user(h)
+
+        def insert(person, subject, provider=idp):
+            s = h.Factory()
+            try:
+                s.add(EndUserIdpLink(tenant_id="t1", end_user_id=person, idp_server_id=provider,
+                                     idp_subject=subject, linked_by="person"))
+                s.commit()
+            finally:
+                s.close()
+
+        insert(first, "sub-fl-9")
+        with pytest.raises(IntegrityError):
+            insert(second, "sub-fl-9")
+        with pytest.raises(IntegrityError):
+            insert(first, "sub-fl-9-other")
+        with pytest.raises(IntegrityError):
+            insert(second, "sub-fl-9b", provider=_idp(h, "idp-fl-9-t2", tenant="t2"))  # cross-tenant provider
+
+    def test_deleting_the_person_or_the_provider_ends_their_links(self, h):
+        from app.database.models.end_user_idp_link import EndUserIdpLink
+        from app.database.models.idp_server import IdPServer
+
+        idp = _idp(h, "idp-fl-10")
+        person = _user(h)
+        _link(h, person, idp, "sub-fl-10a")
+        gone = _user(h)
+        _link(h, gone, idp, "sub-fl-10b")
+        assert h.client.delete(f"{BASE}/{gone}", headers=h.headers("t1")).status_code == 200
+        s = h.Factory()
+        try:
+            assert s.query(EndUserIdpLink).filter_by(end_user_id=gone).count() == 0
+            s.delete(s.get(IdPServer, idp))
+            s.commit()
+            assert s.query(EndUserIdpLink).filter_by(end_user_id=person).count() == 0
+        finally:
+            s.close()
 
 
 class TestPhotos:

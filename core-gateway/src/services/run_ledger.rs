@@ -24,6 +24,10 @@
 //!   2. **Terminal** — a step the gateway knows ends the chain.
 //!   3. **Idle** — no new step within the AI System's idle window.
 //!
+//! An explicit close first waits, bounded, until every step of the run any
+//! replica accepted before it is in `proxy_logs` (`services::run_barrier`),
+//! so its totals are the run's own; a call still running then is a late step.
+//!
 //! A step arriving after finalization *reopens* the run: everything is
 //! recomputed and `reopened_count` is bumped. Runs reopened more than
 //! [`MAX_REOPENS_BEFORE_FRAGMENTED`] times are treated as fragmented and
@@ -40,7 +44,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool};
 
@@ -154,14 +158,24 @@ pub mod source {
 /// Runs reopened more than this by late steps are flagged fragmented.
 pub const MAX_REOPENS_BEFORE_FRAGMENTED: i32 = 3;
 
-/// Idle window when the AI System does not override it.
-pub const DEFAULT_RUN_IDLE_TIMEOUT_SECONDS: i64 = 120;
+/// Idle window when the AI System does not override it: 24 hours. A run is
+/// `abandoned` only after a full window with no step; an AI System can
+/// shorten it (`resource_groups.run_idle_timeout_seconds`).
+pub const DEFAULT_RUN_IDLE_TIMEOUT_SECONDS: i64 = 86_400;
+
+/// The shortest idle window an AI System may set.
+pub const MIN_RUN_IDLE_TIMEOUT_SECONDS: i64 = 5;
+
+/// The longest idle window an AI System may set: the platform default.
+pub const MAX_RUN_IDLE_TIMEOUT_SECONDS: i64 = DEFAULT_RUN_IDLE_TIMEOUT_SECONDS;
 
 /// How far back the sweeper looks for candidates. Bounds the scan: a run
 /// whose last step is older than this and which was never finalized is not
 /// worth chasing, and letting the query walk the whole of `proxy_logs`
-/// would turn a background tick into a table scan.
-pub const SWEEP_LOOKBACK_SECONDS: i64 = 24 * 3600;
+/// would turn a background tick into a table scan. It covers the longest
+/// idle window (24 hours) and a further day, so a run idle for the whole
+/// window is still found after a sweeper outage of up to a day.
+pub const SWEEP_LOOKBACK_SECONDS: i64 = MAX_RUN_IDLE_TIMEOUT_SECONDS + 24 * 3600;
 
 /// Proxy types that count as tool calls (see `constants::proxy`).
 const TOOL_PROXY_TYPES: [&str; 2] = ["mcp", "virtual-mcp"];
@@ -175,8 +189,8 @@ const TOOL_PROXY_TYPES: [&str; 2] = ["mcp", "virtual-mcp"];
 pub struct RunAggregate {
     pub tenant_id: String,
     pub root_task_id: String,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: DateTime<Utc>,
+    pub started_at: UtcDateTime,
+    pub ended_at: UtcDateTime,
     /// Elapsed wall clock, first step to last. Includes any time the run
     /// sat parked on a human approval — see [`Self::active_duration_ms`].
     pub duration_ms: i64,
@@ -194,6 +208,9 @@ pub struct RunAggregate {
     pub action_count: i64,
     /// DISTINCT client-asserted phases; 0 = none asserted.
     pub step_count: i64,
+    /// DISTINCT client networks of the steps (`source_network`); `None`
+    /// when no step carries one (unknown, not zero).
+    pub source_network_count: Option<i64>,
     pub llm_call_count: i64,
     pub tool_call_count: i64,
     pub skill_call_count: i64,
@@ -221,6 +238,15 @@ pub struct RunAggregate {
     /// Σ [`Self::parts`] in `run_segments::COST_UNITS_PER_USD` units.
     #[sqlx(skip)]
     pub total_cost_units: i64,
+    /// The declared tool spend in `total_cost_units` (every price kind).
+    #[sqlx(skip)]
+    pub tool_cost_units: i64,
+    /// Σ [`Self::parts`]: dispatched priceable calls with no declared price.
+    #[sqlx(skip)]
+    pub unpriced_tool_call_count: i64,
+    /// Those calls per price kind (only kinds with calls, keys sorted).
+    #[sqlx(skip)]
+    pub unpriced_by_kind: Value,
     pub cache_hit_count: i64,
     pub tokens_saved: i64,
     pub error_count: i64,
@@ -230,6 +256,16 @@ pub struct RunAggregate {
     pub guardrail_block_count: i64,
     pub policy_denial_count: i64,
     pub approval_request_count: i64,
+    /// Run policies over the run's decision records (`run_policy_decisions`):
+    /// steps an enforced `deny` refused, steps an enforced
+    /// `approval_required` held (and no deny refused), and audit-mode
+    /// verdicts other than `pass`.
+    #[sqlx(skip)]
+    pub run_policy_denial_count: i64,
+    #[sqlx(skip)]
+    pub run_policy_hold_count: i64,
+    #[sqlx(skip)]
+    pub run_policy_audit_hit_count: i64,
     pub input_bytes: i64,
     pub output_bytes: i64,
     pub first_prompt_tokens: Option<i32>,
@@ -298,9 +334,9 @@ pub struct RunAggregate {
     /// What the run declared and which records it touched.
     #[sqlx(skip)]
     pub scope: crate::services::data_scope::RunScopeFacts,
-    /// `sha256:…` over the actor's first software surface.
+    /// Per component, what the actor's software presented.
     #[sqlx(skip)]
-    pub implementation_fingerprint: Option<String>,
+    pub implementation_fingerprints: crate::services::agent_impl::ImplementationFingerprints,
     /// First carrying action per (group, actor), for segments.
     #[sqlx(skip)]
     pub part_releases: Vec<agent_releases::PartRelease>,
@@ -383,8 +419,8 @@ pub async fn held_ms_between(
     db: &PgPool,
     tenant_id: &str,
     root_task_id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: UtcDateTime,
+    to: UtcDateTime,
 ) -> Result<i64, sqlx::Error> {
     if to <= from {
         return Ok(0);
@@ -535,6 +571,15 @@ SELECT
     -- client asserted and nothing else — 0 means none were asserted, which
     -- is a different statement from "the run had one phase".
     COUNT(DISTINCT pl.step_id)                                 AS step_count,
+    -- The distinct client networks of the run's steps (the writer's stamp;
+    -- a refused step counts: it is where the run tried to act from). Over
+    -- its steps, as the credential rollup: the opening row is none. NULL
+    -- when no step carries one: unknown, never zero.
+    CASE WHEN COUNT(pl.source_network)
+                  FILTER (WHERE pl.proxy_subtype IS DISTINCT FROM 'run_open') > 0
+         THEN COUNT(DISTINCT pl.source_network)
+                  FILTER (WHERE pl.proxy_subtype IS DISTINCT FROM 'run_open')
+    END                                                        AS source_network_count,
     COALESCE(MAX(pl.delegation_depth), 0)                      AS max_delegation_depth,
     COUNT(DISTINCT pl.mcp_capability_name)                     AS distinct_tools,
     -- The names behind that count, attempted calls included, sorted. A call
@@ -658,7 +703,8 @@ SELECT
     -- The credential of every step, in step order, delegated steps
     -- included (`CredentialRollup`).
     COALESCE(JSONB_AGG(JSONB_BUILD_ARRAY(pl.credential_kind, pl.credential_assurance,
-                                         pl.credential_ref)
+                                         pl.credential_ref, pl.actor_agent_id,
+                                         pl.proxy_subtype)
                        ORDER BY pl.timestamp, pl.id), '[]'::jsonb)
                                                                AS credential_steps,
 
@@ -673,8 +719,8 @@ SELECT
     COALESCE(BOOL_OR(pl.trace_continuity = 'sig_failed'), false)     AS any_sig_failed,
     COALESCE(BOOL_OR(pl.trace_continuity = 'client_dropped'), false) AS any_client_dropped,
     COALESCE(BOOL_OR(pl.trace_continuity = 'client_asserted'), false) AS any_client_asserted,
-    COALESCE(BOOL_OR(pl.source = 'otel'), false)                      AS any_external,
-    COALESCE(BOOL_OR(pl.source IS DISTINCT FROM 'otel'), false)       AS any_gateway,
+    COALESCE(BOOL_OR(pl.source IN ('otel', 'hooks')), false)          AS any_external,
+    COALESCE(BOOL_OR(pl.source = 'gateway'), false)                   AS any_gateway,
 
     -- The client's explicit end marker. MAX() rather than "the last
     -- step's value" on purpose: the marker is set on one step and NULL on the
@@ -801,7 +847,7 @@ pub async fn aggregate_run(
         a.delegation_calls = run_segments::load_calls(&mut tx, tenant_id, root_task_id).await?;
         // Same snapshot: the run's release is the actor's, and
         // each segment's is its delegate's.
-        let (release, fingerprint) = agent_releases::load_run_release(
+        let (release, fingerprints) = agent_releases::load_run_release(
             &mut tx,
             tenant_id,
             root_task_id,
@@ -809,19 +855,59 @@ pub async fn aggregate_run(
         )
         .await?;
         a.release = release;
-        a.implementation_fingerprint = fingerprint;
+        a.implementation_fingerprints = fingerprints;
         a.scope =
             crate::services::data_scope::load_run_facts(&mut tx, tenant_id, root_task_id).await?;
         a.part_releases =
             agent_releases::load_part_releases(&mut tx, tenant_id, root_task_id).await?;
+        let (denials, holds, audit_hits) =
+            run_policy_counts(&mut *tx, tenant_id, root_task_id).await?;
+        a.run_policy_denial_count = denials;
+        a.run_policy_hold_count = holds;
+        a.run_policy_audit_hit_count = audit_hits;
         let totals = run_segments::Tally::of_parts(&a.parts);
         a.action_count = totals.action_count;
         a.total_tokens = totals.total_tokens;
         a.total_cost_units = totals.cost_units;
         a.total_cost_usd = run_segments::units_to_usd(totals.cost_units);
+        a.tool_cost_units = totals.tool_cost_units;
+        a.unpriced_tool_call_count = totals.unpriced_tool_call_count;
+        a.unpriced_by_kind = totals.unpriced_by_kind_json();
     }
     tx.commit().await?;
     Ok(agg)
+}
+
+/// The run's run-policy counts from its decision records: `(denials, holds,
+/// audit hits)`. A step is one event (`seq`): refused when an enforced
+/// policy denied it, held when an enforced policy asked for a person and
+/// none denied it; every audit-mode verdict other than `pass` is a hit.
+const RUN_POLICY_COUNTS_SQL: &str = r#"
+WITH steps AS (
+    SELECT seq,
+           bool_or(mode = 'enforce' AND verdict = 'deny') AS denied,
+           bool_or(mode = 'enforce' AND verdict = 'approval_required') AS held,
+           COUNT(*) FILTER (WHERE mode = 'audit' AND verdict <> 'pass') AS audit_hits
+      FROM run_policy_decisions
+     WHERE tenant_id = $1 AND root_task_id = $2
+     GROUP BY seq
+)
+SELECT COUNT(*) FILTER (WHERE denied)::int8                   AS denials,
+       COUNT(*) FILTER (WHERE held AND NOT denied)::int8      AS holds,
+       COALESCE(SUM(audit_hits), 0)::int8                     AS audit_hits
+  FROM steps
+"#;
+
+pub async fn run_policy_counts<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    tenant_id: &str,
+    root_task_id: &str,
+) -> Result<(i64, i64, i64), sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64, i64)>(RUN_POLICY_COUNTS_SQL)
+        .bind(tenant_id)
+        .bind(root_task_id)
+        .fetch_one(db)
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -844,43 +930,79 @@ pub struct CredentialRollup {
     /// with none of its own). A person's session or the platform's
     /// credential does not lower it.
     pub assurance_min: Option<String>,
-    /// Two or more distinct references among the steps (no reference counts
-    /// as one value).
+    /// Two or more distinct principals among the steps (a step with no
+    /// principal counts as one value): one agent across many tokens is one
+    /// principal.
     pub mixed: Option<bool>,
-    /// The distinct references, first seen first, at most
-    /// [`MAX_RUN_CREDENTIAL_REFS`], as a JSON array.
+    /// The distinct stable references of the steps' credentials, first
+    /// seen first, at most [`MAX_RUN_CREDENTIAL_REFS`], as a JSON array (a
+    /// Brutor token is its parent credential, a certificate its identity
+    /// without its hash).
     pub refs: Option<Value>,
 }
 
+/// The `proxy_subtype` of a run's opening row: no step of it.
+const OPENING_SUBTYPE: &str = crate::constants::proxy_subtype::RUN_OPEN;
+
+/// A credential reference that stays the same across the credential's
+/// renewals: a Brutor token's parent (the text after `←`), a certificate
+/// without its hash (the text before `#`), any other as it is.
+pub fn stable_credential_ref<'a>(kind: Option<&str>, reference: &'a str) -> &'a str {
+    match kind {
+        Some("brutor_token") => reference
+            .split_once('\u{2190}')
+            .map_or(reference, |(_, parent)| parent),
+        Some("x509_svid") => reference.split_once('#').map_or(reference, |(id, _)| id),
+        _ => reference,
+    }
+}
+
+/// One step of `credential_steps`: `[kind, level, reference, actor_agent_id,
+/// proxy_subtype]`.
+struct CredentialStep {
+    kind: String,
+    level: Option<String>,
+    reference: Option<String>,
+    actor_agent_id: Option<String>,
+    opening: bool,
+}
+
 impl CredentialRollup {
-    /// From `[[kind, level, reference], …]` in step order.
+    /// From `[[kind, level, reference, actor_agent_id, proxy_subtype], …]`
+    /// in step order. A run's opening row is no step and is skipped.
     pub fn of(steps: &Value) -> Self {
         use crate::models::auth::CredentialAssurance;
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
-        let steps: Vec<(String, Option<String>, Option<String>)> = steps
+        let steps: Vec<CredentialStep> = steps
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
             .filter_map(|step| {
-                let kind = text(step.get(0))?;
-                Some((kind, text(step.get(1)), text(step.get(2))))
+                Some(CredentialStep {
+                    kind: text(step.get(0))?,
+                    level: text(step.get(1)),
+                    reference: text(step.get(2)),
+                    actor_agent_id: text(step.get(3)),
+                    opening: text(step.get(4)).as_deref() == Some(OPENING_SUBTYPE),
+                })
             })
+            .filter(|step| !step.opening)
             .collect();
         if steps.is_empty() {
             return Self::default();
         }
-        let anonymous = steps.iter().any(|(kind, _, _)| kind == "anonymous");
+        let anonymous = steps.iter().any(|s| s.kind == "anonymous");
         let assurance_min = if anonymous {
             None
         } else {
             steps
                 .iter()
-                .filter(|(kind, _, _)| LADDER_KINDS.contains(&kind.as_str()))
+                .filter(|s| LADDER_KINDS.contains(&s.kind.as_str()))
                 // A ladder step whose level cannot be read is the lowest:
                 // it never raises the run.
-                .map(|(_, level, _)| {
-                    level
+                .map(|s| {
+                    s.level
                         .as_deref()
                         .and_then(CredentialAssurance::parse)
                         .unwrap_or(CredentialAssurance::Key)
@@ -888,24 +1010,43 @@ impl CredentialRollup {
                 .min()
                 .map(|level| level.as_str().to_string())
         };
-        let mut distinct: Vec<&Option<String>> = Vec::new();
-        for (_, _, reference) in &steps {
-            if !distinct.contains(&reference) {
-                distinct.push(reference);
+        let mut principals: Vec<Option<String>> = Vec::new();
+        let mut refs: Vec<Value> = Vec::new();
+        for step in &steps {
+            let principal = crate::services::run_identity::principal_of_row(
+                step.actor_agent_id.as_deref(),
+                Some(&step.kind),
+                step.reference.as_deref(),
+            );
+            if !principals.contains(&principal) {
+                principals.push(principal);
+            }
+            if let Some(reference) = step.reference.as_deref() {
+                let stable = Value::from(stable_credential_ref(Some(&step.kind), reference));
+                if !refs.contains(&stable) && refs.len() < MAX_RUN_CREDENTIAL_REFS {
+                    refs.push(stable);
+                }
             }
         }
-        let refs: Vec<Value> = distinct
-            .iter()
-            .filter_map(|r| r.as_deref())
-            .take(MAX_RUN_CREDENTIAL_REFS)
-            .map(Value::from)
-            .collect();
         Self {
             assurance_min,
-            mixed: Some(distinct.len() >= 2),
+            mixed: Some(principals.len() >= 2),
             refs: Some(Value::Array(refs)),
         }
     }
+}
+
+/// The steps of a run's credential rows (`[kind, level, reference,
+/// actor_agent_id, proxy_subtype]`): how many are steps, the opening row
+/// skipped.
+pub fn credential_step_count(steps: &Value) -> usize {
+    steps
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|step| step.get(4).and_then(Value::as_str) != Some(OPENING_SUBTYPE))
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -966,15 +1107,15 @@ fn resolve_explicit_close<'a>(
 }
 
 pub fn derive_terminal_state(inputs: TerminalInputs, explicit: Option<&str>) -> &'static str {
-    if let Some(state) = explicit {
-        if let Some(known) = terminal::ALL.iter().find(|s| **s == state) {
-            return known;
-        }
-        // An unrecognised client-supplied state is ignored rather than
-        // stored: `terminal_state` feeds every downstream aggregate, and
-        // one typo'd value would create a phantom category on the
-        // terminal-state mix chart that nobody could explain.
+    if let Some(state) = explicit
+        && let Some(known) = terminal::ALL.iter().find(|s| **s == state)
+    {
+        return known;
     }
+    // An unrecognised client-supplied state is ignored rather than
+    // stored: `terminal_state` feeds every downstream aggregate, and
+    // one typo'd value would create a phantom category on the
+    // terminal-state mix chart that nobody could explain.
 
     // A block on the *last* step ended the run: the system could
     // not do its job, so the run is `errored` (its error cause,
@@ -1302,7 +1443,7 @@ pub async fn finalize_run(
     let prior_release =
         agent_releases::lock_and_read_prior(&mut tx, tenant_id, root_task_id).await?;
     let credentials = CredentialRollup::of(&agg.credential_steps);
-    let row: (String, i32, bool) = sqlx::query_as(UPSERT_SQL)
+    let row: (String, i32) = sqlx::query_as(UPSERT_SQL)
         .bind(&run_id)
         .bind(tenant_id)
         .bind(root_task_id)
@@ -1366,7 +1507,7 @@ pub async fn finalize_run(
         .bind(agg.release.version.as_deref())
         .bind(agg.release.build.as_deref())
         .bind(agg.release.trust)
-        .bind(agg.implementation_fingerprint.as_deref())
+        .bind(agg.implementation_fingerprints.to_json())
         .bind(primary_group)
         .bind(judgement.conformance)
         .bind(judgement.counts_toward_baseline)
@@ -1383,31 +1524,47 @@ pub async fn finalize_run(
         .bind(credentials.assurance_min.as_deref())
         .bind(credentials.mixed)
         .bind(credentials.refs.clone())
+        .bind(agg.tool_cost_units)
+        .bind(i32::try_from(agg.unpriced_tool_call_count.max(0)).unwrap_or(i32::MAX))
+        .bind(if agg.unpriced_by_kind.is_object() {
+            agg.unpriced_by_kind.clone()
+        } else {
+            serde_json::json!({})
+        })
+        .bind(i32::try_from(agg.run_policy_denial_count.max(0)).unwrap_or(i32::MAX))
+        .bind(i32::try_from(agg.run_policy_hold_count.max(0)).unwrap_or(i32::MAX))
+        .bind(i32::try_from(agg.run_policy_audit_hit_count.max(0)).unwrap_or(i32::MAX))
+        .bind(
+            agg.source_network_count
+                .map(|n| i32::try_from(n.max(0)).unwrap_or(i32::MAX)),
+        )
+        .bind(delegate_basis_deviation_count(&segments))
         .fetch_one(&mut *tx)
         .await?;
-    // Replay runs never feed baselines, so they carry no segments (the flag
-    // lives on the stored run; the upsert never changes it).
+    // The events the run's history holds, from its durable record in the
+    // same snapshot (the writer raises it only when a level is crossed).
+    sqlx::query(RUN_HISTORY_EVENTS_SQL)
+        .bind(tenant_id)
+        .bind(root_task_id)
+        .execute(&mut *tx)
+        .await?;
     run_segments::replace(
         &mut tx,
         &row.0,
         tenant_id,
         root_task_id,
         attribution.ai_system_id.as_deref(),
-        row.2,
         &segments,
     )
     .await?;
     // The releases this run counts toward, in the same
     // transaction: its actor's, and each segment delegate's (one per agent).
-    // A replay run counts toward nothing.
-    let release_now = if row.2 {
-        Vec::new()
-    } else {
+    let release_now = {
         let actor = agent_releases::ReleaseKey::of(agent_id.as_deref(), &agg.release).map(|key| {
             agent_releases::Contribution {
                 key,
                 trust: agg.release.trust,
-                fingerprint: agg.implementation_fingerprint.clone(),
+                fingerprints: agg.implementation_fingerprints.all(),
                 first_seen: agg.started_at,
                 last_seen: agg.ended_at,
             }
@@ -1417,7 +1574,7 @@ pub async fn finalize_run(
                 agent_releases::Contribution {
                     key,
                     trust: s.release.trust,
-                    fingerprint: None,
+                    fingerprints: Vec::new(),
                     first_seen: s.draft.first_action_at,
                     last_seen: s.draft.last_action_at,
                 }
@@ -1514,6 +1671,38 @@ pub async fn finalize_run(
 /// Cost is bound as integer units of 1e-8 USD (the column scale) and scaled
 /// in SQL, because the crate does not enable sqlx's decimal feature: the
 /// column stays exact and equal to the sum of the run's parts.
+/// A finalised run's `run_history_events`: the run's highest durable seq
+/// (seqs are dense from 1), never lowered, capped at the column's bound.
+const RUN_HISTORY_EVENTS_SQL: &str = r#"
+UPDATE ai_system_runs
+SET run_history_events = GREATEST(
+    run_history_events,
+    LEAST(
+        (SELECT COALESCE(MAX(seq), 0) FROM run_event_facts
+         WHERE tenant_id = $1 AND root_task_id = $2),
+        100000
+    )
+)
+WHERE tenant_id = $1 AND root_task_id = $2
+"#;
+
+/// The run's segments whose delegate basis is a deviation (`missing` or
+/// `invalid`). A count on the run only: the caller's run class, success rate
+/// and baselines never read it.
+pub fn delegate_basis_deviation_count(segments: &[run_segments::Segment]) -> i32 {
+    use crate::services::run_outcome::basis_conformance as bc;
+    let n = segments
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.basis.as_ref().and_then(|b| b.conformance),
+                Some(bc::MISSING | bc::INVALID)
+            )
+        })
+        .count();
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
 const UPSERT_SQL: &str = r#"
 INSERT INTO ai_system_runs (
     id, tenant_id, root_task_id, ai_system_id, via_system_ids, system_kind,
@@ -1532,13 +1721,17 @@ INSERT INTO ai_system_runs (
     client_label, rag_used, rag_chunks, prompt_fingerprint, rag_collection_ids, outcome_id, source, chain_integrity, reopened_count,
     contract_id, contract_hash,
     agent_impl_name, agent_impl_version, agent_impl_build, agent_impl_trust,
-    implementation_fingerprint,
+    implementation_fingerprints,
     resource_group_id,
     outcome_conformance, outcome_counts_toward_baseline, outcome_contract_version, error_cause,
     peak_context_tokens, peak_context_utilization, context_growth,
     tools_used,
     scope_declared, records_touched, scope_violation_count, scope_unbound_count,
     credential_assurance_min, credential_mixed, credential_refs,
+    tool_cost_usd, unpriced_tool_call_count, unpriced_by_kind,
+    run_policy_denial_count, run_policy_hold_count, run_policy_audit_hit_count,
+    source_network_count,
+    delegate_basis_deviation_count,
     feedback_score
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
@@ -1568,6 +1761,14 @@ INSERT INTO ai_system_runs (
     $73,
     $74, $75, $76, $77,
     $78, $79, $80,
+    -- Declared tool spend (included in total_cost_usd) and unpriced calls.
+    CAST($81 AS NUMERIC) / 100000000, $82, $83,
+    -- Run policies, from the run's decision records.
+    $84, $85, $86,
+    -- The distinct client networks of the steps.
+    $87,
+    -- The delegate basis deviations of the segments.
+    $88,
     -- Folded in from the source of truth rather than passed as a parameter.
     --
     -- Feedback usually arrives BEFORE the run is finalized: portal chats close
@@ -1608,6 +1809,8 @@ ON CONFLICT (tenant_id, root_task_id) DO UPDATE SET
     -- before judging, so the stored id and its judgement always agree.
     outcome_id = EXCLUDED.outcome_id,
     outcome_conformance = EXCLUDED.outcome_conformance,
+    -- Segment-derived: recomputed with the segments on every re-finalization.
+    delegate_basis_deviation_count = EXCLUDED.delegate_basis_deviation_count,
     outcome_counts_toward_baseline = EXCLUDED.outcome_counts_toward_baseline,
     outcome_contract_version = EXCLUDED.outcome_contract_version,
     error_cause = EXCLUDED.error_cause,
@@ -1642,6 +1845,12 @@ ON CONFLICT (tenant_id, root_task_id) DO UPDATE SET
     prompt_tokens = EXCLUDED.prompt_tokens,
     completion_tokens = EXCLUDED.completion_tokens,
     total_cost_usd = EXCLUDED.total_cost_usd,
+    tool_cost_usd = EXCLUDED.tool_cost_usd,
+    unpriced_tool_call_count = EXCLUDED.unpriced_tool_call_count,
+    unpriced_by_kind = EXCLUDED.unpriced_by_kind,
+    run_policy_denial_count = EXCLUDED.run_policy_denial_count,
+    run_policy_hold_count = EXCLUDED.run_policy_hold_count,
+    run_policy_audit_hit_count = EXCLUDED.run_policy_audit_hit_count,
     models_used = EXCLUDED.models_used,
     cache_hit_count = EXCLUDED.cache_hit_count,
     tokens_saved = EXCLUDED.tokens_saved,
@@ -1664,6 +1873,8 @@ ON CONFLICT (tenant_id, root_task_id) DO UPDATE SET
     credential_assurance_min = EXCLUDED.credential_assurance_min,
     credential_mixed = EXCLUDED.credential_mixed,
     credential_refs = EXCLUDED.credential_refs,
+    -- The steps' networks, recomputed with the steps.
+    source_network_count = EXCLUDED.source_network_count,
     -- Recomputed from the steps like the actor: the
     -- earliest carrying action decides, so a late step cannot move it
     -- unless it is earlier.
@@ -1671,7 +1882,7 @@ ON CONFLICT (tenant_id, root_task_id) DO UPDATE SET
     agent_impl_version = EXCLUDED.agent_impl_version,
     agent_impl_build = EXCLUDED.agent_impl_build,
     agent_impl_trust = EXCLUDED.agent_impl_trust,
-    implementation_fingerprint = EXCLUDED.implementation_fingerprint,
+    implementation_fingerprints = EXCLUDED.implementation_fingerprints,
     resource_group_id = EXCLUDED.resource_group_id,
     rag_used = EXCLUDED.rag_used,
     rag_chunks = EXCLUDED.rag_chunks,
@@ -1689,7 +1900,7 @@ ON CONFLICT (tenant_id, root_task_id) DO UPDATE SET
     -- rating and silently discard every later one.
     feedback_score = EXCLUDED.feedback_score,
     reopened_count = ai_system_runs.reopened_count + 1
-RETURNING id, reopened_count, is_replay
+RETURNING id, reopened_count
 "#;
 
 // ---------------------------------------------------------------------------
@@ -1701,11 +1912,28 @@ RETURNING id, reopened_count, is_replay
 pub struct SweepCandidate {
     pub tenant_id: String,
     pub root_task_id: String,
-    pub last_step_at: DateTime<Utc>,
+    pub last_step_at: UtcDateTime,
     /// Group the steps were authorized against — resolves the AI System
     /// whose idle window applies.
     pub group_id: Option<String>,
     pub reopened_count: Option<i32>,
+    /// The run's only row is its opening: it took no step.
+    pub only_opening: bool,
+}
+
+/// How long a run that took no step since it was opened stays open: its
+/// handle's and its open entry's unused lifetime, whatever its system's
+/// idle window (finalised sooner, its first step would reopen it).
+pub const ZERO_STEP_IDLE_SECONDS: i64 = crate::services::run_identity::RUN_OPEN_UNUSED_TTL_SECS;
+
+/// The idle window of a run: a run that took no step since its opening has
+/// the unused lifetime, every other its system's window.
+pub fn idle_window_of(only_opening: bool, system_window: i64) -> i64 {
+    if only_opening {
+        ZERO_STEP_IDLE_SECONDS
+    } else {
+        system_window
+    }
 }
 
 /// Candidate selection.
@@ -1742,14 +1970,16 @@ SELECT
     g.root_task_id,
     g.last_step_at,
     g.group_id,
-    r.reopened_count
+    r.reopened_count,
+    g.only_opening
 FROM (
     SELECT
         pl.tenant_id,
         pl.root_task_id,
         MAX(pl.timestamp)                                         AS last_step_at,
         (ARRAY_AGG(pl.resource_group_id ORDER BY pl.timestamp, pl.id)
-            FILTER (WHERE pl.resource_group_id IS NOT NULL))[1]   AS group_id
+            FILTER (WHERE pl.resource_group_id IS NOT NULL))[1]   AS group_id,
+        BOOL_AND(pl.proxy_subtype IS NOT DISTINCT FROM 'run_open') AS only_opening
     FROM proxy_logs pl
     WHERE pl.root_task_id IS NOT NULL
       AND pl.timestamp > NOW() - MAKE_INTERVAL(secs => $2)
@@ -1784,7 +2014,7 @@ async fn min_idle_window(db: &PgPool) -> i64 {
 
     let configured = row.and_then(|r| r.0).map(i64::from);
     match configured {
-        Some(v) => v.clamp(1, DEFAULT_RUN_IDLE_TIMEOUT_SECONDS),
+        Some(v) => v.clamp(MIN_RUN_IDLE_TIMEOUT_SECONDS, MAX_RUN_IDLE_TIMEOUT_SECONDS),
         None => DEFAULT_RUN_IDLE_TIMEOUT_SECONDS,
     }
 }
@@ -1815,6 +2045,7 @@ async fn idle_window_for(
         .and_then(|r| r.0)
         .map(i64::from)
         .filter(|v| *v > 0)
+        .map(|v| v.clamp(MIN_RUN_IDLE_TIMEOUT_SECONDS, MAX_RUN_IDLE_TIMEOUT_SECONDS))
         .unwrap_or(DEFAULT_RUN_IDLE_TIMEOUT_SECONDS))
 }
 
@@ -1865,8 +2096,14 @@ pub async fn close_intervention(db: &PgPool, tenant_id: &str, root_task_id: &str
     }
 }
 
-pub async fn sweep_idle_runs(db: &PgPool, batch_size: i64) -> usize {
-    let threshold = min_idle_window(db).await;
+pub async fn sweep_idle_runs(
+    db: &PgPool,
+    batch_size: i64,
+    open_runs: Option<&crate::services::cache::usage_state::UsageState>,
+) -> usize {
+    // A run that took no step is closed at its own (unused) lifetime, so
+    // the selection reaches it too.
+    let threshold = min_idle_window(db).await.min(ZERO_STEP_IDLE_SECONDS);
 
     let candidates: Vec<SweepCandidate> = match sqlx::query_as(SWEEP_CANDIDATES_SQL)
         .bind(threshold)
@@ -1909,7 +2146,8 @@ pub async fn sweep_idle_runs(db: &PgPool, batch_size: i64) -> usize {
                 }
             },
         };
-        let idle_for = (Utc::now() - c.last_step_at).num_seconds();
+        let window = idle_window_of(c.only_opening, window);
+        let idle_for = (UtcDateTime::now() - c.last_step_at).as_secs();
         if idle_for < window {
             // This system is allowed to pause for longer than the global
             // threshold that selected it. Leave it for a later tick.
@@ -1951,6 +2189,17 @@ pub async fn sweep_idle_runs(db: &PgPool, batch_size: i64) -> usize {
         {
             Ok(Some(run)) => {
                 finalized += 1;
+                // The run is over: its place in its opener's open runs is
+                // free.
+                if let Some(usage) = open_runs {
+                    crate::services::run_identity::release_open_run(
+                        db,
+                        usage,
+                        &c.tenant_id,
+                        &c.root_task_id,
+                    )
+                    .await;
+                }
                 tracing::debug!(
                     run_id = %run.run_id,
                     root_task_id = %run.root_task_id,
@@ -2014,8 +2263,8 @@ pub struct BackfillProgress {
 /// distinguishable from runs closed live.
 pub async fn backfill_runs(
     db: &PgPool,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: UtcDateTime,
+    to: UtcDateTime,
     batch_size: i64,
     mut on_progress: impl FnMut(&BackfillProgress),
 ) -> BackfillProgress {
@@ -2023,7 +2272,7 @@ pub async fn backfill_runs(
     let mut cursor = from;
 
     loop {
-        let batch: Vec<(String, String, DateTime<Utc>)> = match sqlx::query_as(
+        let batch: Vec<(String, String, UtcDateTime)> = match sqlx::query_as(
             "SELECT pl.tenant_id, pl.root_task_id, MAX(pl.timestamp) AS last_step
                FROM proxy_logs pl
               WHERE pl.root_task_id IS NOT NULL
@@ -2116,7 +2365,7 @@ pub async fn backfill_runs(
         cursor = if furthest > cursor {
             furthest
         } else {
-            cursor + Duration::milliseconds(1)
+            cursor + SignedDuration::from_millis(1)
         };
         if cursor >= to {
             break;
@@ -2142,6 +2391,10 @@ pub async fn run_sweeper_loop(
     // abort within one sweeper interval. Bounded worst case for a control
     // whose failure mode is letting a runaway continue.
     abort_cache: Option<crate::services::run_intervention::RunAbortCache>,
+    // The principal holds, rebuilt on the same tick, and the open runs a
+    // finalised run frees.
+    holds: Option<crate::services::run_intervention::PrincipalHoldCache>,
+    usage: Option<std::sync::Arc<crate::services::cache::usage_state::UsageState>>,
 ) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
     // Delay rather than burst: falling behind is better than hammering the
@@ -2175,9 +2428,12 @@ pub async fn run_sweeper_loop(
                 if let Some(cache) = abort_cache.as_ref() {
                     crate::services::run_intervention::reconcile(&db, cache).await;
                 }
+                if let (Some(holds), Some(usage)) = (holds.as_ref(), usage.as_deref()) {
+                    crate::services::run_intervention::reconcile_holds(&db, usage, holds).await;
+                }
 
                 let started = std::time::Instant::now();
-                let finalized = sweep_idle_runs(&db, SWEEP_BATCH_SIZE).await;
+                let finalized = sweep_idle_runs(&db, SWEEP_BATCH_SIZE, usage.as_deref()).await;
                 if finalized > 0 {
                     // DEBUG, not INFO: runs going idle is the sweeper doing its
                     // job, and on a busy tenant this fires every tick. INFO is
@@ -2215,7 +2471,10 @@ pub async fn run_sweeper_loop(
 ///
 /// 2 — `client_outcome` removed (breaking); `outcome_id`,
 /// `outcome_conformance`, `error_cause` and `run_class` added.
-pub const RUN_FACTS_VERSION: u32 = 2;
+/// 3 — `implementation_fingerprint` (str) replaced by
+/// `implementation_fingerprints` (list[str]: one fingerprint per value of
+/// each component the actor's software presented; breaking).
+pub const RUN_FACTS_VERSION: u32 = 3;
 
 /// The outcome judgement the run facts carry.
 #[derive(Debug, Clone, Copy)]
@@ -2254,8 +2513,7 @@ pub const RUN_FACT_KEYS: &[&str] = &[
     "finalized_by",
     "guardrail_block_count",
     "guardrail_trip_count",
-    "implementation_fingerprint",
-    "is_replay",
+    "implementation_fingerprints",
     "llm_call_count",
     "max_delegation_depth",
     "models",
@@ -2271,6 +2529,9 @@ pub const RUN_FACT_KEYS: &[&str] = &[
     "reopened",
     "run_class",
     "run_id",
+    "run_policy_audit_hit_count",
+    "run_policy_denial_count",
+    "run_policy_hold_count",
     "scope_declared",
     "scope_unbound_count",
     "scope_violation_count",
@@ -2283,11 +2544,14 @@ pub const RUN_FACT_KEYS: &[&str] = &[
     "terminal_state",
     "tokens_saved",
     "tool_call_count",
+    "tool_cost_usd",
     "tool_error_count",
     "tools",
     "total_cost_usd",
     "total_tokens",
     "turn_count",
+    "unpriced_by_kind",
+    "unpriced_tool_call_count",
     "via_system_ids",
 ];
 
@@ -2380,6 +2644,14 @@ pub fn finalize_run_facts(
         "prompt_tokens": agg.prompt_tokens,
         "completion_tokens": agg.completion_tokens,
         "total_cost_usd": agg.total_cost_usd,
+        // Declared tool spend of every price kind; included in the total.
+        "tool_cost_usd": run_segments::units_to_usd(agg.tool_cost_units),
+        "unpriced_tool_call_count": agg.unpriced_tool_call_count,
+        "unpriced_by_kind": if agg.unpriced_by_kind.is_object() {
+            agg.unpriced_by_kind.clone()
+        } else {
+            serde_json::json!({})
+        },
         "cache_hit_count": agg.cache_hit_count,
         "tokens_saved": agg.tokens_saved,
         "error_count": agg.error_count,
@@ -2397,7 +2669,6 @@ pub fn finalize_run_facts(
         "outcome_conformance": outcome.outcome_conformance,
         "error_cause": outcome.error_cause.unwrap_or(""),
         "run_class": outcome.run_class,
-        "is_replay": false,
         "client_label": agg.client_label.as_deref().unwrap_or(""),
         // The release the run's actor declared, how much that
         // declaration is worth, and the software-surface fingerprint. Facts
@@ -2406,7 +2677,7 @@ pub fn finalize_run_facts(
         "agent_impl_version": agg.release.version.as_deref().unwrap_or(""),
         "agent_impl_build": agg.release.build.as_deref().unwrap_or(""),
         "agent_impl_trust": agg.release.trust.unwrap_or(""),
-        "implementation_fingerprint": agg.implementation_fingerprint.as_deref().unwrap_or(""),
+        "implementation_fingerprints": agg.implementation_fingerprints.all(),
         "models": model_names(agg.models_used.as_ref()),
         "tools": string_list(Some(&agg.tools_used)),
         // The run's data scope.
@@ -2414,6 +2685,9 @@ pub fn finalize_run_facts(
         "records_touched": agg.scope.records_touched,
         "scope_violation_count": agg.scope.scope_violation_count,
         "scope_unbound_count": agg.scope.scope_unbound_count,
+        "run_policy_denial_count": agg.run_policy_denial_count,
+        "run_policy_hold_count": agg.run_policy_hold_count,
+        "run_policy_audit_hit_count": agg.run_policy_audit_hit_count,
         "feedback_score": 0,
     })
 }
@@ -2451,6 +2725,9 @@ pub struct RunFactsRow {
     pub prompt_tokens: Option<i32>,
     pub completion_tokens: Option<i32>,
     pub total_cost_usd: Option<f64>,
+    pub tool_cost_usd: Option<f64>,
+    pub unpriced_tool_call_count: Option<i32>,
+    pub unpriced_by_kind: Option<Value>,
     pub cache_hit_count: Option<i32>,
     pub tokens_saved: Option<i32>,
     pub error_count: Option<i32>,
@@ -2460,6 +2737,9 @@ pub struct RunFactsRow {
     pub guardrail_block_count: Option<i32>,
     pub policy_denial_count: Option<i32>,
     pub approval_request_count: Option<i32>,
+    pub run_policy_denial_count: i32,
+    pub run_policy_hold_count: i32,
+    pub run_policy_audit_hit_count: i32,
     pub rag_used: Option<bool>,
     pub rag_chunks: Option<i32>,
     pub prompt_fingerprint: Option<String>,
@@ -2469,13 +2749,12 @@ pub struct RunFactsRow {
     pub outcome_counts_toward_baseline: Option<bool>,
     pub error_cause: Option<String>,
     pub source: String,
-    pub is_replay: bool,
     pub client_label: Option<String>,
     pub agent_impl_name: Option<String>,
     pub agent_impl_version: Option<String>,
     pub agent_impl_build: Option<String>,
     pub agent_impl_trust: Option<String>,
-    pub implementation_fingerprint: Option<String>,
+    pub implementation_fingerprints: Option<serde_json::Value>,
     pub models_used: Option<serde_json::Value>,
     pub tools_used: Option<serde_json::Value>,
     pub scope_declared: Option<bool>,
@@ -2529,6 +2808,9 @@ impl RunFactsRow {
             "prompt_tokens": self.prompt_tokens.unwrap_or(0),
             "completion_tokens": self.completion_tokens.unwrap_or(0),
             "total_cost_usd": self.total_cost_usd.unwrap_or(0.0),
+            "tool_cost_usd": self.tool_cost_usd.unwrap_or(0.0),
+            "unpriced_tool_call_count": self.unpriced_tool_call_count.unwrap_or(0),
+            "unpriced_by_kind": self.unpriced_by_kind.clone().unwrap_or_else(|| serde_json::json!({})),
             "cache_hit_count": self.cache_hit_count.unwrap_or(0),
             "tokens_saved": self.tokens_saved.unwrap_or(0),
             "error_count": self.error_count.unwrap_or(0),
@@ -2555,13 +2837,15 @@ impl RunFactsRow {
                 self.outcome_conformance.as_deref(),
                 self.outcome_counts_toward_baseline,
             ),
-            "is_replay": self.is_replay,
             "client_label": self.client_label.as_deref().unwrap_or(""),
             "agent_impl_name": self.agent_impl_name.as_deref().unwrap_or(""),
             "agent_impl_version": self.agent_impl_version.as_deref().unwrap_or(""),
             "agent_impl_build": self.agent_impl_build.as_deref().unwrap_or(""),
             "agent_impl_trust": self.agent_impl_trust.as_deref().unwrap_or(""),
-            "implementation_fingerprint": self.implementation_fingerprint.as_deref().unwrap_or(""),
+            "implementation_fingerprints": crate::services::agent_impl::ImplementationFingerprints::from_json(
+                self.implementation_fingerprints.as_ref(),
+            )
+            .all(),
             "models": model_names(self.models_used.as_ref()),
             // NULL on a run that recorded none: nothing was recorded.
             "tools": string_list(self.tools_used.as_ref()),
@@ -2569,6 +2853,9 @@ impl RunFactsRow {
             "records_touched": self.records_touched.unwrap_or(0),
             "scope_violation_count": self.scope_violation_count.unwrap_or(0),
             "scope_unbound_count": self.scope_unbound_count.unwrap_or(0),
+            "run_policy_denial_count": self.run_policy_denial_count,
+            "run_policy_hold_count": self.run_policy_hold_count,
+            "run_policy_audit_hit_count": self.run_policy_audit_hit_count,
             "feedback_score": self.feedback_score.unwrap_or(0),
         })
     }
@@ -2583,19 +2870,21 @@ SELECT id, ai_system_id, system_kind, via_system_ids, actor_type, agent_id,
        llm_call_count, tool_call_count, skill_call_count, a2a_call_count,
        max_delegation_depth, distinct_tools, total_tokens, prompt_tokens,
        completion_tokens, total_cost_usd::float8 AS total_cost_usd,
+       tool_cost_usd::float8 AS tool_cost_usd, unpriced_tool_call_count, unpriced_by_kind,
        cache_hit_count, tokens_saved, error_count, fallback_count,
        tool_error_count, guardrail_trip_count, guardrail_block_count,
-       policy_denial_count, approval_request_count, rag_used, rag_chunks,
+       policy_denial_count, approval_request_count,
+       run_policy_denial_count, run_policy_hold_count, run_policy_audit_hit_count,
+       rag_used, rag_chunks,
        prompt_fingerprint, rag_collection_ids, outcome_id, outcome_conformance,
        outcome_counts_toward_baseline, error_cause, source,
-       is_replay, client_label, agent_impl_name, agent_impl_version,
-       agent_impl_build, agent_impl_trust, implementation_fingerprint,
+       client_label, agent_impl_name, agent_impl_version,
+       agent_impl_build, agent_impl_trust, implementation_fingerprints,
        models_used, tools_used, scope_declared, records_touched,
        scope_violation_count, scope_unbound_count, feedback_score
   FROM ai_system_runs
  WHERE tenant_id = $1
    AND ended_at >= NOW() - ($2 || ' days')::interval
-   AND NOT is_replay
  ORDER BY ended_at DESC
  LIMIT $3
 "#;
@@ -2666,19 +2955,24 @@ pub fn sample_run_facts() -> serde_json::Value {
         "approval_request_count": 1,
         "rag_used": false,
         "rag_chunks": 0,
-        "is_replay": false,
         "client_label": "",
         "agent_impl_name": "sample-agent",
         "agent_impl_version": "1.0.0",
         "agent_impl_build": "",
         "agent_impl_trust": "declared",
-        "implementation_fingerprint": "",
+        "implementation_fingerprints": [],
         "models": ["sample-model"],
         "tools": ["sample_lookup", "sample_update"],
         "scope_declared": true,
         "records_touched": 1,
         "scope_violation_count": 0,
         "scope_unbound_count": 0,
+        "tool_cost_usd": 0.0,
+        "unpriced_tool_call_count": 0,
+        "unpriced_by_kind": {},
+        "run_policy_denial_count": 0,
+        "run_policy_hold_count": 0,
+        "run_policy_audit_hit_count": 0,
         "feedback_score": 0,
     })
 }
@@ -2754,7 +3048,8 @@ mod tests {
         ]);
         let r = CredentialRollup::of(&steps);
         assert_eq!(r.assurance_min, None);
-        assert_eq!(r.mixed, Some(true), "NULL is one more value");
+        // Neither step has a principal: one value, not mixed.
+        assert_eq!(r.mixed, Some(false), "a missing principal is one value");
         assert_eq!(r.refs, Some(serde_json::json!(["token:i:s"])));
         // Only sessions: no level.
         let steps = Value::Array(vec![step(
@@ -2861,7 +3156,7 @@ mod tests {
             "agent_impl_version",
             "agent_impl_build",
             "agent_impl_trust",
-            "implementation_fingerprint",
+            "implementation_fingerprints",
             "client_label",
         ] {
             assert!(
@@ -3205,12 +3500,31 @@ mod tests {
 
     #[test]
     fn default_idle_window_matches_the_control_plane() {
-        assert_eq!(DEFAULT_RUN_IDLE_TIMEOUT_SECONDS, 120);
+        assert_eq!(DEFAULT_RUN_IDLE_TIMEOUT_SECONDS, 86_400);
+        assert_eq!(MIN_RUN_IDLE_TIMEOUT_SECONDS, 5);
+        assert_eq!(MAX_RUN_IDLE_TIMEOUT_SECONDS, 86_400);
+    }
+
+    /// The sweeper still reaches a run idle for the whole longest window.
+    #[test]
+    fn the_sweep_lookback_covers_the_longest_idle_window() {
+        const _: () = assert!(SWEEP_LOOKBACK_SECONDS - MAX_RUN_IDLE_TIMEOUT_SECONDS >= 24 * 3600);
+        assert_eq!(SWEEP_LOOKBACK_SECONDS, 2 * 86_400);
     }
 
     #[test]
     fn sweep_description_is_stable() {
         assert_eq!(describe_sweep(4, 12), "elapsed_ms=12 finalized=4");
+    }
+
+    /// The network count skips the run's opening row by its subtype, as the
+    /// credential rollup does: the literal is the constant.
+    #[test]
+    fn the_network_count_skips_the_opening_row_by_its_subtype() {
+        assert!(AGGREGATE_SQL.contains(&format!(
+            "FILTER (WHERE pl.proxy_subtype IS DISTINCT FROM '{OPENING_SUBTYPE}')"
+        )));
+        assert!(AGGREGATE_SQL.contains("AS source_network_count"));
     }
 
     /// `models_used` must carry per-model OUTCOME, not just call counts.
@@ -3313,5 +3627,24 @@ mod tests {
         // Postgres, so without the cast the INSERT fails at runtime — and
         // being a plain &str, nothing would catch it at compile time.
         assert!(UPSERT_SQL.contains("SUM(f.score)::smallint"));
+    }
+
+    /// The ledger's aggregate and upsert, prepared on the live schema: every
+    /// column exists and every parameter's type is deduced once (a plain
+    /// `&str` statement is checked by nothing else before it runs).
+    #[cfg(feature = "db-tests")]
+    mod live_schema {
+        use super::super::{AGGREGATE_SQL, UPSERT_SQL};
+
+        #[sqlx::test(migrations = "tests/migrations")]
+        async fn the_ledger_statements_prepare(pool: sqlx::PgPool) {
+            for (name, sql) in [("rl_aggregate", AGGREGATE_SQL), ("rl_upsert", UPSERT_SQL)] {
+                // The text is built from constants only; every value is bound.
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE {name} AS {sql}")))
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("PREPARE {name}: {e}"));
+            }
+        }
     }
 }

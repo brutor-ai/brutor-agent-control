@@ -14,6 +14,7 @@ import { useLLMSearch, LLMCatalogSearchParams } from '../../../hooks/useLLMSearc
 import { ProviderLogo } from './providerLogos';
 import { getProviderInfo, PROVIDER_INFO } from './providerInfo';
 import { asyncHandler } from '../../../lib/asyncSafe';
+import { Pagination } from '../../ui/Pagination';
 import { errorKind } from '../../../lib/narrow';
 
 interface LLMSearchModalProps {
@@ -26,6 +27,9 @@ interface LLMSearchModalProps {
      */
     onImportModel: (entry: LLMCatalogEntry) => Promise<void>;
 }
+
+/** Matches per page: the route's default (`limit` 100, at most 500). */
+const PAGE_SIZE = 100;
 
 const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
     isOpen,
@@ -45,6 +49,10 @@ const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
     // the catalog mode vocabulary on the gateway side; the dropdown
     // below is the single source of truth for what the operator can pick.
     const [mode, setMode] = useState<string>('');
+
+    // The search last run: paging re-asks it at another offset, whatever
+    // the form says since.
+    const [submitted, setSubmitted] = useState<LLMCatalogSearchParams | null>(null);
 
     // Per-row import-in-flight set.
     const [importingIds, setImportingIds] = useState<Set<string>>(new Set());
@@ -67,6 +75,7 @@ const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
             setRecommendedOnly(false);
             setMode('');
             setShowAdvanced(false);
+            setSubmitted(null);
         }
     }, [isOpen]);
 
@@ -74,7 +83,7 @@ const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
     const handleSearch = async () => {
         const params: LLMCatalogSearchParams = {
             offset: 0,
-            limit: 100,
+            limit: PAGE_SIZE,
         };
 
         if (searchQuery.trim()) {
@@ -90,6 +99,14 @@ const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
             params.recommended = true;
         }
 
+        setSubmitted(params);
+        await search(params);
+    };
+
+    const goToOffset = async (offset: number) => {
+        if (!submitted) return;
+        const params = { ...submitted, offset };
+        setSubmitted(params);
         await search(params);
     };
 
@@ -272,6 +289,15 @@ const LLMSearchModal: React.FC<LLMSearchModalProps> = ({
                                 <p className="text-sm text-secondary">
                                     Found <span className="font-semibold text-default">{searchResults.total}</span> model(s)
                                 </p>
+                                {submitted && searchResults.total > PAGE_SIZE && (
+                                    <Pagination
+                                        offset={submitted.offset ?? 0}
+                                        pageSize={PAGE_SIZE}
+                                        total={searchResults.total}
+                                        onChange={asyncHandler(goToOffset, 'catalog page')}
+                                        testIdPrefix="llm-catalog-pager"
+                                    />
+                                )}
                             </div>
 
                             {/* Catalog Entry Cards */}

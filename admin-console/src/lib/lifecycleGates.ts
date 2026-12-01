@@ -13,7 +13,9 @@
  */
 
 import type { GateRequirement, TransitionOption } from './aiSystemTypes';
+import { HIGH_RISK_CLASSIFICATIONS, HIGH_RISK_TIERS } from './aiAssetTypes';
 import { errorStatus, getArray, getBoolean, getRecord, getString, isRecord } from './narrow';
+import { serverRefusal } from './serverRefusal';
 
 export const STAGE_ORDER = ['proposed', 'approved', 'active', 'deprecated', 'retired'] as const;
 export type Stage = (typeof STAGE_ORDER)[number];
@@ -88,6 +90,23 @@ export interface GateFloor {
     alwaysRequired: string[];
 }
 
+const quoted = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ');
+
+/** The high-risk floor's condition, as the gate vocabulary states it. */
+export const HIGH_RISK_FLOOR_CONDITION = [
+    `eu_ai_act_risk_tier in (${quoted(HIGH_RISK_TIERS)})`,
+    ...Object.entries(HIGH_RISK_CLASSIFICATIONS).map(
+        ([framework, { field, values }]) => `${framework}.${field} in (${quoted(values)})`,
+    ),
+].join(' or ');
+
+/** The high-risk floor's condition in words. */
+const HIGH_RISK_FLOOR_WHEN = `On a high-risk system (risk tier ${HIGH_RISK_TIERS.join(' or ')}${Object.entries(
+    HIGH_RISK_CLASSIFICATIONS,
+)
+    .map(([framework, { values }]) => `, or ${framework.charAt(0).toUpperCase()}${framework.slice(1)}: ${values.join(' or ')}`)
+    .join('')})`;
+
 /** The floors of a gate vocabulary answer; an entry that names no requirement is left out. */
 export function gateFloorsOf(vocabulary: unknown): GateFloor[] {
     return (getArray(vocabulary, 'immutable_floors') ?? []).flatMap((floor): GateFloor[] => {
@@ -97,8 +116,8 @@ export function gateFloorsOf(vocabulary: unknown): GateFloor[] {
         const transitions = (getArray(floor, 'transitions') ?? []).filter((key): key is string => typeof key === 'string');
         const into = /^to_stage == '([a-z_]+)'$/.exec(condition)?.[1];
         const when =
-            condition === "eu_ai_act_risk_tier == 'high'"
-                ? 'On a high-risk system'
+            condition === HIGH_RISK_FLOOR_CONDITION
+                ? HIGH_RISK_FLOOR_WHEN
                 : into
                   ? `On every way into ${into}${transitions.length ? ` (${transitions.join(', ')})` : ''}`
                   : `When ${condition || 'always'}`;
@@ -108,13 +127,15 @@ export function gateFloorsOf(vocabulary: unknown): GateFloor[] {
 
 /**
  * The unmet requirements of a refused lifecycle move: the gate's decision
- * the Control Plane's 409 carries (`{detail: {message, decision: {unmet}}}`),
+ * the Control Plane's 409 carries (`lifecycle_gate_refused`, its `decision`),
  * each requirement as the checklist reads it, its offending credentials
  * included. Empty for any other error.
  */
 export function refusedRequirementsOf(error: unknown): GateRequirement[] {
     if (errorStatus(error) !== 409) return [];
-    const decision = getRecord(getRecord(getRecord(error, 'details'), 'detail'), 'decision');
+    const refusal = serverRefusal(error);
+    if (refusal?.code !== 'lifecycle_gate_refused') return [];
+    const decision = getRecord(refusal.context, 'decision');
     return (getArray(decision, 'unmet') ?? []).flatMap((requirement): GateRequirement[] => {
         const key = getString(requirement, 'key');
         if (!isRecord(requirement) || key === undefined) return [];

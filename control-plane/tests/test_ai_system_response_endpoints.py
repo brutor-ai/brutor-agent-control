@@ -22,8 +22,6 @@ something an operator arms. Three things carry it:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -39,6 +37,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.ai_system_contracts import (
     create_ai_system_contracts_router,
@@ -64,6 +63,7 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.database.models.ai_system_contract import AISystemContract
+from app.database.models.run_policy_decision import RunPolicyDecision
 from app.database.models.ai_system_evidence import AISystemEvidence
 from app.database.models.ai_system_health import (
     AISystemAssuranceReport,
@@ -102,7 +102,6 @@ from app.database.models.proxy_log import ProxyLog
 from app.database.models.system_operation_log import SystemOperationLog
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 _BY_NAME = [
     "llm_catalog",
@@ -147,12 +146,15 @@ REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
     Base.metadata.tables["agent_identity_approval_history"],
     # replay_cases.source_run_id FKs to it, even when the column is NULL.
     AISystemRun.__table__,
+    RunPolicyDecision.__table__,
     # 2026-11-07 — the preview says which callers approval_required skips.
     Base.metadata.tables["api_keys"],
     AISystemResponsePolicy.__table__,
     AISystemReplaySuite.__table__,
     AISystemReplayCase.__table__,
     AISystemReplayRun.__table__,
+    # A run may name a change preview instead of a contract (its FK).
+    Base.metadata.tables["ai_system_change_previews"],
     SystemOperationLog.__table__,
     # The suite builder reads the recorded request from here.
     ProxyLog.__table__,
@@ -183,6 +185,10 @@ REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
     Base.metadata.tables['ai_system_run_scopes'],
     Base.metadata.tables['ai_system_record_access'],
     Base.metadata.tables['ai_system_reach_rules'],
+    # Run policies and fact extractors (in the contract closure when set).
+    Base.metadata.tables['run_policies'],
+    Base.metadata.tables['run_fact_extractors'],
+    Base.metadata.tables['mcp_server_tool_fact_trust'],
 ]
 
 TIGHTEN = [{"kind": "set_autonomy", "level": "restricted"}]
@@ -278,9 +284,10 @@ def harness():
         cur.close()
 
     # a184_composite_ai_systems — composition, liveness and conformance read these.
-    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections']
+    _extra = [Base.metadata.tables[n] for n in ['ai_system_compliance_profiles', 'ai_system_run_segments', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections', 'ai_system_runtime_hooks', 'oauth_app_clients', 'mcp_servers']
               if Base.metadata.tables[n] not in REQUIRED_TABLES]
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES + _extra)
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -305,7 +312,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -360,6 +367,24 @@ def add_system(session, gid, tenant="t1", parent=None, inherits=True,
                 "agent" if group_type == GroupType.AI_SYSTEM else None,
             ),
             parent_group_id=parent, autonomy_level=autonomy, **kw
+        )
+    )
+    session.flush()
+
+
+def add_contract(session, cid, version, gid="sys", tenant="t1", status="draft"):
+    """A contract of `gid` minted from its configuration as it is now: a
+    replay run names one, and the gate's replay requirement holds only while
+    the live configuration still resolves to it."""
+    from app.services.ai_system_closure import resolve_and_hash
+
+    system = session.query(ResourceGroup).filter(ResourceGroup.id == gid, ResourceGroup.tenant_id == tenant).one()
+    closure, contract_hash = resolve_and_hash(session, system)
+    session.add(
+        AISystemContract(
+            id=cid, tenant_id=tenant, ai_system_id=gid, version=version,
+            contract_hash=contract_hash, resolved_closure=closure,
+            status=status,
         )
     )
     session.flush()
@@ -611,6 +636,28 @@ def add_finding(db, eid, on="sys", tenant="t1", severity="critical", taken=None)
 
 
 class TestHistory:
+    def test_every_response_is_reachable_page_by_page_and_counted_over_all(self, harness):
+        from tests.page_walk import refuses_out_of_range, walk
+
+        acted = {"policy_id": "p1", "policy_name": "tighten", "actions": [{"kind": "set_autonomy", "params": {}}]}
+        refused = {"policy_id": "p1", "policy_name": "tighten", "actions": [], "refusals": [{"reason": "x"}]}
+
+        def s(db):
+            add_system(db, "sys")
+            # Seven findings in one instant (the id ends the order): three
+            # acted on, two considered and refused, two pending.
+            for i in range(7):
+                add_finding(db, f"f{i}", taken=acted if i < 3 else refused if i < 5 else None)
+
+        seed(harness, s)
+        url = "/v1/admin/ai-systems/sys/responses"
+        keys, total = walk(harness.client, url, harness.login("t1"), items="responses", limit=2,
+                           key=lambda r: r["drift_event_id"])
+        assert total == 7
+        body = harness.client.get(f"{url}?limit=1", headers=harness.login("t1")).json()
+        assert (body["acted_count"], body["pending_count"]) == (3, 2), "counted over every finding, not the page"
+        refuses_out_of_range(harness.client, url, harness.login("t1"), max_limit=200)
+
     def test_it_reports_what_fired(self, harness):
         def s(db):
             add_system(db, "sys")
@@ -730,11 +777,45 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
 
         seed(harness, s)
         body = harness.replay("t1", "sys").json()
         assert body["gate_state"] == "never_run"
         assert body["suite_name"] == "prod"
+
+    def test_a_system_with_no_contract_has_nothing_to_replay(self, harness):
+        def s(db):
+            add_system(db, "sys", replay_suite_id="suite-1")
+            self._suite(db)
+
+        seed(harness, s)
+        body = harness.replay("t1", "sys").json()
+        assert body["gate_state"] == "no_contract"
+        assert body["gate_contract_id"] is None
+
+    def test_only_a_run_of_the_contract_being_promoted_counts(self, harness):
+        # A passing run of v1 is no evidence about v2, the contract the gate
+        # now binds to; the run is still shown, with the version it evaluated.
+        def s(db):
+            add_system(db, "sys", replay_suite_id="suite-1")
+            self._suite(db)
+            add_contract(db, "ctr-1", 1)
+            add_contract(db, "ctr-2", 2)
+            db.add(
+                AISystemReplayRun(
+                    id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+                    contract_id="ctr-1", status=REPLAY_COMPLETED, pass_rate=1.0,
+                    critical_outcome_changed=0,
+                )
+            )
+
+        seed(harness, s)
+        body = harness.replay("t1", "sys").json()
+        assert body["gate_state"] == "never_run"
+        assert (body["gate_contract_id"], body["gate_contract_version"]) == ("ctr-2", 2)
+        assert body["last_run"]["contract_id"] == "ctr-1"
+        assert body["last_run_contract_version"] == 1
 
     def test_an_unreplayable_suite_is_its_own_state(self, harness):
         # Not "passing", not "failing" — an un-runnable suite is a third
@@ -752,9 +833,11 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
             db.add(
                 AISystemReplayRun(
                     id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+                    contract_id="ctr-1",
                     status=REPLAY_COMPLETED, pass_rate=0.95,
                     critical_outcome_changed=0,
                 )
@@ -767,9 +850,11 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
             db.add(
                 AISystemReplayRun(
                     id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+                    contract_id="ctr-1",
                     status=REPLAY_RUNNING, pass_rate=None,
                     critical_outcome_changed=0,
                 )
@@ -781,9 +866,11 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
             db.add(
                 AISystemReplayRun(
                     id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+                    contract_id="ctr-1",
                     status=REPLAY_COMPLETED, pass_rate=0.99,
                     critical_outcome_changed=1,
                 )
@@ -800,9 +887,11 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys")  # nothing bound
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
             db.add(
                 AISystemReplayRun(
                     id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+                    contract_id="ctr-1",
                     status=REPLAY_COMPLETED, pass_rate=0.95,
                     critical_outcome_changed=0,
                 )
@@ -819,10 +908,37 @@ class TestReplayStatus:
         assert body["bound"] is False
         assert body["gate_state"] == "no_suite"
 
+    def test_the_replay_read_carries_each_cases_unreadable_steps_and_failed_reason(self, harness):
+        cases = [
+            {"case_id": "c1", "verdict": "matched", "is_critical": False, "reasons": [],
+             "changed_actions": [], "run_policy_audit_hits": 0, "unreadable_steps": []},
+            {"case_id": "c2", "verdict": "failed", "is_critical": True,
+             "reasons": ["2 recorded step(s) not judged: the step's row does not record whether its action was protected"],
+             "changed_actions": [], "run_policy_audit_hits": 0, "unreadable_steps": [3, 7],
+             "run_policy_history": "none"},
+        ]
+
+        def s(db):
+            add_system(db, "sys")
+            self._suite(db)
+            add_contract(db, "ctr-1", 1)
+            db.add(AISystemReplayRun(
+                id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys", contract_id="ctr-1",
+                status=REPLAY_COMPLETED, pass_rate=0.5, critical_outcome_changed=0, failed=1, matched=1,
+                case_results=cases,
+            ))
+
+        seed(harness, s)
+        run = harness.replay("t1", "sys", suite_id="suite-1").json()["last_run"]
+        assert run["case_results"] == cases
+        assert [c["unreadable_steps"] for c in run["case_results"]] == [[], [3, 7]]
+        assert "not judged" in run["case_results"][1]["reasons"][0]
+
     def test_inspecting_the_bound_suite_still_reports_it_as_bound(self, harness):
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
 
         seed(harness, s)
         assert harness.replay("t1", "sys", suite_id="suite-1").json()["bound"] is True
@@ -833,6 +949,7 @@ class TestReplayStatus:
         def s(db):
             add_system(db, "sys", replay_suite_id="suite-1")
             self._suite(db)
+            add_contract(db, "ctr-1", 1)
             for i, stratum in enumerate(
                 ["terminal:completed", "terminal:exhausted", "terminal:completed"]
             ):
@@ -863,8 +980,7 @@ def add_run(db, rid, on="sys", tenant="t1", terminal="completed", steps=5,
             id=rid, tenant_id=tenant, root_task_id=root or rid, ai_system_id=on,
             started_at=datetime.now(timezone.utc), terminal_state=terminal, **work_outcome(terminal),
             finalized_by="idle", step_count=steps, tool_set_signature=tools,
-            chain_integrity="intact", reopened_count=0, is_replay=False,
-        )
+            chain_integrity="intact", reopened_count=0, )
     )
     db.flush()
 
@@ -914,7 +1030,7 @@ class TestBuildSuite:
         assert any("empty" in w for w in body["warnings"])
         assert any("block promotion" in w for w in body["warnings"])
 
-    def test_replays_and_broken_chains_are_not_frozen_into_a_suite(self, harness):
+    def test_broken_chains_are_not_frozen_into_a_suite(self, harness):
         # A case built from a run the gateway only partly observed encodes a
         # trajectory that never happened.
         def s(db):
@@ -924,19 +1040,10 @@ class TestBuildSuite:
             add_run(db, "good")
             db.add(
                 AISystemRun(
-                    id="replay-run", tenant_id="t1", root_task_id="replay-run",
-                    ai_system_id="sys", started_at=datetime.now(timezone.utc),
-                    terminal_state="completed", **work_outcome("completed"), finalized_by="idle",
-                    chain_integrity="intact", is_replay=True,
-                )
-            )
-            db.add(
-                AISystemRun(
                     id="broken", tenant_id="t1", root_task_id="broken",
                     ai_system_id="sys", started_at=datetime.now(timezone.utc),
                     terminal_state="completed", **work_outcome("completed"), finalized_by="idle",
-                    chain_integrity="broken", is_replay=False,
-                )
+                    chain_integrity="broken", )
             )
 
         seed(harness, s)
@@ -954,6 +1061,7 @@ class TestBuildSuite:
     def test_binding_wires_it_to_the_promotion_gate(self, harness):
         def s(db):
             add_system(db, "sys")
+            add_contract(db, "ctr-1", 1)
             add_run(db, "r1")
 
         seed(harness, s)
@@ -963,12 +1071,92 @@ class TestBuildSuite:
         assert status["gate_state"] == "never_run"
 
 
+class TestCriticalCases:
+    """The zero-critical rule is real only if a case can be critical: the
+    builder marks cases by a stated rule, and an operator can mark any case
+    either way (recorded in the admin audit)."""
+
+    def _build(self, harness):
+        def s(db):
+            from app.database.models.ai_system_run import AISystemRun
+
+            add_system(db, "sys")
+            add_run(db, "plain")
+            db.add(AISystemRun(
+                id="held", tenant_id="t1", root_task_id="held", ai_system_id="sys",
+                started_at=datetime.now(timezone.utc), terminal_state="completed",
+                **work_outcome("completed"), finalized_by="idle", chain_integrity="intact",
+                reopened_count=0, approval_request_count=1,
+            ))
+            db.flush()
+
+        seed(harness, s)
+        body = harness.client.post(
+            "/v1/admin/ai-systems/sys/replay/suite", headers=harness.login("t1"),
+            json={"name": "prod"},
+        ).json()
+        return body
+
+    def _cases(self, harness, suite_id):
+        r = harness.client.get(
+            f"/v1/admin/ai-systems/sys/replay/suites/{suite_id}/cases", headers=harness.login("t1")
+        )
+        assert r.status_code == 200, r.text
+        return {c["source_run_id"]: c for c in r.json()["cases"]}
+
+    def test_the_builder_marks_a_run_a_control_decided_as_critical(self, harness):
+        body = self._build(harness)
+        assert body["critical_cases"] == 1
+        cases = self._cases(harness, body["suite_id"])
+        assert cases["held"]["criticality"] == "critical"
+        assert cases["plain"]["criticality"] == "normal"
+
+    def test_an_operator_marks_a_case_and_the_change_is_audited(self, harness):
+        from app.database.models.admin import TenantAdminAuditLog
+
+        body = self._build(harness)
+        case = self._cases(harness, body["suite_id"])["plain"]
+        r = harness.client.patch(
+            f"/v1/admin/ai-systems/sys/replay/suites/{body['suite_id']}/cases/{case['id']}",
+            headers=harness.login("t1"), json={"criticality": "critical"},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["criticality"] == "critical"
+        assert self._cases(harness, body["suite_id"])["plain"]["criticality"] == "critical"
+        s = harness.Factory()
+        try:
+            (row,) = s.query(TenantAdminAuditLog).filter_by(action="ai_system_replay_case_update").all()
+            assert "normal" in str(row.details) and "critical" in str(row.details)
+        finally:
+            s.close()
+
+    def test_a_value_it_does_not_know_is_refused(self, harness):
+        body = self._build(harness)
+        case = self._cases(harness, body["suite_id"])["plain"]
+        r = harness.client.patch(
+            f"/v1/admin/ai-systems/sys/replay/suites/{body['suite_id']}/cases/{case['id']}",
+            headers=harness.login("t1"), json={"criticality": "very"},
+        )
+        assert r.status_code == 422, r.text
+
+    def test_a_case_of_another_suite_is_not_found(self, harness):
+        body = self._build(harness)
+        case = self._cases(harness, body["suite_id"])["plain"]
+        r = harness.client.patch(
+            f"/v1/admin/ai-systems/sys/replay/suites/rps-other/cases/{case['id']}",
+            headers=harness.login("t1"), json={"criticality": "critical"},
+        )
+        assert r.status_code == 404, r.text
+
+
 class TestRequestRun:
     def test_a_run_can_be_requested_for_a_bound_suite(self, harness):
         from app.database.models.ai_system_replay import REPLAY_RUNNING
 
         def s(db):
             add_system(db, "sys")
+            add_contract(db, "ctr-1", 1, status="active")
+            add_contract(db, "ctr-2", 2)
             add_run(db, "r1")
 
         seed(harness, s)
@@ -983,6 +1171,49 @@ class TestRequestRun:
         assert r.status_code == 200, r.text
         assert r.json()["status"] == REPLAY_RUNNING
         assert r.json()["replay_run_id"].startswith("rpr-")
+        # By default the contract being promoted (the latest), not the active one.
+        assert (r.json()["contract_id"], r.json()["contract_version"]) == ("ctr-2", 2)
+
+    def _bound(self, harness, contracts=()):
+        def s(db):
+            add_system(db, "sys")
+            add_system(db, "other")
+            for cid, version, gid in contracts:
+                add_contract(db, cid, version, gid=gid)
+            add_run(db, "r1")
+
+        seed(harness, s)
+        harness.client.post(
+            "/v1/admin/ai-systems/sys/replay/suite",
+            headers=harness.login("t1"),
+            json={"name": "prod", "bind_to_gate": True},
+        )
+
+    def test_a_named_contract_is_the_one_evaluated(self, harness):
+        self._bound(harness, [("ctr-1", 1, "sys"), ("ctr-2", 2, "sys")])
+        r = harness.client.post(
+            "/v1/admin/ai-systems/sys/replay/run?contract_id=ctr-1",
+            headers=harness.login("t1"),
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["contract_id"] == "ctr-1"
+        assert harness.replay("t1", "sys").json()["last_run"]["contract_id"] == "ctr-1"
+
+    def test_another_systems_contract_is_refused(self, harness):
+        self._bound(harness, [("ctr-1", 1, "sys"), ("ctr-o", 1, "other")])
+        r = harness.client.post(
+            "/v1/admin/ai-systems/sys/replay/run?contract_id=ctr-o",
+            headers=harness.login("t1"),
+        )
+        assert r.status_code == 404, r.text
+
+    def test_a_system_with_no_contract_cannot_be_replayed(self, harness):
+        self._bound(harness)
+        r = harness.client.post(
+            "/v1/admin/ai-systems/sys/replay/run", headers=harness.login("t1")
+        )
+        assert r.status_code == 422, r.text
+        assert "mint one first" in r.text
 
     def test_the_request_is_queued_not_executed_here(self, harness):
         # The control plane writes the row; the proxy executes it. A run that
@@ -990,6 +1221,7 @@ class TestRequestRun:
         # plane had quietly become a second enforcement path.
         def s(db):
             add_system(db, "sys")
+            add_contract(db, "ctr-1", 1)
             add_run(db, "r1")
 
         seed(harness, s)
@@ -1090,8 +1322,7 @@ def add_old_run(db, rid, on="sys", tenant="t1", *, hours_ago=2):
             started_at=datetime.now(timezone.utc) - timedelta(hours=hours_ago),
             terminal_state="completed", **work_outcome("completed"), finalized_by="idle", step_count=3,
             tool_set_signature="search", chain_integrity="intact",
-            reopened_count=0, is_replay=False,
-        )
+            reopened_count=0, )
     )
     db.flush()
 
@@ -1151,9 +1382,16 @@ class TestHealthResponseCarriesEverySignal:
         seed(harness, lambda db: add_system(db, "sys", system_kind="agent"))
         body = self._health(harness)
         assert body["profile_relaxations"] == []
-        assert all(
-            v["level"] == "enforced" for v in body["signal_levels"].values()
-        )
+        # Every signal an agent is judged on is enforced; the delegate basis
+        # is opt-in (`delegate_basis_health`), so off it is not applicable.
+        assert {
+            k: v["level"] for k, v in body["signal_levels"].items()
+        } == {
+            "liveness": "enforced", "behaviour": "enforced",
+            "reliability": "enforced", "cost": "enforced",
+            "conformance": "enforced", "oversight": "enforced",
+            "review": "enforced", "delegate_basis": "not_applicable",
+        }
 
 
 class TestHealthReportsNowAndItsWindows:
@@ -1536,6 +1774,17 @@ class TestAssuranceCapture:
             assert stored.report_json["identity"]["owner"] == "alice"
         finally:
             s.close()
+
+    def test_every_snapshot_is_reachable_page_by_page(self, harness):
+        from tests.page_walk import refuses_out_of_range, walk
+
+        seed(harness, lambda db: add_system(db, "sys"))
+        for _ in range(5):
+            harness.client.post("/v1/admin/ai-systems/sys/assurance", headers=harness.login("t1"), json={})
+        url = "/v1/admin/ai-systems/sys/assurance/history"
+        keys, total = walk(harness.client, url, harness.login("t1"), items="reports", limit=2)
+        assert total == 5
+        refuses_out_of_range(harness.client, url, harness.login("t1"), max_limit=200)
 
     def test_history_lists_snapshots_without_their_payloads(self, harness):
         seed(harness, lambda db: add_system(db, "sys"))

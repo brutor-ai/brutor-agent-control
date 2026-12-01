@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::PgPool;
 
 use crate::models::auth::AuthContext;
@@ -47,12 +47,21 @@ pub async fn unbound_group(
 /// workspace, were billed to (and guarded by) Default. `requested` is
 /// client-supplied (`x-resource-group`); it only ever reorders groups the
 /// user is already in, so it can choose among them but never add one.
+///
+/// Memberships are held by end users, by integer id. A subject that is not
+/// one (an administrator's session, a first-party service token, the
+/// platform service key's synthetic subject) is a member of no group: none,
+/// not a database error from casting it, which answered such a caller 503 on
+/// every surface that weighs memberships.
 pub async fn user_groups_ordered(
     db: &PgPool,
     tenant_id: &str,
     user_id: &str,
     requested: Option<&str>,
 ) -> Result<Vec<ResourceGroup>, sqlx::Error> {
+    let Ok(user_id) = user_id.parse::<i32>() else {
+        return Ok(Vec::new());
+    };
     sqlx::query_as(
         r#"SELECT rg.*, rg.group_type::text AS group_type
            FROM resource_groups rg
@@ -239,7 +248,7 @@ async fn sum_tokens(
     db: &PgPool,
     tenant_id: &str,
     group_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -257,51 +266,68 @@ async fn sum_tokens(
     Ok(row.0.unwrap_or(0))
 }
 
-async fn sum_cost(
+/// What a group spent since `since`, in US dollars: its model calls (the
+/// usage ledger's `llm` rows) and the charge of every priced call made
+/// through it (a tool call, resource read, prompt, skill invocation or A2A
+/// task: the audit row's `tool_cost_usd`, set only when the call kept its
+/// charge). The MCP usage row of a priced call carries the same charge and is
+/// not counted again. What a dollar budget counts; tokens and requests count
+/// model calls only.
+async fn sum_spend(
     db: &PgPool,
     tenant_id: &str,
     group_id: &str,
-    since: chrono::DateTime<Utc>,
-    resource_type: &str,
+    since: UtcDateTime,
 ) -> Result<f64, sqlx::Error> {
-    let row: (Option<f64>,) = sqlx::query_as(
-        r#"SELECT COALESCE(SUM(estimated_cost), 0.0)
-           FROM usage_logs
-           WHERE tenant_id = $1 AND group_id = $2
-             AND resource_type = $3 AND created_at >= $4"#,
-    )
-    .bind(tenant_id)
-    .bind(group_id)
-    .bind(resource_type)
-    .bind(since)
-    .fetch_one(db)
-    .await?;
+    let row: (Option<f64>,) = sqlx::query_as(SPEND_USD_SQL)
+        .bind(tenant_id)
+        .bind(group_id)
+        .bind(since)
+        .fetch_one(db)
+        .await?;
     Ok(row.0.unwrap_or(0.0))
 }
 
-/// Ledger cost in **micro-USD**, rounded PER ROW (`SUM(ROUND(cost::numeric *
-/// 1e6))`) so it matches how the shadow counter accumulates
-/// `round(cost_per_request * 1e6)`. Comparing this against the counter avoids
-/// the spurious ±1-micro "divergences" that `round(SUM(cost) * 1e6)` produces.
+/// [`sum_spend`]'s two parts: model spend from `usage_logs`, priced calls
+/// from `proxy_logs`.
+const SPEND_USD_SQL: &str = r#"SELECT (
+       (SELECT COALESCE(SUM(estimated_cost), 0.0)
+          FROM usage_logs
+         WHERE tenant_id = $1 AND group_id = $2
+           AND resource_type = 'llm' AND created_at >= $3)
+     + (SELECT COALESCE(SUM(tool_cost_usd), 0)::float8
+          FROM proxy_logs
+         WHERE tenant_id = $1 AND resource_group_id = $2
+           AND "timestamp" >= $3 AND tool_cost_usd > 0)
+   )::float8"#;
+
+/// [`sum_spend`] in **micro-USD**, rounded PER ROW (`SUM(ROUND(cost::numeric *
+/// 1e6))`) so it matches how the counters accumulate each call's
+/// `round(cost * 1e6)`. Comparing this against the counter avoids the
+/// spurious ±1-micro "divergences" that `round(SUM(cost) * 1e6)` produces.
 /// `numeric` rounding is half-away-from-zero, matching Rust's `f64::round`.
 // Returned, never 0: backfill OVERWRITES a counter with this value,
 // and a 0 there would reset a spend counter and lift its budget.
-async fn sum_cost_micros(
+async fn sum_spend_micros(
     db: &PgPool,
     tenant_id: &str,
     group_id: &str,
-    since: chrono::DateTime<Utc>,
-    resource_type: &str,
+    since: UtcDateTime,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
-        r#"SELECT COALESCE(SUM(ROUND((estimated_cost)::numeric * 1000000)), 0)::bigint
-           FROM usage_logs
-           WHERE tenant_id = $1 AND group_id = $2
-             AND resource_type = $3 AND created_at >= $4"#,
+        r#"SELECT (
+               (SELECT COALESCE(SUM(ROUND((estimated_cost)::numeric * 1000000)), 0)
+                  FROM usage_logs
+                 WHERE tenant_id = $1 AND group_id = $2
+                   AND resource_type = 'llm' AND created_at >= $3)
+             + (SELECT COALESCE(SUM(ROUND(tool_cost_usd * 1000000)), 0)
+                  FROM proxy_logs
+                 WHERE tenant_id = $1 AND resource_group_id = $2
+                   AND "timestamp" >= $3 AND tool_cost_usd > 0)
+           )::bigint"#,
     )
     .bind(tenant_id)
     .bind(group_id)
-    .bind(resource_type)
     .bind(since)
     .fetch_one(db)
     .await?;
@@ -312,7 +338,7 @@ async fn count_requests(
     db: &PgPool,
     tenant_id: &str,
     group_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -339,7 +365,7 @@ async fn sum_tokens_for_model(
     tenant_id: &str,
     group_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -363,7 +389,7 @@ async fn sum_cost_for_model(
     tenant_id: &str,
     group_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<f64, sqlx::Error> {
     let row: (Option<f64>,) = sqlx::query_as(
@@ -382,13 +408,13 @@ async fn sum_cost_for_model(
     Ok(row.0.unwrap_or(0.0))
 }
 
-/// Per-model ledger cost in micro-USD, rounded per row (see [`sum_cost_micros`]).
+/// Per-model ledger cost in micro-USD, rounded per row (see [`sum_spend_micros`]).
 async fn sum_cost_micros_for_model(
     db: &PgPool,
     tenant_id: &str,
     group_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -412,7 +438,7 @@ async fn count_requests_for_model(
     tenant_id: &str,
     group_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -436,7 +462,7 @@ async fn count_requests_for_skill(
     tenant_id: &str,
     group_id: &str,
     skill_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -489,6 +515,9 @@ enum LimitsKind {
     PerModel,
     /// `fetch_llm_tenant_limits` — the model's raw tenant-wide blob.
     TenantWide,
+    /// `llm_governance_layers` — the governance layers of a (group, model)
+    /// read from the database.
+    Governance,
 }
 
 /// Per-request store for resolved limits.
@@ -529,10 +558,10 @@ where
         return load().await;
     };
     let key = (kind, a.to_string(), b.to_string());
-    if let Ok(guard) = memo.entries.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return Ok(hit.clone());
-        }
+    if let Ok(guard) = memo.entries.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Ok(hit.clone());
     }
     let value = load().await?;
     if let Ok(mut guard) = memo.entries.lock() {
@@ -559,7 +588,8 @@ async fn fetch_limits_row(
     a: &str,
     b: &str,
 ) -> Result<Option<serde_json::Value>, sqlx::Error> {
-    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(sql)
+    // `sql` is built from constants only; every value is bound.
+    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(a)
         .bind(b)
         .fetch_optional(db)
@@ -605,7 +635,8 @@ async fn fetch_tenant_limits(
     // `table` is one of three literals below, never caller input.
     let sql = format!("SELECT tenant_limits FROM {table} WHERE id = $1");
     let row: Option<(Option<serde_json::Value>,)> =
-        sqlx::query_as(&sql).bind(id).fetch_optional(db).await?;
+        // The text is built from constants only; every value is bound.
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await?;
     Ok(row.and_then(|(v,)| v).filter(|v| !v.is_null()))
 }
 
@@ -616,7 +647,7 @@ async fn fetch_tenant_limits(
 /// How long an ancestor rollup may be reused before it is re-read.
 ///
 /// These aggregates are `SUM`/`COUNT` over the tenant's whole *month* of
-/// `usage_logs`, filtered by an unanchored `LIKE` prefix, and they run on
+/// `usage_logs`, filtered by a path prefix the index cannot narrow, and they run on
 /// the synchronous request path — up to six per ancestor, ten ancestors
 /// deep, for every LLM call. Their cost scales with the ledger rather than
 /// with anything about the request, which made them the dominant latency
@@ -711,12 +742,12 @@ fn ancestor_agg_key(
     tenant_id: &str,
     ancestry_prefix: &str,
     resource_type: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
 ) -> String {
     format!(
         "{}|{metric}|{tenant_id}|{ancestry_prefix}|{resource_type}|{}",
         db_cache_key(db),
-        since.timestamp()
+        since.unix_seconds()
     )
 }
 
@@ -724,7 +755,7 @@ async fn sum_tokens_by_ancestry(
     db: &PgPool,
     tenant_id: &str,
     ancestry_prefix: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let key = ancestor_agg_key(
@@ -738,15 +769,17 @@ async fn sum_tokens_by_ancestry(
     if let Some(v) = ancestor_agg_i64_cache().get(&key) {
         return Ok(v);
     }
-    let pattern = format!("{}%", ancestry_prefix);
+    // The subtree: the group itself and every path below it, never a
+    // sibling whose name merely starts with the same text.
+    let pattern = ancestry_prefix;
     let row: Result<(Option<i64>,), _> = sqlx::query_as(
         r#"SELECT COALESCE(SUM(total_tokens), 0)
            FROM usage_logs
-           WHERE tenant_id = $1 AND ancestry_path LIKE $2
+           WHERE tenant_id = $1 AND (ancestry_path = $2 OR starts_with(ancestry_path, $2 || '/'))
              AND resource_type = $3 AND created_at >= $4"#,
     )
     .bind(tenant_id)
-    .bind(&pattern)
+    .bind(pattern)
     .bind(resource_type)
     .bind(since)
     .fetch_one(db)
@@ -762,27 +795,38 @@ async fn sum_tokens_by_ancestry(
     }
 }
 
-async fn sum_cost_by_ancestry(
+/// What a subtree spent since `since` (see [`sum_spend`]): the model spend of
+/// every row written under `ancestry_prefix`, and the charges of the priced
+/// calls of every group whose path is under it.
+async fn sum_spend_by_ancestry(
     db: &PgPool,
     tenant_id: &str,
     ancestry_prefix: &str,
-    since: chrono::DateTime<Utc>,
-    resource_type: &str,
+    since: UtcDateTime,
 ) -> Result<f64, sqlx::Error> {
-    let key = ancestor_agg_key(db, "cost", tenant_id, ancestry_prefix, resource_type, since);
+    let key = ancestor_agg_key(db, "spend", tenant_id, ancestry_prefix, "all", since);
     if let Some(v) = ancestor_agg_f64_cache().get(&key) {
         return Ok(v);
     }
-    let pattern = format!("{}%", ancestry_prefix);
+    // The subtree: the group itself and every path below it, never a
+    // sibling whose name merely starts with the same text.
+    let pattern = ancestry_prefix;
     let row: Result<(Option<f64>,), _> = sqlx::query_as(
-        r#"SELECT COALESCE(SUM(estimated_cost), 0.0)
-           FROM usage_logs
-           WHERE tenant_id = $1 AND ancestry_path LIKE $2
-             AND resource_type = $3 AND created_at >= $4"#,
+        r#"SELECT (
+               (SELECT COALESCE(SUM(estimated_cost), 0.0)
+                  FROM usage_logs
+                 WHERE tenant_id = $1 AND (ancestry_path = $2 OR starts_with(ancestry_path, $2 || '/'))
+                   AND resource_type = 'llm' AND created_at >= $3)
+             + (SELECT COALESCE(SUM(pl.tool_cost_usd), 0)::float8
+                  FROM proxy_logs pl
+                  JOIN resource_groups rg
+                    ON rg.id = pl.resource_group_id AND rg.tenant_id = pl.tenant_id
+                 WHERE pl.tenant_id = $1 AND (rg.hierarchy_path = $2 OR starts_with(rg.hierarchy_path, $2 || '/'))
+                   AND pl."timestamp" >= $3 AND pl.tool_cost_usd > 0)
+           )::float8"#,
     )
     .bind(tenant_id)
-    .bind(&pattern)
-    .bind(resource_type)
+    .bind(pattern)
     .bind(since)
     .fetch_one(db)
     .await;
@@ -801,7 +845,7 @@ async fn count_requests_by_ancestry(
     db: &PgPool,
     tenant_id: &str,
     ancestry_prefix: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let key = ancestor_agg_key(
@@ -815,15 +859,17 @@ async fn count_requests_by_ancestry(
     if let Some(v) = ancestor_agg_i64_cache().get(&key) {
         return Ok(v);
     }
-    let pattern = format!("{}%", ancestry_prefix);
+    // The subtree: the group itself and every path below it, never a
+    // sibling whose name merely starts with the same text.
+    let pattern = ancestry_prefix;
     let row: Result<(Option<i64>,), _> = sqlx::query_as(
         r#"SELECT COUNT(*)
            FROM usage_logs
-           WHERE tenant_id = $1 AND ancestry_path LIKE $2
+           WHERE tenant_id = $1 AND (ancestry_path = $2 OR starts_with(ancestry_path, $2 || '/'))
              AND resource_type = $3 AND created_at >= $4"#,
     )
     .bind(tenant_id)
-    .bind(&pattern)
+    .bind(pattern)
     .bind(resource_type)
     .bind(since)
     .fetch_one(db)
@@ -980,9 +1026,11 @@ async fn collect_effective_llm_limits_uncached(
     model_id: &str,
 ) -> Result<Option<serde_json::Value>, sqlx::Error> {
     let effective = collect_effective_limits(db, group, "llm_global_limits").await?;
+    // The tenant-wide blob the model's quota and rate readers take too: one
+    // read per request (the memo), not one per reader.
     Ok(fold_tenant_limits(
         effective,
-        fetch_tenant_limits(db, "llm_model", model_id).await?,
+        llm_tenant_limits(db, model_id).await?,
         LimitFamily::Llm,
     ))
 }
@@ -1134,35 +1182,59 @@ fn merge_limit_value(
 // LLM governance collection
 // ---------------------------------------------------------------------------
 
-/// Collect the effective LLM governance for a group + model by walking the
-/// parent chain and applying governance-specific restrictive merge.
+/// The governance layers of a (group, model) that live in the database, in
+/// the order of [`collect_effective_llm_governance`]'s chain after the
+/// group's own group-wide column: the group's per-model row, the model's
+/// tenant-wide default, then each ancestor's group-wide column and per-model
+/// row.
 ///
-/// At each level we query `resource_group_llm_governance` for the specific
-/// model, so governance is now per-model-per-group rather than per-group.
-///
-/// `Err` when any layer cannot be read OR does not parse (fail closed):
-/// it used to read an unreachable database as "no governance" and skip a
-/// blob it could not parse, so temperature caps, tool rules and mandatory
-/// system-prompt fragments silently stopped applying.
-pub async fn collect_effective_llm_governance(
+/// Read once per request (the request memo, `middleware::request_memo`): one
+/// call resolves its governance for the bound of what the gateway injects
+/// into the prompt, for the request and for the response, and those three
+/// judge one snapshot. They used to read every layer three times, two round
+/// trips each, on the request path. A read error is never memoized, and a
+/// layer is memoized as read: one that does not parse still refuses every
+/// resolution (`collect_effective_llm_governance` parses after the memo).
+/// `Err` when a layer cannot be read (fail closed).
+async fn llm_governance_layers(
     db: &PgPool,
     group: &ResourceGroup,
     model_id: &str,
-) -> Result<Option<LlmGovernance>, sqlx::Error> {
+) -> Result<Vec<Option<serde_json::Value>>, sqlx::Error> {
+    // In the memo as one array of `[]` (no layer) or `[value]`: a stored JSON
+    // `null` stays a layer, as it is read.
+    let memo = memoized_limits(LimitsKind::Governance, &group.id, model_id, || async {
+        let layers = read_llm_governance_layers(db, group, model_id).await?;
+        Ok(Some(serde_json::Value::Array(
+            layers
+                .into_iter()
+                .map(|layer| serde_json::Value::Array(layer.into_iter().collect()))
+                .collect(),
+        )))
+    })
+    .await?;
+    let Some(serde_json::Value::Array(layers)) = memo else {
+        return Err(sqlx::Error::Protocol(
+            "the request memo holds no governance layers".into(),
+        ));
+    };
+    layers
+        .into_iter()
+        .map(|layer| match layer {
+            serde_json::Value::Array(mut one) if one.len() <= 1 => Ok(one.pop()),
+            _ => Err(sqlx::Error::Protocol(
+                "the request memo holds a malformed governance layer".into(),
+            )),
+        })
+        .collect()
+}
+
+async fn read_llm_governance_layers(
+    db: &PgPool,
+    group: &ResourceGroup,
+    model_id: &str,
+) -> Result<Vec<Option<serde_json::Value>>, sqlx::Error> {
     let mut chain: Vec<Option<serde_json::Value>> = Vec::new();
-
-    // Each group contributes TWO governance layers, both enforced (merged
-    // most-restrictive by `merge_governance`):
-    //   1. group-wide caps on the `resource_groups.llm_global_governance`
-    //      column (the admin "LLM Global Governance" form — applies to every
-    //      model in the group), and
-    //   2. an optional per-(group, model) override row in
-    //      `resource_group_llm_governance` (Models → <model> → Limits).
-    // Previously ONLY layer 2 was read, so group-wide caps an operator set in
-    // the UI (the common case) were silently never enforced.
-
-    // This group: group-wide column (already loaded on the struct) + per-model row.
-    chain.push(group.llm_global_governance.clone());
     let self_gov: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
         "SELECT governance FROM resource_group_llm_governance \
          WHERE resource_group_id = $1 AND llm_model_id = $2",
@@ -1219,6 +1291,39 @@ pub async fn collect_effective_llm_governance(
             None => break,
         }
     }
+
+    Ok(chain)
+}
+
+/// Collect the effective LLM governance for a group + model by walking the
+/// parent chain and applying governance-specific restrictive merge.
+///
+/// At each level we query `resource_group_llm_governance` for the specific
+/// model, so governance is now per-model-per-group rather than per-group.
+///
+/// `Err` when any layer cannot be read OR does not parse (fail closed):
+/// it used to read an unreachable database as "no governance" and skip a
+/// blob it could not parse, so temperature caps, tool rules and mandatory
+/// system-prompt fragments silently stopped applying.
+pub async fn collect_effective_llm_governance(
+    db: &PgPool,
+    group: &ResourceGroup,
+    model_id: &str,
+) -> Result<Option<LlmGovernance>, sqlx::Error> {
+    // Each group contributes TWO governance layers, both enforced (merged
+    // most-restrictive by `merge_governance`):
+    //   1. group-wide caps on the `resource_groups.llm_global_governance`
+    //      column (the admin "LLM Global Governance" form — applies to every
+    //      model in the group), and
+    //   2. an optional per-(group, model) override row in
+    //      `resource_group_llm_governance` (Models → <model> → Limits).
+    // Previously ONLY layer 2 was read, so group-wide caps an operator set in
+    // the UI (the common case) were silently never enforced.
+
+    // This group: group-wide column (already loaded on the struct), then the
+    // layers in the database.
+    let mut chain: Vec<Option<serde_json::Value>> = vec![group.llm_global_governance.clone()];
+    chain.extend(llm_governance_layers(db, group, model_id).await?);
 
     // Reverse so we merge root → ... → self
     chain.reverse();
@@ -1388,10 +1493,11 @@ fn media_unit(mode: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Enforce per-mode media quota (`daily_requests`, the mode's daily unit
-/// field — `daily_characters`, `daily_audio_seconds`, `daily_images`,
-/// `daily_video_seconds` — and `daily_budget_usd`). The monthly fields are
-/// not read. Returns `Some(reason)` to
+/// Enforce per-mode media quota: per day and per month, the requests
+/// (`daily_requests`, `monthly_requests`), the mode's billing units
+/// (`daily_characters` / `monthly_characters`, `daily_audio_seconds`,
+/// `daily_images`, `daily_video_seconds` and their monthly fields) and the
+/// dollars (`daily_budget_usd`, `monthly_budget_usd`). Returns `Some(reason)` to
 /// BLOCK, `None` to allow. `request_units` is this call's billing units
 /// (chars/images/seconds), `request_cost` its estimated cost.
 ///
@@ -1427,6 +1533,8 @@ pub struct MediaCharge<'a> {
 pub struct MediaReservation {
     /// `media:{mode}:grp:{group}`.
     pub scope: String,
+    /// The mode (`image_generation`, ...): whose limits and alerts.
+    pub mode: String,
     pub units: i64,
     pub cost_micros: i64,
 }
@@ -1437,9 +1545,9 @@ pub struct MediaReservation {
 /// consumed less than it reserved stays counted at its reservation, as a
 /// call that failed upstream does).
 ///
-/// The amounts go to the current day's counters. A call admitted before
-/// midnight UTC and answered after it books its top-up on the new day (its
-/// reservation stays on the old one).
+/// The amounts go to the current day's and month's counters. A call
+/// admitted before midnight UTC and answered after it books its top-up on
+/// the new day (its reservation stays on the old one).
 pub fn settle_media_call(
     usage_state: &Arc<UsageState>,
     reserved: &MediaReservation,
@@ -1464,10 +1572,39 @@ pub fn settle_media_call(
     tokio::spawn(async move {
         for (key, delta) in deltas {
             if delta > 0 {
-                us.settle_usage(&key, QuotaWindow::Day, delta).await;
+                for window in [QuotaWindow::Day, QuotaWindow::Month] {
+                    us.settle_usage(&key, window, delta).await;
+                }
             }
         }
     });
+}
+
+/// Why a media call was refused by its quota.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaQuotaRefusal {
+    pub message: String,
+    /// The quota cannot be checked (its counters or its configuration cannot
+    /// be read), as opposed to reached: answered `503`, not `429`.
+    pub unavailable: bool,
+}
+
+impl MediaQuotaRefusal {
+    /// The refusal's `limit_type`: what its status is decided by
+    /// (`limits::refusal_status`).
+    pub fn limit_type(&self) -> &'static str {
+        if self.unavailable {
+            limits::LIMITS_UNAVAILABLE
+        } else {
+            "media_quota"
+        }
+    }
+}
+
+impl std::fmt::Display for MediaQuotaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 pub async fn enforce_media_quota(
@@ -1476,7 +1613,7 @@ pub async fn enforce_media_quota(
     tenant_id: &str,
     group: &ResourceGroup,
     charge: &MediaCharge<'_>,
-) -> Result<Option<MediaReservation>, String> {
+) -> Result<Option<MediaReservation>, MediaQuotaRefusal> {
     let MediaCharge {
         mode,
         model_id,
@@ -1486,9 +1623,10 @@ pub async fn enforce_media_quota(
     use limits::{DimRefusal, Unit, usage_dim};
     let unavailable = |what: &str| {
         tracing::error!(mode, group_id = %group.id, what, "media quota unreadable; refusing (fail closed)");
-        Err(format!(
-            "media quota for {mode} cannot be checked right now"
-        ))
+        Err(MediaQuotaRefusal {
+            message: format!("media quota for {mode} cannot be checked right now"),
+            unavailable: true,
+        })
     };
     let limits = match collect_effective_media_limits_for_model(db, group, mode, model_id).await {
         Ok(Some(l)) => l,
@@ -1499,13 +1637,33 @@ pub async fn enforce_media_quota(
         return Ok(None);
     };
 
-    let daily_requests = limits.get("daily_requests").and_then(|v| v.as_i64());
-    let daily_units = limits.get(unit_field).and_then(|v| v.as_i64());
-    let daily_budget = limits
-        .get("daily_budget_usd")
-        .and_then(|v| v.as_f64())
-        .map(|usd| (usd * 1_000_000.0).round() as i64);
-    if daily_requests.is_none() && daily_units.is_none() && daily_budget.is_none() {
+    // The day's and the month's caps: requests, the mode's billing units
+    // and dollars.
+    let monthly_unit_field = unit_field.replacen("daily_", "monthly_", 1);
+    let caps = |prefix: &str, units: &str| {
+        (
+            limits
+                .get(format!("{prefix}_requests"))
+                .and_then(|v| v.as_i64()),
+            limits.get(units).and_then(|v| v.as_i64()),
+            limits
+                .get(format!("{prefix}_budget_usd"))
+                .and_then(|v| v.as_f64())
+                .map(|usd| (usd * 1_000_000.0).round() as i64),
+        )
+    };
+    let windows = [
+        (QuotaWindow::Day, "daily", caps("daily", unit_field)),
+        (
+            QuotaWindow::Month,
+            "monthly",
+            caps("monthly", &monthly_unit_field),
+        ),
+    ];
+    if windows
+        .iter()
+        .all(|(_, _, (r, u, c))| r.is_none() && u.is_none() && c.is_none())
+    {
         return Ok(None);
     }
 
@@ -1515,25 +1673,29 @@ pub async fn enforce_media_quota(
         format!("{scope}:units"),
         format!("{scope}:cost"),
     ];
-    // Seed a cold day from the ledger (proxy_logs carries the per-mode
+    // Seed a cold window from the ledger (proxy_logs carries the per-mode
     // billing-unit columns). `unit_col` is a fixed literal (no injection).
-    let mut cold = false;
-    for k in &keys {
-        match usage_state
-            .counter_value(&UsageState::usage_key(k, QuotaWindow::Day))
-            .await
-        {
-            Ok(0) => cold = true,
-            Ok(_) => {}
-            Err(e) => return unavailable(&e.to_string()),
+    let now = UtcDateTime::now();
+    let day_start = now.start_of_day();
+    let month_start = now.start_of_month();
+    for (window, since) in [
+        (QuotaWindow::Day, day_start),
+        (QuotaWindow::Month, month_start),
+    ] {
+        let mut cold = false;
+        for k in &keys {
+            match usage_state
+                .counter_value(&UsageState::usage_key(k, window))
+                .await
+            {
+                Ok(0) => cold = true,
+                Ok(_) => {}
+                Err(e) => return unavailable(&e.to_string()),
+            }
         }
-    }
-    if cold {
-        let today_start = Utc::now()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc();
+        if !cold {
+            continue;
+        }
         let sql = format!(
             "SELECT COUNT(*)::bigint AS reqs, \
                     COALESCE(SUM({unit_col}), 0)::bigint AS units, \
@@ -1542,10 +1704,11 @@ pub async fn enforce_media_quota(
              WHERE tenant_id = $1 AND resource_group_id = $2 \
                AND timestamp >= $3 AND {unit_col} IS NOT NULL"
         );
-        let used: Result<(i64, i64, f64), _> = sqlx::query_as(&sql)
+        // The text is built from constants only; every value is bound.
+        let used: Result<(i64, i64, f64), _> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(tenant_id)
             .bind(&group.id)
-            .bind(today_start)
+            .bind(since)
             .fetch_one(db)
             .await;
         let (r, u, c) = match used {
@@ -1553,63 +1716,59 @@ pub async fn enforce_media_quota(
             Err(e) => return unavailable(&e.to_string()),
         };
         for (k, v) in keys.iter().zip([r, u, (c * 1_000_000.0).round() as i64]) {
-            if v > 0 {
-                if let Err(e) = usage_state
-                    .seed_key_if_absent(
-                        &UsageState::usage_key(k, QuotaWindow::Day),
-                        v,
-                        QuotaWindow::Day.ttl_secs(),
-                    )
+            if v > 0
+                && let Err(e) = usage_state
+                    .seed_key_if_absent(&UsageState::usage_key(k, window), v, window.ttl_secs())
                     .await
-                {
-                    return unavailable(&e.to_string());
-                }
+            {
+                return unavailable(&e.to_string());
             }
         }
     }
 
-    let quota = |lt: &str, limit: i64, unit: Unit| DimRefusal::Quota {
+    let quota = |lt: String, limit: i64, unit: Unit| DimRefusal::Quota {
         owner_id: group.id.clone(),
         owner_name: group.name.clone(),
-        limit_type: lt.to_string(),
+        limit_type: lt,
         limit,
         unit,
     };
-    let dims = vec![
-        usage_dim(
+    let mut dims = Vec::with_capacity(6);
+    for (window, name, (requests, units, budget)) in windows {
+        dims.push(usage_dim(
             &keys[0],
-            QuotaWindow::Day,
-            daily_requests,
+            window,
+            requests,
             Measure::One,
             quota(
-                &format!("media_daily_requests:{mode}"),
-                daily_requests.unwrap_or(0),
+                format!("media_{name}_requests:{mode}"),
+                requests.unwrap_or(0),
                 Unit::Count,
             ),
-        ),
-        usage_dim(
+        ));
+        dims.push(usage_dim(
             &keys[1],
-            QuotaWindow::Day,
-            daily_units,
+            window,
+            units,
             Measure::InTokens,
             quota(
-                &format!("media_daily_units:{mode}"),
-                daily_units.unwrap_or(0),
+                format!("media_{name}_units:{mode}"),
+                units.unwrap_or(0),
                 Unit::Count,
             ),
-        ),
-        usage_dim(
+        ));
+        dims.push(usage_dim(
             &keys[2],
-            QuotaWindow::Day,
-            daily_budget,
+            window,
+            budget,
             Measure::CostMicros,
             quota(
-                &format!("media_daily_budget:{mode}"),
-                daily_budget.unwrap_or(0),
+                format!("media_{name}_budget:{mode}"),
+                budget.unwrap_or(0),
                 Unit::Micros,
             ),
-        ),
-    ];
+        ));
+    }
     // The call's units ride on the input measure; its cost on ONE output
     // unit priced at the whole cost, so the cost dimension refuses (below
     // the one-unit minimum) when the cost does not fit.
@@ -1622,17 +1781,22 @@ pub async fn enforce_media_quota(
         choices: 1,
         in_micros_per_token: 0.0,
         out_micros_per_token: cost_micros,
+        flat_micros: 0,
     };
     match limits::admit(usage_state, None, dims, shape).await {
         Ok(Ok(_)) => Ok(Some(MediaReservation {
             scope,
+            mode: mode.to_string(),
             units: request_units.max(0),
             cost_micros: cost_micros as i64,
         })),
-        Ok(Err(refused)) => Err(refused
-            .quota_result()
-            .message
-            .unwrap_or_else(|| format!("Media daily limit reached for {mode}"))),
+        Ok(Err(refused)) => Err(MediaQuotaRefusal {
+            message: refused
+                .quota_result()
+                .message
+                .unwrap_or_else(|| format!("Media limit reached for {mode}")),
+            unavailable: false,
+        }),
         Err(e) => unavailable(&e.to_string()),
     }
 }
@@ -1665,11 +1829,11 @@ fn make_blocked(
 ///
 /// Used to populate RFC 6585 §4 `Retry-After` on 429 responses.
 pub fn retry_after_seconds_for_limit_type(limit_type: Option<&str>) -> u64 {
-    retry_after_seconds_for_limit_type_at(limit_type, Utc::now())
+    retry_after_seconds_for_limit_type_at(limit_type, UtcDateTime::now())
 }
 
 /// Testable variant — `now` is injected so window boundaries are deterministic.
-pub fn retry_after_seconds_for_limit_type_at(limit_type: Option<&str>, now: DateTime<Utc>) -> u64 {
+pub fn retry_after_seconds_for_limit_type_at(limit_type: Option<&str>, now: UtcDateTime) -> u64 {
     let kind = match limit_type {
         Some(s) if s.starts_with("daily_") => "daily",
         Some(s) if s.starts_with("monthly_") => "monthly",
@@ -1677,26 +1841,19 @@ pub fn retry_after_seconds_for_limit_type_at(limit_type: Option<&str>, now: Date
     };
 
     let next_window = match kind {
-        "daily" => (now.date_naive() + chrono::Duration::days(1))
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc(),
+        "daily" => now.start_of_day() + brutor_time::days(1),
         "monthly" => {
             let (y, m) = if now.month() == 12 {
                 (now.year() + 1, 1)
             } else {
                 (now.year(), now.month() + 1)
             };
-            chrono::NaiveDate::from_ymd_opt(y, m, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
+            UtcDateTime::from_ymd_hms(y, m, 1, 0, 0, 0).unwrap()
         }
         _ => unreachable!(),
     };
 
-    let secs = (next_window - now).num_seconds();
+    let secs = (next_window - now).as_secs();
     if secs < 1 { 1 } else { secs as u64 }
 }
 
@@ -1790,15 +1947,9 @@ async fn enforce_ancestor_budgets(
         Err(e) => return Some(budget_unavailable("ancestor", &e)),
     };
 
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
     for ancestor in &chain {
         // The ancestor's OWN limits for this field (not effective/merged),
@@ -1809,8 +1960,8 @@ async fn enforce_ancestor_budgets(
             "skill_global_limits" => ancestor.skill.as_ref(),
             _ => None,
         };
-        if let (Some(limits), Some(ancestor_path)) = (own_limits, ancestor.path.as_deref()) {
-            if let Some(blocked) = check_ancestor_limits(
+        if let (Some(limits), Some(ancestor_path)) = (own_limits, ancestor.path.as_deref())
+            && let Some(blocked) = check_ancestor_limits(
                 db,
                 tenant_id,
                 &ancestor.id,
@@ -1822,9 +1973,8 @@ async fn enforce_ancestor_budgets(
                 month_start,
             )
             .await
-            {
-                return Some(blocked);
-            }
+        {
+            return Some(blocked);
         }
     }
 
@@ -1839,266 +1989,251 @@ async fn check_ancestor_limits(
     ancestor_path: &str,
     limits: &serde_json::Value,
     resource_type: &str,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
 ) -> Option<UsageEnforcementResult> {
     match resource_type {
         "llm" => {
             // Budget checks. A configured dollar budget always enforces
             // (the `hard_stop` opt-out was removed platform-wide).
             if let Some(budget) = limits.get("budget") {
-                if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64()) {
-                    if daily_budget > 0.0 {
-                        let agg_cost = sum_cost_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            today_start,
-                            resource_type,
-                        )
+                if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64())
+                    && daily_budget > 0.0
+                {
+                    let agg_cost = sum_spend_by_ancestry(db, tenant_id, ancestor_path, today_start)
                         .await
                         .or_over_limit();
-                        if agg_cost >= daily_budget {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "daily_budget_ancestor",
-                                &format!("${agg_cost:.2}"),
-                                &format!("${daily_budget:.2}"),
-                                format!(
-                                    "Ancestor group '{}' daily budget exhausted: ${:.2} / ${:.2} (aggregate across sub-groups)",
-                                    ancestor_name, agg_cost, daily_budget
-                                ),
-                            ));
-                        }
+                    if agg_cost >= daily_budget {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "daily_budget_ancestor",
+                            &format!("${agg_cost:.2}"),
+                            &format!("${daily_budget:.2}"),
+                            format!(
+                                "Ancestor group '{}' daily budget exhausted: ${:.2} / ${:.2} (aggregate across sub-groups)",
+                                ancestor_name, agg_cost, daily_budget
+                            ),
+                        ));
                     }
                 }
 
                 if let Some(monthly_budget) =
                     budget.get("monthly_limit_usd").and_then(|v| v.as_f64())
+                    && monthly_budget > 0.0
                 {
-                    if monthly_budget > 0.0 {
-                        let agg_cost = sum_cost_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            month_start,
-                            resource_type,
-                        )
+                    let agg_cost = sum_spend_by_ancestry(db, tenant_id, ancestor_path, month_start)
                         .await
                         .or_over_limit();
-                        if agg_cost >= monthly_budget {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "monthly_budget_ancestor",
-                                &format!("${agg_cost:.2}"),
-                                &format!("${monthly_budget:.2}"),
-                                format!(
-                                    "Ancestor group '{}' monthly budget exhausted: ${:.2} / ${:.2} (aggregate across sub-groups)",
-                                    ancestor_name, agg_cost, monthly_budget
-                                ),
-                            ));
-                        }
+                    if agg_cost >= monthly_budget {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "monthly_budget_ancestor",
+                            &format!("${agg_cost:.2}"),
+                            &format!("${monthly_budget:.2}"),
+                            format!(
+                                "Ancestor group '{}' monthly budget exhausted: ${:.2} / ${:.2} (aggregate across sub-groups)",
+                                ancestor_name, agg_cost, monthly_budget
+                            ),
+                        ));
                     }
                 }
             }
 
             // Token checks
             if let Some(tokens) = limits.get("tokens") {
-                if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64()) {
-                    if daily_limit > 0 {
-                        let agg_tokens = sum_tokens_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            today_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if agg_tokens >= daily_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "daily_tokens_ancestor",
-                                &agg_tokens.to_string(),
-                                &daily_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' daily token limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_tokens, daily_limit
-                                ),
-                            ));
-                        }
+                if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64())
+                    && daily_limit > 0
+                {
+                    let agg_tokens = sum_tokens_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        today_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if agg_tokens >= daily_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "daily_tokens_ancestor",
+                            &agg_tokens.to_string(),
+                            &daily_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' daily token limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_tokens, daily_limit
+                            ),
+                        ));
                     }
                 }
-                if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64()) {
-                    if monthly_limit > 0 {
-                        let agg_tokens = sum_tokens_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            month_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if agg_tokens >= monthly_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "monthly_tokens_ancestor",
-                                &agg_tokens.to_string(),
-                                &monthly_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' monthly token limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_tokens, monthly_limit
-                                ),
-                            ));
-                        }
+                if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64())
+                    && monthly_limit > 0
+                {
+                    let agg_tokens = sum_tokens_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        month_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if agg_tokens >= monthly_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "monthly_tokens_ancestor",
+                            &agg_tokens.to_string(),
+                            &monthly_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' monthly token limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_tokens, monthly_limit
+                            ),
+                        ));
                     }
                 }
             }
 
             // Request count checks
             if let Some(requests) = limits.get("requests") {
-                if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64()) {
-                    if daily_limit > 0 {
-                        let agg_count = count_requests_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            today_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if (agg_count + 1) > daily_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "daily_requests_ancestor",
-                                &agg_count.to_string(),
-                                &daily_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' daily request limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_count, daily_limit
-                                ),
-                            ));
-                        }
+                if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64())
+                    && daily_limit > 0
+                {
+                    let agg_count = count_requests_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        today_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if (agg_count + 1) > daily_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "daily_requests_ancestor",
+                            &agg_count.to_string(),
+                            &daily_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' daily request limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_count, daily_limit
+                            ),
+                        ));
                     }
                 }
                 if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64())
+                    && monthly_limit > 0
                 {
-                    if monthly_limit > 0 {
-                        let agg_count = count_requests_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            month_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if (agg_count + 1) > monthly_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "monthly_requests_ancestor",
-                                &agg_count.to_string(),
-                                &monthly_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' monthly request limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_count, monthly_limit
-                                ),
-                            ));
-                        }
+                    let agg_count = count_requests_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        month_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if (agg_count + 1) > monthly_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "monthly_requests_ancestor",
+                            &agg_count.to_string(),
+                            &monthly_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' monthly request limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_count, monthly_limit
+                            ),
+                        ));
                     }
                 }
             }
         }
         "mcp" => {
-            if let Some(freq) = limits.get("frequency") {
-                if let Some(daily_limit) = freq.get("max_calls_per_day").and_then(|v| v.as_i64()) {
-                    if daily_limit > 0 {
-                        let agg_count = count_requests_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            today_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if (agg_count + 1) > daily_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "daily_mcp_calls_ancestor",
-                                &agg_count.to_string(),
-                                &daily_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' daily MCP call limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_count, daily_limit
-                                ),
-                            ));
-                        }
-                    }
+            if let Some(freq) = limits.get("frequency")
+                && let Some(daily_limit) = freq.get("max_calls_per_day").and_then(|v| v.as_i64())
+                && daily_limit > 0
+            {
+                let agg_count = count_requests_by_ancestry(
+                    db,
+                    tenant_id,
+                    ancestor_path,
+                    today_start,
+                    resource_type,
+                )
+                .await
+                .or_over_limit();
+                if (agg_count + 1) > daily_limit {
+                    return Some(make_blocked(
+                        ancestor_id,
+                        ancestor_name,
+                        "daily_mcp_calls_ancestor",
+                        &agg_count.to_string(),
+                        &daily_limit.to_string(),
+                        format!(
+                            "Ancestor group '{}' daily MCP call limit exceeded: {} / {} (aggregate)",
+                            ancestor_name, agg_count, daily_limit
+                        ),
+                    ));
                 }
             }
         }
         "skill" => {
             if let Some(exec) = limits.get("execution") {
-                if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64()) {
-                    if daily_limit > 0 {
-                        let agg_count = count_requests_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            today_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if (agg_count + 1) > daily_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "daily_skill_ancestor",
-                                &agg_count.to_string(),
-                                &daily_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' daily skill limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_count, daily_limit
-                                ),
-                            ));
-                        }
+                if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64())
+                    && daily_limit > 0
+                {
+                    let agg_count = count_requests_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        today_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if (agg_count + 1) > daily_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "daily_skill_ancestor",
+                            &agg_count.to_string(),
+                            &daily_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' daily skill limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_count, daily_limit
+                            ),
+                        ));
                     }
                 }
-                if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64()) {
-                    if monthly_limit > 0 {
-                        let agg_count = count_requests_by_ancestry(
-                            db,
-                            tenant_id,
-                            ancestor_path,
-                            month_start,
-                            resource_type,
-                        )
-                        .await
-                        .or_over_limit();
-                        if (agg_count + 1) > monthly_limit {
-                            return Some(make_blocked(
-                                ancestor_id,
-                                ancestor_name,
-                                "monthly_skill_ancestor",
-                                &agg_count.to_string(),
-                                &monthly_limit.to_string(),
-                                format!(
-                                    "Ancestor group '{}' monthly skill limit exceeded: {} / {} (aggregate)",
-                                    ancestor_name, agg_count, monthly_limit
-                                ),
-                            ));
-                        }
+                if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64())
+                    && monthly_limit > 0
+                {
+                    let agg_count = count_requests_by_ancestry(
+                        db,
+                        tenant_id,
+                        ancestor_path,
+                        month_start,
+                        resource_type,
+                    )
+                    .await
+                    .or_over_limit();
+                    if (agg_count + 1) > monthly_limit {
+                        return Some(make_blocked(
+                            ancestor_id,
+                            ancestor_name,
+                            "monthly_skill_ancestor",
+                            &agg_count.to_string(),
+                            &monthly_limit.to_string(),
+                            format!(
+                                "Ancestor group '{}' monthly skill limit exceeded: {} / {} (aggregate)",
+                                ancestor_name, agg_count, monthly_limit
+                            ),
+                        ));
                     }
                 }
             }
@@ -2194,179 +2329,173 @@ fn evaluate_llm_quota(
     // former `hard_stop` opt-out was removed platform-wide: token and request
     // caps always blocked, so a spend cap that silently didn't was a footgun.
     if let Some(budget) = limits.get("budget") {
-        if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64()) {
-            if daily_budget > 0.0 {
-                let daily_cost = snap.daily_cost;
-                let util = (daily_cost / daily_budget) * 100.0;
-                if util >= 100.0 {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "daily_budget",
-                        &format!("${daily_cost:.2}"),
-                        &format!("${daily_budget:.2}"),
-                        format!("Daily budget exhausted: ${daily_cost:.2} / ${daily_budget:.2}"),
-                    );
-                }
-                let warn_pct = budget
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!(
-                            "Daily budget at {util:.0}%: ${daily_cost:.2} / ${daily_budget:.2}"
-                        ),
-                    ));
-                }
+        if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64())
+            && daily_budget > 0.0
+        {
+            let daily_cost = snap.daily_cost;
+            let util = (daily_cost / daily_budget) * 100.0;
+            if util >= 100.0 {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "daily_budget",
+                    &format!("${daily_cost:.2}"),
+                    &format!("${daily_budget:.2}"),
+                    format!("Daily budget exhausted: ${daily_cost:.2} / ${daily_budget:.2}"),
+                );
+            }
+            let warn_pct = budget
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Daily budget at {util:.0}%: ${daily_cost:.2} / ${daily_budget:.2}"),
+                ));
             }
         }
 
-        if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64()) {
-            if monthly_budget > 0.0 {
-                let monthly_cost = snap.monthly_cost;
-                let util = (monthly_cost / monthly_budget) * 100.0;
-                if util >= 100.0 {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "monthly_budget",
-                        &format!("${monthly_cost:.2}"),
-                        &format!("${monthly_budget:.2}"),
-                        format!(
-                            "Monthly budget exhausted: ${monthly_cost:.2} / ${monthly_budget:.2}"
-                        ),
-                    );
-                }
-                let warn_pct = budget
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!("Monthly budget at {util:.0}%: ${monthly_cost:.2} / ${monthly_budget:.2}"),
-                    ));
-                }
+        if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64())
+            && monthly_budget > 0.0
+        {
+            let monthly_cost = snap.monthly_cost;
+            let util = (monthly_cost / monthly_budget) * 100.0;
+            if util >= 100.0 {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "monthly_budget",
+                    &format!("${monthly_cost:.2}"),
+                    &format!("${monthly_budget:.2}"),
+                    format!("Monthly budget exhausted: ${monthly_cost:.2} / ${monthly_budget:.2}"),
+                );
+            }
+            let warn_pct = budget
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(90.0);
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!(
+                        "Monthly budget at {util:.0}%: ${monthly_cost:.2} / ${monthly_budget:.2}"
+                    ),
+                ));
             }
         }
     }
 
     // ---- Token limits (limits.tokens) ----
     if let Some(tokens) = limits.get("tokens") {
-        if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_tokens = snap.daily_tokens;
-                if daily_tokens >= daily_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "daily_tokens",
-                        &daily_tokens.to_string(),
-                        &daily_limit.to_string(),
-                        format!("Daily token limit exceeded: {daily_tokens} / {daily_limit}"),
-                    );
-                }
-                let warn_pct = tokens
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(85.0);
-                let util = (daily_tokens as f64 / daily_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!("Daily tokens at {util:.0}%: {daily_tokens} / {daily_limit}"),
-                    ));
-                }
+        if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_tokens = snap.daily_tokens;
+            if daily_tokens >= daily_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "daily_tokens",
+                    &daily_tokens.to_string(),
+                    &daily_limit.to_string(),
+                    format!("Daily token limit exceeded: {daily_tokens} / {daily_limit}"),
+                );
+            }
+            let warn_pct = tokens
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(85.0);
+            let util = (daily_tokens as f64 / daily_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Daily tokens at {util:.0}%: {daily_tokens} / {daily_limit}"),
+                ));
             }
         }
 
-        if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_tokens = snap.monthly_tokens;
-                if monthly_tokens >= monthly_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "monthly_tokens",
-                        &monthly_tokens.to_string(),
-                        &monthly_limit.to_string(),
-                        format!("Monthly token limit exceeded: {monthly_tokens} / {monthly_limit}"),
-                    );
-                }
-                let warn_pct = tokens
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                let util = (monthly_tokens as f64 / monthly_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!("Monthly tokens at {util:.0}%: {monthly_tokens} / {monthly_limit}"),
-                    ));
-                }
+        if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_tokens = snap.monthly_tokens;
+            if monthly_tokens >= monthly_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "monthly_tokens",
+                    &monthly_tokens.to_string(),
+                    &monthly_limit.to_string(),
+                    format!("Monthly token limit exceeded: {monthly_tokens} / {monthly_limit}"),
+                );
+            }
+            let warn_pct = tokens
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(90.0);
+            let util = (monthly_tokens as f64 / monthly_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Monthly tokens at {util:.0}%: {monthly_tokens} / {monthly_limit}"),
+                ));
             }
         }
     }
 
     // ---- Request count limits (limits.requests) ----
     if let Some(requests) = limits.get("requests") {
-        if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_count = snap.daily_requests;
-                if (daily_count + 1) > daily_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "daily_requests",
-                        &daily_count.to_string(),
-                        &daily_limit.to_string(),
-                        format!("Daily request limit exceeded: {daily_count} / {daily_limit}"),
-                    );
-                }
-                let warn_pct = requests
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                let util = (daily_count as f64 / daily_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!("Daily requests at {util:.0}%: {daily_count} / {daily_limit}"),
-                    ));
-                }
+        if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_count = snap.daily_requests;
+            if (daily_count + 1) > daily_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "daily_requests",
+                    &daily_count.to_string(),
+                    &daily_limit.to_string(),
+                    format!("Daily request limit exceeded: {daily_count} / {daily_limit}"),
+                );
+            }
+            let warn_pct = requests
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            let util = (daily_count as f64 / daily_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Daily requests at {util:.0}%: {daily_count} / {daily_limit}"),
+                ));
             }
         }
 
-        if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_count = snap.monthly_requests;
-                if (monthly_count + 1) > monthly_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "monthly_requests",
-                        &monthly_count.to_string(),
-                        &monthly_limit.to_string(),
-                        format!(
-                            "Monthly request limit exceeded: {monthly_count} / {monthly_limit}"
-                        ),
-                    );
-                }
-                let warn_pct = requests
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(85.0);
-                let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!(
-                            "Monthly requests at {util:.0}%: {monthly_count} / {monthly_limit}"
-                        ),
-                    ));
-                }
+        if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_count = snap.monthly_requests;
+            if (monthly_count + 1) > monthly_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "monthly_requests",
+                    &monthly_count.to_string(),
+                    &monthly_limit.to_string(),
+                    format!("Monthly request limit exceeded: {monthly_count} / {monthly_limit}"),
+                );
+            }
+            let warn_pct = requests
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(85.0);
+            let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Monthly requests at {util:.0}%: {monthly_count} / {monthly_limit}"),
+                ));
             }
         }
     }
@@ -2374,110 +2503,106 @@ fn evaluate_llm_quota(
     // ---- Per-model limits (effective = restrictive_merge(global, per_model)) ----
     if let Some(effective_pm) = effective_pm {
         if let Some(budget) = effective_pm.get("budget") {
-            if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64()) {
-                if daily_budget > 0.0 {
-                    let cost = snap.pm_daily_cost;
-                    if cost >= daily_budget {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_daily_budget",
-                            &format!("${cost:.2}"),
-                            &format!("${daily_budget:.2}"),
-                            format!(
-                                "Per-model daily budget exhausted: ${cost:.2} / ${daily_budget:.2}"
-                            ),
-                        );
-                    }
+            if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64())
+                && daily_budget > 0.0
+            {
+                let cost = snap.pm_daily_cost;
+                if cost >= daily_budget {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_daily_budget",
+                        &format!("${cost:.2}"),
+                        &format!("${daily_budget:.2}"),
+                        format!(
+                            "Per-model daily budget exhausted: ${cost:.2} / ${daily_budget:.2}"
+                        ),
+                    );
                 }
             }
-            if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64()) {
-                if monthly_budget > 0.0 {
-                    let cost = snap.pm_monthly_cost;
-                    if cost >= monthly_budget {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_monthly_budget",
-                            &format!("${cost:.2}"),
-                            &format!("${monthly_budget:.2}"),
-                            format!(
-                                "Per-model monthly budget exhausted: ${cost:.2} / ${monthly_budget:.2}"
-                            ),
-                        );
-                    }
+            if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64())
+                && monthly_budget > 0.0
+            {
+                let cost = snap.pm_monthly_cost;
+                if cost >= monthly_budget {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_monthly_budget",
+                        &format!("${cost:.2}"),
+                        &format!("${monthly_budget:.2}"),
+                        format!(
+                            "Per-model monthly budget exhausted: ${cost:.2} / ${monthly_budget:.2}"
+                        ),
+                    );
                 }
             }
         }
 
         if let Some(tokens) = effective_pm.get("tokens") {
-            if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64()) {
-                if daily_limit > 0 {
-                    let used = snap.pm_daily_tokens;
-                    if used >= daily_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_daily_tokens",
-                            &used.to_string(),
-                            &daily_limit.to_string(),
-                            format!("Per-model daily token limit exceeded: {used} / {daily_limit}"),
-                        );
-                    }
+            if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64())
+                && daily_limit > 0
+            {
+                let used = snap.pm_daily_tokens;
+                if used >= daily_limit {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_daily_tokens",
+                        &used.to_string(),
+                        &daily_limit.to_string(),
+                        format!("Per-model daily token limit exceeded: {used} / {daily_limit}"),
+                    );
                 }
             }
-            if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64()) {
-                if monthly_limit > 0 {
-                    let used = snap.pm_monthly_tokens;
-                    if used >= monthly_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_monthly_tokens",
-                            &used.to_string(),
-                            &monthly_limit.to_string(),
-                            format!(
-                                "Per-model monthly token limit exceeded: {used} / {monthly_limit}"
-                            ),
-                        );
-                    }
+            if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64())
+                && monthly_limit > 0
+            {
+                let used = snap.pm_monthly_tokens;
+                if used >= monthly_limit {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_monthly_tokens",
+                        &used.to_string(),
+                        &monthly_limit.to_string(),
+                        format!("Per-model monthly token limit exceeded: {used} / {monthly_limit}"),
+                    );
                 }
             }
         }
 
         if let Some(requests) = effective_pm.get("requests") {
-            if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64()) {
-                if daily_limit > 0 {
-                    let count = snap.pm_daily_requests;
-                    if (count + 1) > daily_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_daily_requests",
-                            &count.to_string(),
-                            &daily_limit.to_string(),
-                            format!(
-                                "Per-model daily request limit exceeded: {count} / {daily_limit}"
-                            ),
-                        );
-                    }
+            if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64())
+                && daily_limit > 0
+            {
+                let count = snap.pm_daily_requests;
+                if (count + 1) > daily_limit {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_daily_requests",
+                        &count.to_string(),
+                        &daily_limit.to_string(),
+                        format!("Per-model daily request limit exceeded: {count} / {daily_limit}"),
+                    );
                 }
             }
-            if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64()) {
-                if monthly_limit > 0 {
-                    let count = snap.pm_monthly_requests;
-                    if (count + 1) > monthly_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_model_monthly_requests",
-                            &count.to_string(),
-                            &monthly_limit.to_string(),
-                            format!(
-                                "Per-model monthly request limit exceeded: {count} / {monthly_limit}"
-                            ),
-                        );
-                    }
+            if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64())
+                && monthly_limit > 0
+            {
+                let count = snap.pm_monthly_requests;
+                if (count + 1) > monthly_limit {
+                    return make_blocked(
+                        group_id,
+                        group_name,
+                        "per_model_monthly_requests",
+                        &count.to_string(),
+                        &monthly_limit.to_string(),
+                        format!(
+                            "Per-model monthly request limit exceeded: {count} / {monthly_limit}"
+                        ),
+                    );
                 }
             }
         }
@@ -2491,7 +2616,6 @@ fn evaluate_llm_quota(
 /// function's lazy query pattern on the allow path (an unconfigured dimension
 /// is never summed). This is the SUM/COUNT-over-`usage_logs` implementation the
 /// reserve/commit refactor will swap for O(1) Redis counter reads.
-#[allow(clippy::too_many_arguments)]
 /// Read an i64 counter when `counters` is enabled, falling back to the ledger
 /// `fallback` SUM/COUNT future on a Redis miss/outage (the future is lazy —
 /// only awaited on fallback, so the SUM query isn't run in counter mode).
@@ -2501,10 +2625,10 @@ async fn counter_or_sum_i64<F: std::future::Future<Output = Result<i64, sqlx::Er
     window: QuotaWindow,
     fallback: F,
 ) -> i64 {
-    if let Some(us) = counters {
-        if let Some(v) = us.try_read_usage(counter_key, window).await {
-            return v;
-        }
+    if let Some(us) = counters
+        && let Some(v) = us.try_read_usage(counter_key, window).await
+    {
+        return v;
     }
     // A request deciding on itself: fail closed (see `OrOverLimit`).
     fallback.await.or_over_limit()
@@ -2518,10 +2642,10 @@ async fn counter_or_sum_cost<F: std::future::Future<Output = Result<f64, sqlx::E
     window: QuotaWindow,
     fallback: F,
 ) -> f64 {
-    if let Some(us) = counters {
-        if let Some(micros) = us.try_read_usage(counter_key, window).await {
-            return micros as f64 / 1_000_000.0;
-        }
+    if let Some(us) = counters
+        && let Some(micros) = us.try_read_usage(counter_key, window).await
+    {
+        return micros as f64 / 1_000_000.0;
     }
     // A request deciding on itself: fail closed (see `OrOverLimit`).
     fallback.await.or_over_limit()
@@ -2541,8 +2665,8 @@ async fn build_llm_snapshot(
     limits: &serde_json::Value,
     effective_pm: Option<&serde_json::Value>,
     model_id: Option<&str>,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
     counters: Option<&UsageState>,
 ) -> LlmUsageSnapshot {
     let mut snap = LlmUsageSnapshot::default();
@@ -2561,7 +2685,7 @@ async fn build_llm_snapshot(
                 counters,
                 &g_cost,
                 QuotaWindow::Day,
-                sum_cost(db, tenant_id, group_id, today_start, "llm"),
+                sum_spend(db, tenant_id, group_id, today_start),
             )
             .await;
         }
@@ -2570,7 +2694,7 @@ async fn build_llm_snapshot(
                 counters,
                 &g_cost,
                 QuotaWindow::Month,
-                sum_cost(db, tenant_id, group_id, month_start, "llm"),
+                sum_spend(db, tenant_id, group_id, month_start),
             )
             .await;
         }
@@ -2699,7 +2823,7 @@ async fn sum_tokens_tenant_model(
     db: &PgPool,
     tenant_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (Option<i64>,) = sqlx::query_as(
@@ -2719,7 +2843,7 @@ async fn sum_cost_tenant_model(
     db: &PgPool,
     tenant_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<f64, sqlx::Error> {
     let row: (Option<f64>,) = sqlx::query_as(
@@ -2739,7 +2863,7 @@ async fn count_requests_tenant_model(
     db: &PgPool,
     tenant_id: &str,
     model_id: &str,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
     resource_type: &str,
 ) -> Result<i64, sqlx::Error> {
     let row: (i64,) = sqlx::query_as(
@@ -2759,8 +2883,8 @@ async fn build_llm_tenant_snapshot(
     db: &PgPool,
     tenant_id: &str,
     model_id: &str,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
 ) -> LlmUsageSnapshot {
     LlmUsageSnapshot {
         daily_cost: sum_cost_tenant_model(db, tenant_id, model_id, today_start, "llm")
@@ -2807,8 +2931,8 @@ async fn enforce_llm_tenant_quota(
     tenant_id: &str,
     model_id: &str,
     limits: Option<&serde_json::Value>,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
 ) -> Option<UsageEnforcementResult> {
     let limits = limits?.clone();
     let snap = build_llm_tenant_snapshot(db, tenant_id, model_id, today_start, month_start).await;
@@ -2856,15 +2980,9 @@ pub async fn enforce_llm_quota(
 
     let mut result = UsageEnforcementResult::allowed();
     if let Some(limits) = effective.as_ref() {
-        let now = Utc::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-        let month_start = now
-            .with_day(1)
-            .unwrap()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc();
+        let now = UtcDateTime::now();
+        let today_start = now.start_of_day();
+        let month_start = now.start_of_month();
 
         // Per-model effective limits = restrictive_merge(group effective, per-model).
         // Only present when a model is in play AND it has its own limits row.
@@ -2935,6 +3053,38 @@ pub async fn enforce_llm_quota(
     }
 
     result
+}
+
+/// The usage-warning headers of a model call's quotas, from the quota
+/// snapshot: never a refusal. A model call's quotas and budgets are
+/// dimensions of its one admission (`llm_preflight`, [`llm_quota_dims`]),
+/// reserved against its worst case: a cap the snapshot reads as reached is
+/// refused there, in the same names, by the call that does not fit, and
+/// never by a read of a counter compared before the reservation (a read
+/// that two calls arriving together both pass, or one that refuses a call
+/// that would still fit). A snapshot that cannot be read warns nothing; the
+/// admission's own read of the same limits fails closed.
+pub async fn llm_quota_warnings(
+    db: &PgPool,
+    tenant_id: &str,
+    group: &ResourceGroup,
+    model_id: &str,
+    counters: &UsageState,
+) -> UsageEnforcementResult {
+    let snapshot = enforce_llm_quota(
+        db,
+        tenant_id,
+        Some(group),
+        Some(model_id),
+        Some(counters),
+        None,
+    )
+    .await;
+    if snapshot.blocked {
+        UsageEnforcementResult::allowed()
+    } else {
+        snapshot
+    }
 }
 
 /// The group's effective limits narrowed by its per-model assignment row.
@@ -3059,6 +3209,28 @@ pub async fn llm_quota_dims(
         );
     }
     Ok(dims)
+}
+
+/// The dollar-budget dimensions a priced call (a tool call, resource read,
+/// prompt, skill invocation or A2A task) is admitted against: the cost
+/// family of [`llm_quota_dims`] without a model. A group's dollar spend is
+/// its model spend and the charge of its priced calls, so its daily and
+/// monthly budgets (limited where configured, always accounted), every
+/// budgeted ancestor's subtree budget and its own subtree's account all
+/// reserve the call's declared price in the call's one admission
+/// (`run_controls::admit_step`), and settle with it.
+///
+/// `Err` when any limit cannot be read: the caller refuses (fail closed).
+pub async fn spend_dims(
+    db: &PgPool,
+    tenant_id: &str,
+    group: &ResourceGroup,
+) -> Result<Vec<limits::LimitDim>, sqlx::Error> {
+    Ok(llm_quota_dims(db, tenant_id, group, None)
+        .await?
+        .into_iter()
+        .filter(|d| d.dim.measure == Measure::CostMicros)
+        .collect())
 }
 
 /// The counter deltas of one LLM usage event that held no admission (a
@@ -3666,6 +3838,16 @@ pub async fn admit_mcp_rate_limits(
     admit_rate(usage_state, hold, dims).await
 }
 
+/// Admit an MCP call's concurrency slots alone (a call no frequency limit
+/// applies to: not a `tools/call`, or no group), under `hold`.
+pub async fn admit_mcp_slots(
+    usage_state: &UsageState,
+    slots: Vec<limits::LimitDim>,
+    hold: Option<&mut limits::PendingHold>,
+) -> Option<McpRateLimitBlock> {
+    admit_rate(usage_state, hold, slots).await
+}
+
 /// The A2A dimensions of one group: the optional `frequency` block (in the
 /// MCP/LLM shape) and the `invocations` daily/monthly COUNT caps.
 ///
@@ -4047,76 +4229,124 @@ impl Drop for SlotClaim {
     }
 }
 
-/// Acquire concurrency slots at every applicable LLM scope. `Ok(guard)` on
-/// success — the guard releases on drop. `Err(block)` when any scope is full
-/// (429), or when the caps cannot be read or the slots reached (fail closed).
+/// The in-flight slots of one model, across every gateway instance
+/// (`llm_model.max_concurrent_requests`).
+pub fn model_slot_key(tenant_id: &str, model_id: &str) -> String {
+    format!("brutor:llm_slot:llm:m:{tenant_id}:{model_id}")
+}
+
+/// The scope of a call refused for want of one of its model's own slots.
+pub const MODEL_TOTAL_SCOPE: &str = "model-total";
+
+/// The model an LLM call is sent to, as its concurrency slots see it.
+#[derive(Debug, Clone, Copy)]
+pub struct LlmSlotTarget<'a> {
+    pub tenant_id: &'a str,
+    pub model_id: &'a str,
+    /// The model's own allowance (`max_concurrent_requests`): `None` or
+    /// non-positive is unlimited.
+    pub max_concurrent_requests: Option<i32>,
+    /// The routing group the model was selected from, if any.
+    pub routed_via_group_id: Option<&'a str>,
+}
+
+impl<'a> LlmSlotTarget<'a> {
+    pub fn of(model: &'a crate::models::db::LlmModel) -> Self {
+        Self {
+            tenant_id: &model.tenant_id,
+            model_id: &model.id,
+            max_concurrent_requests: model.max_concurrent_requests,
+            routed_via_group_id: model.routed_via_group_id.as_deref(),
+        }
+    }
+}
+
+/// The model's own concurrency allowance (`max` requests to the model in
+/// flight at once, whichever gateway instance serves them) as an in-flight
+/// slot: admitted together with the call's other concurrency slots, on the
+/// shared counters. A changed value applies to the next call; the calls in
+/// flight keep their slots until they end. `None` when unlimited.
+pub fn model_slot_dim(
+    tenant_id: &str,
+    model_id: &str,
+    max: Option<i32>,
+) -> Option<limits::LimitDim> {
+    use limits::{DimRefusal, LimitDim, RateRetry};
+    let max = max.filter(|m| *m > 0)?;
+    Some(LimitDim {
+        dim: Dim::slot(model_slot_key(tenant_id, model_id), i64::from(max)),
+        refusal: DimRefusal::Rate {
+            scope: MODEL_TOTAL_SCOPE,
+            limit_type: "concurrency",
+            what: format!(
+                "LLM concurrency limit reached at {MODEL_TOTAL_SCOPE} scope ({max} simultaneous \
+                 requests to this model)"
+            ),
+            retry: RateRetry::Bucket {
+                cooldown_secs: None,
+            },
+        },
+    })
+}
+
+/// Acquire concurrency slots at every applicable LLM scope: the model's own
+/// allowance, and with a group the group, per-model, tenant-wide and
+/// routing-group caps, in ONE admission. `Ok(guard)` on success: the guard
+/// releases on drop. `Err(block)` when any scope is full (429; scope
+/// [`MODEL_TOTAL_SCOPE`] for the model's own allowance), or when the caps
+/// cannot be read or the slots reached (fail closed).
 pub async fn acquire_llm_concurrency(
     usage_state: &Arc<UsageState>,
     db: &PgPool,
-    group: &ResourceGroup,
-    model_id: &str,
-    routed_via_group_id: Option<&str>,
+    group: Option<&ResourceGroup>,
+    target: LlmSlotTarget<'_>,
 ) -> Result<LlmConcurrencyGuard, McpRateLimitBlock> {
     use limits::{DimRefusal, LimitDim, RateRetry};
-    let read = async {
-        let group_limits = collect_effective_llm_limits(db, group, model_id).await?;
-        let per_model = fetch_per_model_limits(db, &group.id, model_id).await?;
-        let tenant = llm_tenant_limits(db, model_id).await?;
-        let routing = match routed_via_group_id {
-            Some(rg) => fetch_routing_group_max_parallel(db, &group.tenant_id, rg)
-                .await?
-                .map(|max| (rg.to_string(), max)),
-            None => None,
+    let model_id = target.model_id;
+    let mut dims: Vec<LimitDim> = Vec::new();
+    if let Some(g) = group {
+        let read = async {
+            let group_limits = collect_effective_llm_limits(db, g, model_id).await?;
+            let per_model = fetch_per_model_limits(db, &g.id, model_id).await?;
+            let tenant = llm_tenant_limits(db, model_id).await?;
+            let routing = match target.routed_via_group_id {
+                Some(rg) => fetch_routing_group_max_parallel(db, &g.tenant_id, rg)
+                    .await?
+                    .map(|max| (rg.to_string(), max)),
+                None => None,
+            };
+            Ok::<_, sqlx::Error>((group_limits, per_model, tenant, routing))
         };
-        Ok::<_, sqlx::Error>((group_limits, per_model, tenant, routing))
-    };
-    let (group_limits, per_model, tenant, routing) = match read.await {
-        Ok(v) => v,
-        Err(e) => return Err(limits::config_unavailable_block(&e)),
-    };
-    let gid = &group.id;
-    let mut scopes: Vec<(&'static str, String, i64)> = Vec::new();
-    for (scope, key, src) in [
-        ("group", format!("llm:g:{gid}"), group_limits.as_ref()),
-        (
-            "model",
-            format!("llm:gm:{gid}:{model_id}"),
-            per_model.as_ref(),
-        ),
-        (
-            "tenant",
-            format!("llm:t:{}:m:{model_id}", group.tenant_id),
-            tenant.as_ref(),
-        ),
-    ] {
-        if let Some(max) = llm_concurrency_at(&src.cloned(), &["concurrency"]).max_concurrent {
-            scopes.push((scope, key, max));
+        let (group_limits, per_model, tenant, routing) = match read.await {
+            Ok(v) => v,
+            Err(e) => return Err(limits::config_unavailable_block(&e)),
+        };
+        let gid = &g.id;
+        let mut scopes: Vec<(&'static str, String, i64)> = Vec::new();
+        for (scope, key, src) in [
+            ("group", format!("llm:g:{gid}"), group_limits.as_ref()),
+            (
+                "model",
+                format!("llm:gm:{gid}:{model_id}"),
+                per_model.as_ref(),
+            ),
+            (
+                "tenant",
+                format!("llm:t:{}:m:{model_id}", g.tenant_id),
+                tenant.as_ref(),
+            ),
+        ] {
+            if let Some(max) = llm_concurrency_at(&src.cloned(), &["concurrency"]).max_concurrent {
+                scopes.push((scope, key, max));
+            }
         }
-    }
-    // A routing group's `max_parallel_requests` caps requests in flight
-    // THROUGH the group; the model carries `routed_via_group_id` when it was
-    // selected from one.
-    if let Some((rg, max)) = routing.filter(|(_, m)| *m > 0) {
-        scopes.push(("routing_group", format!("llm:rg:{rg}"), max as i64));
-    }
-    // One request is one in-flight call at every scope: a slot an outer
-    // layer of this request already holds is not taken again.
-    let (claim, fresh) = SlotClaim::take(
-        scopes
-            .iter()
-            .map(|(_, key, _)| format!("brutor:llm_slot:{key}"))
-            .collect(),
-    );
-    scopes.retain(|(_, key, _)| fresh.contains(&format!("brutor:llm_slot:{key}")));
-    if scopes.is_empty() {
-        return Ok(LlmConcurrencyGuard {
-            _hold: None,
-            _claim: claim,
-        });
-    }
-    let dims: Vec<LimitDim> = scopes
-        .into_iter()
-        .map(|(scope, key, max)| LimitDim {
+        // A routing group's `max_parallel_requests` caps requests in flight
+        // THROUGH the group; the model carries `routed_via_group_id` when it
+        // was selected from one.
+        if let Some((rg, max)) = routing.filter(|(_, m)| *m > 0) {
+            scopes.push(("routing_group", format!("llm:rg:{rg}"), max as i64));
+        }
+        dims.extend(scopes.into_iter().map(|(scope, key, max)| LimitDim {
             dim: Dim::slot(format!("brutor:llm_slot:{key}"), max),
             refusal: DimRefusal::Rate {
                 scope,
@@ -4126,10 +4356,26 @@ pub async fn acquire_llm_concurrency(
                     cooldown_secs: None,
                 },
             },
-        })
-        .collect();
+        }));
+    }
+    dims.extend(model_slot_dim(
+        target.tenant_id,
+        model_id,
+        target.max_concurrent_requests,
+    ));
+    // One request is one in-flight call at every scope: a slot an outer
+    // layer of this request already holds is not taken again.
+    let (claim, fresh) =
+        SlotClaim::take(dims.iter().map(|d| d.dim.kind.key().to_string()).collect());
+    dims.retain(|d| fresh.contains(&d.dim.kind.key().to_string()));
+    if dims.is_empty() {
+        return Ok(LlmConcurrencyGuard {
+            _hold: None,
+            _claim: claim,
+        });
+    }
     // Unique per acquisition: two layers of one request each hold their own.
-    let hold_id = limits::HoldId::new(&group.tenant_id, "llm-slot");
+    let hold_id = limits::HoldId::new(target.tenant_id, "llm-slot");
     match limits::admit(usage_state, Some(&hold_id), dims, Shape::count()).await {
         Ok(Ok(admitted)) => Ok(LlmConcurrencyGuard {
             _hold: admitted.hold.map(|h| usage_state.adopt_hold(h)),
@@ -4201,101 +4447,97 @@ fn evaluate_skill_quota(
     let mut result = UsageEnforcementResult::allowed();
 
     if let Some(exec) = limits.get("execution") {
-        if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_count = snap.daily_exec;
-                if (daily_count + 1) > daily_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "daily_skill_executions",
-                        &daily_count.to_string(),
-                        &daily_limit.to_string(),
-                        format!(
-                            "Daily skill execution limit exceeded: {daily_count} / {daily_limit}"
-                        ),
-                    );
-                }
-                let warn_pct = exec
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                let util = (daily_count as f64 / daily_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!(
-                            "Daily skill executions at {util:.0}%: {daily_count} / {daily_limit}"
-                        ),
-                    ));
-                }
+        if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_count = snap.daily_exec;
+            if (daily_count + 1) > daily_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "daily_skill_executions",
+                    &daily_count.to_string(),
+                    &daily_limit.to_string(),
+                    format!("Daily skill execution limit exceeded: {daily_count} / {daily_limit}"),
+                );
+            }
+            let warn_pct = exec
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            let util = (daily_count as f64 / daily_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!("Daily skill executions at {util:.0}%: {daily_count} / {daily_limit}"),
+                ));
             }
         }
-        if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_count = snap.monthly_exec;
-                if (monthly_count + 1) > monthly_limit {
-                    return make_blocked(
-                        group_id,
-                        group_name,
-                        "monthly_skill_executions",
-                        &monthly_count.to_string(),
-                        &monthly_limit.to_string(),
-                        format!(
-                            "Monthly skill execution limit exceeded: {monthly_count} / {monthly_limit}"
-                        ),
-                    );
-                }
-                let warn_pct = exec
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
-                if util >= warn_pct {
-                    result.warning_headers.push((
-                        "X-Usage-Warning".into(),
-                        format!("Monthly skill executions at {util:.0}%: {monthly_count} / {monthly_limit}"),
-                    ));
-                }
+        if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_count = snap.monthly_exec;
+            if (monthly_count + 1) > monthly_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "monthly_skill_executions",
+                    &monthly_count.to_string(),
+                    &monthly_limit.to_string(),
+                    format!(
+                        "Monthly skill execution limit exceeded: {monthly_count} / {monthly_limit}"
+                    ),
+                );
+            }
+            let warn_pct = exec
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(90.0);
+            let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
+            if warns_at(warn_pct, util) {
+                result.warning_headers.push((
+                    "X-Usage-Warning".into(),
+                    format!(
+                        "Monthly skill executions at {util:.0}%: {monthly_count} / {monthly_limit}"
+                    ),
+                ));
             }
         }
     }
 
-    if let Some(effective_ps) = effective_ps {
-        if let Some(exec) = effective_ps.get("execution") {
-            if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64()) {
-                if daily_limit > 0 {
-                    let count = snap.ps_daily_exec;
-                    if (count + 1) > daily_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_skill_daily_executions",
-                            &count.to_string(),
-                            &daily_limit.to_string(),
-                            format!(
-                                "Per-skill daily execution limit exceeded: {count} / {daily_limit}"
-                            ),
-                        );
-                    }
-                }
+    if let Some(effective_ps) = effective_ps
+        && let Some(exec) = effective_ps.get("execution")
+    {
+        if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let count = snap.ps_daily_exec;
+            if (count + 1) > daily_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "per_skill_daily_executions",
+                    &count.to_string(),
+                    &daily_limit.to_string(),
+                    format!("Per-skill daily execution limit exceeded: {count} / {daily_limit}"),
+                );
             }
-            if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64()) {
-                if monthly_limit > 0 {
-                    let count = snap.ps_monthly_exec;
-                    if (count + 1) > monthly_limit {
-                        return make_blocked(
-                            group_id,
-                            group_name,
-                            "per_skill_monthly_executions",
-                            &count.to_string(),
-                            &monthly_limit.to_string(),
-                            format!(
-                                "Per-skill monthly execution limit exceeded: {count} / {monthly_limit}"
-                            ),
-                        );
-                    }
-                }
+        }
+        if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let count = snap.ps_monthly_exec;
+            if (count + 1) > monthly_limit {
+                return make_blocked(
+                    group_id,
+                    group_name,
+                    "per_skill_monthly_executions",
+                    &count.to_string(),
+                    &monthly_limit.to_string(),
+                    format!(
+                        "Per-skill monthly execution limit exceeded: {count} / {monthly_limit}"
+                    ),
+                );
             }
         }
     }
@@ -4313,8 +4555,8 @@ async fn build_skill_snapshot(
     limits: &serde_json::Value,
     effective_ps: Option<&serde_json::Value>,
     skill_id: Option<&str>,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
 ) -> SkillUsageSnapshot {
     let mut snap = SkillUsageSnapshot::default();
     let pos_i =
@@ -4332,20 +4574,20 @@ async fn build_skill_snapshot(
                 .or_over_limit();
         }
     }
-    if let (Some(effective_ps), Some(sid)) = (effective_ps, skill_id) {
-        if let Some(exec) = effective_ps.get("execution") {
-            if pos_i(exec, "daily_limit") {
-                snap.ps_daily_exec =
-                    count_requests_for_skill(db, tenant_id, group_id, sid, today_start, "skill")
-                        .await
-                        .or_over_limit();
-            }
-            if pos_i(exec, "monthly_limit") {
-                snap.ps_monthly_exec =
-                    count_requests_for_skill(db, tenant_id, group_id, sid, month_start, "skill")
-                        .await
-                        .or_over_limit();
-            }
+    if let (Some(effective_ps), Some(sid)) = (effective_ps, skill_id)
+        && let Some(exec) = effective_ps.get("execution")
+    {
+        if pos_i(exec, "daily_limit") {
+            snap.ps_daily_exec =
+                count_requests_for_skill(db, tenant_id, group_id, sid, today_start, "skill")
+                    .await
+                    .or_over_limit();
+        }
+        if pos_i(exec, "monthly_limit") {
+            snap.ps_monthly_exec =
+                count_requests_for_skill(db, tenant_id, group_id, sid, month_start, "skill")
+                    .await
+                    .or_over_limit();
         }
     }
     snap
@@ -4493,15 +4735,9 @@ pub async fn enforce_skill_quota_counted(
     };
 
     let mut result = UsageEnforcementResult::allowed();
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
     if let Some(limits) = base.as_ref() {
         let snap = build_skill_snapshot(
@@ -4523,12 +4759,11 @@ pub async fn enforce_skill_quota_counted(
 
     // TENANT-WIDE per-skill execution quota: one aggregate across ALL RGs for
     // this skill, enforced IN ADDITION to the RG limits above.
-    if let Some(sid) = skill_id {
-        if let Some(block) =
+    if let Some(sid) = skill_id
+        && let Some(block) =
             enforce_skill_tenant_quota(db, tenant_id, sid, today_start, month_start).await
-        {
-            return block;
-        }
+    {
+        return block;
     }
 
     if let Some(ancestor_block) =
@@ -4571,8 +4806,8 @@ async fn enforce_skill_tenant_quota(
     db: &PgPool,
     tenant_id: &str,
     skill_id: &str,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
 ) -> Option<UsageEnforcementResult> {
     // An unreadable tenant limit is not an absent one (fail closed).
     let limits = match skill_tenant_limits(db, skill_id).await {
@@ -4592,115 +4827,6 @@ async fn enforce_skill_tenant_quota(
     };
     let result = evaluate_skill_quota("__tenant__", "tenant-wide", &limits, None, &snap);
     if result.blocked { Some(result) } else { None }
-}
-
-/// Check if the user has access to the requested MCP server via resource groups.
-/// Uses the resource_group_server_configs join table (group → server_config → mcp_server).
-pub async fn check_mcp_server_access(
-    db: &PgPool,
-    server_id: &str,
-    group: Option<&ResourceGroup>,
-) -> Result<bool, sqlx::Error> {
-    let group = match group {
-        Some(g) => g,
-        // No group resolved — deny access (user has no group membership)
-        None => return Ok(false),
-    };
-
-    // Direct assignment or inherited through the parent chain.
-    if mcp_server_in_group_chain(db, server_id, group).await? {
-        return Ok(true);
-    }
-
-    // If group has NO server configs assigned at all, allow access (unconfigured = open)
-    let config_count: (Option<i64>,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM resource_group_server_configs WHERE resource_group_id = $1",
-    )
-    .bind(&group.id)
-    .fetch_one(db)
-    .await?;
-
-    Ok(config_count.0.unwrap_or(0) == 0)
-}
-
-/// VMCP-backed counterpart to `check_mcp_server_access`.
-///
-/// Walks `resource_group_server_configs` keyed on `virtual_server_id`
-/// instead of `mcp_server_id`. The inheritance + "unconfigured ⇒
-/// open" semantics mirror the MCP path so both backends behave
-/// uniformly from the portal's perspective.
-pub async fn check_vmcp_access(
-    db: &PgPool,
-    vs_id: &str,
-    group: Option<&ResourceGroup>,
-) -> Result<bool, sqlx::Error> {
-    let group = match group {
-        Some(g) => g,
-        None => return Ok(false),
-    };
-
-    let direct: Option<(i32,)> = sqlx::query_as(
-        r#"SELECT 1 as found FROM resource_group_server_configs rgsc
-           JOIN server_configs sc ON sc.id = rgsc.server_config_id
-           WHERE rgsc.resource_group_id = $1 AND sc.virtual_server_id = $2 AND sc.enabled = true"#,
-    )
-    .bind(&group.id)
-    .bind(vs_id)
-    .fetch_optional(db)
-    .await?;
-
-    if direct.is_some() {
-        return Ok(true);
-    }
-
-    if group.inherit_resources {
-        let mut current_parent_id = group.parent_group_id.clone();
-        for _ in 0..10 {
-            let pid = match current_parent_id {
-                Some(ref id) => id.clone(),
-                None => break,
-            };
-
-            let found: Option<(i32,)> = sqlx::query_as(
-                r#"SELECT 1 as found FROM resource_group_server_configs rgsc
-                   JOIN server_configs sc ON sc.id = rgsc.server_config_id
-                   WHERE sc.virtual_server_id = $1 AND sc.enabled = true
-                     AND rgsc.resource_group_id = $2"#,
-            )
-            .bind(vs_id)
-            .bind(&pid)
-            .fetch_optional(db)
-            .await?;
-
-            if found.is_some() {
-                return Ok(true);
-            }
-
-            let parent: Option<(Option<String>, bool)> = sqlx::query_as(
-                "SELECT parent_group_id, inherit_from_parent FROM resource_groups WHERE id = $1",
-            )
-            .bind(&pid)
-            .fetch_optional(db)
-            .await?;
-
-            match parent {
-                Some((next_pid, inherits)) if inherits => {
-                    current_parent_id = next_pid;
-                }
-                _ => break,
-            }
-        }
-    }
-
-    // Unconfigured group ⇒ open (parity with check_mcp_server_access).
-    let config_count: (Option<i64>,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM resource_group_server_configs WHERE resource_group_id = $1",
-    )
-    .bind(&group.id)
-    .fetch_one(db)
-    .await?;
-
-    Ok(config_count.0.unwrap_or(0) == 0)
 }
 
 /// Three-state capability access result.
@@ -4782,6 +4908,39 @@ fn mcp_default_access_from_gov(gov: &serde_json::Value, capability_type: &str) -
     }
 }
 
+/// The MCP server's `tenant_governance.approval_timeout_seconds`: a
+/// CEILING on the hold window of every capability of the server (tools,
+/// resources, prompts, resource templates), min-wins with the filter rows'
+/// and the group-wide default's windows — the window counterpart of the
+/// server's `default_*_access` ceiling. See `approval_window` step 1.
+///
+/// Read like every other window: absent or `null` states nothing, a
+/// non-positive integer states nothing, and a longer one is cut to
+/// `approval_window::MAX_SECONDS`. A value this build cannot read as whole
+/// seconds (a string, a fraction, a boolean, an object) is the most
+/// restrictive window, one second — as an unknown access is the most
+/// restrictive access. The control plane refuses all of these at save.
+fn server_window_ceiling(gov: &serde_json::Value) -> Option<i32> {
+    use crate::services::approval_window::MAX_SECONDS;
+    let value = gov.get("approval_timeout_seconds")?;
+    if value.is_null() {
+        return None;
+    }
+    if let Some(seconds) = value.as_i64() {
+        return (seconds > 0)
+            .then(|| i32::try_from(seconds.min(i64::from(MAX_SECONDS))).unwrap_or(MAX_SECONDS));
+    }
+    if value.as_u64().is_some() {
+        // Beyond i64: still a whole number of seconds, cut to the ceiling.
+        return Some(MAX_SECONDS);
+    }
+    tracing::error!(
+        approval_timeout_seconds = %value,
+        "unreadable MCP server approval window — holding for the shortest window"
+    );
+    Some(1)
+}
+
 /// A group's id followed by every ancestor's, nearest first.
 ///
 /// Two copies of this loop existed inline, one per capability path, and a
@@ -4819,23 +4978,6 @@ pub(crate) async fn ancestor_chain_ids(
         }
     }
     Ok(ids)
-}
-
-/// The group-wide MCP default for one group, merged most-restrictive across
-/// that group and every ancestor.
-///
-/// Callers that already hold the chain should use
-/// `resolve_mcp_global_default_chain` directly.
-pub async fn resolve_mcp_default_access_for_group(
-    db: &PgPool,
-    tenant_id: &str,
-    group_id: &str,
-    capability_type: &str,
-) -> CapabilityAccess {
-    match ancestor_chain_ids(db, group_id).await {
-        Ok(chain) => resolve_mcp_global_default_chain(db, tenant_id, &chain, capability_type).await,
-        Err(e) => capability_lookup_failed("ancestor chain", &e),
-    }
 }
 
 /// The group-wide MCP default for a capability type, merged most-restrictive
@@ -4978,171 +5120,237 @@ pub async fn check_mcp_capability_access_with_hold_window(
     capability_name: &str,
     groups: &[ResourceGroup],
 ) -> CapabilityAccessResolution {
-    if groups.is_empty() {
-        // No groups = no filters
-        return CapabilityAccessResolution {
-            access: CapabilityAccess::Allowed,
-            hold_window_seconds: None,
-        };
-    }
+    CapabilityRules::load(db, mcp_server_id, capability_type, groups)
+        .await
+        .decide(capability_name)
+}
 
-    // Allow-wins: least restrictive across all groups.
-    let mut best = CapabilityAccess::Denied;
-    let mut hold_window: Option<i32> = None;
+/// The capability rules of one MCP server and capability type for a set of
+/// resource groups, read once: what a call of one capability is decided by
+/// ([`check_mcp_capability_access_with_hold_window`]) and what a listing of
+/// many is filtered by ([`Self::decide`] per listed name), so a list cannot
+/// show a capability its call is refused, nor hide one it is served.
+#[derive(Debug, Clone)]
+pub struct CapabilityRules {
+    /// One entry per group, in the order given; empty = no groups = no
+    /// filters.
+    groups: Vec<GroupCapabilityRules>,
+    /// The server's tenant-wide default, a most-restrictive ceiling.
+    ceiling: Option<CapabilityAccess>,
+    /// The server's tenant-wide approval window, a ceiling on every hold
+    /// window of its capabilities ([`server_window_ceiling`]).
+    window_ceiling: Option<i32>,
+}
 
-    for group in groups {
-        let (access, group_window) = check_mcp_capability_access_single(
-            db,
-            mcp_server_id,
-            capability_type,
-            capability_name,
-            group,
+#[derive(Debug, Clone)]
+enum GroupCapabilityRules {
+    /// The server has no enabled configuration in the tenant: no filter.
+    NoConfig,
+    /// A lookup failed: every capability is denied (fail closed).
+    Unreadable,
+    Loaded {
+        /// The filter rows of the type across the group's ancestor chain,
+        /// by capability name: `(access, approval_timeout_seconds)`.
+        rows: std::collections::HashMap<String, Vec<(String, Option<i32>)>>,
+        /// The group-wide default merged across the chain, taken when no
+        /// filter row of the type exists anywhere in the chain (`None` when
+        /// rows exist: an unlisted capability is then denied).
+        default: Option<CapabilityAccess>,
+    },
+}
+
+impl CapabilityRules {
+    /// Read the rules of `capability_type` on `mcp_server_id` for `groups`.
+    pub async fn load(
+        db: &PgPool,
+        mcp_server_id: &str,
+        capability_type: &str,
+        groups: &[ResourceGroup],
+    ) -> Self {
+        let mut loaded = Vec::with_capacity(groups.len());
+        for group in groups {
+            loaded
+                .push(GroupCapabilityRules::load(db, mcp_server_id, capability_type, group).await);
+        }
+        if groups.is_empty() {
+            return Self {
+                groups: loaded,
+                ceiling: None,
+                window_ceiling: None,
+            };
+        }
+        // Apply the MCP server's TENANT-WIDE default access as a
+        // most-restrictive ceiling (min-wins): a server-level default can
+        // only TIGHTEN the group allow-wins result, never widen it. Set via
+        // Resources → MCP Servers → <server> → Policies (agent_cards-style
+        // tenant_governance blob). The same read gives the server's
+        // approval window, a ceiling on every hold window.
+        let (ceiling, window_ceiling) = match sqlx::query_as::<_, (Option<serde_json::Value>,)>(
+            "SELECT tenant_governance FROM mcp_servers WHERE id = $1",
         )
-        .await;
-
-        if access.strictness() < best.strictness() {
-            best = access;
-        }
-        hold_window = min_hold_window(hold_window, group_window);
-        // (No early return on Allowed — the MCP server's tenant-wide default
-        //  below can still tighten the result, so we must always apply it.)
-    }
-
-    // Apply the MCP server's TENANT-WIDE default access as a most-restrictive
-    // ceiling (min-wins): a server-level default can only TIGHTEN the group
-    // allow-wins result, never widen it. Set via Resources → MCP Servers →
-    // <server> → Policies (agent_cards-style tenant_governance blob).
-    let server_gov: Option<(Option<serde_json::Value>,)> =
-        match sqlx::query_as("SELECT tenant_governance FROM mcp_servers WHERE id = $1")
-            .bind(mcp_server_id)
-            .fetch_optional(db)
-            .await
+        .bind(mcp_server_id)
+        .fetch_optional(db)
+        .await
         {
-            Ok(row) => row,
-            // An unreadable ceiling is not an absent one.
-            Err(e) => {
-                return CapabilityAccessResolution {
-                    access: capability_lookup_failed("server ceiling", &e),
-                    hold_window_seconds: hold_window,
-                };
-            }
+            Ok(Some((Some(gov),))) => (
+                Some(mcp_default_access_from_gov(&gov, capability_type)),
+                server_window_ceiling(&gov),
+            ),
+            Ok(_) => (None, None),
+            // An unreadable ceiling is not an absent one (and a denied
+            // capability is never held, so it needs no window).
+            Err(e) => (Some(capability_lookup_failed("server ceiling", &e)), None),
         };
-    if let Some((Some(gov),)) = server_gov {
-        let ceiling = mcp_default_access_from_gov(&gov, capability_type);
-        if ceiling.strictness() > best.strictness() {
-            best = ceiling;
+        Self {
+            groups: loaded,
+            ceiling,
+            window_ceiling,
         }
     }
 
-    CapabilityAccessResolution {
-        access: best,
-        hold_window_seconds: hold_window,
+    /// The access to `capability_name`: allow-wins (least restrictive)
+    /// across the groups, then the server's ceiling; the server's window
+    /// then caps both the held access's window and the window a band or
+    /// agent-grant hold borrows (min-wins: it shortens, never lengthens).
+    pub fn decide(&self, capability_name: &str) -> CapabilityAccessResolution {
+        if self.groups.is_empty() {
+            // No groups = no filters
+            return CapabilityAccessResolution {
+                access: CapabilityAccess::Allowed,
+                hold_window_seconds: None,
+            };
+        }
+        let mut best = CapabilityAccess::Denied;
+        let mut hold_window: Option<i32> = None;
+        for group in &self.groups {
+            let (access, group_window) = group.decide(capability_name);
+            if access.strictness() < best.strictness() {
+                best = access;
+            }
+            hold_window = min_hold_window(hold_window, group_window);
+            // (No early return on Allowed — the ceiling below can still
+            //  tighten the result, so it is always applied.)
+        }
+        if let Some(ceiling) = &self.ceiling
+            && ceiling.strictness() > best.strictness()
+        {
+            best = ceiling.clone();
+        }
+        if let CapabilityAccess::ApprovalRequired { window_seconds } = &mut best {
+            *window_seconds = min_hold_window(*window_seconds, self.window_ceiling);
+        }
+        let hold_window = min_hold_window(hold_window, self.window_ceiling);
+        CapabilityAccessResolution {
+            access: best,
+            hold_window_seconds: hold_window,
+        }
+    }
+
+    /// Whether a call of `capability_name` is served, at once or after the
+    /// approval it asks for: what a listing shows.
+    pub fn listed(&self, capability_name: &str) -> bool {
+        self.decide(capability_name).access != CapabilityAccess::Denied
     }
 }
 
-/// Check capability access for a single group (internal helper).
-/// Returns the effective access state with governance inheritance (restrictive
-/// merge), plus the smallest positive `approval_timeout_seconds` any filter
-/// row in the chain carries (whatever its access) — see
-/// [`CapabilityAccessResolution`]. `None` when no filter row names the
-/// capability.
-async fn check_mcp_capability_access_single(
-    db: &PgPool,
-    mcp_server_id: &str,
-    capability_type: &str,
-    capability_name: &str,
-    group: &ResourceGroup,
-) -> (CapabilityAccess, Option<i32>) {
-    // Resolve server_config_id(s) for this MCP server.
-    // Don't filter by group assignment here — the server may be inherited from a
-    // parent group, but capability filters are stored against the child group.
-    let config_ids: Vec<(String,)> = match sqlx::query_as(
-        "SELECT id FROM server_configs WHERE mcp_server_id = $1 AND tenant_id = $2 AND enabled = true",
-    )
-    .bind(mcp_server_id)
-    .bind(&group.tenant_id)
-    .fetch_all(db)
-    .await
-    {
-        Ok(ids) => ids,
-        // This used to read as "no config found — allow".
-        Err(e) => return (capability_lookup_failed("server configs", &e), None),
-    };
-
-    if config_ids.is_empty() {
-        return (CapabilityAccess::Allowed, None); // No config found — allow
-    }
-
-    // Check capability filters for the first matching server config
-    if let Some((config_id,)) = config_ids.first() {
+impl GroupCapabilityRules {
+    async fn load(
+        db: &PgPool,
+        mcp_server_id: &str,
+        capability_type: &str,
+        group: &ResourceGroup,
+    ) -> Self {
+        // The server's configuration in the tenant. Not filtered by group
+        // assignment: the server may be inherited from a parent group, but
+        // capability filters are stored against the child group.
+        let config_id: Option<String> = match sqlx::query_scalar(
+            "SELECT id FROM server_configs WHERE mcp_server_id = $1 AND tenant_id = $2 \
+             AND enabled = true ORDER BY id LIMIT 1",
+        )
+        .bind(mcp_server_id)
+        .bind(&group.tenant_id)
+        .fetch_optional(db)
+        .await
+        {
+            Ok(id) => id,
+            // This used to read as "no config found — allow".
+            Err(e) => {
+                capability_lookup_failed("server configs", &e);
+                return Self::Unreadable;
+            }
+        };
+        let Some(config_id) = config_id else {
+            return Self::NoConfig;
+        };
         // Self + every ancestor, for governance inheritance.
         let group_ids = match ancestor_chain_ids(db, &group.id).await {
             Ok(ids) => ids,
-            Err(e) => return (capability_lookup_failed("ancestor chain", &e), None),
+            Err(e) => {
+                capability_lookup_failed("ancestor chain", &e);
+                return Self::Unreadable;
+            }
         };
-
-        // Query filters for ALL groups in the ancestor chain
-        let rows: Vec<(String, String, Option<i32>)> = match sqlx::query_as(
-            r#"SELECT resource_group_id, access, approval_timeout_seconds
+        let found: Vec<(String, String, Option<i32>)> = match sqlx::query_as(
+            r#"SELECT capability_name, access, approval_timeout_seconds
                FROM resource_group_mcp_capabilities
                WHERE resource_group_id = ANY($1) AND server_config_id = $2
-                 AND capability_type = $3 AND capability_name = $4"#,
+                 AND capability_type = $3"#,
         )
         .bind(&group_ids)
-        .bind(config_id)
+        .bind(&config_id)
         .bind(capability_type)
-        .bind(capability_name)
         .fetch_all(db)
         .await
         {
-            Ok(rows) => rows,
-            Err(e) => return (capability_lookup_failed("capability filters", &e), None),
-        };
-
-        if rows.is_empty() {
-            // No explicit filter for this capability. Check if filters exist for this
-            // type at any level — if so, unlisted = denied (restrictive).
-            let type_count: (Option<i64>,) = sqlx::query_as(
-                r#"SELECT COUNT(*) FROM resource_group_mcp_capabilities
-                   WHERE resource_group_id = ANY($1) AND server_config_id = $2 AND capability_type = $3"#,
-            )
-            .bind(&group_ids)
-            .bind(config_id)
-            .bind(capability_type)
-            .fetch_one(db)
-            .await
-            .unwrap_or_else(|e| {
-        // FAIL CLOSED: a usage-DB error must NOT silently grant unlimited
-        // spend. Returning the saturating max makes any configured limit
-        // read as exceeded so the request is denied; logged at ERROR so the
-        // on-call sees that quota enforcement is degraded.
-        tracing::error!(error = %e, "usage aggregate query failed — failing closed (usage treated as over-limit)");
-        (Some(i64::MAX),)
-    });
-
-            if type_count.0.unwrap_or(0) > 0 {
-                return (CapabilityAccess::Denied, None); // Filters exist for this type but cap isn't listed
+            Ok(found) => found,
+            Err(e) => {
+                capability_lookup_failed("capability filters", &e);
+                return Self::Unreadable;
             }
-
-            // No per-capability filters anywhere in the chain — fall back to
-            // the group-wide default, merged across the same chain.
-            return (
+        };
+        let default = if found.is_empty() {
+            // No per-capability filters anywhere in the chain — the
+            // group-wide default, merged across the same chain.
+            Some(
                 resolve_mcp_global_default_chain(db, &group.tenant_id, &group_ids, capability_type)
                     .await,
-                None,
-            );
+            )
+        } else {
+            None
+        };
+        let mut rows: std::collections::HashMap<String, Vec<(String, Option<i32>)>> =
+            std::collections::HashMap::new();
+        for (name, access, timeout) in found {
+            rows.entry(name).or_default().push((access, timeout));
         }
+        Self::Loaded { rows, default }
+    }
 
-        // Restrictive merge across ancestor chain: most restrictive wins
+    /// The group's access to `capability_name` with governance inheritance
+    /// (restrictive merge), plus the smallest positive
+    /// `approval_timeout_seconds` any filter row in the chain carries
+    /// (whatever its access) — see [`CapabilityAccessResolution`]. `None`
+    /// when no filter row names the capability.
+    fn decide(&self, capability_name: &str) -> (CapabilityAccess, Option<i32>) {
+        let (rows, default) = match self {
+            Self::NoConfig => return (CapabilityAccess::Allowed, None),
+            Self::Unreadable => return (CapabilityAccess::Denied, None),
+            Self::Loaded { rows, default } => (rows, default),
+        };
+        let Some(rows) = rows.get(capability_name) else {
+            // No filter names the capability: filters of the type exist
+            // somewhere in the chain, so unlisted = denied (restrictive);
+            // else the group-wide default.
+            return (default.clone().unwrap_or(CapabilityAccess::Denied), None);
+        };
+        // Restrictive merge across the ancestor chain: most restrictive wins.
         let mut effective = CapabilityAccess::Allowed;
         // Smallest positive window on ANY row in the chain. It is the
         // approval_required timeout when the filter itself holds the call,
         // and the band/agent-grant hold window when the filter leaves the
-        // tool enabled — an `enabled` row's timeout used to be discarded
-        // here, which pinned every band-only hold to the 300 s default.
+        // tool enabled.
         let mut window: Option<i32> = None;
-
-        for (_group_id, access, approval_timeout) in &rows {
+        for (access, approval_timeout) in rows {
             let row_access = match access.as_str() {
                 "disabled" => CapabilityAccess::Denied,
                 "approval_required" => CapabilityAccess::ApprovalRequired {
@@ -5150,8 +5358,8 @@ async fn check_mcp_capability_access_single(
                 },
                 "enabled" => CapabilityAccess::Allowed,
                 // An access level this build does not know is not "enabled":
-                // a value the control plane added later must not
-                // open the tool on an older proxy.
+                // a value the control plane added later must not open the
+                // tool on an older proxy.
                 other => {
                     tracing::error!(
                         access = other,
@@ -5160,213 +5368,115 @@ async fn check_mcp_capability_access_single(
                     CapabilityAccess::Denied
                 }
             };
-
             if row_access.strictness() > effective.strictness() {
                 effective = row_access;
             }
             window = min_hold_window(window, *approval_timeout);
         }
-
         // If effective is approval_required, use the most restrictive
-        // (smallest) window any row states — or none, and the hold takes
-        // the group / tenant / platform default.
+        // (smallest) window any row states — or none, and the hold takes the
+        // group / tenant / platform default.
         if let CapabilityAccess::ApprovalRequired { .. } = &effective {
             effective = CapabilityAccess::ApprovalRequired {
                 window_seconds: window,
             };
         }
-
-        return (effective, window);
+        (effective, window)
     }
-
-    (CapabilityAccess::Allowed, None)
 }
 
-/// Capability access state for portal capability listing.
-/// Maps capability name → access state for filtering/annotation.
-#[derive(Debug, Clone)]
-pub struct CapabilityAccessInfo {
-    pub access: CapabilityAccess,
+/// Where a caller's model access is decided: the one reading of "which
+/// group(s) govern this caller" that the call path
+/// ([`resolve_model_access_with_preferred`], one model) and the model list
+/// ([`reachable_models`], every model) both make. Two readings drifted
+/// once: the list knew a key's group and a person's memberships only, so an
+/// agent was told it had no model it could in fact call.
+enum ModelScope {
+    /// No group governs the caller: it reaches no model.
+    Nothing,
+    /// One group decides, through its chain and nothing else: a caller bound
+    /// to one group (an API key; a workload agent in the group it acts in),
+    /// or the preferred group of a person who is a member of it.
+    One(Box<ResourceGroup>),
+    /// A person's memberships, best first (`user_groups_ordered`): a model
+    /// is reached through the first group whose chain holds it, and through
+    /// no group otherwise. Models are denied by default: memberships that
+    /// hold no model reach none.
+    Memberships(Vec<ResourceGroup>),
 }
 
-/// Get capability access states for a specific type, merged across all groups (allow-wins).
-///
-/// Returns None if any group has no filters configured (meaning allow all).
-/// Returns Some(map) with capability_name → access state for the portal to annotate tools.
-pub async fn get_capability_access_map(
+/// The caller's [`ModelScope`]. `preferred_group_id` is the `X-Resource-Group`
+/// header or the person's `primary_group_id` (`llm_preflight`); a bound
+/// caller ignores it.
+async fn model_scope(
     db: &PgPool,
-    mcp_server_id: &str,
-    capability_type: &str,
-    groups: &[ResourceGroup],
-) -> Option<std::collections::HashMap<String, CapabilityAccessInfo>> {
-    if groups.is_empty() {
-        return None; // No groups = no filters
+    auth: &AuthContext,
+    tenant_id: &str,
+    preferred_group_id: Option<&str>,
+) -> Result<ModelScope, sqlx::Error> {
+    // 1. A caller bound to ONE group — an API key (1:1 bound to its group;
+    //    X-Resource-Group is ignored) or a workload-identity agent (the
+    //    group it acts in, a membership authentication resolved).
+    if let Some(gid) = auth.bound_group_id() {
+        let group: Option<ResourceGroup> = sqlx::query_as(
+            "SELECT *, group_type::text AS group_type \
+             FROM resource_groups WHERE id = $1 AND tenant_id = $2 AND is_active = true",
+        )
+        .bind(gid)
+        .bind(tenant_id)
+        .fetch_optional(db)
+        .await?;
+        return Ok(group.map_or(ModelScope::Nothing, |g| ModelScope::One(Box::new(g))));
     }
 
-    let mut merged: Option<std::collections::HashMap<String, CapabilityAccessInfo>> = None;
-
-    for group in groups {
-        match get_capability_access_map_single(db, mcp_server_id, capability_type, group).await {
-            None => {
-                // This group has no filters — allow all (allow-wins: no restriction from this group)
-                return None;
-            }
-            Some(group_map) => {
-                // Allow-wins merge: for each capability, keep least restrictive across groups
-                match &mut merged {
-                    None => merged = Some(group_map),
-                    Some(set) => {
-                        for (name, info) in group_map {
-                            let entry = set.entry(name).or_insert_with(|| CapabilityAccessInfo {
-                                access: CapabilityAccess::Denied,
-                            });
-                            // Keep least restrictive
-                            if info.access.strictness() < entry.access.strictness() {
-                                entry.access = info.access;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // A workload agent that is a member of no group reaches no model.
+    if auth.is_workload_agent() {
+        return Ok(ModelScope::Nothing);
     }
 
-    merged
-}
-
-/// Get enabled capabilities for a single group — backward-compatible wrapper.
-///
-/// Returns None = allow all, Some(set) = only these are allowed.
-pub async fn get_enabled_capabilities(
-    db: &PgPool,
-    mcp_server_id: &str,
-    capability_type: &str,
-    groups: &[ResourceGroup],
-) -> Option<std::collections::HashSet<String>> {
-    let map = get_capability_access_map(db, mcp_server_id, capability_type, groups).await?;
-
-    // Only include capabilities that are allowed (not denied or approval_required)
-    // For portal listing, approval_required tools should still be shown but annotated
-    let enabled: std::collections::HashSet<String> = map
-        .into_iter()
-        .filter(|(_, info)| info.access != CapabilityAccess::Denied)
-        .map(|(name, _)| name)
-        .collect();
-
-    Some(enabled)
-}
-
-/// Get capability access map for a single group, with governance inheritance.
-///
-/// Walks the parent chain and applies restrictive merge: most restrictive wins.
-async fn get_capability_access_map_single(
-    db: &PgPool,
-    mcp_server_id: &str,
-    capability_type: &str,
-    group: &ResourceGroup,
-) -> Option<std::collections::HashMap<String, CapabilityAccessInfo>> {
-    // Resolve server_config_id
-    // On a lookup error this group grants nothing (an empty map), never
-    // "no filters — allow all" (`None`), which is what an error used to read as.
-    let config_id: Option<(String,)> = match sqlx::query_as(
-        "SELECT id FROM server_configs WHERE mcp_server_id = $1 AND tenant_id = $2 AND enabled = true LIMIT 1",
-    )
-    .bind(mcp_server_id)
-    .bind(&group.tenant_id)
-    .fetch_optional(db)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            capability_lookup_failed("server configs", &e);
-            return Some(std::collections::HashMap::new());
-        }
+    // 2. A person: direct + EndUserGroup-mediated memberships, best first.
+    let Some(user_id) = auth.gateway_user_id.as_deref() else {
+        return Ok(ModelScope::Nothing);
     };
-
-    let config_id = match config_id {
-        Some((id,)) => id,
-        None => return None,
-    };
-
-    // Self + every ancestor, for governance inheritance.
-    let group_ids = match ancestor_chain_ids(db, &group.id).await {
-        Ok(ids) => ids,
-        Err(e) => {
-            capability_lookup_failed("ancestor chain", &e);
-            return Some(std::collections::HashMap::new());
-        }
-    };
-
-    // Query filters for ALL groups in the chain at once
-    let rows: Vec<(String, String, String, Option<i32>)> = match sqlx::query_as(
-        r#"SELECT resource_group_id, capability_name, access, approval_timeout_seconds
-           FROM resource_group_mcp_capabilities
-           WHERE resource_group_id = ANY($1) AND server_config_id = $2 AND capability_type = $3"#,
-    )
-    .bind(&group_ids)
-    .bind(&config_id)
-    .bind(capability_type)
-    .fetch_all(db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            capability_lookup_failed("capability filters", &e);
-            return Some(std::collections::HashMap::new());
-        }
-    };
-
-    if rows.is_empty() {
-        return None; // No filters at any level — allow all
+    let user_groups = user_groups_ordered(db, tenant_id, user_id, preferred_group_id).await?;
+    if user_groups.is_empty() {
+        return Ok(ModelScope::Nothing);
     }
 
-    // Build effective state: restrictive merge (most restrictive wins across ancestors)
-    let mut cap_state: std::collections::HashMap<String, (u8, Option<i32>)> =
-        std::collections::HashMap::new();
-    for (_group_id, cap_name, access, timeout) in &rows {
-        let strictness = match access.as_str() {
-            "enabled" => 0u8,
-            "approval_required" => 1u8,
-            // "disabled", or a level this build does not know.
-            _ => 2u8,
-        };
-        let entry = cap_state.entry(cap_name.clone()).or_insert((0, None));
-        if strictness > entry.0 {
-            entry.0 = strictness;
+    // 2a. The preferred group, when the person is a member of it, is the
+    //     only group asked: a model it does not grant is denied rather than
+    //     found in another group, so the portal can say "switch groups to
+    //     use this model".
+    if let Some(preferred) = preferred_group_id {
+        if let Some(group) = user_groups.iter().find(|g| g.id == preferred) {
+            return Ok(ModelScope::One(Box::new(group.clone())));
         }
-        // Most restrictive (smallest) stated window; none stated = the
-        // group / tenant / platform default applies at hold time.
-        entry.1 = min_hold_window(entry.1, *timeout);
+        // Named but not a member (likely stale session state): every
+        // membership is weighed.
+        tracing::warn!(
+            preferred_group = %preferred,
+            user_id = %user_id,
+            "User is not a member of the preferred resource group; falling back"
+        );
     }
-
-    let map: std::collections::HashMap<String, CapabilityAccessInfo> = cap_state
-        .into_iter()
-        .map(|(name, (strictness, window))| {
-            let access = match strictness {
-                0 => CapabilityAccess::Allowed,
-                1 => CapabilityAccess::ApprovalRequired {
-                    window_seconds: window,
-                },
-                _ => CapabilityAccess::Denied,
-            };
-            (name, CapabilityAccessInfo { access })
-        })
-        .collect();
-
-    Some(map)
+    Ok(ModelScope::Memberships(user_groups))
 }
 
 /// Resolve model access and the billing group in one step.
 ///
 /// Returns the `ResourceGroup` that grants access to the model. This group is
 /// also the correct billing/quota target — tying access and billing together.
+/// The groups asked are the caller's [`ModelScope`]:
 ///
-/// - **API key**: checks the key's bound group + parent chain.
-/// - **Gateway user**: checks ALL group memberships (+ parent chains). Returns
-///   the first group whose chain includes the model — the user's "closest" group
-///   to the resource.
-/// - **Unconfigured groups**: if none of the user's groups have ANY models
-///   assigned, access is allowed and the deepest-level group is returned for billing.
+/// - **Bound caller** (API key, workload agent): its group + parent chain.
+/// - **Person**: the preferred group when a member of it, else ALL group
+///   memberships (+ parent chains); the first group whose chain includes the
+///   model — the person's "closest" group to the resource.
+///
+/// Models are denied by default: a group reaches only the models bound to
+/// it or to an ancestor it inherits from ([`GROUP_CHAIN_CTE`]), and a caller
+/// none of whose groups holds the model is refused; nothing is billed to a
+/// group that does not grant it.
 ///
 /// Returns `None` if access is denied, `Err` if it could not be read
 /// (callers answer 503, never "denied").
@@ -5382,15 +5492,8 @@ pub async fn resolve_model_access(
 /// Resolve model access with an explicit preferred group (e.g. from the
 /// `X-Resource-Group` header or the user's `primary_group_id`).
 ///
-/// When `preferred_group_id` is set and the caller is a portal user:
-///   1. Verify the user is a member of the preferred group.
-///   2. Verify the preferred group grants access to this model.
-///   3. If both hold — return that group as the runtime scope.
-///      Otherwise, fall through to the legacy first-match-wins scan (preserves
-///      today's behavior for users not yet migrated to the primary-group model).
-///
-/// For API-key auth the preferred hint is ignored — API keys are pinned
-/// to a single group by design.
+/// For API-key and agent auth the preferred hint is ignored — they are
+/// pinned to a single group by design.
 pub async fn resolve_model_access_with_preferred(
     db: &PgPool,
     auth: &AuthContext,
@@ -5398,130 +5501,183 @@ pub async fn resolve_model_access_with_preferred(
     model_id: &str,
     preferred_group_id: Option<&str>,
 ) -> Result<Option<ResourceGroup>, sqlx::Error> {
-    // 1. A caller bound to ONE group — an API key (1:1 bound to its group;
-    //    X-Resource-Group is ignored) or a workload-identity agent (the
-    //    group it acts in, a membership authentication resolved).
-    //    Check that group + its parent chain, nothing else.
-    if let Some(gid) = auth.bound_group_id() {
-        let group: Option<ResourceGroup> = sqlx::query_as(
-            "SELECT *, group_type::text AS group_type \
-             FROM resource_groups WHERE id = $1 AND tenant_id = $2 AND is_active = true",
-        )
-        .bind(gid)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await?;
-
-        let Some(group) = group else {
-            return Ok(None);
-        };
-        if model_in_group_chain(db, model_id, &group).await? {
-            return Ok(Some(group));
-        }
-        return Ok(None);
-    }
-
-    // A workload agent that is a member of no group reaches no model.
-    if auth.is_workload_agent() {
-        return Ok(None);
-    }
-
-    // 2. Gateway user — check ALL group memberships
-    let user_id = match auth.gateway_user_id {
-        Some(ref uid) => uid,
-        None => return Ok(None),
-    };
-
-    // Direct + EndUserGroup-mediated memberships, best first.
-    let user_groups: Vec<ResourceGroup> =
-        user_groups_ordered(db, tenant_id, user_id, preferred_group_id).await?;
-
-    if user_groups.is_empty() {
-        return Ok(None);
-    }
-
-    // 2a. Preferred-group path: if caller hinted at a specific group
-    //     (X-Resource-Group header or user's primary_group_id), prefer
-    //     it when the user is a member AND it grants access. Never
-    //     silently ignores a valid preference — that's the whole point
-    //     of the explicit-scope model (see Slack/Notion/Snowflake).
-    if let Some(preferred) = preferred_group_id {
-        if let Some(group) = user_groups.iter().find(|g| g.id == preferred) {
-            if model_in_group_chain(db, model_id, group).await? {
-                return Ok(Some(group.clone()));
-            }
-            // Preferred group exists but doesn't grant access — deny
-            // rather than silently falling through, so the portal can
-            // surface "switch groups to use this model".
-            tracing::debug!(
-                preferred_group = %preferred,
-                model_id = %model_id,
-                "Preferred group does not grant access to model"
-            );
-            return Ok(None);
-        }
-        // Preferred group ID was provided but user is not a member of it —
-        // likely stale session state. Fall through to legacy resolution.
-        tracing::warn!(
-            preferred_group = %preferred,
-            user_id = %user_id,
-            "User is not a member of the preferred resource group; falling back"
-        );
-    }
-
-    // For each group, check if model is directly assigned or inherited via parent chain.
-    // Return the first group that grants access — this becomes the billing target.
-    for group in &user_groups {
-        if model_in_group_chain(db, model_id, group).await? {
-            return Ok(Some(group.clone()));
-        }
-    }
-
-    // If NONE of the user's groups have ANY models configured, treat as open.
-    // Return the user's first group (`user_groups_ordered`) for billing.
-    //
-    // One existence check over all of the user's groups,
-    // not a `COUNT(*)` per group. This ran on every request that reached the
-    // fallback, and `COUNT(*)` did the work of scanning every assignment row
-    // when all we ever asked was "is there at least one".
-    let any_configured = {
-        let group_ids: Vec<String> = user_groups.iter().map(|g| g.id.clone()).collect();
-        let row: Result<Option<(i32,)>, _> = sqlx::query_as(
-            "SELECT 1 AS found FROM resource_group_llm_models \
-             WHERE resource_group_id = ANY($1) LIMIT 1",
-        )
-        .bind(&group_ids)
-        .fetch_optional(db)
-        .await;
-        match row {
-            Ok(hit) => hit.is_some(),
-            Err(e) => {
-                // FAIL CLOSED: a DB error must NOT silently open the model
-                // catalogue. Treating the answer as "yes, models ARE
-                // configured" sends us to the deny path below rather than to
-                // the unconfigured-so-allow-everything fallback. Logged at
-                // ERROR so the on-call sees that access resolution is
-                // degraded.
-                tracing::error!(
-                    error = %e,
-                    "model-assignment existence check failed — failing closed (access denied)"
+    match model_scope(db, auth, tenant_id, preferred_group_id).await? {
+        ModelScope::Nothing => Ok(None),
+        ModelScope::One(group) => {
+            if model_in_group_chain(db, model_id, &group).await? {
+                Ok(Some(*group))
+            } else {
+                tracing::debug!(
+                    group = %group.id,
+                    model_id = %model_id,
+                    "the caller's group does not grant access to the model"
                 );
-                true
+                Ok(None)
             }
         }
-    };
-
-    if !any_configured {
-        // No groups have models configured — allow access, bill to deepest group
-        return Ok(Some(user_groups.into_iter().next().unwrap()));
+        ModelScope::Memberships(user_groups) => {
+            // The first group that grants access becomes the billing target.
+            for group in &user_groups {
+                if model_in_group_chain(db, model_id, group).await? {
+                    return Ok(Some(group.clone()));
+                }
+            }
+            // Model not in any group's chain — access denied.
+            Ok(None)
+        }
     }
+}
 
-    // Model not in any group's chain — access denied
-    Ok(None)
+/// The ids of the models a caller reaches under the access rule every call
+/// is checked with ([`resolve_model_access_with_preferred`]), and no other.
+pub type ReachableModels = std::collections::HashSet<String>;
+
+/// [`resolve_model_access_with_preferred`] for every model at once: the
+/// same [`ModelScope`], the same chain walk ([`GROUP_CHAIN_CTE`]), one
+/// statement instead of one per model and group.
+pub async fn reachable_models(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    preferred_group_id: Option<&str>,
+) -> Result<ReachableModels, sqlx::Error> {
+    let groups = match model_scope(db, auth, tenant_id, preferred_group_id).await? {
+        ModelScope::Nothing => return Ok(ReachableModels::new()),
+        ModelScope::One(group) => vec![*group],
+        ModelScope::Memberships(groups) => groups,
+    };
+    let (ids, parents, climbs) = chain_starts(&groups);
+    // The text is built from constants only; every value is bound.
+    let held: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{GROUP_CHAIN_CTE} \
+         SELECT DISTINCT m.llm_model_id \
+           FROM chain c \
+           JOIN resource_group_llm_models m ON m.resource_group_id = c.id"
+    )))
+    .bind(&ids)
+    .bind(&parents)
+    .bind(&climbs)
+    .fetch_all(db)
+    .await?;
+    Ok(held.into_iter().collect())
+}
+
+/// The models the platform service key with no group reaches: those an
+/// active group of the tenant holds (the key's calls are billed to the
+/// tenant's Unbound group; `llm_preflight::platform_target_group`). The
+/// query both readings run, one model or all.
+pub const PLATFORM_REACHABLE_SQL: &str = "SELECT rglm.llm_model_id FROM resource_group_llm_models rglm \
+     JOIN resource_groups rg ON rg.id = rglm.resource_group_id \
+     WHERE rg.tenant_id = $1 AND rg.is_active = true";
+
+/// [`PLATFORM_REACHABLE_SQL`] for every model.
+pub async fn platform_reachable_models(
+    db: &PgPool,
+    tenant_id: &str,
+) -> Result<ReachableModels, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(PLATFORM_REACHABLE_SQL)
+        .bind(tenant_id)
+        .fetch_all(db)
+        .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// [`PLATFORM_REACHABLE_SQL`] for one model.
+pub async fn platform_reaches_model(
+    db: &PgPool,
+    tenant_id: &str,
+    model_id: &str,
+) -> Result<bool, sqlx::Error> {
+    // The text is built from constants only; every value is bound.
+    let hit: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{PLATFORM_REACHABLE_SQL} AND rglm.llm_model_id = $2 LIMIT 1"
+    )))
+    .bind(tenant_id)
+    .bind(model_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(hit.is_some())
+}
+
+/// Of the models the caller reaches ([`reachable_models`], the same
+/// [`ModelScope`] and chain), those reached only through bindings an
+/// administrator hid from the Portal's model picker
+/// (`resource_group_llm_models.portal_visible = false`, e.g. a routing
+/// group's members, bound so the group resolves). Hiding is presentation
+/// only: such a model stays callable.
+pub async fn models_hidden_from_picker(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    preferred_group_id: Option<&str>,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let groups = match model_scope(db, auth, tenant_id, preferred_group_id).await? {
+        ModelScope::Nothing => return Ok(Default::default()),
+        ModelScope::One(group) => vec![*group],
+        ModelScope::Memberships(groups) => groups,
+    };
+    let (ids, parents, climbs) = chain_starts(&groups);
+    // The text is built from constants only; every value is bound.
+    let hidden: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{GROUP_CHAIN_CTE} \
+         SELECT m.llm_model_id \
+           FROM chain c \
+           JOIN resource_group_llm_models m ON m.resource_group_id = c.id \
+          GROUP BY m.llm_model_id \
+         HAVING NOT bool_or(m.portal_visible)"
+    )))
+    .bind(&ids)
+    .bind(&parents)
+    .bind(&climbs)
+    .fetch_all(db)
+    .await?;
+    Ok(hidden.into_iter().collect())
+}
+
+/// The chain of each starting group: the group itself (depth 0), then each
+/// ancestor while the CURRENT row says to climb — `inherit_resources` for
+/// the group we started from (bound from the already-loaded row), then
+/// each ancestor's own `inherit_from_parent`. A group that opts out stops
+/// the chain there, it does not merely skip itself; at most 10 ancestors.
+///
+/// Binds `$1` (start ids), `$2` (their `parent_group_id`s) and `$3` (their
+/// `inherit_resources`), as [`chain_starts`] builds them.
+///
+/// The LEFT JOIN is not incidental: a dangling `parent_group_id` that still
+/// has an assignment row counts as access (the walk this replaced checked
+/// the assignment table for a parent id BEFORE it read that parent's row).
+/// `climb` goes false for such a row, so the chain ends there.
+///
+/// One recursive statement, not a walk: the walk issued two queries per
+/// level per group on every LLM call.
+const GROUP_CHAIN_CTE: &str = r#"
+    WITH RECURSIVE chain AS (
+        SELECT s.id::text          AS id,
+               s.next_parent::text AS next_parent,
+               s.climb::bool       AS climb,
+               0                   AS depth
+          FROM unnest($1::text[], $2::text[], $3::bool[]) AS s(id, next_parent, climb)
+        UNION ALL
+        SELECT COALESCE(rg.id, c.next_parent)::text,
+               rg.parent_group_id::text,
+               COALESCE(rg.inherit_from_parent, false),
+               c.depth + 1
+          FROM chain c
+          LEFT JOIN resource_groups rg ON rg.id = c.next_parent
+         WHERE c.climb AND c.next_parent IS NOT NULL AND c.depth < 10
+    )"#;
+
+/// The binds of [`GROUP_CHAIN_CTE`] for `groups`.
+fn chain_starts(groups: &[ResourceGroup]) -> (Vec<String>, Vec<Option<String>>, Vec<bool>) {
+    (
+        groups.iter().map(|g| g.id.clone()).collect(),
+        groups.iter().map(|g| g.parent_group_id.clone()).collect(),
+        groups.iter().map(|g| g.inherit_resources).collect(),
+    )
 }
 
 /// Check if a model is directly assigned to a group or any of its parent
-/// groups (inheritance flows parent → child).
+/// groups (inheritance flows parent → child), along [`GROUP_CHAIN_CTE`].
 ///
 /// Access requires an explicit per-model assignment somewhere in the chain —
 /// `resource_group_llm_models` is the only evidence that counts. Routing-group
@@ -5539,165 +5695,72 @@ async fn model_in_group_chain(
     model_id: &str,
     group: &ResourceGroup,
 ) -> Result<bool, sqlx::Error> {
-    // One recursive CTE, not a walk.
-    //
-    // This used to issue one `SELECT 1 FROM resource_group_llm_models` per
-    // level PLUS one `SELECT parent_group_id ...` per level, up to 10 levels
-    // — and `resolve_model_access_with_preferred` calls it once per group the
-    // user belongs to. A user in four groups with three-deep hierarchies paid
-    // ~24 round trips before the request had done anything at all, on every
-    // single LLM call.
-    //
-    // The CTE reproduces the walk exactly rather than approximating it:
-    //
-    //   * depth 0 is the group itself, always checked;
-    //   * we climb to the parent only when the CURRENT row says to —
-    //     `inherit_resources` for the group we started from (passed in from
-    //     the already-loaded row), then each ancestor's own
-    //     `inherit_from_parent`. A group that opts out stops the chain there,
-    //     it does not merely skip itself;
-    //   * at most 10 ancestors, matching the old `for _ in 0..10`.
-    //
-    // The LEFT JOIN is not incidental: the old loop checked the assignment
-    // table for a parent id BEFORE it read that parent's row, so a dangling
-    // `parent_group_id` that still had an assignment row counted as access.
-    // Joining strictly would have quietly changed that answer. `climb` goes
-    // false for such a row, so the chain ends there exactly as before.
-    let hit: Option<(i32,)> = sqlx::query_as(
-        r#"
-        WITH RECURSIVE chain AS (
-            SELECT $1::text            AS id,
-                   $2::text            AS next_parent,
-                   $3::bool            AS climb,
-                   0                   AS depth
-            UNION ALL
-            SELECT COALESCE(rg.id, c.next_parent)::text,
-                   rg.parent_group_id::text,
-                   COALESCE(rg.inherit_from_parent, false),
-                   c.depth + 1
-              FROM chain c
-              LEFT JOIN resource_groups rg ON rg.id = c.next_parent
-             WHERE c.climb AND c.next_parent IS NOT NULL AND c.depth < 10
-        )
-        SELECT 1 AS found
-          FROM chain c
-          JOIN resource_group_llm_models m
-            ON m.resource_group_id = c.id
-           AND m.llm_model_id = $4
-         LIMIT 1
-        "#,
-    )
-    .bind(&group.id)
-    .bind(&group.parent_group_id)
-    .bind(group.inherit_resources)
+    let (ids, parents, climbs) = chain_starts(std::slice::from_ref(group));
+    // The text is built from constants only; every value is bound.
+    let hit: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{GROUP_CHAIN_CTE} \
+         SELECT 1 AS found \
+           FROM chain c \
+           JOIN resource_group_llm_models m \
+             ON m.resource_group_id = c.id \
+            AND m.llm_model_id = $4 \
+          LIMIT 1"
+    )))
+    .bind(&ids)
+    .bind(&parents)
+    .bind(&climbs)
     .bind(model_id)
     .fetch_optional(db)
     .await?;
-
     Ok(hit.is_some())
 }
 
-/// Resolve MCP server access across all user groups — returns the group that
-/// grants access (used for both access decision AND billing/quota).
+/// Every resource group that grants the caller an MCP server, best first:
+/// the first is the group the call runs in and is billed to, all of them are
+/// weighed by the capability filters (allow-wins).
 ///
-/// Same pattern as `resolve_model_access` but for MCP servers.
-pub async fn resolve_mcp_server_access(
-    db: &PgPool,
-    auth: &AuthContext,
-    tenant_id: &str,
-    server_id: &str,
-) -> Result<Option<ResourceGroup>, sqlx::Error> {
-    // 1. A caller bound to one group (an API key, a workload-identity
-    //    agent) — check that group + parent chain
-    if let Some(gid) = auth.bound_group_id() {
-        let group: Option<ResourceGroup> = sqlx::query_as(
-            "SELECT *, group_type::text AS group_type \
-             FROM resource_groups WHERE id = $1 AND tenant_id = $2 AND is_active = true",
-        )
-        .bind(gid)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await?;
-
-        let Some(group) = group else {
-            return Ok(None);
-        };
-        if mcp_server_in_group_chain(db, server_id, &group).await? {
-            return Ok(Some(group));
-        }
-        return Ok(None);
-    }
-
-    // 2. Gateway user — check ALL group memberships
-    let user_id = match auth.gateway_user_id {
-        Some(ref uid) => uid,
-        None => return Ok(None),
-    };
-
-    // Union direct + EndUserGroup-mediated RG access.
-    let user_groups: Vec<ResourceGroup> =
-        user_groups_ordered(db, tenant_id, user_id, auth.resolved_group_id.as_deref()).await?;
-
-    if user_groups.is_empty() {
-        return Ok(None);
-    }
-
-    // Return first group that grants access to this MCP server
-    for group in &user_groups {
-        if mcp_server_in_group_chain(db, server_id, group).await? {
-            return Ok(Some(group.clone()));
-        }
-    }
-
-    // If NONE of the user's groups have ANY server configs, treat as open
-    let any_configured = {
-        let mut found = false;
-        for group in &user_groups {
-            let count: (Option<i64>,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM resource_group_server_configs WHERE resource_group_id = $1",
-            )
-            .bind(&group.id)
-            .fetch_one(db)
-            .await
-            .unwrap_or_else(|e| {
-        // FAIL CLOSED: a usage-DB error must NOT silently grant unlimited
-        // spend. Returning the saturating max makes any configured limit
-        // read as exceeded so the request is denied; logged at ERROR so the
-        // on-call sees that quota enforcement is degraded.
-        tracing::error!(error = %e, "usage aggregate query failed — failing closed (usage treated as over-limit)");
-        (Some(i64::MAX),)
-    });
-
-            if count.0.unwrap_or(0) > 0 {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-
-    if !any_configured {
-        return Ok(Some(user_groups.into_iter().next().unwrap()));
-    }
-
-    // Server not in any group's chain — access denied
-    Ok(None)
-}
-
-/// Resolve ALL resource groups that grant a user access to an MCP server.
+/// MCP servers are denied by default. A group is granted a server only by a
+/// binding (`resource_group_server_configs` to an enabled `server_configs`
+/// row) of its own or of an ancestor it inherits from ([`GROUP_CHAIN_CTE`]);
+/// a group with no binding reaches no server.
 ///
-/// Unlike `resolve_mcp_server_access` (which returns a single group for billing),
-/// this returns every group that grants access — needed for multi-group capability
-/// filter merging (allow-wins policy).
-///
-/// - For API key users, returns at most one group (the key's bound group).
-/// - For gateway users, returns all groups whose chain includes the server.
-/// - If no groups have server configs at all, returns all user groups (unconfigured = open).
+/// - A caller bound to one group (an API key, a workload agent): that group,
+///   when its chain holds the server, else none.
+/// - A person: each membership whose chain holds the server, in
+///   `user_groups_ordered` order.
+/// - Anyone else: none. Empty: the caller may not use the server.
 pub async fn resolve_all_mcp_server_groups(
     db: &PgPool,
     auth: &AuthContext,
     tenant_id: &str,
     server_id: &str,
+) -> Result<Vec<ResourceGroup>, sqlx::Error> {
+    resolve_all_server_groups(db, auth, tenant_id, GrantedServer::Mcp(server_id)).await
+}
+
+/// [`resolve_all_mcp_server_groups`] for a Virtual MCP server: the groups that
+/// grant the caller the virtual server (`server_configs.virtual_server_id`),
+/// by the same rules. Empty: the caller may not use it.
+pub async fn resolve_all_virtual_server_groups(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    virtual_server_id: &str,
+) -> Result<Vec<ResourceGroup>, sqlx::Error> {
+    resolve_all_server_groups(
+        db,
+        auth,
+        tenant_id,
+        GrantedServer::Virtual(virtual_server_id),
+    )
+    .await
+}
+
+async fn resolve_all_server_groups(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    server: GrantedServer<'_>,
 ) -> Result<Vec<ResourceGroup>, sqlx::Error> {
     // 1. A caller bound to one group (an API key, a workload-identity
     //    agent) — that group only
@@ -5712,7 +5775,7 @@ pub async fn resolve_all_mcp_server_groups(
         .await?;
 
         return Ok(match group {
-            Some(g) if mcp_server_in_group_chain(db, server_id, &g).await? => vec![g],
+            Some(g) if server_in_group_chain(db, server, &g).await? => vec![g],
             _ => vec![],
         });
     }
@@ -5734,112 +5797,66 @@ pub async fn resolve_all_mcp_server_groups(
     // Collect all groups that grant access to this server
     let mut granting_groups = Vec::new();
     for group in &user_groups {
-        if mcp_server_in_group_chain(db, server_id, group).await? {
+        if server_in_group_chain(db, server, group).await? {
             granting_groups.push(group.clone());
         }
     }
 
-    if !granting_groups.is_empty() {
-        return Ok(granting_groups);
-    }
-
-    // If NONE of the user's groups have ANY server configs, treat as open — return all groups
-    let any_configured = {
-        let mut found = false;
-        for group in &user_groups {
-            let count: (Option<i64>,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM resource_group_server_configs WHERE resource_group_id = $1",
-            )
-            .bind(&group.id)
-            .fetch_one(db)
-            .await
-            .unwrap_or_else(|e| {
-        // FAIL CLOSED: a usage-DB error must NOT silently grant unlimited
-        // spend. Returning the saturating max makes any configured limit
-        // read as exceeded so the request is denied; logged at ERROR so the
-        // on-call sees that quota enforcement is degraded.
-        tracing::error!(error = %e, "usage aggregate query failed — failing closed (usage treated as over-limit)");
-        (Some(i64::MAX),)
-    });
-
-            if count.0.unwrap_or(0) > 0 {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-
-    if !any_configured {
-        return Ok(user_groups);
-    }
-
-    // Server not in any group's chain — no access
-    Ok(vec![])
+    Ok(granting_groups)
 }
 
-/// Check if an MCP server (via server_configs) is assigned to a group or its parent chain.
-async fn mcp_server_in_group_chain(
-    db: &PgPool,
-    server_id: &str,
-    group: &ResourceGroup,
-) -> Result<bool, sqlx::Error> {
-    // Check direct assignment
-    let direct: Option<(i32,)> = sqlx::query_as(
-        r#"SELECT 1 as found FROM resource_group_server_configs rgsc
-           JOIN server_configs sc ON sc.id = rgsc.server_config_id
-           WHERE rgsc.resource_group_id = $1 AND sc.mcp_server_id = $2 AND sc.enabled = true"#,
-    )
-    .bind(&group.id)
-    .bind(server_id)
-    .fetch_optional(db)
-    .await?;
+/// A server a resource group is granted through `server_configs`: an MCP
+/// server or a Virtual MCP server. Both are granted and inherited by the same
+/// rules, and denied by default alike, so one reading decides both.
+#[derive(Debug, Clone, Copy)]
+pub enum GrantedServer<'a> {
+    Mcp(&'a str),
+    Virtual(&'a str),
+}
 
-    if direct.is_some() {
-        return Ok(true);
-    }
-
-    // Walk parent chain if inheritance is enabled
-    if group.inherit_resources {
-        let mut current_parent_id = group.parent_group_id.clone();
-        for _ in 0..10 {
-            let pid = match current_parent_id {
-                Some(ref id) => id.clone(),
-                None => break,
-            };
-
-            let found: Option<(i32,)> = sqlx::query_as(
-                r#"SELECT 1 as found FROM resource_group_server_configs rgsc
-                   JOIN server_configs sc ON sc.id = rgsc.server_config_id
-                   WHERE sc.mcp_server_id = $1 AND sc.enabled = true
-                     AND rgsc.resource_group_id = $2"#,
-            )
-            .bind(server_id)
-            .bind(&pid)
-            .fetch_optional(db)
-            .await?;
-
-            if found.is_some() {
-                return Ok(true);
-            }
-
-            let parent: Option<(Option<String>, bool)> = sqlx::query_as(
-                "SELECT parent_group_id, inherit_from_parent FROM resource_groups WHERE id = $1",
-            )
-            .bind(&pid)
-            .fetch_optional(db)
-            .await?;
-
-            match parent {
-                Some((next_pid, inherits)) if inherits => {
-                    current_parent_id = next_pid;
-                }
-                _ => break,
-            }
+impl GrantedServer<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Mcp(id) | Self::Virtual(id) => id,
         }
     }
 
-    Ok(false)
+    /// The `server_configs` column that names this kind of server.
+    fn column(&self) -> &'static str {
+        match self {
+            Self::Mcp(_) => "mcp_server_id",
+            Self::Virtual(_) => "virtual_server_id",
+        }
+    }
+}
+
+/// Whether `group`'s chain ([`GROUP_CHAIN_CTE`]: the group, then each
+/// ancestor it inherits from) holds a binding of `server` through an enabled
+/// `server_configs` row. The same chain a model is reached along.
+async fn server_in_group_chain(
+    db: &PgPool,
+    server: GrantedServer<'_>,
+    group: &ResourceGroup,
+) -> Result<bool, sqlx::Error> {
+    let column = server.column();
+    let (ids, parents, climbs) = chain_starts(std::slice::from_ref(group));
+    // The text is built from constants only; every value is bound.
+    let hit: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{GROUP_CHAIN_CTE} \
+         SELECT 1 AS found \
+           FROM chain c \
+           JOIN resource_group_server_configs rgsc ON rgsc.resource_group_id = c.id \
+           JOIN server_configs sc ON sc.id = rgsc.server_config_id \
+          WHERE sc.{column} = $4 AND sc.enabled = true \
+          LIMIT 1"
+    )))
+    .bind(&ids)
+    .bind(&parents)
+    .bind(&climbs)
+    .bind(server.id())
+    .fetch_optional(db)
+    .await?;
+    Ok(hit.is_some())
 }
 
 /// Resolve which `end_users.id` to stamp on a `usage_logs` row.
@@ -5926,13 +5943,13 @@ async fn ledger_token_sides(
     db: &PgPool,
     tenant_id: &str,
     ledger: LedgerScope<'_>,
-    since: chrono::DateTime<Utc>,
+    since: UtcDateTime,
 ) -> Result<(i64, i64), sqlx::Error> {
     let (group, model, subtree) = match ledger {
         LedgerScope::Group(g) => (Some(g), None, None),
         LedgerScope::GroupModel(g, m) => (Some(g), Some(m), None),
         LedgerScope::TenantModel(m) => (None, Some(m), None),
-        LedgerScope::Subtree(path) => (None, None, Some(format!("{path}%"))),
+        LedgerScope::Subtree(path) => (None, None, Some(path)),
     };
     sqlx::query_as(
         "SELECT COALESCE(SUM(prompt_tokens), 0)::bigint, \
@@ -5941,7 +5958,8 @@ async fn ledger_token_sides(
          WHERE tenant_id = $1 AND resource_type = 'llm' AND created_at >= $2 \
            AND ($3::text IS NULL OR group_id = $3) \
            AND ($4::text IS NULL OR resource_id = $4) \
-           AND ($5::text IS NULL OR ancestry_path LIKE $5)",
+           AND ($5::text IS NULL OR ancestry_path = $5 \
+                OR starts_with(ancestry_path, $5 || '/'))",
     )
     .bind(tenant_id)
     .bind(since)
@@ -5962,21 +5980,47 @@ async fn ledger_figures(
     Ok((totals.await?, sides.await?))
 }
 
-/// Raise the input-side and output-side token counters of `scope` to the
-/// ledger (never lowered). Returns how many it changed.
-async fn heal_token_sides(
-    usage_state: &UsageState,
-    scope: &str,
-    window: QuotaWindow,
-    (input, output): (i64, i64),
-) -> usize {
-    heal_counter(usage_state, &format!("tokin:{scope}"), window, input).await as usize
-        + heal_counter(usage_state, &format!("tokout:{scope}"), window, output).await as usize
+/// One read of the durable ledger (`usage_logs`): the ledger value of every
+/// quota counter the admissions reserve (budget, tokens, requests, the input
+/// and output sides of a token quota, skill executions, MCP calls), by day
+/// and month, for every scope with usage this month and every scope whose
+/// limits are configured.
+#[derive(Debug, Default)]
+struct LedgerPass {
+    /// `(counter key, window, ledger value)`.
+    values: Vec<(String, QuotaWindow, i64)>,
+    /// False when a query of the read failed: some scope was skipped.
+    incomplete: bool,
+}
+
+impl LedgerPass {
+    fn value(&mut self, counter_key: &str, window: QuotaWindow, value: i64) {
+        self.values.push((counter_key.to_string(), window, value));
+    }
+
+    /// The input-side and output-side token counters of `scope`.
+    fn sides(&mut self, scope: &str, window: QuotaWindow, (input, output): (i64, i64)) {
+        self.value(&format!("tokin:{scope}"), window, input);
+        self.value(&format!("tokout:{scope}"), window, output);
+    }
+
+    /// A query failed: what it would have given is missing from this read.
+    fn incomplete<T: Default>(&mut self) -> T {
+        self.incomplete = true;
+        T::default()
+    }
+}
+
+/// The start of the day and of the calendar month (UTC) `now` is in: the
+/// windows of the day and month counters.
+fn window_starts(now: UtcDateTime) -> (UtcDateTime, UtcDateTime) {
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
+    (today_start, month_start)
 }
 
 /// Periodic heal of the Redis quota counters from the authoritative
-/// `usage_logs` SUM/COUNT, for every group (and per-model scope) with LLM usage
-/// this month, across the daily and monthly windows.
+/// `usage_logs` SUM/COUNT ([`read_ledger`]).
 ///
 /// Decoupled from the request path (runs on a timer) so it adds zero hot-path
 /// latency. Each counter is raised to at least the ledger and never lowered:
@@ -5984,28 +6028,84 @@ async fn heal_token_sides(
 /// counter that lost increments while Redis was erroring. Returns the number
 /// of counters it changed.
 pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState) -> usize {
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let pass = read_ledger(db, UtcDateTime::now()).await;
+    let mut seeded = 0usize;
+    for (counter_key, window, value) in &pass.values {
+        seeded += heal_counter(usage_state, counter_key, *window, *value).await as usize;
+    }
+    if seeded > 0 {
+        tracing::info!(seeded, "LLM quota-counter cold-start seed pass");
+    }
+    seeded
+}
+
+/// While this replica admits on its own store (the limits store cannot be
+/// reached and the installation divides by replicas), read the durable
+/// ledgers: each quota counter's value in `usage_logs`
+/// (`usage_state::store::LedgerBases`) and the run ledger in `proxy_logs`
+/// (`services::degraded_run_ledger`), the bases its degraded admission
+/// starts from. A no-op for a ledger read recently, and when the replica is
+/// not degraded.
+pub async fn read_ledger_for_degraded_admission(db: &PgPool, usage_state: &UsageState) {
+    crate::services::degraded_run_ledger::read_run_ledger_for_degraded_admission(db, usage_state)
+        .await;
+    read_quota_ledger_for_degraded_admission(db, usage_state).await;
+}
+
+/// The quota half of [`read_ledger_for_degraded_admission`].
+async fn read_quota_ledger_for_degraded_admission(db: &PgPool, usage_state: &UsageState) {
+    let store = usage_state.store();
+    if !store.claim_ledger_read() {
+        return;
+    }
+    let now = UtcDateTime::now();
+    let pass = read_ledger(db, now).await;
+    let values = pass
+        .values
+        .iter()
+        .map(|(counter_key, window, value)| {
+            (UsageState::usage_key_at(counter_key, *window, now), *value)
+        })
+        .collect::<Vec<_>>();
+    let complete = if pass.incomplete {
+        Vec::new()
+    } else {
+        [QuotaWindow::Day, QuotaWindow::Month]
+            .into_iter()
+            .map(|w| (w.label(), w.index(now)))
+            .collect()
+    };
+    tracing::info!(
+        counters = values.len(),
+        complete = !pass.incomplete,
+        "the durable ledger read for admission while the limits store cannot be reached"
+    );
+    store.record_ledger(crate::services::cache::usage_state::store::LedgerBases {
+        values,
+        complete,
+    });
+}
+
+/// Read the durable ledger as of `now` ([`LedgerPass`]).
+async fn read_ledger(db: &PgPool, now: UtcDateTime) -> LedgerPass {
+    let (today_start, month_start) = window_starts(now);
+    let mut pass = LedgerPass::default();
 
     let scopes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT tenant_id, group_id FROM usage_logs \
-         WHERE resource_type = 'llm' AND group_id IS NOT NULL AND created_at >= $1",
+        "SELECT tenant_id, group_id FROM usage_logs \
+         WHERE resource_type = 'llm' AND group_id IS NOT NULL AND created_at >= $1 \
+         UNION \
+         SELECT tenant_id, resource_group_id FROM proxy_logs \
+         WHERE tool_cost_usd > 0 AND resource_group_id IS NOT NULL AND \"timestamp\" >= $1",
     )
     .bind(month_start)
     .fetch_all(db)
     .await
-    // Degrade (logged and counted): reconcile only raises counters, so an
-    // unreadable scope list skips healing this pass, it never lowers one.
-    .or_logged_default();
+    // Degrade (logged and counted): an unreadable scope list skips its
+    // scopes for this pass, and the pass is not complete.
+    .ok_logged()
+    .unwrap_or_else(|| pass.incomplete());
 
-    let mut seeded = 0usize;
     for (tenant_id, group_id) in scopes {
         for (window, since) in [
             (QuotaWindow::Day, today_start),
@@ -6017,28 +6117,20 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
             let Some(((tok, cost_micros, req), sides)) = ledger_figures(
                 ledger_triple(
                     sum_tokens(db, &tenant_id, &group_id, since, "llm"),
-                    sum_cost_micros(db, &tenant_id, &group_id, since, "llm"),
+                    sum_spend_micros(db, &tenant_id, &group_id, since),
                     count_requests(db, &tenant_id, &group_id, since, "llm"),
                 ),
                 ledger_token_sides(db, &tenant_id, LedgerScope::Group(&group_id), since),
             )
             .await
             .ok_logged() else {
+                pass.incomplete::<()>();
                 continue;
             };
-            seeded += heal_counter(usage_state, &format!("tok:grp:{group_id}"), window, tok).await
-                as usize;
-            seeded += heal_counter(
-                usage_state,
-                &format!("cost:grp:{group_id}"),
-                window,
-                cost_micros,
-            )
-            .await as usize;
-            seeded += heal_counter(usage_state, &format!("req:grp:{group_id}"), window, req).await
-                as usize;
-            seeded +=
-                heal_token_sides(usage_state, &format!("grp:{group_id}"), window, sides).await;
+            pass.value(&format!("tok:grp:{group_id}"), window, tok);
+            pass.value(&format!("cost:grp:{group_id}"), window, cost_micros);
+            pass.value(&format!("req:grp:{group_id}"), window, req);
+            pass.sides(&format!("grp:{group_id}"), window, sides);
         }
     }
 
@@ -6052,9 +6144,10 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
     .bind(month_start)
     .fetch_all(db)
     .await
-    // Degrade (logged and counted): reconcile only raises counters, so an
-    // unreadable scope list skips healing this pass, it never lowers one.
-    .or_logged_default();
+    // Degrade (logged and counted): an unreadable scope list skips its
+    // scopes for this pass, and the pass is not complete.
+    .ok_logged()
+    .unwrap_or_else(|| pass.incomplete());
 
     for (tenant_id, group_id, model_id) in model_scopes {
         for (window, since) in [
@@ -6076,36 +6169,17 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
             )
             .await
             .ok_logged() else {
+                pass.incomplete::<()>();
                 continue;
             };
-            seeded += heal_counter(
-                usage_state,
-                &format!("tok:grp:{group_id}:mdl:{model_id}"),
-                window,
-                tok,
-            )
-            .await as usize;
-            seeded += heal_counter(
-                usage_state,
+            pass.value(&format!("tok:grp:{group_id}:mdl:{model_id}"), window, tok);
+            pass.value(
                 &format!("cost:grp:{group_id}:mdl:{model_id}"),
                 window,
                 cost_micros,
-            )
-            .await as usize;
-            seeded += heal_counter(
-                usage_state,
-                &format!("req:grp:{group_id}:mdl:{model_id}"),
-                window,
-                req,
-            )
-            .await as usize;
-            seeded += heal_token_sides(
-                usage_state,
-                &format!("grp:{group_id}:mdl:{model_id}"),
-                window,
-                sides,
-            )
-            .await;
+            );
+            pass.value(&format!("req:grp:{group_id}:mdl:{model_id}"), window, req);
+            pass.sides(&format!("grp:{group_id}:mdl:{model_id}"), window, sides);
         }
     }
 
@@ -6117,9 +6191,10 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
         sqlx::query_as("SELECT tenant_id, id FROM llm_model WHERE tenant_limits IS NOT NULL")
             .fetch_all(db)
             .await
-            // Degrade (logged and counted): reconcile only raises counters, so an
-            // unreadable scope list skips healing this pass, it never lowers one.
-            .or_logged_default();
+            // Degrade (logged and counted): an unreadable scope list skips
+            // its scopes for this pass, and the pass is not complete.
+            .ok_logged()
+            .unwrap_or_else(|| pass.incomplete());
     for (tenant_id, model_id) in tenant_models {
         let scope = format!("ten:{tenant_id}:mdl:{model_id}");
         for (window, since) in [
@@ -6138,15 +6213,13 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
             )
             .await
             .ok_logged() else {
+                pass.incomplete::<()>();
                 continue;
             };
-            seeded +=
-                heal_counter(usage_state, &format!("tok:{scope}"), window, tok).await as usize;
-            seeded += heal_counter(usage_state, &format!("cost:{scope}"), window, cost_micros).await
-                as usize;
-            seeded +=
-                heal_counter(usage_state, &format!("req:{scope}"), window, req).await as usize;
-            seeded += heal_token_sides(usage_state, &scope, window, sides).await;
+            pass.value(&format!("tok:{scope}"), window, tok);
+            pass.value(&format!("cost:{scope}"), window, cost_micros);
+            pass.value(&format!("req:{scope}"), window, req);
+            pass.sides(&scope, window, sides);
         }
     }
 
@@ -6156,9 +6229,10 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
     )
     .fetch_all(db)
     .await
-    // Degrade (logged and counted): reconcile only raises counters, so an
-    // unreadable scope list skips healing this pass, it never lowers one.
-    .or_logged_default();
+    // Degrade (logged and counted): an unreadable scope list skips its
+    // scopes for this pass, and the pass is not complete.
+    .ok_logged()
+    .unwrap_or_else(|| pass.incomplete());
     for (tenant_id, group_id, path) in budgeted_groups {
         let scope = format!("sub:{group_id}");
         for (window, since) in [
@@ -6168,48 +6242,40 @@ pub async fn reconcile_llm_shadow_counters(db: &PgPool, usage_state: &UsageState
             let Some(((tok, cost_micros, req), sides)) = ledger_figures(
                 ledger_triple(
                     sum_tokens_by_ancestry(db, &tenant_id, &path, since, "llm"),
-                    as_micros(sum_cost_by_ancestry(db, &tenant_id, &path, since, "llm")),
+                    as_micros(sum_spend_by_ancestry(db, &tenant_id, &path, since)),
                     count_requests_by_ancestry(db, &tenant_id, &path, since, "llm"),
                 ),
                 ledger_token_sides(db, &tenant_id, LedgerScope::Subtree(&path), since),
             )
             .await
             .ok_logged() else {
+                pass.incomplete::<()>();
                 continue;
             };
-            seeded +=
-                heal_counter(usage_state, &format!("tok:{scope}"), window, tok).await as usize;
-            seeded += heal_counter(usage_state, &format!("cost:{scope}"), window, cost_micros).await
-                as usize;
-            seeded +=
-                heal_counter(usage_state, &format!("req:{scope}"), window, req).await as usize;
-            seeded += heal_token_sides(usage_state, &scope, window, sides).await;
+            pass.value(&format!("tok:{scope}"), window, tok);
+            pass.value(&format!("cost:{scope}"), window, cost_micros);
+            pass.value(&format!("req:{scope}"), window, req);
+            pass.sides(&scope, window, sides);
         }
     }
 
     // The count-per-call scopes reserved at admission for skills and MCP.
-    seeded += reconcile_count_counters(db, usage_state, today_start, month_start).await;
-
-    if seeded > 0 {
-        tracing::info!(seeded, "LLM quota-counter cold-start seed pass");
-    }
-
-    seeded
+    read_count_counters(db, &mut pass, today_start, month_start).await;
+    pass
 }
 
-/// Heal the skill-execution and MCP-call counters reserved at admission
-///  from the ledger: raise to the ledger count, never lower.
-async fn reconcile_count_counters(
+/// The ledger counts of the skill-execution and MCP-call counters reserved
+/// at admission.
+async fn read_count_counters(
     db: &PgPool,
-    usage_state: &UsageState,
-    today_start: chrono::DateTime<Utc>,
-    month_start: chrono::DateTime<Utc>,
-) -> usize {
+    pass: &mut LedgerPass,
+    today_start: UtcDateTime,
+    month_start: UtcDateTime,
+) {
     let windows = [
         (QuotaWindow::Day, today_start),
         (QuotaWindow::Month, month_start),
     ];
-    let mut healed = 0usize;
 
     // Skills, per group and per (group, skill).
     let skill_scopes: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -6219,33 +6285,28 @@ async fn reconcile_count_counters(
     .bind(month_start)
     .fetch_all(db)
     .await
-    // Degrade (logged and counted): reconcile only raises counters, so an
-    // unreadable scope list skips healing this pass, it never lowers one.
-    .or_logged_default();
+    // Degrade (logged and counted): an unreadable scope list skips its
+    // scopes for this pass, and the pass is not complete.
+    .ok_logged()
+    .unwrap_or_else(|| pass.incomplete());
     for (tenant_id, group_id, skill_id) in skill_scopes {
         for (window, since) in windows {
             // An unreadable count skips that counter for this pass.
             if let Some(n) = count_requests(db, &tenant_id, &group_id, since, "skill")
                 .await
                 .ok_logged()
+                .or_else(|| pass.incomplete())
             {
-                healed += heal_counter(usage_state, &format!("skx:grp:{group_id}"), window, n).await
-                    as usize;
+                pass.value(&format!("skx:grp:{group_id}"), window, n);
             }
-            if let Some(sid) = &skill_id {
-                if let Some(n) =
+            if let Some(sid) = &skill_id
+                && let Some(n) =
                     count_requests_for_model(db, &tenant_id, &group_id, sid, since, "skill")
                         .await
                         .ok_logged()
-                {
-                    healed += heal_counter(
-                        usage_state,
-                        &format!("skx:grp:{group_id}:skl:{sid}"),
-                        window,
-                        n,
-                    )
-                    .await as usize;
-                }
+                        .or_else(|| pass.incomplete())
+            {
+                pass.value(&format!("skx:grp:{group_id}:skl:{sid}"), window, n);
             }
         }
     }
@@ -6255,22 +6316,18 @@ async fn reconcile_count_counters(
         sqlx::query_as("SELECT tenant_id, id FROM agent_skills WHERE tenant_limits IS NOT NULL")
             .fetch_all(db)
             .await
-            // Degrade (logged and counted): reconcile only raises counters, so an
-            // unreadable scope list skips healing this pass, it never lowers one.
-            .or_logged_default();
+            // Degrade (logged and counted): an unreadable scope list skips
+            // its scopes for this pass, and the pass is not complete.
+            .ok_logged()
+            .unwrap_or_else(|| pass.incomplete());
     for (tenant_id, skill_id) in tenant_skills {
         for (window, since) in windows {
             if let Some(n) = count_requests_tenant_model(db, &tenant_id, &skill_id, since, "skill")
                 .await
                 .ok_logged()
+                .or_else(|| pass.incomplete())
             {
-                healed += heal_counter(
-                    usage_state,
-                    &format!("skx:ten:{tenant_id}:skl:{skill_id}"),
-                    window,
-                    n,
-                )
-                .await as usize;
+                pass.value(&format!("skx:ten:{tenant_id}:skl:{skill_id}"), window, n);
             }
         }
     }
@@ -6284,37 +6341,31 @@ async fn reconcile_count_counters(
     )
     .fetch_all(db)
     .await
-    // Degrade (logged and counted): reconcile only raises counters, so an
-    // unreadable scope list skips healing this pass, it never lowers one.
-    .or_logged_default();
+    // Degrade (logged and counted): an unreadable scope list skips its
+    // scopes for this pass, and the pass is not complete.
+    .ok_logged()
+    .unwrap_or_else(|| pass.incomplete());
     for (tenant_id, group_id, path, has_skill, has_mcp) in subtrees {
         if has_skill {
             for (window, since) in windows {
                 if let Some(n) = count_requests_by_ancestry(db, &tenant_id, &path, since, "skill")
                     .await
                     .ok_logged()
+                    .or_else(|| pass.incomplete())
                 {
-                    healed += heal_counter(usage_state, &format!("skx:sub:{group_id}"), window, n)
-                        .await as usize;
+                    pass.value(&format!("skx:sub:{group_id}"), window, n);
                 }
             }
         }
-        if has_mcp {
-            if let Some(n) = count_requests_by_ancestry(db, &tenant_id, &path, today_start, "mcp")
+        if has_mcp
+            && let Some(n) = count_requests_by_ancestry(db, &tenant_id, &path, today_start, "mcp")
                 .await
                 .ok_logged()
-            {
-                healed += heal_counter(
-                    usage_state,
-                    &format!("mcpx:sub:{group_id}"),
-                    QuotaWindow::Day,
-                    n,
-                )
-                .await as usize;
-            }
+                .or_else(|| pass.incomplete())
+        {
+            pass.value(&format!("mcpx:sub:{group_id}"), QuotaWindow::Day, n);
         }
     }
-    healed
 }
 
 /// One-time SHADOW baseline backfill: FORCE every active counter (group +
@@ -6326,15 +6377,9 @@ async fn reconcile_count_counters(
 /// reconcile observes only genuine post-baseline increment drift. Returns the
 /// number of counters set.
 pub async fn backfill_llm_shadow_counters(db: &PgPool, usage_state: &UsageState) -> usize {
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
     let windows = [
         (QuotaWindow::Day, today_start),
@@ -6343,8 +6388,11 @@ pub async fn backfill_llm_shadow_counters(db: &PgPool, usage_state: &UsageState)
     let mut set = 0usize;
 
     let scopes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT tenant_id, group_id FROM usage_logs \
-         WHERE resource_type = 'llm' AND group_id IS NOT NULL AND created_at >= $1",
+        "SELECT tenant_id, group_id FROM usage_logs \
+         WHERE resource_type = 'llm' AND group_id IS NOT NULL AND created_at >= $1 \
+         UNION \
+         SELECT tenant_id, resource_group_id FROM proxy_logs \
+         WHERE tool_cost_usd > 0 AND resource_group_id IS NOT NULL AND \"timestamp\" >= $1",
     )
     .bind(month_start)
     .fetch_all(db)
@@ -6359,7 +6407,7 @@ pub async fn backfill_llm_shadow_counters(db: &PgPool, usage_state: &UsageState)
             let Some(((tok, cost_micros, req), sides)) = ledger_figures(
                 ledger_triple(
                     sum_tokens(db, &tenant_id, &group_id, since, "llm"),
-                    sum_cost_micros(db, &tenant_id, &group_id, since, "llm"),
+                    sum_spend_micros(db, &tenant_id, &group_id, since),
                     count_requests(db, &tenant_id, &group_id, since, "llm"),
                 ),
                 ledger_token_sides(db, &tenant_id, LedgerScope::Group(&group_id), since),
@@ -6513,7 +6561,7 @@ pub fn write_llm_usage_log(
         user_agent: None,
         is_inherited: false,
         inherited_from_group_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     };
     writer.write_usage_log(db.clone(), usage);
 
@@ -6563,6 +6611,9 @@ pub fn write_mcp_usage_log(
     duration_ms: f64,
     request_size: Option<i32>,
     response_size: Option<i32>,
+    // The call's declared price (USD) when it was charged (0 for a declared
+    // free call); `None` when it was not priced or not charged.
+    estimated_cost: Option<f64>,
 ) {
     // Data transfer = request body + response body
     let data_size = match (request_size, response_size) {
@@ -6590,7 +6641,7 @@ pub fn write_mcp_usage_log(
         mcp_call_count: Some(1),
         mcp_execution_time_ms: Some(duration_ms as i32),
         mcp_data_size_bytes: data_size,
-        estimated_cost: None,
+        estimated_cost,
         currency: Some("USD".to_string()),
         prompt_cost: None,
         completion_cost: None,
@@ -6603,7 +6654,7 @@ pub fn write_mcp_usage_log(
         user_agent: None,
         is_inherited: false,
         inherited_from_group_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     };
     writer.write_usage_log(db, usage);
 }
@@ -6653,7 +6704,7 @@ pub fn write_skill_usage_log(
         user_agent: None,
         is_inherited: false,
         inherited_from_group_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     };
     writer.write_usage_log(db, usage);
 }
@@ -6711,7 +6762,7 @@ pub fn write_embedding_usage_log(
         user_agent: None,
         is_inherited: false,
         inherited_from_group_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     };
     writer.write_usage_log(db.clone(), usage);
 
@@ -6776,12 +6827,257 @@ pub async fn evaluate_and_alert(
         "llm" => evaluate_llm_alerts(db, tenant_id, group, request_id).await,
         "mcp" => evaluate_mcp_alerts(db, tenant_id, group, request_id).await,
         "skill" => evaluate_skill_alerts(db, tenant_id, group, request_id).await,
+        // An A2A task's price is the group's budget alerts; its invocation
+        // caps are judged on their counters
+        // ([`spawn_a2a_alert_evaluation`]).
+        "a2a" => Ok(()),
         _ => return,
     };
+    // A priced MCP call or skill invocation spends against the group's dollar
+    // budgets as a model call does (`sum_spend`), so their alerts are judged
+    // after it too. A model call judges them with its own.
+    let budget = match resource_type {
+        "mcp" | "skill" | "a2a" => evaluate_budget_alerts(db, tenant_id, group, request_id).await,
+        _ => Ok(()),
+    };
 
-    if let Err(e) = result {
+    for e in [result.err(), budget.err()].into_iter().flatten() {
         tracing::debug!(error = %e, "Alert evaluation failed (non-fatal)");
     }
+}
+
+/// Whether a usage at `util` percent of its limit is past the limit's
+/// warning percentage. A warning percentage of 0 means "no warning": the
+/// operator turned the warning off, not "warn from the first call".
+fn warns_at(warn_pct: f64, util: f64) -> bool {
+    warn_pct > 0.0 && util >= warn_pct
+}
+
+/// The percentages a limit raises an alert at: its warning percentage
+/// (none when it is 0, "no warning"; at or above 100 it is the limit's own
+/// alert) and the limit itself, 100.
+fn alert_thresholds(warn_pct: f64) -> Vec<i32> {
+    let warn = warn_pct as i32;
+    if warn > 0 && warn < 100 {
+        vec![warn, 100]
+    } else {
+        vec![100]
+    }
+}
+
+/// Judge a group's A2A invocation caps (`a2a_global_limits.invocations`,
+/// its effective, chain-merged limits) against their counters, and its
+/// dollar budgets (an A2A task's declared price is group spend), raising
+/// the alerts their warning percentages and the caps themselves call for.
+/// Fire-and-forget, after an A2A call was admitted.
+pub fn spawn_a2a_alert_evaluation(
+    db: PgPool,
+    usage_state: Arc<UsageState>,
+    tenant_id: String,
+    group: ResourceGroup,
+    effective_a2a_limits: Option<serde_json::Value>,
+    request_id: Option<String>,
+) {
+    tokio::spawn(async move {
+        let invocations = evaluate_a2a_invocation_alerts(
+            &db,
+            &usage_state,
+            &tenant_id,
+            &group,
+            effective_a2a_limits.as_ref(),
+            request_id.as_deref(),
+        )
+        .await;
+        let budget = evaluate_budget_alerts(&db, &tenant_id, &group, request_id.as_deref()).await;
+        for e in [invocations.err(), budget.err()].into_iter().flatten() {
+            tracing::debug!(error = %e, "A2A alert evaluation failed (non-fatal)");
+        }
+    });
+}
+
+async fn evaluate_a2a_invocation_alerts(
+    db: &PgPool,
+    usage_state: &UsageState,
+    tenant_id: &str,
+    group: &ResourceGroup,
+    limits: Option<&serde_json::Value>,
+    request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let Some(inv) = limits.and_then(|l| l.get("invocations")) else {
+        return Ok(());
+    };
+    let now = UtcDateTime::now();
+    for (window, field, warn_key, default, metric, period, since) in [
+        (
+            QuotaWindow::Day,
+            "daily_limit",
+            "daily_warning_percent",
+            80.0,
+            "daily_a2a_invocations",
+            "daily",
+            now.start_of_day(),
+        ),
+        (
+            QuotaWindow::Month,
+            "monthly_limit",
+            "monthly_warning_percent",
+            90.0,
+            "monthly_a2a_invocations",
+            "monthly",
+            now.start_of_month(),
+        ),
+    ] {
+        let Some(limit) = inv.get(field).and_then(|v| v.as_i64()).filter(|l| *l > 0) else {
+            continue;
+        };
+        let key = limits::freq_window_key(&format!("a2a:inv:g:{}", group.id), window);
+        // An unreadable counter raises nothing (an alert is advisory; the
+        // cap itself is admitted and fails closed).
+        let Ok(current) = usage_state.counter_value(&key).await else {
+            continue;
+        };
+        let util = current as f64 / limit as f64 * 100.0;
+        check_thresholds_int(
+            db,
+            tenant_id,
+            group,
+            "a2a",
+            metric,
+            warning_percent(inv, warn_key, default),
+            util,
+            current,
+            limit,
+            period,
+            since,
+            request_id,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Judge a group's per-mode media limits (`media_global_limits[mode]`: the
+/// requests, billing units and dollars of the day and the month) against
+/// their counters, raising the alerts their warning percentages
+/// (`daily_warning_percent`, `monthly_warning_percent`) and the limits
+/// themselves call for. Fire-and-forget, after a media call was settled.
+pub fn spawn_media_alert_evaluation(
+    db: PgPool,
+    usage_state: Arc<UsageState>,
+    tenant_id: String,
+    group: ResourceGroup,
+    mode: String,
+    model_id: String,
+    request_id: Option<String>,
+) {
+    tokio::spawn(async move {
+        if let Err(e) = evaluate_media_alerts(
+            &db,
+            &usage_state,
+            &tenant_id,
+            &group,
+            &mode,
+            &model_id,
+            request_id.as_deref(),
+        )
+        .await
+        {
+            tracing::debug!(error = %e, "media alert evaluation failed (non-fatal)");
+        }
+    });
+}
+
+async fn evaluate_media_alerts(
+    db: &PgPool,
+    usage_state: &UsageState,
+    tenant_id: &str,
+    group: &ResourceGroup,
+    mode: &str,
+    model_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let Some(limits) = collect_effective_media_limits_for_model(db, group, mode, model_id).await?
+    else {
+        return Ok(());
+    };
+    let Some((_, unit_field)) = media_unit(mode) else {
+        return Ok(());
+    };
+    let scope = format!("media:{mode}:grp:{}", group.id);
+    let now = UtcDateTime::now();
+    let day_start = now.start_of_day();
+    let month_start = now.start_of_month();
+    for (window, prefix, default, since) in [
+        (QuotaWindow::Day, "daily", 80.0, day_start),
+        (QuotaWindow::Month, "monthly", 90.0, month_start),
+    ] {
+        let warn = warning_percent(&limits, &format!("{prefix}_warning_percent"), default);
+        let units = unit_field.replacen("daily_", &format!("{prefix}_"), 1);
+        for (field, counter, metric_kind) in [
+            (format!("{prefix}_requests"), "req", "requests"),
+            (units, "units", "units"),
+            (format!("{prefix}_budget_usd"), "cost", "budget"),
+        ] {
+            let Some(limit) = limits
+                .get(&field)
+                .and_then(|v| v.as_f64())
+                .filter(|l| *l > 0.0)
+            else {
+                continue;
+            };
+            let key = UsageState::usage_key(&format!("{scope}:{counter}"), window);
+            let Ok(current) = usage_state.counter_value(&key).await else {
+                continue;
+            };
+            let metric = format!("media_{prefix}_{metric_kind}:{mode}");
+            if counter == "cost" {
+                let (spent, budget) = (current as f64 / 1_000_000.0, limit);
+                check_thresholds_float(
+                    db,
+                    tenant_id,
+                    group,
+                    "media",
+                    &metric,
+                    warn,
+                    spent / budget * 100.0,
+                    spent,
+                    budget,
+                    prefix,
+                    since,
+                    request_id,
+                )
+                .await?;
+            } else {
+                let limit = limit as i64;
+                check_thresholds_int(
+                    db,
+                    tenant_id,
+                    group,
+                    "media",
+                    &metric,
+                    warn,
+                    current as f64 / limit as f64 * 100.0,
+                    current,
+                    limit,
+                    prefix,
+                    since,
+                    request_id,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The percentage at which `block`'s `key` raises a `warning` alert: the
+/// declared one when it is a number from 0 to 100, `default` otherwise.
+fn warning_percent(block: &serde_json::Value, key: &str, default: f64) -> f64 {
+    block
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|p| (0.0..=100.0).contains(p))
+        .unwrap_or(default)
 }
 
 async fn evaluate_llm_alerts(
@@ -6795,193 +7091,201 @@ async fn evaluate_llm_alerts(
         None => return Ok(()),
     };
 
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
-    // ---- Budget alerts ----
-    if let Some(budget) = limits.get("budget") {
-        if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64()) {
-            if daily_budget > 0.0 {
-                let daily_cost = sum_cost(db, tenant_id, &group.id, today_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (daily_cost / daily_budget) * 100.0;
-                let warn_pct = budget
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                check_thresholds_float(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "daily_budget",
-                    warn_pct,
-                    util,
-                    daily_cost,
-                    daily_budget,
-                    "daily",
-                    today_start,
-                    request_id,
-                )
-                .await?;
-            }
-        }
-
-        if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64()) {
-            if monthly_budget > 0.0 {
-                let monthly_cost = sum_cost(db, tenant_id, &group.id, month_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (monthly_cost / monthly_budget) * 100.0;
-                let warn_pct = budget
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                check_thresholds_float(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "monthly_budget",
-                    warn_pct,
-                    util,
-                    monthly_cost,
-                    monthly_budget,
-                    "monthly",
-                    month_start,
-                    request_id,
-                )
-                .await?;
-            }
-        }
-    }
+    evaluate_budget_alerts(db, tenant_id, group, request_id).await?;
 
     // ---- Token alerts ----
     if let Some(tokens) = limits.get("tokens") {
-        if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_tokens = sum_tokens(db, tenant_id, &group.id, today_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (daily_tokens as f64 / daily_limit as f64) * 100.0;
-                let warn_pct = tokens
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(85.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "daily_tokens",
-                    warn_pct,
-                    util,
-                    daily_tokens,
-                    daily_limit,
-                    "daily",
-                    today_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(daily_limit) = tokens.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_tokens = sum_tokens(db, tenant_id, &group.id, today_start, "llm")
+                .await
+                .or_over_limit();
+            let util = (daily_tokens as f64 / daily_limit as f64) * 100.0;
+            let warn_pct = tokens
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(85.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "daily_tokens",
+                warn_pct,
+                util,
+                daily_tokens,
+                daily_limit,
+                "daily",
+                today_start,
+                request_id,
+            )
+            .await?;
         }
 
-        if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_tokens = sum_tokens(db, tenant_id, &group.id, month_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (monthly_tokens as f64 / monthly_limit as f64) * 100.0;
-                let warn_pct = tokens
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "monthly_tokens",
-                    warn_pct,
-                    util,
-                    monthly_tokens,
-                    monthly_limit,
-                    "monthly",
-                    month_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(monthly_limit) = tokens.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_tokens = sum_tokens(db, tenant_id, &group.id, month_start, "llm")
+                .await
+                .or_over_limit();
+            let util = (monthly_tokens as f64 / monthly_limit as f64) * 100.0;
+            let warn_pct = tokens
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(90.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "monthly_tokens",
+                warn_pct,
+                util,
+                monthly_tokens,
+                monthly_limit,
+                "monthly",
+                month_start,
+                request_id,
+            )
+            .await?;
         }
     }
 
     // ---- Request count alerts ----
     if let Some(requests) = limits.get("requests") {
-        if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_count = count_requests(db, tenant_id, &group.id, today_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (daily_count as f64 / daily_limit as f64) * 100.0;
-                let warn_pct = requests
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "daily_requests",
-                    warn_pct,
-                    util,
-                    daily_count,
-                    daily_limit,
-                    "daily",
-                    today_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(daily_limit) = requests.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_count = count_requests(db, tenant_id, &group.id, today_start, "llm")
+                .await
+                .or_over_limit();
+            let util = (daily_count as f64 / daily_limit as f64) * 100.0;
+            let warn_pct = requests
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "daily_requests",
+                warn_pct,
+                util,
+                daily_count,
+                daily_limit,
+                "daily",
+                today_start,
+                request_id,
+            )
+            .await?;
         }
 
-        if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_count = count_requests(db, tenant_id, &group.id, month_start, "llm")
-                    .await
-                    .or_over_limit();
-                let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
-                let warn_pct = requests
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(85.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "llm",
-                    "monthly_requests",
-                    warn_pct,
-                    util,
-                    monthly_count,
-                    monthly_limit,
-                    "monthly",
-                    month_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(monthly_limit) = requests.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_count = count_requests(db, tenant_id, &group.id, month_start, "llm")
+                .await
+                .or_over_limit();
+            let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
+            let warn_pct = requests
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(85.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "monthly_requests",
+                warn_pct,
+                util,
+                monthly_count,
+                monthly_limit,
+                "monthly",
+                month_start,
+                request_id,
+            )
+            .await?;
         }
     }
 
+    Ok(())
+}
+
+/// The group's dollar budget alerts (`llm_global_limits.budget`): its spend
+/// ([`sum_spend`]: model calls and priced calls) against each budget, at its
+/// declared warning percentage and at 100%.
+async fn evaluate_budget_alerts(
+    db: &PgPool,
+    tenant_id: &str,
+    group: &ResourceGroup,
+    request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let Some(limits) = group.llm_global_limits.as_ref() else {
+        return Ok(());
+    };
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
+
+    // ---- Budget alerts ----
+    if let Some(budget) = limits.get("budget") {
+        if let Some(daily_budget) = budget.get("daily_limit_usd").and_then(|v| v.as_f64())
+            && daily_budget > 0.0
+        {
+            let daily_cost = sum_spend(db, tenant_id, &group.id, today_start)
+                .await
+                .or_over_limit();
+            let util = (daily_cost / daily_budget) * 100.0;
+            let warn_pct = warning_percent(budget, "daily_warning_percent", 80.0);
+            check_thresholds_float(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "daily_budget",
+                warn_pct,
+                util,
+                daily_cost,
+                daily_budget,
+                "daily",
+                today_start,
+                request_id,
+            )
+            .await?;
+        }
+
+        if let Some(monthly_budget) = budget.get("monthly_limit_usd").and_then(|v| v.as_f64())
+            && monthly_budget > 0.0
+        {
+            let monthly_cost = sum_spend(db, tenant_id, &group.id, month_start)
+                .await
+                .or_over_limit();
+            let util = (monthly_cost / monthly_budget) * 100.0;
+            let warn_pct = warning_percent(budget, "monthly_warning_percent", 90.0);
+            check_thresholds_float(
+                db,
+                tenant_id,
+                group,
+                "llm",
+                "monthly_budget",
+                warn_pct,
+                util,
+                monthly_cost,
+                monthly_budget,
+                "monthly",
+                month_start,
+                request_id,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -6996,37 +7300,37 @@ async fn evaluate_mcp_alerts(
         None => return Ok(()),
     };
 
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
 
     // ---- Frequency alerts ----
-    if let Some(freq) = limits.get("frequency") {
-        if let Some(daily_limit) = freq.get("max_calls_per_day").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_calls = count_requests(db, tenant_id, &group.id, today_start, "mcp")
-                    .await
-                    .or_over_limit();
-                let util = (daily_calls as f64 / daily_limit as f64) * 100.0;
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "mcp",
-                    "daily_mcp_calls",
-                    80.0,
-                    util,
-                    daily_calls,
-                    daily_limit,
-                    "daily",
-                    today_start,
-                    request_id,
-                )
-                .await?;
-            }
-        }
+    if let Some(freq) = limits.get("frequency")
+        && let Some(daily_limit) = freq.get("max_calls_per_day").and_then(|v| v.as_i64())
+        && daily_limit > 0
+    {
+        let daily_calls = count_requests(db, tenant_id, &group.id, today_start, "mcp")
+            .await
+            .or_over_limit();
+        let util = (daily_calls as f64 / daily_limit as f64) * 100.0;
+        check_thresholds_int(
+            db,
+            tenant_id,
+            group,
+            "mcp",
+            "daily_mcp_calls",
+            warning_percent(freq, "daily_warning_percent", 80.0),
+            util,
+            daily_calls,
+            daily_limit,
+            "daily",
+            today_start,
+            request_id,
+        )
+        .await?;
     }
 
-    // Cost alerts removed — MCP calls have no inherent cost
+    // A priced call's dollars are the group's budget alerts
+    // (`evaluate_budget_alerts`, run after this by `evaluate_and_alert`).
 
     Ok(())
 }
@@ -7042,72 +7346,66 @@ async fn evaluate_skill_alerts(
         None => return Ok(()),
     };
 
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
     // ---- Execution count alerts ----
     if let Some(exec) = limits.get("execution") {
-        if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64()) {
-            if daily_limit > 0 {
-                let daily_count = count_requests(db, tenant_id, &group.id, today_start, "skill")
-                    .await
-                    .or_over_limit();
-                let util = (daily_count as f64 / daily_limit as f64) * 100.0;
-                let warn_pct = exec
-                    .get("daily_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(80.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "skill",
-                    "daily_skill_executions",
-                    warn_pct,
-                    util,
-                    daily_count,
-                    daily_limit,
-                    "daily",
-                    today_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(daily_limit) = exec.get("daily_limit").and_then(|v| v.as_i64())
+            && daily_limit > 0
+        {
+            let daily_count = count_requests(db, tenant_id, &group.id, today_start, "skill")
+                .await
+                .or_over_limit();
+            let util = (daily_count as f64 / daily_limit as f64) * 100.0;
+            let warn_pct = exec
+                .get("daily_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "skill",
+                "daily_skill_executions",
+                warn_pct,
+                util,
+                daily_count,
+                daily_limit,
+                "daily",
+                today_start,
+                request_id,
+            )
+            .await?;
         }
 
-        if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64()) {
-            if monthly_limit > 0 {
-                let monthly_count = count_requests(db, tenant_id, &group.id, month_start, "skill")
-                    .await
-                    .or_over_limit();
-                let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
-                let warn_pct = exec
-                    .get("monthly_warning_percent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(90.0);
-                check_thresholds_int(
-                    db,
-                    tenant_id,
-                    group,
-                    "skill",
-                    "monthly_skill_executions",
-                    warn_pct,
-                    util,
-                    monthly_count,
-                    monthly_limit,
-                    "monthly",
-                    month_start,
-                    request_id,
-                )
-                .await?;
-            }
+        if let Some(monthly_limit) = exec.get("monthly_limit").and_then(|v| v.as_i64())
+            && monthly_limit > 0
+        {
+            let monthly_count = count_requests(db, tenant_id, &group.id, month_start, "skill")
+                .await
+                .or_over_limit();
+            let util = (monthly_count as f64 / monthly_limit as f64) * 100.0;
+            let warn_pct = exec
+                .get("monthly_warning_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(90.0);
+            check_thresholds_int(
+                db,
+                tenant_id,
+                group,
+                "skill",
+                "monthly_skill_executions",
+                warn_pct,
+                util,
+                monthly_count,
+                monthly_limit,
+                "monthly",
+                month_start,
+                request_id,
+            )
+            .await?;
         }
     }
 
@@ -7132,12 +7430,12 @@ async fn check_thresholds_float(
     current: f64,
     limit: f64,
     period: &str,
-    period_start: DateTime<Utc>,
+    period_start: UtcDateTime,
     request_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     // Every configured cap now blocks at 100% (the `hard_stop` opt-out was
     // removed), so 100% utilisation is always a hard-stop alert.
-    for &threshold in &[warn_pct as i32, 100] {
+    for threshold in alert_thresholds(warn_pct) {
         if utilization >= threshold as f64 {
             let alert_type = if threshold >= 100 {
                 "hard_stop"
@@ -7208,12 +7506,12 @@ async fn check_thresholds_int(
     current: i64,
     limit: i64,
     period: &str,
-    period_start: DateTime<Utc>,
+    period_start: UtcDateTime,
     request_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     // Token/request caps always block at 100%, so 100% is always a hard-stop
     // alert (this parameter used to carry the removed `hard_stop` toggle).
-    for &threshold in &[warn_pct as i32, 100] {
+    for threshold in alert_thresholds(warn_pct) {
         if utilization >= threshold as f64 {
             let alert_type = if threshold >= 100 {
                 "hard_stop"
@@ -7290,7 +7588,7 @@ async fn create_alert_if_new(
     limit_value_float: Option<f64>,
     utilization_pct: f64,
     period: &str,
-    period_start: DateTime<Utc>,
+    period_start: UtcDateTime,
     request_id: Option<&str>,
     message: &str,
 ) -> Result<(), sqlx::Error> {
@@ -7304,8 +7602,9 @@ async fn create_alert_if_new(
             utilization_pct, period, period_start,
             status, triggered_by_request_id, message, created_at
         ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-            'active', $16, $17, NOW()
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            COALESCE($9, ROUND($10)::bigint), $10, COALESCE($11, ROUND($12)::bigint), $12,
+            $13, $14, $15, 'active', $16, $17, NOW()
         )
         ON CONFLICT ON CONSTRAINT uq_usage_alert_per_period DO NOTHING"#,
     )
@@ -7344,102 +7643,96 @@ async fn create_alert_if_new(
 }
 
 // ---------------------------------------------------------------------------
-// Alert management (for admin API)
+// Alert reading (the Portal's; administrators manage alerts in the control
+// plane)
 // ---------------------------------------------------------------------------
 
-/// List usage alerts with optional filters.
+/// The optional narrowing of [`list_alerts`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AlertFilter<'a> {
+    pub status: Option<&'a str>,
+    pub resource_type: Option<&'a str>,
+    pub alert_type: Option<&'a str>,
+    pub group_id: Option<&'a str>,
+}
+
+/// One page of [`list_alerts`] and the counts of every alert matching.
+#[derive(Debug)]
+pub struct AlertPage {
+    pub alerts: Vec<UsageAlert>,
+    /// Every alert matching, not only this page's.
+    pub total: i64,
+    pub active: i64,
+    pub hard_stops: i64,
+    pub groups_affected: i64,
+}
+
+/// The usage alerts of `groups` in the tenant, narrowed by `filter`: one
+/// page (`limit` from `offset`), hard stops first, then the highest
+/// utilization, then the newest, then the id, so consecutive pages neither
+/// repeat nor skip an alert; and the counts of every alert matching, which a
+/// page never narrows. Every alert is a group's; a caller lists only the
+/// groups it may see, so the set is always stated (empty: no alert).
 pub async fn list_alerts(
     db: &PgPool,
     tenant_id: &str,
-    status: Option<&str>,
-    resource_type: Option<&str>,
-    alert_type: Option<&str>,
-    group_id: Option<&str>,
+    groups: &[String],
+    filter: AlertFilter<'_>,
     limit: i64,
-) -> Result<Vec<UsageAlert>, sqlx::Error> {
-    let mut query = String::from("SELECT * FROM usage_alerts WHERE tenant_id = $1");
-    let mut param_idx = 2;
-    let mut binds: Vec<String> = Vec::new();
-
-    if let Some(s) = status {
-        query.push_str(&format!(" AND status = ${param_idx}"));
-        binds.push(s.to_string());
-        param_idx += 1;
-    }
-    if let Some(rt) = resource_type {
-        query.push_str(&format!(" AND resource_type = ${param_idx}"));
-        binds.push(rt.to_string());
-        param_idx += 1;
-    }
-    if let Some(at) = alert_type {
-        query.push_str(&format!(" AND alert_type = ${param_idx}"));
-        binds.push(at.to_string());
-        param_idx += 1;
-    }
-    if let Some(gid) = group_id {
-        query.push_str(&format!(" AND group_id = ${param_idx}"));
-        binds.push(gid.to_string());
-        param_idx += 1;
-    }
-
-    query.push_str(&format!(
-        " ORDER BY alert_type DESC, utilization_pct DESC, created_at DESC LIMIT ${param_idx}"
-    ));
-
-    let mut q = sqlx::query_as::<_, UsageAlert>(&query).bind(tenant_id);
-    for b in &binds {
-        q = q.bind(b);
-    }
-    q = q.bind(limit);
-    q.fetch_all(db).await
-}
-
-/// Acknowledge an alert (mark as acknowledged by admin).
-pub async fn acknowledge_alert(
-    db: &PgPool,
-    tenant_id: &str,
-    alert_id: &str,
-    admin_user_id: &str,
-) -> Result<Option<UsageAlert>, sqlx::Error> {
-    let result = sqlx::query(
-        r#"UPDATE usage_alerts
-           SET status = 'acknowledged',
-               acknowledged_by = $1,
-               acknowledged_at = NOW()
-           WHERE id = $2 AND tenant_id = $3 AND status = 'active'"#,
-    )
-    .bind(admin_user_id)
-    .bind(alert_id)
+    offset: i64,
+) -> Result<AlertPage, sqlx::Error> {
+    const MATCH: &str = "FROM usage_alerts \
+          WHERE tenant_id = $1 AND group_id = ANY($2) \
+            AND ($3::text IS NULL OR status = $3) \
+            AND ($4::text IS NULL OR resource_type = $4) \
+            AND ($5::text IS NULL OR alert_type = $5) \
+            AND ($6::text IS NULL OR group_id = $6)";
+    let (total, active, hard_stops, groups_affected): (i64, i64, i64, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*), \
+                    COUNT(*) FILTER (WHERE status = 'active'), \
+                    COUNT(*) FILTER (WHERE alert_type = 'hard_stop'), \
+                    COUNT(DISTINCT group_id) {MATCH}"
+        )))
+        .bind(tenant_id)
+        .bind(groups)
+        .bind(filter.status)
+        .bind(filter.resource_type)
+        .bind(filter.alert_type)
+        .bind(filter.group_id)
+        .fetch_one(db)
+        .await?;
+    let alerts = sqlx::query_as::<_, UsageAlert>(sqlx::AssertSqlSafe(format!(
+        "SELECT * {MATCH} \
+          ORDER BY CASE WHEN alert_type = 'hard_stop' THEN 0 ELSE 1 END, \
+                   utilization_pct DESC, created_at DESC, id \
+          LIMIT $7 OFFSET $8"
+    )))
     .bind(tenant_id)
-    .execute(db)
+    .bind(groups)
+    .bind(filter.status)
+    .bind(filter.resource_type)
+    .bind(filter.alert_type)
+    .bind(filter.group_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(db)
     .await?;
-
-    if result.rows_affected() == 0 {
-        return Ok(None);
-    }
-
-    let alert: Option<UsageAlert> =
-        sqlx::query_as("SELECT * FROM usage_alerts WHERE id = $1 AND tenant_id = $2")
-            .bind(alert_id)
-            .bind(tenant_id)
-            .fetch_optional(db)
-            .await?;
-
-    Ok(alert)
+    Ok(AlertPage {
+        alerts,
+        total,
+        active,
+        hard_stops,
+        groups_affected,
+    })
 }
 
 /// Resolve expired alerts (daily alerts from previous days, monthly from previous months).
 /// Called periodically from background task.
 pub async fn resolve_expired_alerts(db: &PgPool) -> Result<i64, sqlx::Error> {
-    let now = Utc::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let month_start = now
-        .with_day(1)
-        .unwrap()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let now = UtcDateTime::now();
+    let today_start = now.start_of_day();
+    let month_start = now.start_of_month();
 
     let daily = sqlx::query(
         r#"WITH expired AS (
@@ -7634,6 +7927,31 @@ mod tests {
             "budget over 100% blocks regardless of legacy hard_stop key"
         );
         assert_eq!(r.limit_type.as_deref(), Some("daily_budget"));
+    }
+
+    #[test]
+    fn a_warning_percentage_of_zero_means_no_warning() {
+        assert!(
+            !warns_at(0.0, 0.0),
+            "0 is no warning, not a warning from the first call"
+        );
+        assert!(!warns_at(0.0, 99.0));
+        assert!(warns_at(80.0, 80.0));
+        assert!(!warns_at(80.0, 79.9));
+        assert_eq!(alert_thresholds(0.0), vec![100], "the limit still alerts");
+        assert_eq!(alert_thresholds(80.0), vec![80, 100]);
+        assert_eq!(alert_thresholds(100.0), vec![100]);
+        // The quota's warning header is off too.
+        let snap = LlmUsageSnapshot {
+            daily_cost: 1.9,
+            ..Default::default()
+        };
+        let quiet = json!({"budget": {"daily_limit_usd": 2.0, "daily_warning_percent": 0}});
+        let r = evaluate_llm_quota("g1", "G", &quiet, None, &snap);
+        assert!(!r.blocked && r.warning_headers.is_empty(), "{r:?}");
+        let loud = json!({"budget": {"daily_limit_usd": 2.0, "daily_warning_percent": 50}});
+        let r = evaluate_llm_quota("g1", "G", &loud, None, &snap);
+        assert!(!r.blocked && !r.warning_headers.is_empty(), "{r:?}");
     }
 
     #[test]
@@ -8422,12 +8740,8 @@ mod tests {
     // retry_after_seconds_for_limit_type tests (RFC 6585 §4)
     // -----------------------------------------------------------------------
 
-    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
-        chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(h, mi, s)
-            .unwrap()
-            .and_utc()
+    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> UtcDateTime {
+        UtcDateTime::from_ymd_hms(y, m, d, h, mi, s).unwrap()
     }
 
     #[test]
@@ -8795,6 +9109,7 @@ mod tests {
             choices: 1,
             in_micros_per_token: 0.0,
             out_micros_per_token: 0.0,
+            flat_micros: 0,
         }
     }
 
@@ -8954,6 +9269,7 @@ mod tests {
             choices: 1,
             in_micros_per_token: 1.0,
             out_micros_per_token: 4.0,
+            flat_micros: 0,
         }
     }
 
@@ -9420,6 +9736,212 @@ mod tests {
             mcp_default_access_from_gov(&json!({"default_tool_access": null}), "tool"),
             CapabilityAccess::Allowed
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The MCP server's `tenant_governance.approval_timeout_seconds`: a
+    // ceiling on every hold window of the server's capabilities, min-wins
+    // with the filter rows' and the group-wide default's windows.
+    // -----------------------------------------------------------------------
+
+    /// One group whose filter rows (or group-wide default) are given, under
+    /// the server governance `gov` (`None` = the column is NULL).
+    fn server_rules(
+        rows: &[(&str, &str, Option<i32>)],
+        default: Option<CapabilityAccess>,
+        gov: Option<serde_json::Value>,
+        capability_type: &str,
+    ) -> CapabilityRules {
+        let mut by_name: std::collections::HashMap<String, Vec<(String, Option<i32>)>> =
+            std::collections::HashMap::new();
+        for (name, access, window) in rows {
+            by_name
+                .entry((*name).to_string())
+                .or_default()
+                .push(((*access).to_string(), *window));
+        }
+        let (ceiling, window_ceiling) = match gov {
+            Some(gov) => (
+                Some(mcp_default_access_from_gov(&gov, capability_type)),
+                server_window_ceiling(&gov),
+            ),
+            None => (None, None),
+        };
+        CapabilityRules {
+            groups: vec![GroupCapabilityRules::Loaded {
+                rows: by_name,
+                default,
+            }],
+            ceiling,
+            window_ceiling,
+        }
+    }
+
+    fn held(window: Option<i32>) -> CapabilityAccess {
+        CapabilityAccess::ApprovalRequired {
+            window_seconds: window,
+        }
+    }
+
+    #[test]
+    fn the_servers_window_shortens_a_filter_rows_window() {
+        let r = server_rules(
+            &[("t", "approval_required", Some(86_400))],
+            None,
+            Some(json!({"approval_timeout_seconds": 600})),
+            "tool",
+        )
+        .decide("t");
+        assert_eq!(r.access, held(Some(600)));
+        assert_eq!(r.hold_window_seconds, Some(600));
+    }
+
+    #[test]
+    fn the_servers_window_never_lengthens_a_filter_rows_window() {
+        let r = server_rules(
+            &[("t", "approval_required", Some(120))],
+            None,
+            Some(json!({"approval_timeout_seconds": 600})),
+            "tool",
+        )
+        .decide("t");
+        assert_eq!(r.access, held(Some(120)));
+        assert_eq!(r.hold_window_seconds, Some(120));
+    }
+
+    #[test]
+    fn the_servers_window_caps_the_group_wide_default_both_ways() {
+        let gov = || Some(json!({"approval_timeout_seconds": 600}));
+        let shorter = server_rules(&[], Some(held(Some(3600))), gov(), "tool").decide("t");
+        assert_eq!(shorter.access, held(Some(600)));
+        let longer = server_rules(&[], Some(held(Some(300))), gov(), "tool").decide("t");
+        assert_eq!(longer.access, held(Some(300)));
+    }
+
+    /// A filter row that holds without a window, or a group-wide default
+    /// without one, takes the server's: it is the operator's statement for
+    /// every capability of the server.
+    #[test]
+    fn the_servers_window_is_the_policy_window_when_nothing_else_states_one() {
+        let gov = || Some(json!({"approval_timeout_seconds": 600}));
+        let row = server_rules(&[("t", "approval_required", None)], None, gov(), "tool");
+        assert_eq!(row.decide("t").access, held(Some(600)));
+        let default = server_rules(&[], Some(held(None)), gov(), "tool");
+        assert_eq!(default.decide("t").access, held(Some(600)));
+    }
+
+    /// A band or an agent grant that holds an `enabled` tool borrows the
+    /// window the filter lends — and the server's ceiling caps it too.
+    #[test]
+    fn the_servers_window_caps_the_window_a_band_or_grant_hold_borrows() {
+        let gov = || Some(json!({"approval_timeout_seconds": 600}));
+        let lent = server_rules(&[("t", "enabled", Some(86_400))], None, gov(), "tool").decide("t");
+        assert_eq!(lent.access, CapabilityAccess::Allowed);
+        assert_eq!(lent.hold_window_seconds, Some(600));
+        let unlent = server_rules(&[("t", "enabled", None)], None, gov(), "tool").decide("t");
+        assert_eq!(unlent.hold_window_seconds, Some(600));
+        let open = server_rules(&[], Some(CapabilityAccess::Allowed), gov(), "tool").decide("t");
+        assert_eq!(open.hold_window_seconds, Some(600));
+    }
+
+    /// The server's own `default_*_access: approval_required` and a group's
+    /// hold are equally strict: the window is still the smaller one, for
+    /// every capability type the access ceiling governs.
+    #[test]
+    fn the_servers_window_applies_to_every_capability_type() {
+        for capability_type in ["tool", "resource", "prompt", "resource_template"] {
+            let key = format!("default_{capability_type}_access");
+            let gov = json!({ key: "approval_required", "approval_timeout_seconds": 600 });
+            let r = server_rules(
+                &[("c", "approval_required", Some(3600))],
+                None,
+                Some(gov),
+                capability_type,
+            )
+            .decide("c");
+            assert_eq!(r.access, held(Some(600)), "{capability_type}");
+            assert_eq!(r.hold_window_seconds, Some(600), "{capability_type}");
+        }
+    }
+
+    #[test]
+    fn a_denied_capability_stays_denied_under_the_servers_window() {
+        let r = server_rules(
+            &[("t", "disabled", Some(3600))],
+            None,
+            Some(json!({"approval_timeout_seconds": 600})),
+            "tool",
+        )
+        .decide("t");
+        assert_eq!(r.access, CapabilityAccess::Denied);
+    }
+
+    /// Unset, null, or a governance document without the key: byte-identical
+    /// to a server with no governance at all.
+    #[test]
+    fn an_unset_or_null_server_window_changes_nothing() {
+        let cases: [(&[(&str, &str, Option<i32>)], Option<CapabilityAccess>); 6] = [
+            (&[("t", "approval_required", Some(900))], None),
+            (&[("t", "approval_required", None)], None),
+            (&[("t", "enabled", Some(900))], None),
+            (&[("t", "enabled", None)], None),
+            (&[], Some(held(Some(900)))),
+            (&[], Some(CapabilityAccess::Allowed)),
+        ];
+        for (rows, default) in cases {
+            let baseline = server_rules(rows, default.clone(), None, "tool").decide("t");
+            for gov in [
+                json!({}),
+                json!({"approval_timeout_seconds": null}),
+                json!({"default_tool_access": "enabled"}),
+            ] {
+                assert_eq!(
+                    server_rules(rows, default.clone(), Some(gov.clone()), "tool").decide("t"),
+                    baseline,
+                    "{rows:?} under {gov}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_server_window_is_read_like_every_other_window() {
+        let w =
+            |v: serde_json::Value| server_window_ceiling(&json!({"approval_timeout_seconds": v}));
+        assert_eq!(server_window_ceiling(&json!({})), None);
+        assert_eq!(w(json!(null)), None);
+        assert_eq!(w(json!(600)), Some(600));
+        assert_eq!(w(json!(1)), Some(1));
+        // A non-positive value states nothing, as on a filter row.
+        assert_eq!(w(json!(0)), None);
+        assert_eq!(w(json!(-5)), None);
+        // Clamped to seven days: a typo must not park a run for years.
+        let max = crate::services::approval_window::MAX_SECONDS;
+        assert_eq!(w(json!(max)), Some(max));
+        assert_eq!(w(json!(max + 1)), Some(max));
+        assert_eq!(w(json!(10_i64.pow(12))), Some(max));
+        assert_eq!(w(json!(u64::MAX)), Some(max));
+    }
+
+    /// A value this build cannot read as seconds is not "no window": the
+    /// most restrictive window, as an unknown access is the most
+    /// restrictive access.
+    #[test]
+    fn an_unreadable_server_window_is_the_most_restrictive() {
+        for v in [
+            json!("600"),
+            json!(600.5),
+            json!(600.0),
+            json!(true),
+            json!([600]),
+            json!({"seconds": 600}),
+        ] {
+            assert_eq!(
+                server_window_ceiling(&json!({"approval_timeout_seconds": v.clone()})),
+                Some(1),
+                "{v}"
+            );
+        }
     }
 
     #[test]

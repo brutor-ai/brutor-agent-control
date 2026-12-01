@@ -22,11 +22,12 @@ back in the queue.
 """
 
 from sqlalchemy import (
-    CheckConstraint, Column, String, Boolean, DateTime, Integer, Text,
+    BigInteger, CheckConstraint, Column, String, Boolean, DateTime, Integer, Text,
     LargeBinary, ForeignKey, Index,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
+from sqlalchemy import text
 from sqlalchemy.orm import relationship
 from typing import Dict, Any
 
@@ -187,6 +188,38 @@ class KbDocument(Base):
     )
 
     # =========================================================================
+    # ACCESS-LIST FRESHNESS
+    #
+    # `acl_version` is kept by a trigger (`kb_documents_acl_version`): every
+    # change of `acl` adds one, whatever the writer sent. The KB Uploader
+    # writes `acl_indexed_version` once the vector store's payload holds the
+    # access list of that version; retrieval checks the database's `acl`
+    # meanwhile, so a revocation applies from its commit. A writer of `acl`
+    # passes the time it read the list from the source (`acl_observed_at`)
+    # and never overwrites a list observed later.
+    # =========================================================================
+
+    acl_version = Column(
+        BigInteger, nullable=False, default=0, server_default="0",
+        comment="Version of acl; a trigger adds one on every change of acl",
+    )
+
+    acl_indexed_version = Column(
+        BigInteger, nullable=False, default=0, server_default="0",
+        comment="Version of acl the vector store's payload holds",
+    )
+
+    acl_observed_at = Column(
+        DateTime(timezone=True), nullable=True,
+        comment="When acl was read from the source; an older observation never overwrites it",
+    )
+
+    processing_lease_expires_at = Column(
+        DateTime(timezone=True), nullable=True,
+        comment="Until when the KB Uploader's claim of a processing document holds; renewed while it works",
+    )
+
+    # =========================================================================
     # RELATIONSHIPS
     # =========================================================================
 
@@ -226,6 +259,12 @@ class KbDocument(Base):
         CheckConstraint(
             "source IN ('upload','connector')",
             name="ck_kb_documents_source",
+        ),
+        # The KB Uploader's ACL index job reads the documents whose access
+        # list is newer than the vector store's.
+        Index(
+            "ix_kbd_acl_unindexed", "tenant_id", "updated_at",
+            postgresql_where=text("status = 'ready' AND acl_indexed_version < acl_version"),
         ),
         {"comment": "Documents uploaded to Knowledge Base collections"},
     )
@@ -279,6 +318,9 @@ class KbDocument(Base):
             ),
             "connector_doc_key": self.connector_doc_key,
             "acl": self.acl,
+            "acl_version": self.acl_version,
+            "acl_indexed_version": self.acl_indexed_version,
+            "acl_observed_at": self.acl_observed_at.isoformat() if self.acl_observed_at else None,
             "metadata_json": self.metadata_json,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

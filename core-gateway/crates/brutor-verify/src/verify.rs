@@ -11,12 +11,12 @@ use crate::report::{Finding, Outcome, Report, Severity, short};
 use base64::Engine as _;
 use brutor_cose::CoseError;
 use brutor_cose::cbor::as_text;
+use brutor_cose::key::PublicKey;
 use brutor_cose::merkle::{self, Hash};
 use brutor_cose::sign1::{CoseSign1, cwt, label};
 use brutor_ctlog::{LogError, TREE_HEAD_CONTENT_TYPE, TreeHead};
 use brutor_evidence::record::compute_record_id;
-use brutor_evidence::statement::{RECORD_CONTENT_TYPE, parse_statement};
-use ed25519_dalek::VerifyingKey;
+use brutor_evidence::statement::{RECORD_CONTENT_TYPE, StatementError, parse_statement};
 use serde_json::{Value, json};
 
 fn b64(s: &str) -> Result<Vec<u8>, String> {
@@ -30,13 +30,8 @@ fn b64(s: &str) -> Result<Vec<u8>, String> {
 /// trust finding (`untrusted_kid`, `kid_not_pinned`, `kid_retired`,
 /// `kid_invalid`) and returns the key only when the signature may be
 /// checked under it.
-fn resolve_key(
-    kid: Option<&[u8]>,
-    keys: &TrustedKeys,
-    r: &mut Report,
-    what: &str,
-) -> Option<VerifyingKey> {
-    let Some(kid) = kid else {
+fn resolve_key(s: &CoseSign1, keys: &TrustedKeys, r: &mut Report, what: &str) -> Option<PublicKey> {
+    let Some(kid) = s.kid() else {
         r.find(
             KID_INVALID,
             Severity::Error,
@@ -45,16 +40,37 @@ fn resolve_key(
         return None;
     };
     let kid_hex = hex::encode(kid);
-    let Some(key) = <[u8; 32]>::try_from(kid)
-        .ok()
-        .and_then(|a| VerifyingKey::from_bytes(&a).ok())
-    else {
-        r.find(
-            KID_INVALID,
-            Severity::Error,
-            format!("{what} kid is not a 32-byte Ed25519 public key"),
-        );
-        return None;
+    // The kid is the key in the normal form of the declared algorithm:
+    // EdDSA a raw Ed25519 key, ES256 a P-256 SubjectPublicKeyInfo.
+    let key = match s.kid_key() {
+        Ok(k) => k,
+        Err(CoseError::UnsupportedAlg(a)) => {
+            r.find(
+                ALG_UNSUPPORTED,
+                Severity::Error,
+                format!("{what} declares algorithm {a}; evidence is EdDSA (-8) or ES256 (-7)"),
+            );
+            return None;
+        }
+        Err(CoseError::MissingAlg) => {
+            r.find(
+                ALG_UNSUPPORTED,
+                Severity::Error,
+                format!("{what} declares no algorithm (1)"),
+            );
+            return None;
+        }
+        Err(_) => {
+            r.find(
+                KID_INVALID,
+                Severity::Error,
+                format!(
+                    "{what} kid is not the public key of its declared algorithm (EdDSA: a \
+                     32-byte Ed25519 key; ES256: a P-256 SubjectPublicKeyInfo)"
+                ),
+            );
+            return None;
+        }
     };
     match keys.status(&kid_hex) {
         KidStatus::Unpinned => {
@@ -144,6 +160,25 @@ fn statement_layer(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys, r: &m
     if is_record {
         let info = match parse_statement(raw) {
             Ok((info, _)) => info,
+            // The kid rules: named as such, not as a malformed statement.
+            Err(StatementError::Cose(CoseError::BadKid)) => {
+                resolve_key(&s, keys, r, "statement");
+                r.check(
+                    "statement",
+                    Outcome::Failed,
+                    "the kid is not the declared algorithm's key",
+                );
+                return;
+            }
+            Err(StatementError::Cose(CoseError::UnsupportedAlg(_) | CoseError::MissingAlg)) => {
+                resolve_key(&s, keys, r, "statement");
+                r.check(
+                    "statement",
+                    Outcome::Failed,
+                    "not an EdDSA or ES256 statement",
+                );
+                return;
+            }
             Err(e) => {
                 r.find(STATEMENT_MALFORMED, Severity::Error, e.to_string());
                 r.check(
@@ -160,9 +195,9 @@ fn statement_layer(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys, r: &m
             Outcome::Ok,
             "COSE_Sign1, hash-envelope mode (258 = SHA-256, 259 = action-record+json, no label 3)",
         );
-        match resolve_key(s.kid(), keys, r, "statement") {
+        match resolve_key(&s, keys, r, "statement") {
             None => r.check("signature", Outcome::Skipped, "kid not accepted"),
-            Some(key) => match s.verify_ed25519(&key, None) {
+            Some(key) => match s.verify(&key, None) {
                 Ok(()) => r.check("signature", Outcome::Ok, key_phrase(keys, &kid)),
                 Err(e) => {
                     r.find(SIGNATURE_INVALID, Severity::Error, e.to_string());
@@ -214,9 +249,9 @@ fn statement_layer(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys, r: &m
             content_type.as_deref().unwrap_or("(none)")
         ),
     );
-    match resolve_key(s.kid(), keys, r, "statement") {
+    match resolve_key(&s, keys, r, "statement") {
         None => r.check("signature", Outcome::Skipped, "kid not accepted"),
-        Some(key) => match s.verify_ed25519(&key, None) {
+        Some(key) => match s.verify(&key, None) {
             Ok(()) => r.check("signature", Outcome::Ok, key_phrase(keys, &kid)),
             Err(e) => {
                 r.find(SIGNATURE_INVALID, Severity::Error, e.to_string());
@@ -231,7 +266,7 @@ fn statement_layer(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys, r: &m
 }
 
 /// Verify one Signed Statement (record statement in hash-envelope mode,
-/// tree head in full-content mode, or any Ed25519 COSE_Sign1), and — when
+/// tree head in full-content mode, or any EdDSA or ES256 COSE_Sign1), and — when
 /// `record` is given — that its payload is that record's identity.
 pub fn verify_statement(raw: &[u8], record: Option<&Value>, keys: &TrustedKeys) -> Report {
     let mut r = Report::new("statement");
@@ -383,7 +418,7 @@ fn head_layer(raw: &[u8], keys: &TrustedKeys, r: &mut Report, what: &str) -> Opt
         return None;
     }
     let kid = s.kid().map(hex::encode).unwrap_or_default();
-    let key = resolve_key(s.kid(), keys, r, what)?;
+    let key = resolve_key(&s, keys, r, what)?;
     match TreeHead::verify(raw, &key) {
         Ok((head, _)) => {
             r.check(
@@ -580,8 +615,8 @@ pub fn verify_head(
 // ---------------------------------------------------------------------------
 
 /// Grade one receipt over `statement` (the head statement it was issued
-/// for). `kind` is detected when absent; `pin` is the witness's Ed25519
-/// key in hex (`scitt`) or the TSA certificate PEM / SHA-256 fingerprint
+/// for). `kind` is detected when absent; `pin` is the witness's key in hex,
+/// Ed25519 or P-256 SPKI (`scitt`) or the TSA certificate PEM / SHA-256 fingerprint
 /// (`rfc3161`).
 pub fn verify_receipt(
     receipt_raw: &[u8],
@@ -694,7 +729,7 @@ pub struct BundleOptions {
     pub keys: TrustedKeys,
     /// The digest the producer sealed (its `ai.brutor.bundle` record).
     pub expected_digest: Option<String>,
-    /// Pinned Ed25519 keys (hex) of witnesses whose `scitt` receipts to check.
+    /// Pinned keys (Ed25519 or P-256 SPKI, hex) of witnesses whose `scitt` receipts to check.
     pub witness_keys: Vec<String>,
     /// Pinned TSA certificates (PEM or SHA-256 hex) for `rfc3161` tokens.
     pub tsa_pins: Vec<String>,

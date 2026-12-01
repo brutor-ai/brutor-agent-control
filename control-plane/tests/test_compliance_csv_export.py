@@ -28,10 +28,9 @@ import io
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
-from app.api.v1.endpoints.admin.compliance import _stream_csv
+from app.services.streamed_export import stream_csv
 
 
 def _materialize_stream(response) -> str:
@@ -62,7 +61,7 @@ class TestStreamCsvHelper:
             {"id": "r-2", "timestamp": "2026-06-02T00:00:00Z",
              "user_id": "u-99", "purpose": "MCP tool"},
         ]
-        resp = _stream_csv(self.HEADERS, rows, "out.csv")
+        resp = stream_csv(self.HEADERS, rows, "out.csv")
         body = _materialize_stream(resp)
         reader = list(csv.reader(io.StringIO(body)))
         # First row is the header — auditors rely on this for their
@@ -77,7 +76,7 @@ class TestStreamCsvHelper:
         # November 2025"; an empty month must render a single
         # header line, not 0 bytes (which an audit tool would
         # report as a fetch failure).
-        resp = _stream_csv(self.HEADERS, [], "out.csv")
+        resp = stream_csv(self.HEADERS, [], "out.csv")
         body = _materialize_stream(resp)
         assert body.strip() == ",".join(self.HEADERS)
 
@@ -90,7 +89,7 @@ class TestStreamCsvHelper:
             {"id": "r-3", "timestamp": "2026-06-03T00:00:00Z",
              "user_id": None, "purpose": None},
         ]
-        resp = _stream_csv(self.HEADERS, rows, "out.csv")
+        resp = stream_csv(self.HEADERS, rows, "out.csv")
         body = _materialize_stream(resp)
         parsed = list(csv.reader(io.StringIO(body)))[1]
         assert parsed == ["r-3", "2026-06-03T00:00:00Z", "", ""], (
@@ -108,7 +107,7 @@ class TestStreamCsvHelper:
              "user_id": "u-5", "purpose": "LLM inference",
              "extra_field_not_in_headers": "should be dropped"},
         ]
-        resp = _stream_csv(self.HEADERS, rows, "out.csv")
+        resp = stream_csv(self.HEADERS, rows, "out.csv")
         body = _materialize_stream(resp)
         # Header still pins the 4 declared columns.
         assert list(csv.reader(io.StringIO(body)))[0] == self.HEADERS
@@ -118,7 +117,7 @@ class TestStreamCsvHelper:
     def test_content_disposition_carries_filename(self):
         # The download flow uses Content-Disposition to drive
         # save-as. Pin the exact format the browser parses.
-        resp = _stream_csv(self.HEADERS, [], "gdpr-art30-tenant-x.csv")
+        resp = stream_csv(self.HEADERS, [], "gdpr-art30-tenant-x.csv")
         cd = resp.headers.get("content-disposition")
         assert cd == 'attachment; filename="gdpr-art30-tenant-x.csv"'
         assert resp.media_type == "text/csv"
@@ -132,7 +131,7 @@ class TestRowOrderingPreservedFromInput:
         # would break the auditor's chronological scan.
         headers = ["seq"]
         rows = [{"seq": str(i)} for i in range(20)]
-        resp = _stream_csv(headers, rows, "ordered.csv")
+        resp = stream_csv(headers, rows, "ordered.csv")
         body = _materialize_stream(resp)
         parsed = list(csv.reader(io.StringIO(body)))[1:]  # skip header
         assert [r[0] for r in parsed] == [str(i) for i in range(20)]

@@ -43,6 +43,21 @@ pub const BACKGROUND_TASKS: &[BackgroundTask] = &[
         start: instance_lease_renewal,
     },
     BackgroundTask {
+        name: "redis_policy_watch",
+        feature: None,
+        start: redis_policy_watch,
+    },
+    BackgroundTask {
+        name: "limits_store_watch",
+        feature: None,
+        start: limits_store_watch,
+    },
+    BackgroundTask {
+        name: "trust_bundles",
+        feature: None,
+        start: trust_bundles,
+    },
+    BackgroundTask {
         name: "pool_sampler",
         feature: None,
         start: pool_sampler,
@@ -98,6 +113,11 @@ pub const BACKGROUND_TASKS: &[BackgroundTask] = &[
         start: cache_invalidation_listener,
     },
     BackgroundTask {
+        name: "run_barrier_listener",
+        feature: None,
+        start: run_barrier_listener,
+    },
+    BackgroundTask {
         name: "system_notify_listener",
         feature: None,
         start: system_notify_listener,
@@ -143,6 +163,16 @@ pub const BACKGROUND_TASKS: &[BackgroundTask] = &[
         start: skill_execution_reaper,
     },
     BackgroundTask {
+        name: "skill_scan_worker",
+        feature: None,
+        start: skill_scan_worker,
+    },
+    BackgroundTask {
+        name: "a2a_pending_timeout",
+        feature: None,
+        start: a2a_pending_timeout,
+    },
+    BackgroundTask {
         name: "system_alert_resolver",
         feature: None,
         start: system_alert_resolver,
@@ -166,6 +196,26 @@ pub const BACKGROUND_TASKS: &[BackgroundTask] = &[
         name: "replay_runner",
         feature: None,
         start: replay_runner,
+    },
+    BackgroundTask {
+        name: "keyring_maintenance",
+        feature: None,
+        start: keyring_maintenance,
+    },
+    BackgroundTask {
+        name: "network_classification",
+        feature: None,
+        start: network_classification,
+    },
+    BackgroundTask {
+        name: "session_issuer_keys_watch",
+        feature: None,
+        start: session_issuer_keys_watch,
+    },
+    BackgroundTask {
+        name: "forwarded_self_test",
+        feature: None,
+        start: forwarded_self_test,
     },
 ];
 
@@ -193,6 +243,59 @@ fn instance_lease_renewal(ctx: &TaskContext<'_>) {
         ctx.state.shutdown_token.clone(),
     );
     tracing::info!("Instance lease renewal started");
+}
+
+// The Redis eviction policy: read now and every 30 s; the gateway is ready
+// only while it is `noeviction` (`services::redis_policy`).
+fn redis_policy_watch(ctx: &TaskContext<'_>) {
+    let Some(redis) = ctx.state.redis.clone() else {
+        return;
+    };
+    services::redis_policy::RedisPolicy::spawn_watch(
+        ctx.state.redis_policy.clone(),
+        redis,
+        ctx.state.db.clone(),
+        ctx.state.shutdown_token.clone(),
+    );
+}
+
+// The limits store: every 2 s, count the live replicas and ask Redis for a
+// sign of life; raise the system alert while it cannot be reached and
+// resolve it when it answers again (`usage_state::store`).
+fn limits_store_watch(ctx: &TaskContext<'_>) {
+    let state = ctx.state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(services::cache::usage_state::store::WATCH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = state.shutdown_token.cancelled() => return,
+                _ = tick.tick() => {
+                    state.usage_state.watch_store(&state.db).await;
+                    // Degraded: the durable ledger is the base of every quota
+                    // counter this replica never saw (read apart from the
+                    // watch, which must keep its two-second beat).
+                    if state.usage_state.store().is_degraded() {
+                        let reader = state.clone();
+                        tokio::spawn(async move {
+                            services::usage::read_ledger_for_degraded_admission(
+                                &reader.db,
+                                &reader.usage_state,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+// The trust bundles of every `spiffe` identity provider: loaded at once,
+// on every identity-provider or deny-list notification and every 30 s;
+// their endpoints fetched when due; their Inbox items raised.
+fn trust_bundles(ctx: &TaskContext<'_>) {
+    crate::mtls::bundles::spawn(ctx.state.clone());
 }
 
 // Pool sampler. Pushes `proxy_db_pool_size` and
@@ -423,12 +526,39 @@ fn cache_invalidation_listener(ctx: &TaskContext<'_>) {
             // The composed registry: built-in handlers and the extensions'.
             handlers: state.invalidation.clone(),
         };
-        invalidator.spawn(redis_url.clone(), state.shutdown_token.clone());
+        invalidator.spawn(
+            redis_url.clone(),
+            config.extra_ca_pem.clone(),
+            state.shutdown_token.clone(),
+        );
         tracing::info!("Cache invalidation listener started");
     } else {
         tracing::info!(
             "Redis not configured — cache invalidation via pub/sub disabled (TTL-only mode)"
         );
+    }
+}
+
+// The run barrier (`services::run_barrier`): an explicit run end waits
+// until no replica holds a step of the run that is not in Postgres. This
+// replica answers the others' questions and hears their answers to its
+// own, over a pub/sub connection to the deployment's Redis.
+fn run_barrier_listener(ctx: &TaskContext<'_>) {
+    let state = ctx.state;
+    let config = ctx.config;
+    let Some(ref redis_url) = config.redis_url else {
+        return;
+    };
+    match services::extra_ca::redis_client_with(redis_url, config.extra_ca_pem.as_deref()) {
+        Ok(client) => {
+            services::run_barrier::spawn_listener(&state.background_writer, client);
+            tracing::info!("Run barrier listener started");
+        }
+        Err(e) => tracing::error!(
+            error = %e,
+            "Run barrier listener not started: explicit run ends wait for, and then refuse \
+             on, the other replicas' answers"
+        ),
     }
 }
 
@@ -475,6 +605,8 @@ fn run_abort_listener(ctx: &TaskContext<'_>) {
             database_url: config.database_url.clone(),
             cache: state.run_abort_cache.clone(),
             db: state.db.clone(),
+            holds: state.principal_hold_cache.clone(),
+            usage: state.usage_state.clone(),
         };
         listener.spawn(state.shutdown_token.clone());
         tracing::info!("Run-abort NOTIFY listener started");
@@ -651,6 +783,29 @@ fn skill_execution_reaper(ctx: &TaskContext<'_>) {
     });
 }
 
+// The skill scan worker: the scans the Control Plane queues
+// (`agent_skill_scan_requests`), claimed under a lease with `FOR UPDATE SKIP
+// LOCKED`, run by the skill runner with this gateway's runner credential and
+// settled with their evidence (`services::skill_scan_worker`). Every replica
+// runs one; each request is claimed by exactly one at a time. Without a
+// runner credential each scan settles `not_run` (scanning_not_configured).
+fn skill_scan_worker(ctx: &TaskContext<'_>) {
+    services::skill_scan_worker::ScanWorker::new(
+        ctx.state.db.clone(),
+        services::skill_scan_worker::ScanRunner::of_process(),
+    )
+    .spawn(ctx.state.shutdown_token.clone());
+    tracing::info!("Skill scan worker started");
+}
+
+// The A2A pending timeout: a dispatched A2A step whose task reached no
+// terminal state within its AI System's timeout (default one hour) is final
+// `error` in its run's history. Every replica sweeps; each parked step is
+// claimed by exactly one.
+fn a2a_pending_timeout(ctx: &TaskContext<'_>) {
+    services::run_history::spawn_park_sweeper(ctx.state.clone());
+}
+
 // System alert auto-resolver: closes recovered health alerts and
 // stale downstream alerts every 60s. Honours the shutdown token so
 // the loop exits promptly instead of waiting for the next tick.
@@ -672,6 +827,8 @@ fn run_ledger_sweeper(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let run_sweep_db = state.db.clone();
     let run_sweep_abort_cache = state.run_abort_cache.clone();
+    let run_sweep_holds = state.principal_hold_cache.clone();
+    let run_sweep_usage = state.usage_state.clone();
     let run_sweep_shutdown = state.shutdown_token.clone();
     tokio::spawn(async move {
         services::run_ledger::run_sweeper_loop(
@@ -679,6 +836,8 @@ fn run_ledger_sweeper(ctx: &TaskContext<'_>) {
             30,
             run_sweep_shutdown,
             Some(run_sweep_abort_cache),
+            Some(run_sweep_holds),
+            Some(run_sweep_usage),
         )
         .await;
     });
@@ -716,13 +875,90 @@ fn behavioural_drift(ctx: &TaskContext<'_>) {
 fn replay_runner(ctx: &TaskContext<'_>) {
     let state = ctx.state;
     let replay_db = state.db.clone();
+    let replay_keyring = state.encryption.clone();
     let replay_shutdown = state.shutdown_token.clone();
     tokio::spawn(async move {
         services::replay::runner::run_replay_loop(
             replay_db,
+            replay_keyring,
             services::replay::runner::SWEEP_INTERVAL_SECONDS,
             replay_shutdown,
         )
         .await;
     });
+}
+
+/// The installation keyring: the reload of the key table and the
+/// re-encryption of the sealed columns the gateway writes
+/// (`services::encryption::maintenance`). The builder refused a start whose
+/// keyring settings do not read, so they read here.
+fn keyring_maintenance(ctx: &TaskContext<'_>) {
+    use services::encryption::maintenance;
+    let keyring = match maintenance::KeyringConfig::from_env(&crate::env_vars::process()) {
+        Ok(keyring) => keyring,
+        Err(e) => {
+            tracing::error!(error = %e, "keyring: maintenance not started");
+            return;
+        }
+    };
+    maintenance::spawn(
+        ctx.state.encryption.clone(),
+        ctx.config.encryption_key.clone(),
+        ctx.state.db.clone(),
+        keyring,
+        maintenance::community_columns(&ctx.state.db),
+    );
+}
+
+/// The network classification (`services::source_network`): the files the
+/// configuration names, loaded by the builder before the gateway serves,
+/// are reloaded every ten minutes when they changed, and the cloud IP
+/// ranges' age is published (gauges, the range-age alert, a daily warning
+/// once stale). Runs unconfigured too: an alert raised before the ranges
+/// were unconfigured is resolved.
+fn network_classification(ctx: &TaskContext<'_>) {
+    let classification = ctx.state.network_classification.clone();
+    let settings = ctx.config.network_classification.clone();
+    let db = ctx.state.db.clone();
+    let shutdown = ctx.state.shutdown_token.clone();
+    tokio::spawn(async move {
+        classification
+            .run(
+                settings,
+                db,
+                services::source_network::RELOAD_EVERY,
+                shutdown,
+            )
+            .await;
+    });
+}
+
+/// The session issuer keys, read again on every change notification and
+/// every 30 s (the builder loaded them once and refuses a start without
+/// them).
+fn session_issuer_keys_watch(ctx: &TaskContext<'_>) {
+    let keys = ctx.state.credential_verifiers.session_keys().clone();
+    tokio::spawn(keys.watch(ctx.state.db.clone(), ctx.state.shutdown_token.clone()));
+}
+
+/// The forwarded-certificate self-test (nothing when the forwarded mode is
+/// off). The builder checked its settings; one that no longer reads leaves
+/// the test unrun, so a forwarded certificate keeps being answered 503.
+fn forwarded_self_test(ctx: &TaskContext<'_>) {
+    use services::forwarded_self_test::SelfTestConfig;
+    let config = match SelfTestConfig::from_settings(&ctx.config.tls, &ctx.config.public_url) {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!(error = %e, "forwarded-certificate self-test: not started");
+            return;
+        }
+    };
+    if let Err(e) = ctx.state.pop.forwarded_self_test().spawn(
+        config,
+        ctx.state.db.clone(),
+        ctx.state.encryption.clone(),
+        ctx.state.shutdown_token.clone(),
+    ) {
+        tracing::error!(error = %e, "forwarded-certificate self-test: not started");
+    }
 }

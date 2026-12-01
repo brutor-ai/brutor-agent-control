@@ -23,8 +23,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -77,17 +75,17 @@ class TestEndUserGroupCreate:
         assert m.initial_member_ids == [1, 2, 3]
 
     def test_source_fields_not_accepted(self):
-        # The API surface intentionally hides source/source_external_id
-        # from operators. Pydantic's
-        # default is "ignore unknown fields", so extra kwargs silently
-        # vanish; assert they don't leak onto the model.
-        m = EndUserGroupCreate(
-            name="x",
-            source="other",               # type: ignore[arg-type]
-            source_external_id="okta-x",  # type: ignore[arg-type]
-        )
-        assert not hasattr(m, "source")
-        assert not hasattr(m, "source_external_id")
+        # The API surface hides source/source_external_id from operators:
+        # a create that names them is refused, naming each.
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError) as refused:
+            EndUserGroupCreate(
+                name="x",
+                source="other",               # type: ignore[arg-type]
+                source_external_id="okta-x",  # type: ignore[arg-type]
+            )
+        assert {e["loc"][0] for e in refused.value.errors()} == {"source", "source_external_id"}
 
 
 # ---------------------------------------------------------------------------

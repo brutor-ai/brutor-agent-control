@@ -45,7 +45,7 @@
  *   Assurance — replay, response policies, health detail, the report
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, BookOpen, Check, Copy, RefreshCw,
     Info,
     Workflow,
@@ -58,6 +58,8 @@ import { useColumnWidths } from '../../hooks/useColumnWidths';
 import { LifecycleGuideModal } from './LifecycleGuideModal';
 
 import { useGateway } from '../../hooks/useGateway';
+import { useAuth } from '../../hooks/useAuth';
+import { RUN_POLICY_MANAGE, type RunPolicyRule } from '../../lib/runPolicies';
 import LivenessCard from './LivenessCard';
 import SignalsOverview from './SignalsOverview';
 import AssurancePanel from './AssurancePanel';
@@ -66,8 +68,13 @@ import ContractsPanel, { type ContractSubTab } from './ContractsPanel';
 import LifecyclePanel from './LifecyclePanel';
 import CompositionTab from './CompositionTab';
 import RunDetailsDialog from './RunDetailsDialog';
+import type { AbortRunOptions } from './AbortRunDialog';
+import RunHandleInspector, { RUN_INSPECT_HANDLE } from './RunHandleInspector';
+import { CredentialAttributionChip } from './CredentialAttributionChip';
+import LiveRunsPanel from './LiveRunsPanel';
 import ServedCallsTable from './ServedCallsTable';
 import ReplayPanel from './ReplayPanel';
+import ChangePreviewPanel from './ChangePreviewPanel';
 import TrajectoryExplorer from './TrajectoryExplorer';
 import ResponsePolicyPanel from './ResponsePolicyPanel';
 import DataScopePanel from './DataScopePanel';
@@ -86,8 +93,10 @@ import {
     OutcomesSignalSection,
 } from './OutcomeSignals';
 import { money, num, pct } from '../../lib/signalFormat';
+import { formatChargedUsd, priceKindLabel } from '../../lib/declaredPrices';
+import { WAIVED_TEXT, actionPrice, runCostSplit, runCostTitle, toolAttribution } from '../../lib/toolSpend';
 import { RUN_CLASSES, RUN_CLASS_LABELS, type OutcomeDecl } from '../../lib/runOutcomes';
-import type { RunClass } from '../../lib/aiSystemTypes';
+import type { RunClass, RunIntervention } from '../../lib/aiSystemTypes';
 import type { IncidentWindow } from '../../lib/driftResolutionTypes';
 import { releaseLabel, releaseLongLabel, runRelease } from '../../lib/agentRelease';
 import { TrustMarker } from '../agent/AgentReleaseBadges';
@@ -111,6 +120,8 @@ import {
     describeRunTiming,
     } from '../../lib/aiSystemTypes';
 import { errorKind } from '../../lib/narrow';
+import { runPoliciesRoute } from '../../lib/aiSystemRoutes';
+import { isRunOpening, openerLabel } from '../../lib/runContinuity';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 
@@ -130,6 +141,11 @@ interface AISystemRunsTabProps {
     setActiveTab?: (tab: string) => void;
     /** The run the route applies to the Composition tab's Simple graph. */
     routeRunId?: string | null;
+    /** A run the route opens on its timeline (`ai-systems:{id}:runs:{runId}`). */
+    routeOpenRunId?: string | null;
+    /** The Contract sub-tab the route lands on, and the run policy selected in it. */
+    routeContractSub?: string | null;
+    routePolicyId?: string | null;
 }
 
 /**
@@ -425,7 +441,7 @@ const SECTIONS: { id: Section; label: string }[] = [
     { id: 'assurance', label: 'Assurance' },
 ];
 
-export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identity, setActiveTab, routeRunId }: AISystemRunsTabProps) {
+export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identity, setActiveTab, routeRunId, routeOpenRunId, routeContractSub, routePolicyId }: AISystemRunsTabProps) {
     const {
         fetchAISystemRuns,
         fetchAISystemServedCalls,
@@ -434,8 +450,26 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
         fetchAISystemIncidentWindows,
         fetchAISystemOutcomes,
         fetchRun,
-        abortRun,
+        fetchRunIntervention,
     } = useGateway();
+    const { hasPermission, gatewayClient } = useAuth();
+    const restoreRunPrincipal = useCallback(
+        (rootTaskId: string) => gatewayClient.restoreRunPrincipal(rootTaskId),
+        [gatewayClient],
+    );
+    const inspectRunHandle = useCallback((handle: string) => gatewayClient.inspectRunHandle(handle), [gatewayClient]);
+    // The run a decoded handle names, opened in the run details.
+    const [inspectedRun, setInspectedRun] = useState<RunDetail | null>(null);
+    const [inspectedRunError, setInspectedRunError] = useState('');
+    const openInspectedRun = useCallback(
+        (rootTaskId: string) => {
+            setInspectedRunError('');
+            fetchRun(rootTaskId).then(setInspectedRun, (err: unknown) => {
+                setInspectedRunError(err instanceof Error ? err.message : 'Failed to load the run');
+            });
+        },
+        [fetchRun],
+    );
 
     // Shared with Mission Control / Analytics / Resource Groups; '24h'
     // stays this surface's fallback so nothing changes until the admin
@@ -445,6 +479,33 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
     // "what is it" — its agents, the gateway governing it, what it reaches and
     // what it depends on. Lifecycle is second.
     const [section, setSection] = useState<Section>(initialSection ?? 'composition');
+    // The route's run opens in the run details, over whatever the tab shows.
+    useEffect(() => {
+        if (!routeOpenRunId) return;
+        let cancelled = false;
+        fetchRun(routeOpenRunId).then(
+            (r) => {
+                if (cancelled) return;
+                setInspectedRunError('');
+                setInspectedRun(r);
+            },
+            (err: unknown) => {
+                if (!cancelled) setInspectedRunError(err instanceof Error ? err.message : 'Failed to load the run');
+            },
+        );
+        return () => {
+            cancelled = true;
+        };
+    }, [routeOpenRunId, fetchRun]);
+    const closeInspectedRun = useCallback(() => {
+        setInspectedRun(null);
+        setInspectedRunError('');
+        if (routeOpenRunId && setActiveTab) setActiveTab(`ai-systems:${aiSystemId}:runs`);
+    }, [routeOpenRunId, setActiveTab, aiSystemId]);
+    const openPolicy = useMemo(
+        () => (setActiveTab ? (policyId: string) => setActiveTab(runPoliciesRoute(aiSystemId, policyId)) : undefined),
+        [setActiveTab, aiSystemId],
+    );
     // The run overlay (Composition → Simple graph). Routed: the route holds
     // the run, so it is deep-linkable and survives section switches; without
     // a router (embedded, tests) the tab keeps it.
@@ -459,7 +520,20 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
         [aiSystemId, setActiveTab],
     );
     // Which Contract sub-tab to land on when another tab hands off there.
-    const [contractSub, setContractSub] = useState<ContractSubTab | undefined>(undefined);
+    const [contractSub, setContractSub] = useState<ContractSubTab | undefined>((routeContractSub as ContractSubTab | null) ?? undefined);
+    // What a baseline proposed: a run policy for the editor, or an envelope ceiling for the term form.
+    const [proposedRule, setProposedRule] = useState<RunPolicyRule | null>(null);
+    const [envelopePrefill, setEnvelopePrefill] = useState<Readonly<Record<string, string>> | undefined>(undefined);
+    const openProposal = useCallback((proposal: { rule: RunPolicyRule } | { envelope: Record<string, string> }) => {
+        if ('rule' in proposal) {
+            setProposedRule(proposal.rule);
+            setContractSub('run-policies');
+        } else {
+            setEnvelopePrefill(proposal.envelope);
+            setContractSub('envelope');
+        }
+        setSection('contract');
+    }, []);
     const [signalSub, setSignalSub] = useState<SignalSub>('overview');
     const [stateFilter, setStateFilter] = useState('');
     const [classFilter, setClassFilter] = useState<RunClass | ''>('');
@@ -476,10 +550,10 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
     // Stop one run. Refresh the strip afterwards so the
     // operator sees the intervention land rather than an unchanged screen,
     // which would leave them unsure whether the click took.
-    const handleAbort = useCallback(async (rootTaskId: string, reason: string) => {
-        await abortRun(rootTaskId, reason);
+    const handleAbort = useCallback(async (rootTaskId: string, reason: string, options?: AbortRunOptions) => {
+        await gatewayClient.abortRun(rootTaskId, reason, { holdPrincipal: options?.holdPrincipal ?? false });
         setStripReload((k) => k + 1);
-    }, [abortRun]);
+    }, [gatewayClient]);
     const [showGuide, setShowGuide] = useState(false);
     const [evidenceRev, setEvidenceRev] = useState(0);
     const [readFailure, reads] = useReadFailures<'trend' | 'served' | 'outcomes' | 'windows'>();
@@ -1017,6 +1091,8 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
                             aiSystemId={aiSystemId}
                             onChanged={() => setStripReload((n) => n + 1)}
                             setActiveTab={setActiveTab}
+                            canPropose={hasPermission(RUN_POLICY_MANAGE)}
+                            onOpenProposal={openProposal}
                         />
                     </div>
                     <div className="lg:col-span-2 min-w-0">
@@ -1072,6 +1148,11 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
                         approved → active consumes. */}
                     <div className="lg:col-span-2 min-w-0 lg:sticky lg:top-4">
                         <ReplayPanel aiSystemId={aiSystemId} />
+                        {/* Beside the replay it reuses: a drafted change,
+                            replayed before it is applied. */}
+                        <div className="mt-6">
+                            <ChangePreviewPanel aiSystemId={aiSystemId} />
+                        </div>
                     </div>
                 </div>
             )}
@@ -1081,7 +1162,13 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
                     key={evidenceRev}
                     aiSystemId={aiSystemId}
                     initialSubTab={contractSub}
+                    selectedPolicyId={routePolicyId}
+                    setActiveTab={setActiveTab}
                     onChanged={() => setEvidenceRev((n) => n + 1)}
+                    onOpenRun={openInspectedRun}
+                    envelopePrefill={envelopePrefill}
+                    proposedRule={proposedRule}
+                    onProposalHandled={() => setProposedRule(null)}
                 />
             )}
 
@@ -1089,9 +1176,37 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
 
             {section === 'assurance' && <AssurancePanel aiSystemId={aiSystemId} setActiveTab={setActiveTab} />}
 
+            {/* A run opened from a handle or a backtest shows over whichever section is open. */}
+            <>
+                {inspectedRunError && (
+                    <p className="mb-3 text-xs text-red-700" data-testid="inspected-run-error">
+                        {inspectedRunError}
+                    </p>
+                )}
+                {inspectedRun && (
+                    <RunDetailsDialog
+                        run={inspectedRun}
+                        fetchIntervention={fetchRunIntervention}
+                        onOpenPolicy={openPolicy}
+                        onClose={closeInspectedRun}
+                    />
+                )}
+            </>
+
+            {/* The runs in flight: an operator stops one here (a run with
+                no ledger row yet is not in the list below). */}
+            {section === 'runs' && (
+                <div className="mb-6">
+                    <LiveRunsPanel aiSystemId={aiSystemId} />
+                </div>
+            )}
+
             {/* Run list */}
             {section === 'runs' && (
             <section>
+                {hasPermission(RUN_INSPECT_HANDLE) && (
+                    <RunHandleInspector inspect={inspectRunHandle} onOpenRun={openInspectedRun} />
+                )}
                 <div className="flex items-center justify-between mb-3">
                     <h3 className="text-sm font-semibold text-default">Runs</h3>
                     <div className="flex items-center gap-2">
@@ -1205,7 +1320,10 @@ export function AISystemRunsTab({ aiSystemId, onOpenRun, initialSection, identit
                                         onOpen={onOpenRun}
                                         fetchRun={fetchRun}
                                         onAbort={handleAbort}
+                                        fetchIntervention={fetchRunIntervention}
+                                        onRestorePrincipal={restoreRunPrincipal}
                                         onShowOnGraph={showOnGraph}
+                                        onOpenPolicy={openPolicy}
                                     />
                                 ))}
                             </tbody>
@@ -1243,15 +1361,22 @@ function RunRow({
     onOpen,
     fetchRun,
     onAbort,
+    fetchIntervention,
+    onRestorePrincipal,
     onShowOnGraph,
+    onOpenPolicy,
 }: {
     run: RunSummary;
     onOpen?: (id: string) => void;
     fetchRun?: (id: string) => Promise<RunDetail>;
     /** Stop this run. */
-    onAbort?: (rootTaskId: string, reason: string) => Promise<void>;
+    onAbort?: (rootTaskId: string, reason: string, options: AbortRunOptions) => Promise<void>;
+    fetchIntervention?: (rootTaskId: string) => Promise<{ intervention: RunIntervention | null }>;
+    onRestorePrincipal?: (rootTaskId: string) => Promise<unknown>;
     /** Open the Composition tab's Simple graph with this run applied. */
     onShowOnGraph?: (runId: string) => void;
+    /** Open a run policy named in the run's history. */
+    onOpenPolicy?: (policyId: string) => void;
 }) {
     // A run is a story, and the row is its one-line summary. Expanding shows
     // the action timeline — what the system actually did, in order — which is
@@ -1288,7 +1413,10 @@ function RunRow({
                 run={run}
                 fetchRun={fetchRun}
                 onAbort={onAbort}
+                fetchIntervention={fetchIntervention}
+                onRestorePrincipal={onRestorePrincipal}
                 onShowOnGraph={onShowOnGraph ? () => onShowOnGraph(run.id) : undefined}
+                onOpenPolicy={onOpenPolicy}
                 onClose={() => setShowDetails(false)}
             />
         )}
@@ -1363,6 +1491,9 @@ function RunRow({
             </td>
             <td className="px-4 py-2 truncate">
                 <ActorCell run={run} />
+                <div>
+                    <CredentialAttributionChip run={run} id={run.id} />
+                </div>
             </td>
             <td className="px-4 py-2 truncate">
                 <ReleaseCell run={run} />
@@ -1422,7 +1553,7 @@ function RunRow({
                     <span className="text-red-700"> ({run.tool_error_count} err)</span>
                 )}
             </td>
-            <td className="px-4 py-2 truncate text-secondary">{money(run.total_cost_usd)}</td>
+            <RunCostCell run={run} />
             <td className="px-4 py-2 truncate text-xs text-muted">{run.finalized_by}</td>
             <td className="px-4 py-2 truncate">
                 {run.chain_integrity === 'intact' ? (
@@ -1490,7 +1621,13 @@ function RunRow({
                         <span className="text-sm text-muted">Loading actions…</span>
                     ) : (
                         <>
+                            {(detail.actions_total ?? 0) > (detail.actions ?? []).length && (
+                                <p className="text-xs text-muted" data-testid="run-actions-capped">
+                                    {`The first ${(detail.actions ?? []).length} of ${detail.actions_total} actions are shown.`}
+                                </p>
+                            )}
                             <ModelAttribution models={detail.models_used ?? []} />
+                            <ToolAttribution actions={detail.actions ?? []} />
                             <ActionTimeline steps={detail.actions ?? []} />
                         </>
                     )}
@@ -1567,6 +1704,93 @@ function ModelAttribution({
     );
 }
 
+/**
+ * What the run cost: the total, with its model and declared tool parts in
+ * the tooltip and the calls with no declared price beside it. A run read
+ * from before declared prices shows its total alone.
+ */
+function RunCostCell({ run }: { run: RunSummary }) {
+    const split = runCostSplit(run);
+    const title = runCostTitle(split);
+    return (
+        <td
+            className="px-4 py-2 truncate text-secondary"
+            title={title || undefined}
+            data-testid={`run-cost-${run.id}`}
+        >
+            {money(run.total_cost_usd)}
+            {split.known && split.unpriced > 0 && (
+                <span className="ml-1 text-[11px] text-amber-700" data-testid={`run-cost-unpriced-${run.id}`}>
+                    ({split.unpriced} unpriced)
+                </span>
+            )}
+        </td>
+    );
+}
+
+/**
+ * The run's priceable calls beside its models: per price kind, target and
+ * item, the calls, what their declared prices charged, and the calls that
+ * had no declared price or were not charged (a price charged on success only,
+ * and the call failed). Nothing for a run with no priceable call.
+ */
+function ToolAttribution({ actions }: { actions: RunAction[] }) {
+    const rows = toolAttribution(actions);
+    if (rows.length === 0) return null;
+    return (
+        <div className="mb-4" data-testid="tool-attribution">
+            <div className="text-xs font-medium text-secondary mb-1.5">
+                Declared tool prices in this run
+            </div>
+            <div className="overflow-x-auto">
+                <table className="text-xs w-full max-w-3xl">
+                    <thead>
+                        <tr className="text-muted">
+                            <th className="text-left font-medium py-1 pr-4">Kind</th>
+                            <th className="text-left font-medium py-1 pr-4">Item</th>
+                            <th className="text-left font-medium py-1 pr-4">Target</th>
+                            <th className="text-right font-medium py-1 pr-4">Calls</th>
+                            <th className="text-right font-medium py-1 pr-4">Charged</th>
+                            <th className="text-right font-medium py-1">Unpriced</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows.map((r, i) => (
+                            <tr key={`${r.kind}-${r.target}-${r.item}`} className="border-t border-default" data-testid={`tool-attribution-row-${i}`}>
+                                <td className="py-1 pr-4 text-secondary">{priceKindLabel(r.kind)}</td>
+                                <td className="py-1 pr-4 font-mono text-default truncate max-w-[18rem]" title={r.item}>{r.item}</td>
+                                <td className="py-1 pr-4 text-secondary">{r.target}</td>
+                                <td className="py-1 pr-4 text-right text-secondary">{r.calls}</td>
+                                <td className="py-1 pr-4 text-right text-secondary">
+                                    {formatChargedUsd(r.cost)}
+                                    {r.waived > 0 && (
+                                        <span className="ml-1 text-muted" title={WAIVED_TEXT}>({r.waived} not charged)</span>
+                                    )}
+                                </td>
+                                <td className={`py-1 text-right ${r.unpriced > 0 ? 'text-amber-700 font-medium' : 'text-secondary'}`}>
+                                    {r.unpriced > 0 ? `${r.unpriced} unpriced` : '0'}
+                                </td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    );
+}
+
+/** The declared price an action was charged, as the timeline marks it. */
+function ActionPriceMark({ action, testId }: { action: RunAction; testId: string }) {
+    const price = actionPrice(action);
+    if (!price) return null;
+    const tone = price.state === 'unpriced' ? 'text-amber-700' : 'text-muted';
+    return (
+        <span className={`text-xs ${tone}`} data-testid={testId} title={`Declared price (${priceKindLabel(price.kind)})`}>
+            {price.text}
+        </span>
+    );
+}
+
 const STEP_TYPE_CLASSES: Record<string, string> = {
     llm: 'bg-sky-100 text-sky-800',
     mcp: 'bg-violet-100 text-violet-800',
@@ -1592,7 +1816,22 @@ function ActionTimeline({ steps }: { steps: RunAction[] }) {
             {/* The numbers are the control plane's (`run_actions`) — the same
                 ones the Composition run overlay draws, so the two cannot
                 disagree; a delegate's step (5a) is indented under its call. */}
-            {runActionDisplayOrder(steps).map((h, i) => (
+            {runActionDisplayOrder(steps).map((h, i) => isRunOpening(h) ? (
+                // The opening is a row of the audit log, not a call: it has no
+                // target, no number and no outcome of its own.
+                <li
+                    key={`${h.id ?? h.correlation_id ?? i}`}
+                    className="flex items-center gap-3 text-sm"
+                    data-testid="timeline-run-opened"
+                >
+                    <span className="w-8" />
+                    <span className="inline-flex px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-700">run</span>
+                    <span className="text-default">
+                        Run opened{openerLabel(h.opened_by) ? ` by ${openerLabel(h.opened_by)}` : ''}
+                    </span>
+                    <span className="text-xs text-muted">not a call</span>
+                </li>
+            ) : (
                 <li
                     key={`${h.id ?? h.correlation_id ?? i}`}
                     className="flex items-center gap-3 text-sm"
@@ -1621,6 +1860,7 @@ function ActionTimeline({ steps }: { steps: RunAction[] }) {
                             ? `${Math.round(h.duration_ms)} ms`
                             : ''}
                     </span>
+                    <ActionPriceMark action={h} testId={`action-price-${h.number ?? i + 1}`} />
                     <span className="text-xs text-muted">{h.trace_continuity ?? ''}</span>
                     {(h.delegation_depth ?? 0) > 0 && (
                         <span className="text-xs text-muted">depth {h.delegation_depth}</span>

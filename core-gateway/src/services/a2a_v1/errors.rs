@@ -110,6 +110,10 @@ pub enum A2aErrorKind {
     /// 503, and the audit row is sealed `engine_failure`, as on every other
     /// surface. It is not `POLICY_BLOCKED` / 403.
     GuardrailsUnavailable,
+    /// Brutor extension — the usage limits of the call cannot be checked
+    /// (the counters cannot be reached): refused, fail closed. Canonical
+    /// `UNAVAILABLE`, HTTP 503, with `Retry-After`; not a limit reached.
+    LimitsUnavailable,
 }
 
 impl A2aErrorKind {
@@ -139,6 +143,7 @@ impl A2aErrorKind {
             A2aErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
             A2aErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
             A2aErrorKind::GuardrailsUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            A2aErrorKind::LimitsUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -160,6 +165,7 @@ impl A2aErrorKind {
             A2aErrorKind::Unauthenticated => "UNAUTHENTICATED",
             A2aErrorKind::PermissionDenied => "PERMISSION_DENIED",
             A2aErrorKind::GuardrailsUnavailable => "UNAVAILABLE",
+            A2aErrorKind::LimitsUnavailable => "UNAVAILABLE",
         }
     }
 
@@ -180,6 +186,7 @@ impl A2aErrorKind {
             A2aErrorKind::Unauthenticated => "UNAUTHENTICATED",
             A2aErrorKind::PermissionDenied => "PERMISSION_DENIED",
             A2aErrorKind::GuardrailsUnavailable => "GUARDRAILS_UNAVAILABLE",
+            A2aErrorKind::LimitsUnavailable => "LIMITS_UNAVAILABLE",
         }
     }
 
@@ -257,10 +264,10 @@ pub struct A2aError {
     /// with `Retry-After` in place of its kind's status
     /// ([`A2aError::too_many_requests`]).
     retry_after_secs: Option<u64>,
-    /// A credential refusal's requirement: stated in `details` and in the
-    /// `Brutor-Credential-Required` header
-    /// (`services::identity_policy::attach_requirement`).
-    credential_requirement: Option<Box<crate::services::identity_policy::CredentialRequirement>>,
+    /// A coded refusal (a credential refusal's requirement, a refused run
+    /// context): its member stated in `details` and its header set
+    /// (`services::refusal_envelope::attach`).
+    refusal: Option<Box<crate::services::refusal_envelope::Refusal<'static>>>,
 }
 
 impl A2aError {
@@ -272,8 +279,18 @@ impl A2aError {
             message: message.into(),
             metadata: BTreeMap::new(),
             retry_after_secs: None,
-            credential_requirement: None,
+            refusal: None,
         }
+    }
+
+    /// State a policy attachment's refusal: its code and the
+    /// `Brutor-Policy-Attachment` header naming the policy that refused.
+    pub fn with_attachment_refusal(
+        mut self,
+        refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    ) -> Self {
+        self.refusal = Some(Box::new(refusal.to_refusal()));
+        self
     }
 
     /// State the requirement of a credential refusal.
@@ -281,7 +298,39 @@ impl A2aError {
         mut self,
         requirement: crate::services::identity_policy::CredentialRequirement,
     ) -> Self {
-        self.credential_requirement = Some(Box::new(requirement));
+        self.refusal = Some(Box::new(requirement.refusal()));
+        self
+    }
+
+    /// State a coded refusal as it stands (the identity policy's refusal of
+    /// an API key's network: its `network_requirement` member).
+    pub fn with_refusal(
+        mut self,
+        refusal: crate::services::refusal_envelope::Refusal<'static>,
+    ) -> Self {
+        self.refusal = Some(Box::new(refusal));
+        self
+    }
+
+    /// State a coded refusal of the run identity (its `run_context`
+    /// member and its `Brutor-Run-Context` header).
+    pub fn with_run_refusal(
+        mut self,
+        refused: &crate::services::run_identity::RunIdentityRefusal,
+    ) -> Self {
+        self.refusal = Some(Box::new(refused.refusal()));
+        self
+    }
+
+    /// State any coded refusal (a price requirement): its code and members
+    /// in the `google.rpc` envelope.
+    pub fn with_coded_refusal(
+        mut self,
+        refusal: Option<crate::services::refusal_envelope::Refusal<'static>>,
+    ) -> Self {
+        if let Some(refusal) = refusal {
+            self.refusal = Some(Box::new(refusal));
+        }
         self
     }
 
@@ -293,12 +342,24 @@ impl A2aError {
         self
     }
 
+    /// A coded refusal that is a retry (`503 RUN_HISTORY_UNAVAILABLE`): its
+    /// `Retry-After`, the status staying the refusal's.
+    pub fn with_retry_after(mut self, retry_after_secs: u64) -> Self {
+        self.retry_after_secs = Some(retry_after_secs.max(1));
+        self
+    }
+
     /// The HTTP status this error is answered with: its kind's, or 429 for
     /// a rate refusal.
     pub fn http_status(&self) -> StatusCode {
-        match self.retry_after_secs {
-            Some(_) => StatusCode::TOO_MANY_REQUESTS,
-            None => self.kind.http_status(),
+        // A coded refusal states its own status (a 428 has no kind).
+        if let Some(refusal) = &self.refusal {
+            return refusal.status;
+        }
+        match (self.retry_after_secs, self.kind) {
+            (_, A2aErrorKind::LimitsUnavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            (Some(_), _) => StatusCode::TOO_MANY_REQUESTS,
+            (None, kind) => kind.http_status(),
         }
     }
 
@@ -342,16 +403,22 @@ impl A2aError {
     /// Render as an Axum [`Response`] with the correct HTTP status,
     /// `application/json` content type, and the spec body shape.
     pub fn into_response(self) -> Response {
-        if let Some(requirement) = &self.credential_requirement {
+        if let Some(refusal) = &self.refusal {
             let mut body = serde_json::to_value(self.to_envelope()).unwrap_or_default();
-            crate::services::identity_policy::attach_requirement(&mut body, requirement);
+            crate::services::refusal_envelope::attach(&mut body, refusal);
             let mut response = (self.http_status(), Json(body)).into_response();
-            crate::services::identity_policy::attach_required_header(&mut response, requirement);
+            crate::services::refusal_envelope::attach_header(&mut response, refusal);
+            if let Some(secs) = self.retry_after_secs {
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(secs),
+                );
+            }
             return response;
         }
         match self.retry_after_secs {
             Some(secs) => (
-                StatusCode::TOO_MANY_REQUESTS,
+                self.http_status(),
                 [("Retry-After", secs.to_string())],
                 Json(self.to_envelope()),
             )

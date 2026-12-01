@@ -29,7 +29,7 @@ ROBOT = "robot"
 def robot_admin():
     return SimpleNamespace(
         id="robot-1", username="robot", email="robot@example.com", full_name="Robot",
-        tenant_id=None, role_id=None, role=None, permissions=[], is_active=True, is_locked=False,
+        tenant_id=None, role_id=None, role=None, permissions=[], is_active=True,
         has_permission=lambda _p: True,
         to_dict=lambda: {"id": "robot-1", "username": "robot", "admin_type": ROBOT},
     )
@@ -50,13 +50,13 @@ def robot_spec() -> PrincipalSpec:
     )
 
 
-def robot_headers(secret: str):
-    now = datetime.now(timezone.utc)
-    token = jwt.encode(
-        {"typ": "admin", "admin_type": ROBOT, "user_id": "robot-1", "username": "robot",
-         "jti": "robot-session", "iat": now, "exp": now + timedelta(hours=1)},
-        secret, algorithm="HS256",
-    )
+def robot_headers(factory):
+    """A session of the robot principal, signed by the `admin-session`
+    issuer with the key of the harness whose sessions `factory` makes."""
+    from tests.issuer_tokens import session_token
+
+    token = session_token(factory, {"typ": "admin", "admin_type": ROBOT, "user_id": "robot-1",
+                                    "username": "robot", "jti": "robot-session"})
     return {"Authorization": f"Bearer {token}"}
 
 

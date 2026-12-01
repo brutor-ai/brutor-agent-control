@@ -13,8 +13,6 @@ permission enforcement.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -26,6 +24,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.ai_assets import create_ai_assets_router
 from app.core.admin_user.permissions import Permission
@@ -43,6 +42,8 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.database.models.agent_card import AgentCard
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
+from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.agent_identity import AgentIdentity
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.ai_asset import AiAsset
@@ -65,7 +66,6 @@ from app.database.models.tenant import Tenant
 from tests.app_factory import harness_extras
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 REQUIRED_TABLES = [
@@ -75,6 +75,8 @@ REQUIRED_TABLES = [
     LlmProvider.__table__,
     LLMRoutingGroup.__table__,
     MCPServer.__table__,
+    MCPServerToolFactTrust.__table__,
+    OAuthAppClient.__table__,
     SkillSource.__table__,
     AgentSkill.__table__,
     AgentCard.__table__,
@@ -116,6 +118,8 @@ def harness():
         cur.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -140,7 +144,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         harness_extras().seed_principals(auth, s, 'Secret123!')

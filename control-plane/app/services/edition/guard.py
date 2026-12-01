@@ -13,12 +13,17 @@ anything else is written:
 
 * An **Enterprise** composition writes the edition marker (the single row of
   `edition_marker`): the "first" columns once, the "last" columns each time.
-  It checks nothing and never refuses.
+  It checks nothing here and never refuses. (Before the migrations, its first
+  start on a database the Community Edition ran is held to the release that
+  database was last run by: `move.py`.)
 * A **Community** composition writes nothing. It reads the marker, and it
   looks for Enterprise data directly, so that a database without the marker
   is still caught: a row in any Enterprise-only table, more than one tenant,
-  an Enterprise feature flag switched on. If anything is found it
-  raises `EditionRefusal`, and the process does not serve.
+  an Enterprise feature flag switched on, a row that holds a value of the
+  shared vocabulary only an Enterprise feature writes (a grant's action
+  type, an argument policy's surface, a guardrail check's surface). If
+  anything is found it raises `EditionRefusal`, and the process does not
+  serve.
 
 **It fails closed.** A marker that cannot be read, a table that is not there,
 a check that raises or answers something that is no count: each is a refusal.
@@ -53,6 +58,7 @@ from app.composition.edition import (
     composed_enterprise_features,
     edition_of,
     enterprise_only_tables,
+    enterprise_values,
 )
 from app.core.logging_system import BrutorLogger
 from app.env_vars import BRUTOR_VERSION
@@ -71,6 +77,11 @@ KIND_MARKER = "marker"
 KIND_TABLE = "table"
 KIND_TENANTS = "tenants"
 KIND_FLAG = "feature_flag"
+KIND_VALUE = "value"
+
+# The subject of the value check that reads every surface column of a
+# guardrail configuration (`GUARDRAIL_SURFACE_COLUMNS`).
+GUARDRAIL_SURFACES_SUBJECT = "guardrail_configs.surfaces"
 
 MARKER_TABLE = "edition_marker"
 
@@ -122,11 +133,45 @@ class Check:
     more_than: int = 0
 
 
+def _listed(values: Sequence[str]) -> str:
+    return ",".join(f"'{value}'" for value in values)
+
+
+def value_columns(subject: str) -> Tuple[str, Tuple[str, ...]]:
+    """The table and the columns a value check reads. A subject is
+    `<table>.<column>`, except the guardrail surfaces, which are every
+    surface column of a guardrail configuration, by name."""
+    if subject == GUARDRAIL_SURFACES_SUBJECT:
+        from app.database.models.guardrail_config import GUARDRAIL_SURFACE_COLUMNS
+
+        return "guardrail_configs", tuple(GUARDRAIL_SURFACE_COLUMNS)
+    table, column = subject.split(".")
+    return table, (column,)
+
+
+def value_holds(subject: str, values: Sequence[str], dialect: str = "postgresql") -> str:
+    """The condition a row that holds one of `values` meets. A scalar column
+    holds the value; a surface column (a JSON list of surfaces, or a JSON
+    object keyed by surface) holds it as an element or a key."""
+    _table, columns = value_columns(subject)
+    if subject != GUARDRAIL_SURFACES_SUBJECT:
+        (column,) = columns
+        return f"{column} IN ({_listed(values)})"
+    if dialect == "sqlite":
+        return " OR ".join(
+            f"EXISTS (SELECT 1 FROM json_each({c}) AS e WHERE "
+            f"(json_type({c}) = 'array' AND e.value IN ({_listed(values)})) OR "
+            f"(json_type({c}) = 'object' AND e.key IN ({_listed(values)})))"
+            for c in columns
+        )
+    return " OR ".join(f"{c} ?| ARRAY[{_listed(values)}]" for c in columns)
+
+
 def direct_checks(dialect: str = "postgresql") -> Tuple[Check, ...]:
     """Every direct check, in the order they run and are reported.
 
     The Postgres statements are the ones in the contract. SQLite (the test
-    suite's default database) differs only in how it reads a JSON key.
+    suite's default database) differs only in how it reads JSON.
     """
     checks: List[Check] = [
         Check(
@@ -146,6 +191,17 @@ def direct_checks(dialect: str = "postgresql") -> Tuple[Check, ...]:
         else:
             sql = f"SELECT count(*) FROM tenants WHERE (features ->> '{flag}') = 'true'"
         checks.append(Check(kind=KIND_FLAG, subject=flag, feature=feature, sql=sql))
+    for subject, feature, values in enterprise_values():
+        table, _columns = value_columns(subject)
+        where = value_holds(subject, values, dialect)
+        checks.append(
+            Check(
+                kind=KIND_VALUE,
+                subject=subject,
+                feature=feature,
+                sql=f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {where} LIMIT {ROW_CAP}) AS capped",
+            )
+        )
     return tuple(checks)
 
 
@@ -203,7 +259,7 @@ def _run_check(conn: Connection, check: Check) -> Optional[Finding]:
         raise ValueError("the check did not answer a count")
     if value <= check.more_than:
         return None
-    capped = check.kind == KIND_TABLE and value >= ROW_CAP
+    capped = check.kind in (KIND_TABLE, KIND_VALUE) and value >= ROW_CAP
     return Finding(kind=check.kind, subject=check.subject, count=value, feature=check.feature, capped=capped)
 
 
@@ -262,6 +318,12 @@ def describe(finding: Finding) -> str:
     if finding.kind == KIND_FLAG:
         tenants = "1 tenant" if finding.count == 1 else f"{finding.count} tenants"
         return f"Enterprise feature flag {finding.subject} ({finding.feature}): switched on for {tenants}"
+    if finding.kind == KIND_VALUE:
+        if finding.capped:
+            rows = f"{finding.count} or more rows hold"
+        else:
+            rows = "1 row holds" if finding.count == 1 else f"{finding.count} rows hold"
+        return f"value {finding.subject}: {rows} an Enterprise-only value (feature {finding.feature})"
     return f"{finding.kind} {finding.subject}: {finding.count}"
 
 
@@ -271,6 +333,7 @@ def describe_undecided(item: Undecided) -> str:
         KIND_TABLE: f"Enterprise table {item.subject}",
         KIND_TENANTS: "tenants",
         KIND_FLAG: f"Enterprise feature flag {item.subject}",
+        KIND_VALUE: f"value {item.subject}",
     }.get(item.kind, f"{item.kind} {item.subject}")
     return f"{what}: the check failed ({item.error})"
 

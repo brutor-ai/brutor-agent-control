@@ -29,31 +29,30 @@
 //!
 //! Used for two specific cases, distinguished by the first character of the path:
 //!
-//! 1. **OAuth discovery (primary use case)** — paths starting with `.` (e.g.
-//!    `.well-known/oauth-protected-resource`, `.well-known/oauth-authorization-server`)
-//!    are rewritten to hit the server's **origin**, dropping `mcp_endpoint_path`
-//!    entirely. Required by [RFC 8414] (Authorization Server Metadata) and
-//!    [RFC 9728] (Protected Resource Metadata) — discovery metadata MUST live at
-//!    the origin, not under a nested API path. An MCP server with
-//!    `base_url=https://example.com/api/mcp` and `mcp_endpoint_path=/mcp`
-//!    publishes its metadata at `https://example.com/.well-known/...`,
-//!    never at `…/api/mcp/.well-known/...`.
+//! 1. **OAuth discovery** — a path with a segment that starts with `.` (e.g.
+//!    `.well-known/oauth-protected-resource`, `.env`, `..`) is answered by the
+//!    gateway and never forwarded upstream. `.well-known/oauth-protected-resource`
+//!    of a server with per-user OAuth is its [RFC 9728] metadata: the governed
+//!    route is the resource and the gateway's OAuth facade for the server is
+//!    the authorization server, so a client never leaves the gateway's token
+//!    custody. Every other name, and any other server, is `404`.
 //!
 //! 2. **REST-style MCP servers** — any other sub-path is appended to `base_url`
 //!    verbatim. Escape hatch for MCP implementations that expose plain HTTP
 //!    endpoints rather than (or alongside) the standard JSON-RPC entrypoint.
 //!    Rarely needed; canonical JSON-RPC clients should use `/{server_id}`.
 //!
-//! Exact dispatch rules live in [`build_target_url`].
+//! Exact dispatch rules live in [`proxy_with_path`] and [`build_target_url`].
 //!
-//! [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
 //! [RFC 9728]: https://www.rfc-editor.org/rfc/rfc9728
 
+use crate::services::err_response::ErrResponse;
+use crate::services::mcp_limits::McpInFlight;
 use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get};
@@ -64,23 +63,13 @@ use crate::middleware::tenant::TenantContext;
 use crate::models::auth::AuthType;
 use crate::models::db::McpServer;
 use crate::services::a2a_delegation::{
-    ABSOLUTE_MAX_DEPTH, CallChain, DelegationError, TraceContinuity, derive_tenant_key,
-    parse_or_mint,
+    ABSOLUTE_MAX_DEPTH, CallChain, DelegationError, TraceContinuity,
 };
 use crate::services::proxy_logger::{self, body_preview, extract_user_agent};
-use crate::services::run_controls::RunScope;
+use crate::services::url_params::Path;
 use crate::services::{
     SharedState, agent_approval, auth, guardrails, proxy_metrics, system_server, usage,
 };
-
-/// Header getter for `parse_or_mint`'s closure-shaped contract. Mirrors
-/// the same helper in `routes/llm.rs` and `routes/a2a.rs`.
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-}
 
 /// Tag this row's chain root with what initiated it. MCP tools/call
 /// from an LLM tool-call decision should INHERIT the LLM's chain (not
@@ -104,8 +93,8 @@ fn root_kind_for_auth(auth_type: &AuthType, is_root: bool) -> Option<&'static st
 /// * `/{server_id}` — canonical JSON-RPC + Streamable HTTP entrypoint.
 ///   The proxy appends the server's configured `mcp_endpoint_path`
 ///   before forwarding upstream.
-/// * `/{server_id}/{*path}` — OAuth discovery (`.well-known/*`) and
-///   REST-style sub-paths. See [`build_target_url`] for dispatch rules.
+/// * `/{server_id}/{*path}` — OAuth discovery (`.well-known/*`, answered
+///   by the gateway) and REST-style sub-paths ([`build_target_url`]).
 ///
 /// Both use `any()` so the same handler accepts the full MCP method
 /// matrix (POST for JSON-RPC, GET for the optional SSE listener
@@ -137,27 +126,16 @@ Proxies requests to a **sub-path** on a registered MCP server.
 This endpoint exists for **two specific use cases**, picked apart by the first
 character of `{path}`:
 
-### 1. OAuth discovery (primary use case)
+### 1. OAuth discovery (answered by the gateway)
 
-Paths beginning with `.` (e.g. `.well-known/oauth-protected-resource`,
-`.well-known/oauth-authorization-server`) are rewritten to hit the MCP
-server's **origin**, *dropping* the configured `mcp_endpoint_path`.
-
-This is mandated by:
-- [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) — OAuth 2.0 Authorization
-  Server Metadata
-- [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) — OAuth 2.0 Protected
-  Resource Metadata
-
-Discovery metadata is a **resource-level** concept and must live at the server
-origin. For an MCP server with `base_url=https://example.com/api/mcp` and
-`mcp_endpoint_path=/mcp`, the discovery document is fetched from
-`https://example.com/.well-known/oauth-protected-resource` — never from
-`…/api/mcp/.well-known/...`.
-
-**Examples:**
-- `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
-- `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-authorization-server`
+A path with a segment that starts with `.` is answered by the gateway and
+never forwarded to the MCP server. `GET /v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`
+of a server with per-user OAuth returns its
+[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected-resource metadata:
+`resource` is this governed route and `authorization_servers` names the
+gateway's OAuth facade for the server and its identity provider. Every other
+name (`.env`, `..`, any other discovery document), and any server without
+per-user OAuth, is `404`.
 
 ### 2. REST-style MCP servers (escape hatch)
 
@@ -179,7 +157,7 @@ clients should target `/v1/proxy/mcp/{server_id}` instead.
 "#,
     params(
         ("server_id" = String, Path, description = "MCP server ID (e.g. `mcp-01KR…`)"),
-        ("path" = String, Path, description = "Sub-path. Starts with `.` → OAuth discovery (rewritten to server origin). Otherwise → appended to `base_url` verbatim."),
+        ("path" = String, Path, description = "Sub-path. A dot-segment (a segment starting with `.`, also percent-encoded, once or more) → answered by the gateway (OAuth discovery; never forwarded). Otherwise → appended to `base_url` verbatim."),
     ),
     responses(
         (status = 200, description = "MCP server response (JSON or SSE stream)"),
@@ -195,13 +173,24 @@ clients should target `/v1/proxy/mcp/{server_id}` instead.
 )]
 pub(crate) async fn proxy_with_path(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     method: Method,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path((server_id, path)): Path<(String, String)>,
     body: Body,
 ) -> Response {
+    // Nothing with a dot-segment (`.well-known/*` above all, `..`, `.env`,
+    // and each of them percent-encoded once or more, or split by an encoded
+    // `/` or `\`) is forwarded upstream: the gateway answers the discovery
+    // of its governed routes itself, so a client never leaves its token
+    // custody, and no climb out of the server's path reaches its upstream
+    // (`services::dot_segments`). Any other dot-path is not found, and so is
+    // a path with a control character (a parser drops tab and newline, so
+    // `%09..` would climb as `..`).
+    if !crate::services::dot_segments::is_forwardable_sub_path(&path) {
+        return well_known(&state, tenant, &server_id, &method, &path).await;
+    }
     proxy_request(
         state,
         method,
@@ -302,7 +291,7 @@ curl -X POST "https://gateway.example.com/v1/proxy/mcp/{server_id}" \
 )]
 pub(crate) async fn proxy_root(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     method: Method,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
@@ -330,7 +319,7 @@ async fn proxy_request(
     server_id: &str,
     path: Option<&str>,
     body: Body,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
 ) -> Response {
     let start = Instant::now();
     let correlation_id = headers
@@ -350,25 +339,90 @@ async fn proxy_request(
     let tenant_id = match tenant {
         Some(t) => t.tenant_id.clone(),
         None => {
-            tracing::debug!("MCP proxy_request: missing tenant context");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Missing tenant context"})),
+            return untenanted_call(
+                &state,
+                &headers,
+                &client_addr,
+                crate::services::mcp_access_token::RouteKind::Mcp,
+                server_id,
             )
-                .into_response();
+            .await;
         }
     };
 
-    // Establish the call chain at MCP request
-    // entry. When an LLM tool-call drove this MCP call, the four
-    // `x-brutor-delegation-*` headers will be present on the inbound
-    // and HMAC-verified here; otherwise we mint a fresh root (rare for
-    // MCP traffic, since MCP calls are almost always agent-initiated).
-    // The resulting trace_root_task_id ties this row to the upstream
-    // LLM span and any subsequent MCP/skill steps.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
+    // Auth. A call needs a gateway credential: no group grants an anonymous
+    // caller a server, so a call without one is refused for want of it (401,
+    // RFC 6750 §3.1), never by the access rule (403). Where the route has an
+    // authorization server, the 401 says where its metadata is, so an MCP
+    // client can obtain a credential there.
+    //
+    // An access token of the gateway's OAuth facade is a credential here when
+    // it was issued for this route (or for a virtual server whose proved
+    // delegation this call is): `auth::authenticate_mcp_request`.
+    let delegated_by = mcp_delegation(&state, &headers, &tenant_id, server_id);
+    let mcp_route = auth::McpRoute {
+        binding: crate::services::mcp_access_token::RouteBinding {
+            kind: crate::services::mcp_access_token::RouteKind::Mcp,
+            id: server_id,
+            delegated_by: delegated_by.as_deref(),
+        },
+        keys: state.oauth_token_manager.mcp_token_keys(),
+        public_url: &state.config.public_url,
+    };
+    let mut auth_ctx = match Box::pin(auth::authenticate_mcp_request(
+        &headers,
+        &tenant_id,
+        &state.db,
+        &state.credential_verifiers,
+        &client_addr,
+        &mcp_route,
+    ))
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            let response = error_response(e.status_code(), &e.to_string());
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return response;
+            }
+            return match Box::pin(governed_metadata(&state, &tenant_id, server_id)).await {
+                Ok(_) => with_resource_metadata(
+                    response,
+                    &resource_metadata_url(&state, "mcp", server_id),
+                ),
+                Err(_) => response,
+            };
+        }
+    };
+    if let Err(e) = Box::pin(crate::services::identity_policy::judge_call(
+        &state,
+        &mut auth_ctx,
+    ))
+    .await
+    {
+        return Box::pin(crate::services::identity_policy::refusal_response(
+            &e,
+            error_response(e.status_code(), &e.to_string()),
+        ))
+        .await;
+    }
+
+    // The run this call belongs to, resolved now that the caller is
+    // authenticated and judged: a verified delegation chain (an LLM
+    // tool-call that drove this MCP call), a run handle, an asserted run
+    // id, or a new root. A handle issued to another caller is refused here.
+    let mut run = match Box::pin(crate::services::run_identity::resolve(
+        &state, &auth_ctx, &headers, &tenant_id,
+    ))
+    .await
+    {
+        Ok(run) => run,
+        Err(refused) => return refused.canonical(),
+    };
+    let chain_key = crate::services::run_identity::chain_signing_key(&state, &tenant_id);
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
     let current_task_id_str = current_task_id.to_string();
 
     // Extend the chain by one step before forwarding,
@@ -409,45 +463,22 @@ async fn proxy_request(
         call_chain.clone()
     };
 
-    // Auth (MCP endpoints support anonymous)
-    let mut auth_ctx = match auth::authenticate_request(
-        &headers,
-        &tenant_id,
-        &state.config.jwt_secret,
-        &state.db,
-        &state.credential_verifiers,
-        client_addr.ip(),
-        false, // MCP allows anonymous
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(e) => return error_response(e.status_code(), &e.to_string()),
-    };
-    if let Err(e) = crate::services::identity_policy::judge_call(&state, &mut auth_ctx).await {
-        return crate::services::identity_policy::refusal_response(
-            &e,
-            error_response(e.status_code(), &e.to_string()),
-        )
-        .await;
-    }
-
-    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    // Every governed response of this call carries its run: the group the
+    // call is attributed to is known once access is resolved below.
+    let mut acting_group_id: Option<String> = None;
+    // An enforced `warn` run policy that judged the dispatched call: named on
+    // the answer (`Brutor-Run-Policy-Warning`), whatever its status.
+    let mut run_policy_warning: Option<String> = None;
+    let mut response = async {
+    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // MCP server access check — resolves every group that grants the caller
-    // access to this server, once.
-    //
-    // This used to call `resolve_mcp_server_access` here for the
-    // billing group and `resolve_all_mcp_server_groups` again further down for
-    // the capability-filter merge. The two run the SAME membership query and
-    // the SAME per-group chain walk, so a user in four groups paid for both on
-    // every tools/call. They are also exactly equivalent — the billing group is
-    // the first granting group, in every branch including the
-    // "nothing configured, so treat as open" fallback. That equivalence is
-    // pinned by tests/integration/mcp_group_resolution.rs against a real
-    // database, so it cannot quietly stop being true.
+    // access to this server, once. The first is the billing group; all of
+    // them are weighed by the capability filters. Denied by default: a
+    // caller none of whose groups is granted the server is refused
+    // (tests/integration/mcp_group_resolution.rs, mcp_default_deny.rs).
     let granting_groups =
-        match usage::resolve_all_mcp_server_groups(&state.db, &auth_ctx, &tenant_id, server_id)
+        match Box::pin(usage::resolve_all_mcp_server_groups(&state.db, &auth_ctx, &tenant_id, server_id))
             .await
         {
             Ok(g) => g,
@@ -455,6 +486,7 @@ async fn proxy_request(
             Err(e) => return crate::services::db_errors::unavailable("MCP server access", &e),
         };
     let target_group = granting_groups.first().cloned();
+    acting_group_id = target_group.as_ref().map(|g| g.id.clone());
     tracing::debug!(
         server_id,
         has_access = target_group.is_some(),
@@ -499,20 +531,28 @@ async fn proxy_request(
     // guards' Drop) if anything in between refuses it — a call that never
     // ran counts toward no limit.
     let mut mcp_holds: Vec<crate::services::cache::usage_state::HoldGuard> = Vec::new();
+    // The capability call's declared price: admitted with its run step,
+    // settled on its answer (`run_controls::StepCharge`).
+    let mut call_charge = crate::services::run_controls::StepCharge::none();
+    // The dispatched step's event and record (the action gate's), for its
+    // outcome rows; the event is completed with the call's outcome.
+    let mut dispatched = crate::services::action_gate::Dispatched::default();
     let mut quota_hold = crate::services::limits::PendingHold::of(
         crate::services::limits::HoldId::new(&tenant_id, "mcp-quota"),
     );
-    let enforcement = usage::enforce_mcp_quota_counted(
+    let enforcement = Box::pin(usage::enforce_mcp_quota_counted(
         &state.db,
         &tenant_id,
         target_group.as_ref(),
         Some(state.usage_state.as_ref()),
         Some(&mut quota_hold),
-    )
+    ))
     .await;
     // A guard for what was admitted, and only for that.
     mcp_holds.extend(quota_hold.held().map(|h| state.usage_state.adopt_hold(h)));
 
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     if enforcement.blocked {
         let duration = start.elapsed().as_secs_f64() * 1000.0;
         tracing::warn!(
@@ -555,7 +595,13 @@ async fn proxy_request(
             .background_writer
             .write_proxy_log(state.db.clone(), log);
 
-        return usage_limit_response(&enforcement);
+        return std::ops::ControlFlow::Break(usage_limit_response(&enforcement));
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
     }
 
     // Lookup MCP server
@@ -579,10 +625,11 @@ async fn proxy_request(
                 base_url = %s.base_url,
                 "MCP server found"
             );
-            // Tenant-configured destination: an IP-literal base URL is
-            // judged here (hyper never resolves those); hostnames are
-            // judged by the policy resolver on the shared client.
-            if crate::services::outbound_policy::check_mcp_server_url(&s.base_url).is_err() {
+            // Tenant-configured destination: the URL the request goes to
+            // (the base joined with the endpoint path or sub-path,
+            // `services::mcp_upstream_url`) is judged here; hostnames are
+            // judged again by the policy resolver on the shared client.
+            if upstream_url(&s, path).is_err() {
                 return error_response(
                     StatusCode::FORBIDDEN,
                     "MCP server destination is refused by the outbound policy",
@@ -600,11 +647,11 @@ async fn proxy_request(
     // servers it registered; the gateway's own system servers answer to the
     // switches of what they serve (agent skills: `execute_skill`).
     if !constants::system_server::is_system_server(&server.base_url)
-        && let Err(sentence) = crate::services::tenant_features::require(
+        && let Err(sentence) = Box::pin(crate::services::tenant_features::require(
             &state,
             &tenant_id,
             crate::services::tenant_features::Feature::McpServers,
-        )
+        ))
         .await
     {
         return match sentence {
@@ -643,13 +690,15 @@ async fn proxy_request(
     // caching layer yet — promote to TenantCache if the audit
     // dashboard's RPS grows.
     let residency_profile =
-        crate::services::residency::load_tenant_profile(&state.db, &tenant_id).await;
+        Box::pin(crate::services::residency::load_tenant_profile(&state.db, &tenant_id)).await;
     let residency_decision =
         crate::services::residency::check(residency_profile.as_ref(), server.region.as_deref());
     let server_region_for_audit = server.region.clone();
 
-    if let Some(ref d) = residency_decision {
-        if let crate::services::residency::ResidencyDecision::Blocked { reason } = d {
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
+    if let Some(ref d) = residency_decision
+        && let crate::services::residency::ResidencyDecision::Blocked { reason } = d {
             tracing::warn!(
                 tenant_id = %tenant_id,
                 server_id = %server.id,
@@ -686,11 +735,16 @@ async fn proxy_request(
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
-            return error_response(
+            return std::ops::ControlFlow::Break(error_response(
                 StatusCode::FORBIDDEN,
                 &format!("region_not_allowed: {reason}"),
-            );
+            ));
         }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
     }
 
     // =========================================================================
@@ -725,6 +779,8 @@ async fn proxy_request(
     // no usage_log). The point is that under steady-state these
     // requests should produce zero gateway side-effects beyond
     // the 405 response itself.
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     if method == axum::http::Method::GET {
         // (1) Pure browser noise — no event-stream Accept.
         if !accept_includes_event_stream(&headers) {
@@ -732,10 +788,10 @@ async fn proxy_request(
                 server_id = %server.id,
                 "MCP gate: GET without text/event-stream Accept — short-circuit 405"
             );
-            return error_response(
+            return std::ops::ControlFlow::Break(error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "MCP proxy: GET requires Accept: text/event-stream. Use POST for JSON-RPC requests.",
-            );
+            ));
         }
 
         // (2) Persistent flag from the DB — the
@@ -751,10 +807,10 @@ async fn proxy_request(
                 server_name = %server.name,
                 "MCP gate: server.wants_listener=false — short-circuit 405"
             );
-            return error_response(
+            return std::ops::ControlFlow::Break(error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Upstream MCP server does not support the SSE listener channel (per its initialize-response capabilities). Use POST for JSON-RPC requests.",
-            );
+            ));
         }
 
         // (3) In-process negative cache — covers servers we
@@ -771,10 +827,10 @@ async fn proxy_request(
                     cached_for_secs = entry.elapsed().as_secs(),
                     "MCP gate: server cached as non-SSE — short-circuit 405"
                 );
-                return error_response(
+                return std::ops::ControlFlow::Break(error_response(
                     StatusCode::METHOD_NOT_ALLOWED,
                     "Upstream MCP server does not support the SSE listener channel. Use POST for JSON-RPC requests.",
-                );
+                ));
             } else {
                 // TTL expired — drop the entry so the next path
                 // probes again. We don't drop inline above because
@@ -784,6 +840,12 @@ async fn proxy_request(
             }
         }
     }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
 
     // =========================================================================
     // The call's MCP limits, read once
@@ -792,6 +854,8 @@ async fn proxy_request(
     // payload, concurrency) all come from this one read. A limit that cannot
     // be read refuses the call (fail closed).
     let limits_row = || McpRowCtx {
+        record: None,
+        price: Default::default(),
         state: &state,
         auth_ctx: &auth_ctx,
         headers: &headers,
@@ -807,12 +871,12 @@ async fn proxy_request(
         trace_root_kind,
     };
     let mcp_limit_sources = match target_group.as_ref() {
-        Some(group) => match usage::load_mcp_limit_sources(
+        Some(group) => match Box::pin(usage::load_mcp_limit_sources(
             &state.db,
             group,
             server_id,
             server_config_id.as_deref(),
-        )
+        ))
         .await
         {
             Ok(sources) => sources,
@@ -847,7 +911,9 @@ async fn proxy_request(
     // System servers (http://system/*) are virtual — handle internally instead
     // of forwarding to a real HTTP server.
     if constants::system_server::is_system_server(&server.base_url) {
-        return handle_system_server(
+        // Boxed: the system server's future is large, and held inline it
+        // would sit in every poll frame of this handler.
+        return Box::pin(handle_system_server(
             &state,
             &method,
             &headers,
@@ -861,391 +927,119 @@ async fn proxy_request(
             &correlation_id,
             &enforcement,
             start,
-            &call_chain,
-            &current_task_id_str,
-            trace_continuity,
+            &mut run,
             trace_root_kind,
             &residency_decision,
             &server_region_for_audit,
             mcp_holds,
             &mcp_limit_sources,
             &exec_limits,
-        )
+        ))
         .await;
     }
 
-    // Build target URL
-    let target_url = build_target_url(&server, path);
+    // Build target URL (judged when the server was loaded, and again here).
+    let target_url = match upstream_url(&server, path) {
+        Ok(url) => url,
+        Err(_) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "MCP server destination is refused by the outbound policy",
+            );
+        }
+    };
     tracing::debug!(target_url = %target_url, "MCP target URL built");
 
-    // Prepare headers for upstream
+    // The upstream request's headers. The caller's are added once the body
+    // says which surface this is (`proxy_headers::caller_headers_for_upstream`,
+    // an allow-list); the gateway's own (the delegation chain, the protocol
+    // headers, the upstream credential) are set by this route.
     let mut upstream_headers = reqwest::header::HeaderMap::new();
-    for (key, value) in headers.iter() {
-        let key_str = key.as_str().to_lowercase();
-
-        // Strip step-by-step headers (RFC 9110) plus a few proxy-local
-        // headers that must never cross the boundary:
-        //   * `origin` — browser's notion of the requesting origin;
-        //     upstream servers interpret it against *their* origin
-        //     and can reject legitimate proxied calls.
-        //   * `x-gateway-authorization` / `x-tenant-id` — our own
-        //     internal-only envelope.
-        //   * `accept-encoding` — reqwest handles compression
-        //     negotiation; forwarding the browser's value can leave
-        //     the upstream emitting encodings reqwest won't decode.
-        if matches!(
-            key_str.as_str(),
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "te"
-                | "trailer"
-                | "upgrade"
-                | "proxy-authorization"
-                | "proxy-connection"
-                | "origin"
-                | "x-gateway-authorization"
-                | "x-tenant-id"
-                | "x-brutor-capability"
-                // The CALLER's credentials, which must never
-                // cross this boundary.
-                //
-                // This loop copies every inbound header except the ones named
-                // here, and `authorization` was not among them. It is
-                // overwritten further down only when the server has an OAuth
-                // token or a static `auth_token` of its own; a server with
-                // neither — any public or unauthenticated MCP server — was
-                // sent the caller's `Authorization: Bearer sk_brutor_api_…`
-                // verbatim. `x-api-key` was worse: never stripped and never
-                // overwritten, so it went upstream on every single call.
-                //
-                // A Brutor API key is not a request detail, it is the caller's
-                // whole governance scope: whoever holds it can spend that
-                // resource group's budget and reach its models and tools. It
-                // must not be handed to a third party we are merely proxying
-                // to. Stripped unconditionally here, so the injection below is
-                // the only thing that can set an upstream credential.
-                | "authorization"
-                | "x-api-key"
-                // Gateway-internal routing and authorisation, meaningless
-                // upstream and misleading if echoed back.
-                | "x-resource-group"
-                | "x-approval-token"
-                | "accept-encoding"
-                // `content-length` MUST be recomputed by reqwest from the
-                // body we actually send: input guardrails (PII / banned-
-                // pattern redaction) can rewrite the JSON-RPC body in place
-                // (see `body_bytes = ...` below), changing its length. If we
-                // forward the client's original Content-Length, the upstream
-                // waits for byte-count that never arrives (redaction grew or
-                // shrank the body) and the call hangs until the 30s timeout,
-                // surfacing as a spurious 502. Dropping it lets reqwest set
-                // the correct length for the (possibly redacted) body.
-                | "content-length"
-        ) {
-            continue;
-        }
-
-        // Fetch Metadata headers (`Sec-Fetch-Site`, `Sec-Fetch-Mode`,
-        // `Sec-Fetch-Dest`, `Sec-Fetch-User`, …) describe the browser's
-        // fetch context from the *direct* request's perspective.
-        // Forwarding them to a downstream server means that server
-        // interprets `Sec-Fetch-Site: same-site` (which was true
-        // between `portal.brutor.ai` and `api.brutor.ai`) against its
-        // own origin — and rightly concludes the request is
-        // cross-site. MCP servers with DNS-rebinding protection then
-        // reject with "cross-origin request detected from Sec-Fetch-Site
-        // header" and the user sees a spurious 403.
-        //
-        // These headers are strictly browser→direct-recipient metadata;
-        // a proxy that forwards them is forwarding a lie. Prefix-match
-        // so we also drop any future `Sec-Fetch-*` additions browsers
-        // introduce.
-        if key_str.starts_with("sec-fetch-") {
-            continue;
-        }
-
-        // W3C `baggage` is caller-controlled context the
-        // gateway read for the call's release; it is not ours to hand to a
-        // third party.
-        if crate::services::agent_impl::is_caller_only_header(&key_str) {
-            continue;
-        }
-
-        if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_ref()) {
-            upstream_headers.insert(name, value.clone());
-        }
-    }
-
-    enforce_mcp_outbound_accept(&mut upstream_headers);
 
     // Stitch the inbound MCP call into
     // the cross-surface chain by emitting the four HMAC-signed
     // delegation headers on the upstream send. No task-local needed
     // here — the reqwest builder is constructed in this function so
-    // we can write the headers inline.
-    for (k, v) in outgoing_chain.to_header_pairs(&tenant_key) {
+    // we can write the headers inline. The MCP server is no principal: its
+    // copy is issued for nobody (correlation only), so no gateway trusts
+    // it from anyone who replays it.
+    for (k, v) in chain_key
+        .as_ref()
+        .map(|key| outgoing_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound()))
+        .unwrap_or_default()
+    {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&v) {
             upstream_headers.insert(reqwest::header::HeaderName::from_static(k), value);
         }
     }
 
-    // Inject upstream OAuth token.
-    // Priority: 1) Stored OAuth token (via MCP JWT) 2) Static auth_token from mcp_servers table
-    let mut injected_token = false;
-
-    // Try to decode MCP JWT from Authorization header and look up stored OAuth token
-    if let Some(bearer) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
-        // An MCP JWT speaks for one tenant and one
-        // server: the pair the OAuth facade minted it for. It was verified
-        // here and then used for whichever server the route named, so a JWT
-        // for server X sent to `/v1/proxy/mcp/{Y}` handed the user's upstream
-        // token for X to Y's upstream (and a JWT of another tenant selected
-        // this tenant's stored credential of the same subject string). A JWT
-        // for anything but this tenant and this route's server is not a
-        // credential here: nothing is injected and the audit row is not
-        // stamped with its IdP user. The refresh, revoke and list routes
-        // compare the same two claims (`routes/oauth.rs`).
-        let claims = state
-            .oauth_token_manager
-            .verify_mcp_jwt(bearer)
-            .ok()
-            .filter(|claims| {
-                let bound = claims.tenant_id == tenant_id && claims.mcp_server_id == server_id;
-                if !bound {
-                    tracing::warn!(
+    // Whose credential the call is served with, decided per server by
+    // `member_credentials::subject` before the call is governed: the
+    // caller's own token for a per-user OAuth server (its MCP JWT for this
+    // server, else the stored token of the person signed in), the gateway's
+    // service token for a client-credentials server, or the static token of
+    // any other. Nothing is acquired here: the token itself is had once every
+    // check below has passed (`member_credentials::credential`), so a call
+    // that is refused never obtains or renews one. A server that requires a
+    // credential is never called without it.
+    //
+    // An MCP access token speaks for the stored credential it was issued
+    // for, on the route it was issued for, as the call's only credential
+    // (`auth::authenticate_mcp_request`: beside any other credential it is
+    // refused, `mcp_token_not_alone`, so it never names the upstream
+    // credential of a call made as another credential).
+    let claims = auth_ctx.credential_detail.mcp_access.clone();
+    use crate::services::member_credentials::{self, Lookup, Subject};
+    // Boxed: this stage's temporaries live in its own frame.
+    let subject =
+        match Box::pin(async {
+    std::ops::ControlFlow::Continue(match Box::pin(member_credentials::subject(&state, &auth_ctx, &tenant_id, &server, claims.as_ref()))
+            .await
+        {
+            Ok(subject) => subject,
+            // Refused, and on the record: the call is never sent without the
+            // credential the server requires.
+            Err(refusal) => {
+                let response = refusal.response(&state.config.public_url);
+                refusal_row(
+                    &McpRowCtx {
+                        record: None,
+                        price: Default::default(),
+                        state: &state,
+                        auth_ctx: &auth_ctx,
+                        headers: &headers,
+                        method: method.as_str(),
+                        target_url: &target_url,
                         server_id,
-                        jwt_mcp_server_id = %claims.mcp_server_id,
-                        "MCP JWT was not issued for this tenant and server — ignored"
-                    );
-                }
-                bound
-            });
-        if let Some(claims) = claims {
-            // Enrich auth context with IdP user info from MCP JWT (for proxy logging)
-            auth_ctx.idp_user_id = Some(claims.sub.clone());
-            auth_ctx.idp_username = claims.username.clone();
-            auth_ctx.idp_email = claims.email.clone();
-
-            tracing::debug!(
-                idp_user_id = %claims.sub,
-                idp_username = ?claims.username,
-                mcp_server_id = %claims.mcp_server_id,
-                "MCP JWT decoded, looking up stored OAuth token"
-            );
-            if let Some(oauth_token) = state
-                .oauth_token_manager
-                .get_valid_token(
-                    &state.db,
-                    auth_ctx.gateway_user_id.as_deref(),
-                    &claims.sub,
-                    &claims.mcp_server_id,
-                    &tenant_id,
-                    // The credential of the IdP
-                    // this JWT's subject belongs to, and of no other.
-                    &claims.idp_id,
-                    true, // auto_refresh
-                )
-                .await
-            {
-                tracing::debug!("Injecting stored OAuth token for upstream request");
-                // A value read from the database must not be able to
-                // panic the handler. A token carrying a newline or a non-ASCII
-                // byte (a truncated write, a mis-keyed decryption) is not a
-                // valid header value, and `.unwrap()` here took the request task
-                // down. Refusing is the right direction: dropping the header
-                // instead would forward the call UNAUTHENTICATED, which an
-                // permissive upstream might well accept.
-                let Ok(value) = format!("Bearer {oauth_token}").parse() else {
-                    tracing::error!(
-                        server_id = %server_id,
-                        "stored OAuth token is not a valid HTTP header value — refusing to forward"
-                    );
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "Stored OAuth credential for this server is malformed; re-authorize it",
-                    );
-                };
-                upstream_headers.insert(reqwest::header::AUTHORIZATION, value);
-                injected_token = true;
-                // Broker-side on-behalf-of evidence: if an agent principal drove
-                // this brokered call, stamp it on the token row.
-                if let Some(agent_id) = auth_ctx.actor_agent_id.as_deref() {
-                    state
-                        .oauth_token_manager
-                        .record_agent_use(
-                            &state.db,
-                            &tenant_id,
-                            &claims.sub,
-                            &claims.mcp_server_id,
-                            &claims.idp_id,
-                            agent_id,
-                        )
-                        .await;
-                }
-            } else {
-                // No usable stored OAuth token. The caller's MCP JWT
-                // validated — they *did* OAuth at some point — but the
-                // access token is now expired/revoked and either no
-                // refresh token was stored or the refresh failed
-                // (oauth_token_manager already raised a downstream_idp
-                // alert in that case).
-                //
-                // Historical behaviour was to silently fall through to
-                // the mcp_servers.auth_token static fallback, which
-                // meant we'd forward the request with the wrong
-                // credentials and the upstream would return a bare 401
-                // or 403 that the portal had no structured way to
-                // react to. The portal then surfaced GitHub's raw
-                // "Forbidden" string to the user with no re-auth path.
-                //
-                // New behaviour: return 401 with a stable error code
-                // the portal can detect and use to kick off the
-                // OAuth re-auth flow for this specific MCP server.
-                // `WWW-Authenticate` header is added per RFC 6750 so
-                // non-portal clients (CLI, scripts) also get a
-                // standards-compliant signal.
-                tracing::warn!(
-                    server_id,
-                    idp_user_id = %claims.sub,
-                    mcp_server_id = %claims.mcp_server_id,
-                    idp_id = ?server.idp_id,
-                    "OAuth token unusable — returning 401 oauth_reauth_required"
+                        group_id: target_group.as_ref().map(|g| g.id.clone()),
+                        correlation_id: &correlation_id,
+                        start,
+                        call_chain: &call_chain,
+                        current_task_id_str: &current_task_id_str,
+                        trace_continuity,
+                        trace_root_kind,
+                    },
+                    response.status().as_u16(),
+                    &refusal.to_string(),
+                    None,
                 );
-                let body = json!({
-                    "error": "oauth_reauth_required",
-                    "error_description": "OAuth token expired or revoked — please re-authenticate with the Identity Provider",
-                    "mcp_server_id": claims.mcp_server_id,
-                    "mcp_server_name": server.name,
-                    "idp_id": server.idp_id,
-                });
-                let mut resp = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
-                resp.headers_mut().insert(
-                    reqwest::header::WWW_AUTHENTICATE,
-                    "Bearer realm=\"brutor-mcp\", error=\"invalid_token\", \
-                     error_description=\"OAuth token expired or revoked\""
-                        .parse()
-                        .unwrap(),
-                );
-                return resp;
+                return std::ops::ControlFlow::Break(response);
             }
-        }
-    }
-
-    // The server's static token, for a server whose `auth_type` is
-    // `bearer` (`McpServer::static_token` yields none for any other: a
-    // `none` or `oauth` server is never sent a stored static token). Only
-    // reached when the request carried no valid MCP JWT. The
-    // OAuth-with-unusable-token case returned 401 above.
-    if !injected_token {
-        match server.static_token(&state.encryption) {
-            Ok(None) => {}
-            Ok(Some(token)) => {
-                // Same reasoning as the OAuth branch above.
-                let Ok(value) = format!("Bearer {token}").parse() else {
-                    tracing::error!(
-                        server_id = %server_id,
-                        "configured auth token is not a valid HTTP header value — refusing to forward"
-                    );
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "Configured auth token for this server is malformed; re-enter it",
-                    );
-                };
-                upstream_headers.insert(reqwest::header::AUTHORIZATION, value);
-            }
-            // A stored value that is not a ciphertext the gateway can open
-            // (one that does not decrypt, or clear text) is not a token.
-            // Forwarding without it would call a server that expects a
-            // credential with none; forwarding it would send a ciphertext
-            // as the bearer. The call is refused and nothing is sent. The
-            // log line names the row, never the value.
-            Err(e) => {
-                tracing::error!(
-                    tenant_id = %tenant_id,
-                    server_id = %server_id,
-                    "stored MCP server token is not a ciphertext this gateway can open ({e}); \
-                     the server is refused until its token is saved again under this \
-                     ENCRYPTION_KEY"
-                );
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Configured auth token for this server cannot be read; re-enter it",
-                );
-            }
-        }
-    }
-
-    // Background capability discovery for OAuth servers that haven't been discovered yet.
-    // This catches cases where the token was stored in a previous session (before discovery
-    // code existed) or via refresh_token, so the token exchange didn't trigger discovery.
-    if injected_token
-        && (!super::oauth::has_capabilities(&server) || super::oauth::capabilities_expired(&server))
+        })
+    })
+    .await
     {
-        let db = state.db.clone();
-        let _http_client = state.http_client.clone();
-        let server_clone = server.clone();
-        // Extract the OAuth token we just injected
-        let oauth_token = upstream_headers
-            .get(reqwest::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(String::from);
-
-        if let Some(token) = oauth_token {
-            let state_clone = state.clone();
-            tokio::spawn(async move {
-                tracing::debug!(
-                    mcp_server_id = %server_clone.id,
-                    mcp_server_name = %server_clone.name,
-                    "Background: discovering capabilities for OAuth MCP server"
-                );
-                match super::oauth::discover_capabilities(&state_clone, &server_clone, &token).await {
-                    Ok(discovery) => {
-                        if let Err(e) = sqlx::query(
-                            "UPDATE mcp_servers SET capabilities = $1, wants_listener = $2, \
-                             protocol_version = $3, dialect = $4, discovered_at = NOW() WHERE id = $5",
-                        )
-                        .bind(&discovery.capabilities)
-                        .bind(discovery.wants_listener)
-                        .bind(&discovery.protocol_version)
-                        .bind(&discovery.dialect)
-                        .bind(&server_clone.id)
-                        .execute(&db)
-                        .await
-                        {
-                            tracing::warn!(
-                                mcp_server_id = %server_clone.id,
-                                error = %e,
-                                "Background: failed to store discovered capabilities"
-                            );
-                        } else {
-                            tracing::debug!(
-                                mcp_server_id = %server_clone.id,
-                                tools = discovery.capabilities.get("tools").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
-                                resources = discovery.capabilities.get("resources").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
-                                prompts = discovery.capabilities.get("prompts").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
-                                resource_templates = discovery.capabilities.get("resource_templates").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
-                                wants_listener = discovery.wants_listener,
-                                "Background: capabilities discovered and stored"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            mcp_server_id = %server_clone.id,
-                            error = %e,
-                            "Background: capability discovery failed"
-                        );
-                    }
-                }
-            });
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(v) => v,
+    };
+    // The person the call is made for, as the identity provider knows them:
+    // per-user limits and approvals below are keyed on it.
+    if let Subject::User { idp_user_id, .. } = &subject {
+        if let Some(c) = claims.as_ref() {
+            auth_ctx.idp_username = c.username.clone();
+            auth_ctx.idp_email = c.email.clone();
         }
+        auth_ctx.idp_user_id = Some(idp_user_id.clone());
     }
 
     // Read request body. Mutable because the input-guardrail
@@ -1258,6 +1052,8 @@ async fn proxy_request(
         Err(_) => {
             return refuse_request_payload(
                 McpRowCtx {
+                    record: None,
+                    price: Default::default(),
                     state: &state,
                     auth_ctx: &auth_ctx,
                     headers: &headers,
@@ -1310,9 +1106,80 @@ async fn proxy_request(
             );
             return unreadable_refused(reason);
         }
+        crate::services::jsonrpc_body::RpcBody::Invalid(reason) => {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                server_id = %server_id,
+                reason,
+                "refused a JSON-RPC message the gate cannot judge"
+            );
+            return invalid_refused(reason);
+        }
         crate::services::jsonrpc_body::RpcBody::Other(value) => {
             parsed_body = value;
             is_mcp = false;
+        }
+    }
+
+    // The MCP Skills extension is not passed through
+    // (`services::mcp_skills_ext`): its methods and every request on a
+    // `skill://` URI are answered here, on the record, and never reach the
+    // upstream.
+    if let Some(refusal) = parsed_body
+        .as_ref()
+        .filter(|_| is_mcp)
+        .and_then(crate::services::mcp_skills_ext::refusal)
+    {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            server_id = %server_id,
+            refusal = %refusal.message(),
+            "refused an MCP Skills extension request on the MCP proxy"
+        );
+        refusal_row(
+            &McpRowCtx {
+                record: None,
+                price: Default::default(),
+                state: &state,
+                auth_ctx: &auth_ctx,
+                headers: &headers,
+                method: method.as_str(),
+                target_url: &target_url,
+                server_id,
+                group_id: target_group.as_ref().map(|g| g.id.clone()),
+                correlation_id: &correlation_id,
+                start,
+                call_chain: &call_chain,
+                current_task_id_str: &current_task_id_str,
+                trace_continuity,
+                trace_root_kind,
+            },
+            StatusCode::OK.as_u16(),
+            &refusal.message(),
+            Some(crate::constants::proxy_subtype::ACCESS_DENIED),
+        );
+        let id = parsed_body.as_ref().and_then(|p| p.get("id"));
+        return (StatusCode::OK, Json(refusal.response(id))).into_response();
+    }
+
+    // The caller's headers that cross to the upstream: the surface's
+    // allow-list, never a copy of the request. The caller's cookie, its
+    // credential, the CSRF header, forwarding headers and Brutor's own stay
+    // here; `Authorization` is set below from the server's configured
+    // credential, or not at all.
+    {
+        use crate::services::proxy_headers::{self, Surface};
+        let surface = if is_mcp {
+            Surface::Mcp
+        } else {
+            Surface::HttpApi
+        };
+        upstream_headers.extend(proxy_headers::caller_headers_for_upstream(
+            surface, &headers,
+        ));
+        enforce_mcp_outbound_accept(&mut upstream_headers);
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&correlation_id) {
+            upstream_headers.insert(crate::constants::headers::X_CORRELATION_ID, v);
         }
     }
 
@@ -1320,7 +1187,7 @@ async fn proxy_request(
     if tracing::enabled!(tracing::Level::DEBUG) {
         let body_str = String::from_utf8_lossy(&body_bytes);
         let preview = if body_str.len() > 500 {
-            &body_str[..500]
+            &body_str[..body_str.floor_char_boundary(500)]
         } else {
             &body_str
         };
@@ -1334,7 +1201,9 @@ async fn proxy_request(
     }
 
     // Guardrails — check MCP input
-    let guardrail_configs = match state
+    // Boxed: this stage's temporaries live in its own frame.
+    let guardrail_configs = match Box::pin(async {
+    std::ops::ControlFlow::Continue(match state
         .guardrails_cache
         .get_configs(
             &tenant_id,
@@ -1355,8 +1224,10 @@ async fn proxy_request(
             // a call gets a clean audit row saying it was checked when
             // nothing ran.
             tracing::error!(error = %e, "guardrail configs unavailable; refusing the call");
-            return refuse_unchecked_mcp(
+            return std::ops::ControlFlow::Break(refuse_unchecked_mcp(
                 McpRowCtx {
+                    record: None,
+                    price: Default::default(),
                     state: &state,
                     auth_ctx: &auth_ctx,
                     headers: &headers,
@@ -1372,8 +1243,14 @@ async fn proxy_request(
                     trace_root_kind,
                 },
                 "guardrails_unavailable: refusing to proxy a call we cannot check",
-            );
+            ));
         }
+    })
+    })
+    .await
+    {
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(v) => v,
     };
 
     // Narrow the config set by per-call scope. Extract
@@ -1398,8 +1275,8 @@ async fn proxy_request(
     // (legacy clients) pass untouched; a caller must never be able to
     // show header-routing infrastructure a different action than the
     // body actually performs.
-    if let Some(pb) = parsed_body.as_ref() {
-        if let Some(reason) = crate::services::mcp_wire::header_body_mismatch(&headers, pb) {
+    if let Some(pb) = parsed_body.as_ref()
+        && let Some(reason) = crate::services::mcp_wire::header_body_mismatch(&headers, pb) {
             let id = pb.get("id").cloned();
             return (
                 StatusCode::BAD_REQUEST,
@@ -1410,7 +1287,6 @@ async fn proxy_request(
             )
                 .into_response();
         }
-    }
 
     // Era bridge: legacy client → stateless-only upstream.
     // Discovery stamped this upstream `dialect = 'stateless'`; it has no
@@ -1418,6 +1294,8 @@ async fn proxy_request(
     // fields / MCP-Protocol-Version header. The gateway answers the
     // handshake chatter itself and upgrades every forwarded request to
     // the modern dialect (modern clients pass through untouched).
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     if server.is_stateless_upstream() && is_mcp {
         if let Some(pb) = parsed_body.as_mut() {
             let inner = pb
@@ -1440,7 +1318,7 @@ async fn proxy_request(
                         server_id,
                         "era bridge: synthesized legacy initialize for stateless upstream"
                     );
-                    return (
+                    return std::ops::ControlFlow::Break((
                         StatusCode::OK,
                         axum::Json(serde_json::json!({
                             "jsonrpc": "2.0",
@@ -1448,16 +1326,16 @@ async fn proxy_request(
                             "result": result
                         })),
                     )
-                        .into_response();
+                        .into_response());
                 }
                 // Streamable-HTTP notifications get 202 Accepted; there is
                 // no upstream session to notify.
                 "notifications/initialized" => {
-                    return StatusCode::ACCEPTED.into_response();
+                    return std::ops::ControlFlow::Break(StatusCode::ACCEPTED.into_response());
                 }
                 // `ping` was removed in the modern era — answer locally.
                 "ping" => {
-                    return (
+                    return std::ops::ControlFlow::Break((
                         StatusCode::OK,
                         axum::Json(serde_json::json!({
                             "jsonrpc": "2.0",
@@ -1465,14 +1343,13 @@ async fn proxy_request(
                             "result": {}
                         })),
                     )
-                        .into_response();
+                        .into_response());
                 }
                 _ => {
-                    if crate::services::mcp_wire::ensure_modern_meta(pb) {
-                        if let Ok(bytes) = serde_json::to_vec(pb) {
+                    if crate::services::mcp_wire::ensure_modern_meta(pb)
+                        && let Ok(bytes) = serde_json::to_vec(pb) {
                             body_bytes = bytes::Bytes::from(bytes);
                         }
-                    }
                 }
             }
         }
@@ -1485,6 +1362,12 @@ async fn proxy_request(
             ),
             reqwest::header::HeaderValue::from_static(crate::constants::mcp_protocol::V2026_07_28),
         );
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
     }
 
     // Mirror the verified body onto the SEP-2243 routing
@@ -1499,16 +1382,14 @@ async fn proxy_request(
         // spans stitch across the gateway even for HTTP-level tracing.
         if let Some(meta) = pb.pointer("/params/_meta") {
             for key in ["traceparent", "tracestate"] {
-                if let Some(v) = meta.get(key).and_then(|v| v.as_str()) {
-                    if !upstream_headers.contains_key(key) {
-                        if let (Ok(name), Ok(val)) = (
+                if let Some(v) = meta.get(key).and_then(|v| v.as_str())
+                    && !upstream_headers.contains_key(key)
+                        && let (Ok(name), Ok(val)) = (
                             reqwest::header::HeaderName::from_bytes(key.as_bytes()),
                             reqwest::header::HeaderValue::from_str(v),
                         ) {
                             upstream_headers.insert(name, val);
                         }
-                    }
-                }
             }
         }
     }
@@ -1533,12 +1414,12 @@ async fn proxy_request(
     // version announced it. Recorded once here; every audit row this
     // request produces (blocked, parked or forwarded) picks it up.
     if let Some(tool) = current_tool_name.as_deref() {
-        let prov = crate::services::tool_provenance::lookup(
+        let prov = Box::pin(crate::services::tool_provenance::lookup(
             &state.db,
             &auth_ctx.tenant_id,
             &server.id,
             tool,
-        )
+        ))
         .await;
         crate::middleware::run_end::set_tool_provenance(prov);
     }
@@ -1552,21 +1433,36 @@ async fn proxy_request(
     // The `mcp-rate` hold when it carries concurrency slots: it outlives
     // dispatch (in `McpInFlight`) and ends when the call is over.
     let mut slot_hold: Option<crate::services::cache::usage_state::HoldGuard> = None;
-    if mcp_inner_method.as_deref() == Some("tools/call") {
-        if let (Some(tool), Some(group)) = (current_tool_name.as_deref(), target_group.as_ref()) {
+    // The server's own concurrency allowance (`max_concurrent_requests`):
+    // an in-flight slot across every gateway instance, admitted here with
+    // the call's frequency limits and its group's slots (or alone, for a
+    // call they do not apply to), before the action gate records anything
+    // about the call.
+    let mut server_slot = crate::services::mcp_limits::server_slot_dim(
+        &tenant_id,
+        server_id,
+        server
+            .max_concurrent_requests
+            .unwrap_or(crate::services::mcp_limits::DEFAULT_MAX_CONCURRENT_REQUESTS),
+    );
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
+    if mcp_inner_method.as_deref() == Some("tools/call")
+        && let (Some(tool), Some(group)) = (current_tool_name.as_deref(), target_group.as_ref()) {
             let mut rate_hold = crate::services::limits::PendingHold::of(
                 crate::services::limits::HoldId::new(&tenant_id, "mcp-rate"),
             );
             // The concurrency allowances ride the same admission as the
             // frequency limits: one atomic step, no round trip when unset.
-            let slots = exec_limits.slot_dims(
+            let mut slots = exec_limits.slot_dims(
                 &group.tenant_id,
                 &group.id,
                 server_id,
                 &crate::services::mcp_limits::principal_key(&auth_ctx),
             );
+            slots.extend(server_slot.take());
             let carries_slots = !slots.is_empty();
-            let block = usage::admit_mcp_rate_limits(
+            let block = Box::pin(usage::admit_mcp_rate_limits(
                 &state.usage_state,
                 group,
                 server_id,
@@ -1574,7 +1470,7 @@ async fn proxy_request(
                 &mcp_limit_sources,
                 slots,
                 Some(&mut rate_hold),
-            )
+            ))
             .await;
             let held = rate_hold.held().map(|h| state.usage_state.adopt_hold(h));
             if carries_slots {
@@ -1590,9 +1486,14 @@ async fn proxy_request(
                     scope = block.scope,
                     limit_type = block.limit_type,
                     retry_after_secs = block.retry_after_secs,
-                    "MCP rate limit exceeded — 429 returned"
+                    "MCP rate limit refused the call"
                 );
-                proxy_metrics::record_request("mcp", method.as_str(), 429, "n/a");
+                proxy_metrics::record_request(
+                    "mcp",
+                    method.as_str(),
+                    crate::services::limits::refusal_status(Some(block.limit_type)).as_u16(),
+                    "n/a",
+                );
 
                 let mut log = proxy_logger::build_proxy_log(
                     "mcp",
@@ -1601,7 +1502,7 @@ async fn proxy_request(
                     "mcp-proxy",
                     Some(server.base_url.as_str()),
                     Some(server.id.as_str()),
-                    429,
+                    crate::services::limits::refusal_status(Some(block.limit_type)).as_u16(),
                     duration,
                     false,
                     Some(&block.message),
@@ -1631,9 +1532,57 @@ async fn proxy_request(
                     .write_proxy_log(state.db.clone(), log);
 
                 let rpc_id = parsed_body.as_ref().and_then(|v| v.get("id").cloned());
-                return mcp_rate_limit_response(&block, rpc_id.as_ref());
+                return std::ops::ControlFlow::Break(mcp_rate_limit_response(&block, rpc_id.as_ref()));
             }
         }
+    if let Some(slot) = server_slot.take() {
+        let mut hold = crate::services::limits::PendingHold::of(
+            crate::services::limits::HoldId::new(&tenant_id, "mcp-slot"),
+        );
+        let block = Box::pin(usage::admit_mcp_slots(
+            &state.usage_state,
+            vec![slot],
+            Some(&mut hold),
+        ))
+        .await;
+        let held = hold.held().map(|h| state.usage_state.adopt_hold(h));
+        slot_hold = held;
+        if let Some(block) = block {
+            tracing::warn!(
+                server_id,
+                scope = block.scope,
+                "MCP concurrency limit refused the call"
+            );
+            return std::ops::ControlFlow::Break(refuse_mcp_limit(
+                McpRowCtx {
+                    record: None,
+                    price: Default::default(),
+                    state: &state,
+                    auth_ctx: &auth_ctx,
+                    headers: &headers,
+                    method: method.as_str(),
+                    target_url: &target_url,
+                    server_id,
+                    group_id: target_group.as_ref().map(|g| g.id.clone()),
+                    correlation_id: &correlation_id,
+                    start,
+                    call_chain: &call_chain,
+                    current_task_id_str: &current_task_id_str,
+                    trace_continuity,
+                    trace_root_kind,
+                },
+                &block,
+                parsed_body.as_ref().and_then(|v| v.get("id")),
+                mcp_inner_method.as_deref(),
+                current_tool_name.as_deref(),
+            ));
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
     }
 
     let guardrail_configs = guardrails::GuardrailsCache::filter_by_call_scope(
@@ -1649,6 +1598,8 @@ async fn proxy_request(
     // the call wasn't blocked — mirrors llm.rs `input_pii_redacted`.
     let mut input_pii_detected = false;
 
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     if !guardrail_configs.is_empty() && !body_bytes.is_empty() {
         // Extract text content from MCP request for guardrail
         // checking. For MCP JSON-RPC we walk every string leaf
@@ -1666,12 +1617,8 @@ async fn proxy_request(
                 }
             } else {
                 let text = String::from_utf8_lossy(&body_bytes).to_string();
-                // Single-leaf fallback so Redacted on a raw-HTTP body
-                // can still overwrite the whole body. The synthetic
-                // leaf carries an empty path; the body-redact helper
-                // won't splice that, so the Redacted branch falls
-                // back to "log + forward original" — fine for the
-                // non-MCP edge case.
+                // One leaf, the whole body: a redaction of it becomes
+                // the body (see the Redacted arm below).
                 let leaves = if text.is_empty() {
                     Vec::new()
                 } else {
@@ -1684,14 +1631,46 @@ async fn proxy_request(
             };
 
         if !input_text.is_empty() {
-            match guardrails::check_input(
+            let outcome = Box::pin(guardrails::check_input(
                 &input_text,
                 &guardrail_configs,
                 "mcp",
                 &state.http_client,
-            )
-            .await
-            {
+            ))
+            .await;
+            // A redaction is written into the body before anything else
+            // reads it; one that cannot be written back is refused as a block
+            // (the original is never forwarded in its place). A JSON-RPC body
+            // takes it leaf by leaf under `params`; a raw body is the one text
+            // that was scanned, so it becomes the redacted text (a body that
+            // was not UTF-8 cannot carry it and is refused).
+            let outcome = match outcome {
+                guardrails::CheckOutcome::Redacted { content, warnings } => {
+                    let written = if is_mcp {
+                        guardrails::body_redact::apply_redactions_to_subtree(
+                            &body_bytes,
+                            "params",
+                            &input_leaves,
+                            &content,
+                        )
+                    } else {
+                        std::str::from_utf8(&body_bytes)
+                            .ok()
+                            .map(|_| content.clone().into_bytes())
+                    };
+                    match written {
+                        Some(new_body) => {
+                            body_bytes = bytes::Bytes::from(new_body);
+                            guardrails::CheckOutcome::Redacted { content, warnings }
+                        }
+                        None => guardrails::CheckOutcome::Block(
+                            guardrails::write_back::unwritable(&warnings, "mcp"),
+                        ),
+                    }
+                }
+                other => other,
+            };
+            match outcome {
                 guardrails::CheckOutcome::Block(violation) => {
                     let duration = start.elapsed().as_secs_f64() * 1000.0;
                     tracing::warn!(
@@ -1789,42 +1768,18 @@ async fn proxy_request(
                         .background_writer
                         .write_proxy_log(state.db.clone(), log);
 
-                    return (StatusCode::FORBIDDEN, Json(rpc_body)).into_response();
+                    return std::ops::ControlFlow::Break((StatusCode::FORBIDDEN, Json(rpc_body)).into_response());
                 }
                 guardrails::CheckOutcome::Redacted {
-                    content: redacted,
+                    content: _,
                     warnings,
                 } => {
-                    // Splice the redacted text back into the
-                    // JSON-RPC params subtree using body_redact's
-                    // walk + slot replacement. The detector was
-                    // fed text-leaves joined with `\n`, so we
-                    // split the redacted output the same way and
-                    // map each part back to its original path.
-                    //
-                    // Fallback if the split count mismatches
-                    // (detector did something we didn't predict):
-                    // forward the ORIGINAL body and log a warning.
-                    // Better to leak unredacted than to corrupt a
-                    // live JSON-RPC envelope.
-                    if let Some(new_body) = guardrails::body_redact::apply_redactions_to_subtree(
-                        &body_bytes,
-                        "params",
-                        &input_leaves,
-                        &redacted,
-                    ) {
-                        body_bytes = bytes::Bytes::from(new_body);
-                        tracing::debug!(
-                            target: "guardrails",
-                            "MCP input body redacted in place ({} leaves)",
-                            input_leaves.len(),
-                        );
-                    } else {
-                        tracing::warn!(
-                            target: "guardrails",
-                            "MCP input redaction skipped — split-count mismatch, forwarding original body",
-                        );
-                    }
+                    // Written into `body_bytes` above.
+                    tracing::debug!(
+                        target: "guardrails",
+                        "MCP input body redacted in place ({} leaves)",
+                        input_leaves.len(),
+                    );
                     if warnings.iter().any(|w| w.check == "pii") {
                         input_pii_detected = true;
                     }
@@ -1844,10 +1799,18 @@ async fn proxy_request(
             }
         }
     }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
 
     // Semantic Governance Policy on the mcp_input surface (independent of the
     // guardrail config gate). Scans the tool-call params against bound NL
     // policies; shadow logs a would-block, enforce returns a JSON-RPC error.
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     {
         use crate::services::semantic_policy::{self, PolicyContext, PolicyDecision};
         let sgp_content = if is_mcp {
@@ -1871,13 +1834,8 @@ async fn proxy_request(
                 subject: auth_ctx.gateway_user_id.clone(),
             };
             // The judge's call is a step of this call's run.
-            let auth_headers = crate::routes::llm_helpers::judge_self_call_headers(
-                &headers,
-                &call_chain,
-                current_task_id,
-                &tenant_key,
-            );
-            let outcome = semantic_policy::load_and_evaluate(
+            let auth_headers = crate::routes::llm_helpers::judge_self_call_headers(&state, &headers, &run);
+            let outcome = Box::pin(semantic_policy::load_and_evaluate(
                 &state.semantic_policy_cache,
                 state.semantic_policy_judge.as_ref(),
                 &state.db,
@@ -1887,7 +1845,7 @@ async fn proxy_request(
                 &ctx,
                 &auth_headers,
                 state.config.judge_model.as_deref(),
-            )
+            ))
             .await;
             let rg = target_group.as_ref().map(|g| g.id.clone());
             for (pid, reason) in &outcome.shadow_hits {
@@ -1934,286 +1892,35 @@ async fn proxy_request(
                         "message": format!("semantic_policy_blocked: {reason}"),
                     },
                 });
-                return (StatusCode::FORBIDDEN, Json(rpc_body)).into_response();
+                return std::ops::ControlFlow::Break((StatusCode::FORBIDDEN, Json(rpc_body)).into_response());
             }
         }
     }
-
-    // =========================================================================
-    // POLICY-10 — AST-aware argument policies (MCP inbound surface)
-    //
-    // Runs only on tools/call. Picks the per-policy `argument_key`
-    // out of params.arguments, applies the chosen analyzer, and
-    // returns a JSON-RPC error envelope on a deny.
-    // =========================================================================
-    // The decision junction. Argument policy runs HERE
-    // and capability access runs later in this handler, and both can now
-    // demand approval. Enqueuing at both would put two entries in the
-    // queue for one call, so the earlier site only RECORDS its verdict
-    // and the later one merges the two with `Decision::strictest` and
-    // acts once. `Deny` still short-circuits here, as it always has: a
-    // denied call must not incur a capability lookup.
-    let mut arg_policy_approval: Option<crate::services::argument_policy::evaluator::Violation> =
-        None;
-
-    if mcp_inner_method.as_deref() == Some("tools/call") {
-        if let (Some(tool_name), Some(tg)) = (current_tool_name.as_deref(), target_group.as_ref()) {
-            let arguments = parsed_body
-                .as_ref()
-                .and_then(|b| b.get("params"))
-                .and_then(|p| p.get("arguments"))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-
-            if let Some(v) = crate::services::argument_policy::enforce(
-                &state.argument_policy_cache,
-                &state.db,
-                &tg.tenant_id,
-                &tg.id,
-                crate::services::argument_policy::policy::Surface::McpInput,
-                tool_name,
-                &arguments,
-            )
-            .await
-            {
-                match v.severity {
-                    crate::services::argument_policy::policy::Severity::Warn => {
-                        tracing::warn!(
-                            policy = %v.policy_name,
-                            tool = %v.tool,
-                            rule = %v.rule,
-                            "MCP argument policy warn (logged, not blocked)"
-                        );
-                    }
-                    // The band: hold the call for a human rather than
-                    // refusing it. Recorded, not enqueued — see the junction
-                    // note above.
-                    crate::services::argument_policy::policy::Severity::ApprovalRequired => {
-                        tracing::info!(
-                            policy = %v.policy_name,
-                            tool = %v.tool,
-                            rule = %v.rule,
-                            field = ?v.field,
-                            observed = ?v.observed,
-                            threshold = ?v.threshold,
-                            "MCP argument policy requires approval"
-                        );
-                        arg_policy_approval = Some(v);
-                    }
-                    crate::services::argument_policy::policy::Severity::Deny => {
-                        tracing::warn!(
-                            policy = %v.policy_name,
-                            tool = %v.tool,
-                            rule = %v.rule,
-                            "MCP argument policy deny — 403 returned"
-                        );
-                        proxy_metrics::record_request("mcp", method.as_str(), 403, "n/a");
-
-                        // Build the JSON-RPC response body first so the
-                        // audit row's response_body_preview matches what
-                        // the caller actually saw (same pattern the
-                        // guardrail-blocked path uses at mcp.rs:935 — a
-                        // denied request needs MORE forensic detail than
-                        // a passed one, not less).
-                        let rpc_id = extract_rpc_id(&body_bytes);
-                        let body = json!({
-                            "jsonrpc": "2.0",
-                            "id": rpc_id.clone().unwrap_or(json!(null)),
-                            "error": {
-                                "code": JSONRPC_GUARDRAIL_BLOCKED,
-                                "message": v.message,
-                                "data": {
-                                    "argument_policy": {
-                                        "policy": v.policy_name,
-                                        "tool": v.tool,
-                                        "argument": v.argument_key,
-                                        "analyzer": v.analyzer,
-                                        "rule": v.rule,
-                                        "facts": v.facts,
-                                    }
-                                }
-                            }
-                        });
-                        let rejection_body_str = serde_json::to_string(&body).unwrap_or_default();
-
-                        // Proxy-log row — operators see denied calls
-                        // in Mission Control with full body + tool +
-                        // rule, same level of detail as a guardrail
-                        // block.
-                        let duration = start.elapsed().as_secs_f64() * 1000.0;
-                        let mut log = proxy_logger::build_proxy_log(
-                            "mcp",
-                            &auth_ctx,
-                            method.as_str(),
-                            "mcp-proxy",
-                            Some(&target_url),
-                            Some(server_id),
-                            403,
-                            duration,
-                            false,
-                            Some(&format!(
-                                "Argument policy ({}/{}): {}",
-                                v.policy_name, v.rule, v.message
-                            )),
-                            &correlation_id,
-                        );
-                        log.user_agent = extract_user_agent(&headers);
-                        let req_preview = String::from_utf8_lossy(&body_bytes);
-                        log.request_body_preview = Some(proxy_logger::body_preview(&req_preview));
-                        log.response_body_preview =
-                            Some(proxy_logger::body_preview(&rejection_body_str));
-                        log.request_size_bytes = Some(body_bytes.len() as i32);
-                        log.response_size_bytes = Some(rejection_body_str.len() as i32);
-                        log.mcp_method = mcp_inner_method.clone();
-                        log.mcp_capability_name = current_tool_name.clone();
-                        if let Some(id) = rpc_id.as_ref() {
-                            log.mcp_request_id = Some(if id.is_string() {
-                                id.as_str().unwrap_or("").to_string()
-                            } else {
-                                id.to_string()
-                            });
-                        }
-                        log.resource_group_id = Some(tg.id.clone());
-                        proxy_logger::apply_call_chain(
-                            &mut log,
-                            &call_chain,
-                            &current_task_id_str,
-                            trace_continuity,
-                            trace_root_kind,
-                        );
-                        match &residency_decision {
-                            Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
-                            None => proxy_logger::apply_residency_not_evaluated(
-                                &mut log,
-                                server_region_for_audit.as_deref(),
-                            ),
-                        }
-                        // MCP argument-policy
-                        // deny. Drives SOC 2 CC6.6.
-                        proxy_logger::apply_policy_deny(&mut log);
-                        state
-                            .background_writer
-                            .write_proxy_log(state.db.clone(), log);
-
-                        return (StatusCode::FORBIDDEN, Json(body)).into_response();
-                    }
-                }
-            }
-        }
-    }
-
-    // =========================================================================
-    // Run data scope
-    // =========================================================================
-    // A run declares the records it is for; a tool call that names a record
-    // is compared with that declaration before it goes upstream. Recorded in
-    // `audit`, refused in `enforce`. If the system's config cannot be read,
-    // whether it enforces is unknowable, so the call is refused (fail closed,
-    // like argument policies).
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
     {
-        let root_task_id = call_chain.root_task_id.to_string();
-        let conflicts = crate::services::data_scope::capture(
-            &state.db,
-            &tg_tenant_or(&target_group, &auth_ctx),
-            &root_task_id,
-            headers
-                .get(crate::services::data_scope::SCOPE_HEADER)
-                .and_then(|v| v.to_str().ok()),
-        )
-        .await;
-        if let (Some("tools/call"), Some(tool_name), Some(tg)) = (
-            mcp_inner_method.as_deref(),
-            current_tool_name.as_deref(),
-            target_group.as_ref(),
-        ) {
-            let arguments = parsed_body
-                .as_ref()
-                .and_then(|b| b.get("params"))
-                .and_then(|p| p.get("arguments"))
-                .unwrap_or(&Value::Null);
-            let refusal = crate::services::data_scope::gate(
-                &state.db,
-                crate::services::data_scope::Call {
-                    tenant_id: &tg.tenant_id,
-                    ai_system_id: &tg.id,
-                    tool: tool_name,
-                    arguments: &[arguments],
-                    root_task_id: &root_task_id,
-                    conflicts: &conflicts,
-                    auth_ctx: &auth_ctx,
-                    correlation_id: &correlation_id,
-                },
-            )
-            .await;
-            if let Some(crate::services::data_scope::Refusal { message, detail }) = refusal {
-                proxy_metrics::record_request("mcp", method.as_str(), 403, "n/a");
-                let rpc_id = extract_rpc_id(&body_bytes);
-                let body = json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id.clone().unwrap_or(json!(null)),
-                    "error": {
-                        "code": JSONRPC_GUARDRAIL_BLOCKED,
-                        "message": message,
-                        "data": { "data_scope": detail }
-                    }
-                });
-                let rejection_body_str = serde_json::to_string(&body).unwrap_or_default();
-                let duration = start.elapsed().as_secs_f64() * 1000.0;
-                let mut log = proxy_logger::build_proxy_log(
-                    "mcp",
-                    &auth_ctx,
-                    method.as_str(),
-                    "mcp-proxy",
-                    Some(&target_url),
-                    Some(server_id),
-                    403,
-                    duration,
-                    false,
-                    Some(&message),
-                    &correlation_id,
-                );
-                log.user_agent = extract_user_agent(&headers);
-                let req_preview = String::from_utf8_lossy(&body_bytes);
-                log.request_body_preview = Some(proxy_logger::body_preview(&req_preview));
-                log.response_body_preview = Some(proxy_logger::body_preview(&rejection_body_str));
-                log.request_size_bytes = Some(body_bytes.len() as i32);
-                log.response_size_bytes = Some(rejection_body_str.len() as i32);
-                log.mcp_method = mcp_inner_method.clone();
-                log.mcp_capability_name = current_tool_name.clone();
-                if let Some(id) = rpc_id.as_ref() {
-                    log.mcp_request_id = Some(if id.is_string() {
-                        id.as_str().unwrap_or("").to_string()
-                    } else {
-                        id.to_string()
-                    });
-                }
-                log.resource_group_id = Some(tg.id.clone());
-                proxy_logger::apply_call_chain(
-                    &mut log,
-                    &call_chain,
-                    &current_task_id_str,
-                    trace_continuity,
-                    trace_root_kind,
-                );
-                match &residency_decision {
-                    Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
-                    None => proxy_logger::apply_residency_not_evaluated(
-                        &mut log,
-                        server_region_for_audit.as_deref(),
-                    ),
-                }
-                proxy_logger::apply_policy_deny(&mut log);
-                state
-                    .background_writer
-                    .write_proxy_log(state.db.clone(), log);
-                return (StatusCode::FORBIDDEN, Json(body)).into_response();
-            }
-        }
+        return early;
     }
 
     // =========================================================================
-    // Capability-level access control (multi-group allow-wins, three-state)
+    // The action gate: run → autonomy and grants (with the capability filter)
+    // → argument policy → data scope → approval, in one order
+    // (`services::action_gate`)
     // =========================================================================
+    // A request may declare the records its run is for; the declaration is
+    // captured on every request, and a tool call is judged against it by the
+    // gate's data-scope step.
+    let scope_conflicts = Box::pin(crate::services::data_scope::capture(
+        &state.db,
+        &tg_tenant_or(&target_group, &auth_ctx),
+        &call_chain.root_task_id.to_string(),
+        headers
+            .get(crate::services::data_scope::SCOPE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    ))
+    .await;
+
     // Resolve the groups whose capability filters apply. We resolve
     // every group that grants the caller access, then — when the
     // request carries an active workspace (`x-resource-group` →
@@ -2221,33 +1928,25 @@ async fn proxy_request(
     // that workspace. Without the narrowing the filter is allow-wins
     // merged across every group the user belongs to, so a less-
     // restricted sibling workspace re-enables tools the active
-    // workspace disabled. A bogus/absent active group falls back to
-    // the full set (original behaviour) so access is never wrongly
-    // denied. Separate from target_group (used for billing/quota).
-    let capability_groups = {
-        // Reuses the resolution done at the top of the request
-        // rather than repeating it. `granting_groups` is the same value this
-        // call produced.
-        let all = granting_groups;
-        match auth_ctx.active_resource_group() {
-            Some(active) => {
-                let scoped: Vec<_> = all.iter().filter(|g| g.id == active).cloned().collect();
-                if scoped.is_empty() { all } else { scoped }
-            }
-            None => all,
-        }
-    };
+    // workspace disabled. Separate from target_group (used for
+    // billing/quota). `granting_groups` is the value the top of the
+    // request resolved.
+    let capability_groups =
+        crate::services::mcp_listing::capability_groups(&auth_ctx, granting_groups);
 
-    // Three-state capability access: Allowed → forward, ApprovalRequired → 428/202, Denied → 403.
-    // If an X-Approval-Token header is present, validate it first (bypasses approval_required).
+    // The tool call the policy attachments judge the result of (`None` on a
+    // gateway whose seam asks nothing).
+    let mut attachment_scope: Option<crate::services::policy_attachments::StepScope> = None;
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     if is_mcp {
-        // The reading every control uses; never a second parse of the bytes
-        // (the second parse failed where the classifier's succeeded,
-        // and this whole block was skipped).
+        // The reading every control uses; never a second parse of the bytes.
+        // The call as a policy attachment transformed it, when one did.
+        let mut forwarded_call: Option<Value> = None;
         if let Some(parsed) = parsed_body.as_ref() {
             let rpc_method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
-            // Determine which capability is being accessed
+            // Which capability is being accessed.
             let cap_check: Option<(&str, String)> = match rpc_method {
                 "tools/call" => parsed
                     .get("params")
@@ -2266,115 +1965,190 @@ async fn proxy_request(
                     .map(|n| ("prompt", n.to_string())),
                 _ => None,
             };
+            // A call the gate cannot name is refused, never passed
+            // unjudged. `jsonrpc_body::read` already refuses one
+            // (`RpcBody::Invalid`); this keeps the gate closed on its own.
+            if cap_check.is_none()
+                && matches!(rpc_method, "tools/call" | "resources/read" | "prompts/get")
+            {
+                return std::ops::ControlFlow::Break(invalid_refused(
+                    "the call names no capability",
+                ));
+            }
 
             if let Some((cap_type, cap_name)) = cap_check {
-                // The request's approvals: one object for the agent's grant
-                // and the capability filter, which ask the same question
-                // and are answered by one approval
-                // (`agent_approval::RequestApprovals`).
-                let approvals = agent_approval::RequestApprovals::from_headers(&headers);
-                // Per-agent runtime authorization ("actions, not access"). When
-                // the actor is an agent principal, decide whether it may invoke
-                // this MCP capability from its grants. Runs alongside the
-                // resource-group capability ACL below (either plane can block);
-                // fails closed on a lookup error.
-                // Resolve the tool's risk attributes from the server's
-                // discovered MCP annotation hints (readOnly/destructive/…), so
-                // a grant's `deny_tool_risk` can gate by risk class and so
-                // autonomy can tell a read from a write. Only for tool calls,
-                // and only when the tool is in the discovered capability set
-                // (an unknown tool carries no risk metadata, and `classify`
-                // treats that as side-effecting).
-                //
-                // Hoisted above the agent branch because the non-agent autonomy
-                // gate below needs the same classification.
-                let tool_risk: Vec<String> = if cap_type == "tool" {
-                    server
-                        .capabilities
-                        .as_ref()
-                        .and_then(|c| {
-                            c.get("tools")
-                                .and_then(|t| t.as_array())
-                                .or_else(|| c.as_array())
-                        })
-                        .and_then(|tools| {
-                            tools.iter().find(|t| {
-                                t.get("name").and_then(|n| n.as_str()) == Some(cap_name.as_str())
-                            })
-                        })
-                        .map(|t| {
-                            crate::services::agent_authz::tool_risk_attributes(t.get("annotations"))
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
+                use crate::services::action_gate::{
+                    self, Access, ApprovalRefusal, ArgumentAsk, GateInput, GateOutcome,
+                    GateRefusal, GateSurface, GrantAsk, GrantRefusal, HoldSpec, Judged, Pass,
+                    ScopeAsk,
                 };
-
-                // Run-scoped controls — the run budget and an
-                // operator's abort — apply to EVERY caller, agent
-                // principal or not, and before either authorization plane so a
-                // run that is over its ceiling or aborted cannot even queue an
-                // approval (the skill surface's order). They used to sit in
-                // the non-agent branch beside the autonomy gate, which meant an
-                // agent-keyed MCP call skipped both: the callers the run budget
-                // exists for were the ones it did not reach. Nothing in the design of the run controls
-                // asked for the exemption; the sites were chosen by where the
-                // autonomy call happened to be, and for agents that call lives
-                // inside `decide_for_agent`.
-                //
-                // Budget first, then abort — one verdict, see
-                // `run_controls::check`. Abort stops the NEXT action; a call
-                // already in flight completes.
-                //
+                // The request's approvals: one object for every plane that
+                // can ask a person about this call.
+                let approvals = agent_approval::RequestApprovals::from_headers(&headers);
+                // The tool's risk classes from a definition of it (its MCP
+                // annotation hints), so a grant's `deny_tool_risk` can gate
+                // by risk class and autonomy can tell a read from a write.
+                // Unknown when no definition of the tool is known: never an
+                // empty set (`services::tool_risk`).
+                let tool_risk = Box::pin(crate::services::mcp_listing::capability_risk(
+                    &state.db,
+                    &tenant_id,
+                    &server.id,
+                    server.capabilities.as_ref(),
+                    cap_type,
+                    &cap_name,
+                ))
+                .await;
                 // The capability call is one action of the run. Its unit is
                 // held with the request's other holds: kept when the call is
-                // dispatched upstream, given back if a later gate refuses or
-                // holds it.
-                let starter = crate::services::run_controls::run_starter(
-                    &auth_ctx,
-                    trace_continuity == TraceContinuity::Verified,
+                // dispatched upstream, given back if a later step refuses it.
+                let scope = run.run_scope(None);
+                let action = crate::services::run_budget::canonical_action(
+                    crate::services::run_budget::BookingSurface::Mcp,
+                    &server.id,
+                    Some(&cap_name),
                 );
-                let step = crate::services::run_controls::check(
-                    &state,
-                    crate::services::run_controls::Step {
-                        tenant_id: &tenant_id,
-                        group_id: target_group.as_ref().map(|g| g.id.as_str()),
-                        run_id: &call_chain.root_task_id.to_string(),
-                        depth: call_chain.depth,
-                        kind: crate::services::run_controls::StepKind::Action,
-                        starter: starter.as_deref(),
-                    },
-                )
-                .await;
-                let refusal = match step {
-                    Ok(admitted) => {
-                        mcp_holds.extend(admitted.into_hold());
-                        None
+                let action_name = crate::services::run_budget::display_action(
+                    crate::services::run_budget::BookingSurface::Mcp,
+                    &server.name,
+                    Some(&cap_name),
+                );
+                // The call's declared price, resolved once from the server's
+                // table: admitted on the run with the action, and the price
+                // every row of the call records.
+                let server_pricing = server.pricing();
+                let call_arguments = parsed.get("params").and_then(|p| p.get("arguments"));
+                let arguments = call_arguments.unwrap_or(&Value::Null);
+                let scope_arguments = [arguments];
+                // Argument policy and data scope judge a tool call of a
+                // governed group.
+                let tool_group = target_group.as_ref().filter(|_| cap_type == "tool");
+                // The data scope knows a tool by its server and its name: a
+                // rule on another server's tool of the same name is not
+                // this call's.
+                let data_scope_name = (cap_type == "tool")
+                    .then(|| crate::services::data_scope::mcp_name(&server.id, &cap_name));
+                // The skill activation the call presents: `_meta` or the
+                // header (an upstream tool's own arguments are its own).
+                let presented = crate::services::skill_activation::presented(
+                    None,
+                    parsed.get("params").and_then(|p| p.get("_meta")),
+                    Some(&headers),
+                );
+                let outcome = match Judged::of(&auth_ctx) {
+                    Err(e) => GateOutcome::not_judged(e),
+                    Ok(auth) => {
+                        Box::pin(action_gate::decide(GateInput {
+                            state: &state,
+                            auth,
+                            activation: &presented,
+                            run: Some(&scope),
+                            step: Some(crate::services::run_controls::StepKind::Action),
+                            tenant_id: &tenant_id,
+                            group_id: target_group.as_ref().map(|g| g.id.as_str()),
+                            surface: GateSurface::Mcp,
+                            price: crate::services::tool_pricing::capability_step_price(
+                                &server_pricing,
+                                cap_type,
+                                &cap_name,
+                                &server.id,
+                                &server.name,
+                            ),
+                            action: &action,
+                            action_name: &action_name,
+                            data_scope_name: data_scope_name.as_deref(),
+                            policy_args: call_arguments,
+                            delegates: false,
+                            call_kind: crate::services::autonomy::classify(
+                                crate::services::mcp_listing::MCP_ACTION,
+                                tool_risk.classes(),
+                            ),
+                            grant: Some(GrantAsk {
+                                action_type: crate::services::mcp_listing::MCP_ACTION,
+                                target: &cap_name,
+                                server_id: Some(&server.id),
+                                tool_risk: &tool_risk,
+                                autonomy_group: crate::services::mcp_listing::autonomy_group(
+                                    &auth_ctx,
+                                    target_group.as_ref(),
+                                ),
+                            }),
+                            access: Access::McpCapability {
+                                server_id: &server.id,
+                                capability_type: cap_type,
+                                capability_name: &cap_name,
+                                groups: &capability_groups,
+                            },
+                            attachment: Some(
+                                crate::services::policy_attachments::AttachmentAsk {
+                                    point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                                    arguments: Some(arguments),
+                                    messages: None,
+                                    model: None,
+                                    can_transform: cap_type == "tool",
+                                },
+                            ),
+                            argument: tool_group.map(|tg| ArgumentAsk {
+                                surface:
+                                    crate::services::argument_policy::policy::Surface::McpInput,
+                                group_id: &tg.id,
+                                target: &cap_name,
+                                server_id: Some(&server.id),
+                                arguments: crate::services::argument_policy::Arguments::Whole(
+                                    arguments,
+                                ),
+                            }),
+                            scope: tool_group.map(|tg| ScopeAsk {
+                                group_id: &tg.id,
+                                arguments: &scope_arguments,
+                                conflicts: &scope_conflicts,
+                            }),
+                            approvals: &approvals,
+                            hold: HoldSpec {
+                                scope_ref: &server.name,
+                                capability_type: cap_type,
+                                capability_name: &cap_name,
+                                groups: &capability_groups,
+                                // Bind the retried call to the arguments the
+                                // approver saw.
+                                call_arguments,
+                                binding: None,
+                                subject: None,
+                                run: run.run_scope(trace_root_kind),
+                                // An external server's tool: no later gate.
+                                downstream: None,
+                            },
+                            extension_hold: None,
+                            extension_refusal: None,
+                            pass: Pass::Execute,
+                            correlation_id: &correlation_id,
+                            provenance: crate::services::run_history::Provenance::GatewayObserved,
+                            effect: action_gate::GateEffect::Enforce,
+                        }))
+                        .await
                     }
-                    Err(refusal) => Some(refusal),
                 };
-                if let Some(refusal) = refusal {
+
+                // The call's rows: what was attempted, on which run.
+                let row = |url: &str, status: u16, success: bool, error: Option<&str>| {
                     let duration = start.elapsed().as_secs_f64() * 1000.0;
                     let mut log = proxy_logger::build_proxy_log(
                         "mcp",
                         &auth_ctx,
                         method.as_str(),
                         "mcp-proxy",
-                        Some(server.base_url.as_str()),
+                        Some(url),
                         Some(server.id.as_str()),
-                        refusal.status().as_u16(),
+                        status,
                         duration,
-                        false,
-                        Some(refusal.message()),
+                        success,
+                        error,
                         &correlation_id,
                     );
                     log.user_agent = extract_user_agent(&headers);
                     log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
                     log.mcp_method = Some(rpc_method.to_string());
                     log.mcp_capability_name = Some(cap_name.clone());
-                    // A run refusal is `denied`, not a
-                    // failed call.
-                    log.proxy_subtype = Some(refusal.subtype().to_string());
                     proxy_logger::apply_call_chain(
                         &mut log,
                         &call_chain,
@@ -2382,632 +2156,373 @@ async fn proxy_request(
                         trace_continuity,
                         trace_root_kind,
                     );
-                    state
-                        .background_writer
-                        .write_proxy_log(state.db.clone(), log);
-                    // One run too many for the credential is a rate refusal,
-                    // answered as this route answers every rate limit.
-                    return match refusal.rate_block() {
-                        Some(block) => mcp_rate_limit_response(block, parsed.get("id")),
-                        None => error_response(refusal.status(), refusal.message()),
-                    };
+                    log
+                };
+                let residency = |log: &mut crate::models::db::ProxyLogInsert| match &residency_decision
+                {
+                    Some(d) => proxy_logger::apply_residency_audit(log, d),
+                    None => proxy_logger::apply_residency_not_evaluated(
+                        log,
+                        server_region_for_audit.as_deref(),
+                    ),
+                };
+                let write = |log| state.background_writer.write_proxy_log(state.db.clone(), log);
+                let request_preview = || {
+                    proxy_logger::body_preview(&String::from_utf8_lossy(&body_bytes))
+                };
+
+                // dry_run: the would-block of an observed agent is recorded,
+                // whatever became of the call.
+                if let Some(o) = outcome.shadow() {
+                    let mut log = row(server.base_url.as_str(), 200, true, Some(&o.reason));
+                    proxy_logger::apply_agent_authz_decision(&mut log, o, false);
+                    log.proxy_subtype =
+                        Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
+                    write(log);
                 }
 
-                if let Some(agent_id) = auth_ctx.actor_agent_id.clone() {
-                    use crate::services::agent_authz::{Decision, decide_for_agent};
-                    match decide_for_agent(
-                        &state.db,
-                        &tenant_id,
-                        &agent_id,
-                        "mcp_tool",
-                        &cap_name,
-                        None,
-                        None,
-                        Some(&state.usage_state),
-                        &tool_risk,
-                    )
-                    .await
-                    {
-                        // dry_run → record a would-block (shadow) and proceed,
-                        // for any non-Allow decision (deny or approval-required).
-                        Ok(o) if o.dry_run && o.decision != Decision::Allow => {
-                            let duration = start.elapsed().as_secs_f64() * 1000.0;
-                            let mut log = proxy_logger::build_proxy_log(
-                                "mcp",
-                                &auth_ctx,
-                                method.as_str(),
-                                "mcp-proxy",
-                                Some(server.base_url.as_str()),
-                                Some(server.id.as_str()),
-                                200,
-                                duration,
-                                true,
-                                Some(&o.reason),
-                                &correlation_id,
-                            );
-                            log.user_agent = extract_user_agent(&headers);
-                            if let Some(g) = target_group.as_ref() {
-                                log.resource_group_id = Some(g.id.clone());
-                            }
-                            log.mcp_method = Some(rpc_method.to_string());
-                            log.mcp_capability_name = Some(cap_name.clone());
-                            proxy_logger::apply_agent_authz_decision(&mut log, &o, false);
-                            log.proxy_subtype = Some(
-                                crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string(),
-                            );
-                            proxy_logger::apply_call_chain(
-                                &mut log,
-                                &call_chain,
-                                &current_task_id_str,
-                                trace_continuity,
-                                trace_root_kind,
-                            );
-                            state
-                                .background_writer
-                                .write_proxy_log(state.db.clone(), log);
-                            // fall through — proceed as if allowed.
-                        }
-                        Ok(o) if o.decision == Decision::Deny => {
-                            let duration = start.elapsed().as_secs_f64() * 1000.0;
-                            let mut log = proxy_logger::build_proxy_log(
-                                "mcp",
-                                &auth_ctx,
-                                method.as_str(),
-                                "mcp-proxy",
-                                Some(server.base_url.as_str()),
-                                Some(server.id.as_str()),
-                                403,
-                                duration,
-                                false,
-                                Some(&o.reason),
-                                &correlation_id,
-                            );
-                            log.user_agent = extract_user_agent(&headers);
-                            if let Some(g) = target_group.as_ref() {
-                                log.resource_group_id = Some(g.id.clone());
-                            }
-                            log.mcp_method = Some(rpc_method.to_string());
-                            log.mcp_capability_name = Some(cap_name.clone());
-                            // Capture what was attempted so the deny row carries the
-                            // same request/response evidence as an argument-policy block.
-                            log.request_body_preview = Some(proxy_logger::body_preview(
-                                &String::from_utf8_lossy(&body_bytes),
-                            ));
-                            log.response_body_preview = Some(proxy_logger::body_preview(&o.reason));
-                            log.request_size_bytes = Some(body_bytes.len() as i32);
-                            proxy_logger::apply_agent_authz_decision(&mut log, &o, true);
-                            proxy_logger::apply_call_chain(
-                                &mut log,
-                                &call_chain,
-                                &current_task_id_str,
-                                trace_continuity,
-                                trace_root_kind,
-                            );
-                            state
-                                .background_writer
-                                .write_proxy_log(state.db.clone(), log);
-                            return error_response(
-                                StatusCode::FORBIDDEN,
-                                &format!("agent_not_authorized: {}", o.reason),
+                match outcome {
+                    GateOutcome::Proceed(proceed) => {
+                        if proceed.approved {
+                            tracing::debug!(
+                                cap_type,
+                                cap_name,
+                                server_id,
+                                "MCP capability approved via approval token"
                             );
                         }
-                        Ok(o) if o.decision == Decision::ApprovalRequired => {
-                            // The agent's grant requires human approval for this
-                            // action. Reuse the MCP approval queue verbatim: if a
-                            // valid one-time X-Approval-Token is presented, consume
-                            // it and fall through to the RG ACL; otherwise enqueue a
-                            // tool_approval_request and return 428/202.
-                            // One shared approval lifecycle for every
-                            // surface — see `agent_approval::require_or_enqueue`.
-                            // Agent grants carry no per-action timeout (unlike
-                            // RG capability configs), so the window comes from
-                            // the same capability-filter row the RG ACL below
-                            // reads: its approval_required timeout if it has
-                            // one, else the hold window an operator set on an
-                            // `enabled` row, else none — the hold then takes the
-                            // group / tenant / platform default. Looked up only
-                            // on this (rare) hold path, so the common case
-                            // still runs the filter query once.
-                            let grant_hold_window = {
-                                let resolution =
-                                    usage::check_mcp_capability_access_with_hold_window(
-                                        &state.db,
-                                        &server.id,
-                                        cap_type,
-                                        &cap_name,
-                                        &capability_groups,
-                                    )
-                                    .await;
-                                policy_hold_window(
-                                    &resolution.access,
-                                    resolution.hold_window_seconds,
-                                )
-                            };
-                            let ctx = agent_approval::ApprovalContext {
-                                db: &state.db,
-                                tenant_id: &tenant_id,
-                                surface: "mcp",
-                                scope_ref: &server.name,
-                                capability_type: cap_type,
-                                capability_name: &cap_name,
-                                auth_ctx: &auth_ctx,
-                                groups: &capability_groups,
-                                policy_window_seconds: grant_hold_window,
-                                // Bind the retried call to the
-                                // arguments the approver saw.
-                                call_arguments: parsed
-                                    .get("params")
-                                    .and_then(|p| p.get("arguments")),
-                                binding: None,
-                                run: Some(RunScope::from_chain(
-                                    &call_chain,
-                                    &current_task_id_str,
-                                    trace_root_kind,
-                                )),
-                                extra_metadata: None,
-                                run_clock: Some(&state.usage_state),
-                                approvals: &approvals,
-                                // An external server's tool: no later gate.
-                                downstream: None,
-                            };
-                            let approval_response =
-                                match agent_approval::require_or_enqueue(&ctx).await {
-                                    agent_approval::ApprovalOutcome::Proceed => None,
-                                    agent_approval::ApprovalOutcome::Envelope(st, body) => {
-                                        Some(Ok((st, body)))
-                                    }
-                                    agent_approval::ApprovalOutcome::Denied(msg) => {
-                                        return error_response(
-                                            StatusCode::FORBIDDEN,
-                                            &format!("Approval token invalid: {}", msg),
-                                        );
-                                    }
-                                    agent_approval::ApprovalOutcome::Failed(e) => Some(Err(e)),
-                                    // No gate is behind this one.
-                                    agent_approval::ApprovalOutcome::Refused(r) => {
-                                        return error_response(r.status, &r.message);
-                                    }
-                                };
-
-                            if let Some(approval_response) = approval_response {
-                                let (status_for_log, err_for_log, envelope_str) =
-                                    match &approval_response {
-                                        Ok((status, body)) => (
-                                            status.as_u16(),
-                                            None,
-                                            serde_json::to_string(body).unwrap_or_default(),
-                                        ),
-                                        Err(e) => (500u16, Some(e.as_str()), String::new()),
-                                    };
-                                let req_preview = String::from_utf8_lossy(&body_bytes).to_string();
-                                let duration = start.elapsed().as_secs_f64() * 1000.0;
-                                let mut log = proxy_logger::build_proxy_log(
-                                    "mcp",
-                                    &auth_ctx,
-                                    method.as_str(),
-                                    "mcp-proxy",
-                                    Some(server.base_url.as_str()),
-                                    Some(server.id.as_str()),
-                                    status_for_log,
-                                    duration,
+                        if let Some(args) = proceed.transformed_arguments {
+                            let mut call = parsed.clone();
+                            call["params"]["arguments"] = args;
+                            forwarded_call = Some(call);
+                            crate::services::policy_attachments::name_transform(
+                                &proceed.transformed_by,
+                            );
+                        }
+                        if cap_type == "tool" {
+                            let forwarded_arguments = forwarded_call
+                                .as_ref()
+                                .and_then(|c| c.pointer("/params/arguments"))
+                                .unwrap_or(arguments);
+                            attachment_scope = Box::pin(crate::services::policy_attachments::StepScope::of(
+                                &state,
+                                crate::services::policy_attachments::StepAsk {
+                                    tenant_id: &tenant_id,
+                                    group_id: target_group.as_ref().map(|g| g.id.as_str()),
+                                    auth: &auth_ctx,
+                                    run: Some(&scope),
+                                    surface: GateSurface::Mcp,
+                                    point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                                    action: &action,
+                                    arguments: Some(forwarded_arguments),
+                                    messages: None,
+                                    model: None,
+                                    effect: action_gate::GateEffect::Enforce,
+                                },
+                            ))
+                            .await;
+                        }
+                        let (hold, charge) = proceed.admitted.split();
+                        mcp_holds.extend(hold);
+                        call_charge = charge;
+                        dispatched = crate::services::action_gate::Dispatched {
+                            event: proceed.event,
+                            record: proceed.record,
+                            delegate: proceed.delegate,
+                        };
+                        run_policy_warning = dispatched.record.warning_header();
+                    }
+                    GateOutcome::Refused {
+                        refusal, record, ..
+                    } => {
+                        // The refused step's row takes the id its event
+                        // names.
+                        let row = |url: &str, status: u16, success: bool, error: Option<&str>| {
+                            let mut log = row(url, status, success, error);
+                            record.apply_to_row(&mut log);
+                            log
+                        };
+                        return std::ops::ControlFlow::Break(match refusal {
+                            GateRefusal::RunPolicy(r) => {
+                                let mut log = row(
+                                    server.base_url.as_str(),
+                                    r.refusal.status,
                                     false,
-                                    err_for_log.or(Some(&o.reason)),
-                                    &correlation_id,
+                                    Some(&r.refusal.message()),
                                 );
-                                log.user_agent = extract_user_agent(&headers);
-                                if let Some(g) = target_group.as_ref() {
-                                    log.resource_group_id = Some(g.id.clone());
-                                }
-                                log.mcp_method = Some(rpc_method.to_string());
-                                log.mcp_capability_name = Some(cap_name.clone());
-                                log.request_body_preview =
-                                    Some(proxy_logger::body_preview(&req_preview));
-                                if !envelope_str.is_empty() {
-                                    log.response_body_preview =
-                                        Some(proxy_logger::body_preview(&envelope_str));
-                                    log.response_size_bytes = Some(envelope_str.len() as i32);
-                                }
+                                log.request_body_preview = Some(request_preview());
                                 log.request_size_bytes = Some(body_bytes.len() as i32);
-                                // Stamp the agent decision + matched grant (blocked
-                                // = false: this is a pending-approval row, not a
-                                // hard block), then mark the subtype.
-                                proxy_logger::apply_agent_authz_decision(&mut log, &o, false);
+                                log.mcp_request_id = parsed.get("id").map(rpc_request_id);
+                                residency(&mut log);
+                                r.apply_to_row(&mut log);
+                                write(log);
+                                proxy_metrics::record_request(
+                                    "mcp",
+                                    method.as_str(),
+                                    r.refusal.status,
+                                    "n/a",
+                                );
+                                r.mcp_response(parsed.get("id"))
+                            }
+                            GateRefusal::Identity(e) => {
+                                error_response(StatusCode::FORBIDDEN, e.message())
+                            }
+                            GateRefusal::PolicyAttachment(r) => {
+                                let mut log = row(
+                                    server.base_url.as_str(),
+                                    r.status().as_u16(),
+                                    false,
+                                    Some(&r.message()),
+                                );
+                                r.apply_to_row(&mut log);
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                residency(&mut log);
+                                write(log);
+                                r.respond(error_response(r.status(), &r.message())).await
+                            }
+                            GateRefusal::Run(refusal) => {
+                                let mut log = row(
+                                    server.base_url.as_str(),
+                                    refusal.status().as_u16(),
+                                    false,
+                                    Some(&refusal.message()),
+                                );
+                                // A run refusal is `denied`, not a failed call.
+                                refusal.apply_to_row(&mut log);
+                                write(log);
+                                // One run too many for the credential is a rate
+                                // refusal, answered as this route answers every
+                                // rate limit; a coded refusal (a run context, a
+                                // price requirement) answers in the canonical
+                                // envelope.
+                                match refusal.rate_block() {
+                                    Some(block) => {
+                                        mcp_rate_limit_response(block, parsed.get("id"))
+                                    }
+                                    None => refusal.canonical().unwrap_or_else(|| {
+                                        error_response(refusal.status(), &refusal.message())
+                                    }),
+                                }
+                            }
+                            GateRefusal::Grants(GrantRefusal::Denied(o)) => {
+                                let mut log =
+                                    row(server.base_url.as_str(), 403, false, Some(&o.reason));
+                                // What was attempted, as on an argument-policy block.
+                                log.request_body_preview = Some(request_preview());
+                                log.response_body_preview = Some(proxy_logger::body_preview(&o.reason));
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                proxy_logger::apply_agent_authz_decision(&mut log, &o, true);
+                                write(log);
+                                error_response(
+                                    StatusCode::FORBIDDEN,
+                                    &format!("agent_not_authorized: {}", o.reason),
+                                )
+                            }
+                            GateRefusal::Grants(GrantRefusal::Unavailable) => {
+                                error_response(StatusCode::FORBIDDEN, "agent_authz_unavailable")
+                            }
+                            GateRefusal::Grants(GrantRefusal::Autonomy { reason, resolution }) => {
+                                let mut log =
+                                    row(server.base_url.as_str(), 403, false, Some(&reason));
+                                proxy_logger::apply_autonomy(&mut log, &resolution, true);
+                                log.request_body_preview = Some(request_preview());
+                                log.response_body_preview = Some(proxy_logger::body_preview(&reason));
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                write(log);
+                                error_response(
+                                    StatusCode::FORBIDDEN,
+                                    &format!("autonomy_denied: {reason}"),
+                                )
+                            }
+                            GateRefusal::Grants(
+                                GrantRefusal::CapabilityDisabled { message }
+                                | GrantRefusal::A2aPolicy(message),
+                            ) => {
+                                tracing::debug!(
+                                    cap_type, cap_name, server_id,
+                                    groups = ?capability_groups.iter().map(|g| &g.name).collect::<Vec<_>>(),
+                                    "MCP capability blocked by filter (disabled)"
+                                );
+                                // A per-group tool-filter refusal is a logical
+                                // access-control denial (soc2.cc6.6).
+                                let mut log =
+                                    row(server.base_url.as_str(), 403, false, Some(&message));
+                                log.request_body_preview = Some(request_preview());
+                                log.response_body_preview = Some(proxy_logger::body_preview(&message));
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                proxy_logger::apply_policy_deny(&mut log);
+                                write(log);
+                                error_response(StatusCode::FORBIDDEN, &message)
+                            }
+                            GateRefusal::ArgumentPolicy(v) => {
+                                proxy_metrics::record_request("mcp", method.as_str(), 403, "n/a");
+                                // The body first, so the row previews what the
+                                // caller saw.
+                                let rpc_id = extract_rpc_id(&body_bytes);
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id.clone().unwrap_or(json!(null)),
+                                    "error": {
+                                        "code": JSONRPC_GUARDRAIL_BLOCKED,
+                                        "message": v.message,
+                                        "data": {
+                                            "argument_policy": {
+                                                "policy": v.policy_name,
+                                                "tool": v.tool,
+                                                "argument": v.argument_key,
+                                                "analyzer": v.analyzer,
+                                                "rule": v.rule,
+                                                "facts": v.facts,
+                                            }
+                                        }
+                                    }
+                                });
+                                let rejection = serde_json::to_string(&body).unwrap_or_default();
+                                let mut log = row(
+                                    &target_url,
+                                    403,
+                                    false,
+                                    Some(&format!(
+                                        "Argument policy ({}/{}): {}",
+                                        v.policy_name, v.rule, v.message
+                                    )),
+                                );
+                                log.request_body_preview = Some(request_preview());
+                                log.response_body_preview = Some(proxy_logger::body_preview(&rejection));
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                log.response_size_bytes = Some(rejection.len() as i32);
+                                log.mcp_request_id = rpc_id.as_ref().map(rpc_request_id);
+                                residency(&mut log);
+                                proxy_logger::apply_policy_deny(&mut log);
+                                write(log);
+                                (StatusCode::FORBIDDEN, Json(body)).into_response()
+                            }
+                            GateRefusal::DataScope(crate::services::data_scope::Refusal {
+                                message,
+                                detail,
+                            }) => {
+                                proxy_metrics::record_request("mcp", method.as_str(), 403, "n/a");
+                                let rpc_id = extract_rpc_id(&body_bytes);
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id.clone().unwrap_or(json!(null)),
+                                    "error": {
+                                        "code": JSONRPC_GUARDRAIL_BLOCKED,
+                                        "message": message,
+                                        "data": { "data_scope": detail }
+                                    }
+                                });
+                                let rejection = serde_json::to_string(&body).unwrap_or_default();
+                                let mut log = row(&target_url, 403, false, Some(&message));
+                                log.request_body_preview = Some(request_preview());
+                                log.response_body_preview = Some(proxy_logger::body_preview(&rejection));
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                log.response_size_bytes = Some(rejection.len() as i32);
+                                log.mcp_request_id = rpc_id.as_ref().map(rpc_request_id);
+                                residency(&mut log);
+                                proxy_logger::apply_policy_deny(&mut log);
+                                write(log);
+                                (StatusCode::FORBIDDEN, Json(body)).into_response()
+                            }
+                            GateRefusal::Approval(ApprovalRefusal::TokenRefused(msg)) => {
+                                error_response(
+                                    StatusCode::FORBIDDEN,
+                                    &format!("Approval token invalid: {msg}"),
+                                )
+                            }
+                            GateRefusal::Approval(ApprovalRefusal::HoldFailed { reason, grant }) => {
+                                let mut log =
+                                    row(server.base_url.as_str(), 500, false, Some(&reason));
+                                log.request_body_preview = Some(request_preview());
+                                log.request_size_bytes = Some(body_bytes.len() as i32);
+                                if let Some(o) = grant.as_ref() {
+                                    proxy_logger::apply_agent_authz_decision(&mut log, o, false);
+                                }
                                 log.proxy_subtype = Some(
                                     crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string(),
                                 );
-                                proxy_logger::apply_call_chain(
-                                    &mut log,
-                                    &call_chain,
-                                    &current_task_id_str,
-                                    trace_continuity,
-                                    trace_root_kind,
-                                );
-                                state
-                                    .background_writer
-                                    .write_proxy_log(state.db.clone(), log);
-
-                                match approval_response {
-                                    Ok((status, body)) => {
-                                        return (status, Json(body)).into_response();
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            error = %e,
-                                            "Failed to create agent approval request"
-                                        );
-                                        return error_response(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "Failed to create approval request",
-                                        );
-                                    }
-                                }
+                                residency(&mut log);
+                                write(log);
+                                error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Failed to create approval request",
+                                )
                             }
-                            // approved == true → fall through to the RG ACL check.
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::error!(error = %e, agent = %agent_id, "agent authz lookup failed; failing closed");
-                            return error_response(
-                                StatusCode::FORBIDDEN,
-                                "agent_authz_unavailable",
-                            );
-                        }
+                            // No gate is behind an external server's tool.
+                            GateRefusal::Approval(ApprovalRefusal::RefusedLater(r)) => {
+                                error_response(r.status, &r.message)
+                            }
+                        });
                     }
-                } else {
-                    // Non-agent caller: the agent-authz block above never ran,
-                    // and neither did the autonomy gate at its end. A suspended
-                    // or read-only AI System has to stop a plain API key too —
-                    // otherwise the one control an operator reaches for in an
-                    // incident exempts exactly the callers a script uses.
-                    let group_id = target_group
-                        .as_ref()
-                        .map(|g| g.id.as_str())
-                        .or(auth_ctx.api_key_group_id.as_deref())
-                        .or(auth_ctx.resolved_group_id.as_deref());
-                    if let Some((crate::services::autonomy::Verdict::Deny(reason), resolution)) =
-                        crate::services::autonomy::enforce_for_group(
-                            &state.db, &tenant_id, group_id, "mcp_tool", &tool_risk,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            tenant_id = %tenant_id,
-                            group = ?group_id,
-                            capability = %cap_name,
-                            level = %resolution.level.as_str(),
-                            provenance = %resolution.provenance.as_str(),
-                            "autonomy block on a non-agent caller — refusing 403",
-                        );
-                        let duration = start.elapsed().as_secs_f64() * 1000.0;
-                        let mut log = proxy_logger::build_proxy_log(
-                            "mcp",
-                            &auth_ctx,
-                            method.as_str(),
-                            "mcp-proxy",
-                            Some(server.base_url.as_str()),
-                            Some(server.id.as_str()),
-                            403,
-                            duration,
+                    GateOutcome::Held { hold, record, .. } => {
+                        // The row of a held call previews the envelope the
+                        // caller received; a hold its grant asked for names
+                        // the decision and the grant (not a hard block).
+                        let envelope = serde_json::to_string(&hold.envelope).unwrap_or_default();
+                        let error = hold
+                            .grant
+                            .as_ref()
+                            .map_or("approval_required", |o| o.reason.as_str());
+                        let mut log = row(
+                            server.base_url.as_str(),
+                            hold.status.as_u16(),
                             false,
-                            Some(reason),
-                            &correlation_id,
+                            Some(error),
                         );
-                        log.user_agent = extract_user_agent(&headers);
-                        if let Some(g) = target_group.as_ref() {
-                            log.resource_group_id = Some(g.id.clone());
-                        }
-                        log.mcp_method = Some(rpc_method.to_string());
-                        log.mcp_capability_name = Some(cap_name.clone());
-                        proxy_logger::apply_autonomy(&mut log, &resolution, true);
-                        // Same evidence as any other block row: what was
-                        // attempted, and why it was refused.
-                        log.request_body_preview = Some(proxy_logger::body_preview(
-                            &String::from_utf8_lossy(&body_bytes),
-                        ));
-                        log.response_body_preview = Some(proxy_logger::body_preview(reason));
+                        log.request_body_preview = Some(request_preview());
+                        log.response_body_preview = Some(proxy_logger::body_preview(&envelope));
+                        log.response_size_bytes = Some(envelope.len() as i32);
                         log.request_size_bytes = Some(body_bytes.len() as i32);
-                        proxy_logger::apply_call_chain(
-                            &mut log,
-                            &call_chain,
-                            &current_task_id_str,
-                            trace_continuity,
-                            trace_root_kind,
-                        );
-                        state
-                            .background_writer
-                            .write_proxy_log(state.db.clone(), log);
-                        return error_response(
-                            StatusCode::FORBIDDEN,
-                            &format!("autonomy_denied: {reason}"),
-                        );
+                        if let Some(o) = hold.grant.as_ref() {
+                            proxy_logger::apply_agent_authz_decision(&mut log, o, false);
+                        }
+                        log.proxy_subtype =
+                            Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
+                        residency(&mut log);
+                        record.apply_to_row(&mut log);
+                        write(log);
+                        return std::ops::ControlFlow::Break((hold.status, Json(hold.envelope)).into_response());
+                    }
+                    // Only a preview pass returns a would-be hold, and only
+                    // an evaluation an evaluated outcome.
+                    GateOutcome::WouldHold(_) | GateOutcome::Evaluated(_) => {
+                        return std::ops::ControlFlow::Break(error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "the action gate returned a preview for a call",
+                        ));
                     }
                 }
-
-                let resolution = usage::check_mcp_capability_access_with_hold_window(
-                    &state.db,
-                    &server.id,
-                    cap_type,
-                    &cap_name,
-                    &capability_groups,
-                )
-                .await;
-
-                // Merge the two planes that can demand
-                // approval, then act once. A band on an `enabled` tool holds
-                // for the window the filter row carries (if the operator set
-                // one) rather than a hard-coded default — see
-                // `merge_band_with_capability_access`.
-                let access =
-                    merge_band_with_capability_access(arg_policy_approval.is_some(), &resolution);
-
-                match access {
-                    usage::CapabilityAccess::Allowed => {
-                        // Proceed — no filter or explicitly enabled
-                    }
-                    usage::CapabilityAccess::Denied => {
-                        tracing::debug!(
-                            cap_type, cap_name, server_id,
-                            groups = ?capability_groups.iter().map(|g| &g.name).collect::<Vec<_>>(),
-                            "MCP capability blocked by filter (disabled)"
-                        );
-                        let msg = format!(
-                            "Access denied: {} '{}' is disabled for your group",
-                            cap_type, cap_name
-                        );
-                        // A per-group tool-filter refusal is a logical-access-control
-                        // denial — write the audit row (this path previously returned
-                        // with no proxy_log, so tool-filter blocks were invisible in
-                        // Mission Control and the compliance export). Stamp it like the
-                        // other access denials (soc2.cc6.6 via apply_policy_deny).
-                        let duration = start.elapsed().as_secs_f64() * 1000.0;
-                        let mut log = proxy_logger::build_proxy_log(
-                            "mcp",
-                            &auth_ctx,
-                            method.as_str(),
-                            "mcp-proxy",
-                            Some(server.base_url.as_str()),
-                            Some(server.id.as_str()),
-                            403,
-                            duration,
-                            false,
-                            Some(&msg),
-                            &correlation_id,
-                        );
-                        log.user_agent = extract_user_agent(&headers);
-                        if let Some(g) = target_group.as_ref() {
-                            log.resource_group_id = Some(g.id.clone());
-                        }
-                        log.mcp_method = Some(rpc_method.to_string());
-                        log.mcp_capability_name = Some(cap_name.clone());
-                        // Capture what was attempted so a tool-filter deny carries the
-                        // same request/response evidence as an argument-policy block.
-                        log.request_body_preview = Some(proxy_logger::body_preview(
-                            &String::from_utf8_lossy(&body_bytes),
-                        ));
-                        log.response_body_preview = Some(proxy_logger::body_preview(&msg));
-                        log.request_size_bytes = Some(body_bytes.len() as i32);
-                        proxy_logger::apply_policy_deny(&mut log);
-                        proxy_logger::apply_call_chain(
-                            &mut log,
-                            &call_chain,
-                            &current_task_id_str,
-                            trace_continuity,
-                            trace_root_kind,
-                        );
-                        state
-                            .background_writer
-                            .write_proxy_log(state.db.clone(), log);
-                        return error_response(StatusCode::FORBIDDEN, &msg);
-                    }
-                    usage::CapabilityAccess::ApprovalRequired { window_seconds } => {
-                        // One shared approval lifecycle for every surface —
-                        // see `agent_approval::require_or_enqueue`. A valid
-                        // one-time token consumes and falls through to
-                        // forwarding; otherwise a request is enqueued and its
-                        // 428/202 envelope returned.
-                        //
-                        // The proxy_log row goes in regardless of outcome: a
-                        // block-pending-approval is just as audit-worthy as a
-                        // deny, and the demo's "the whole exchange is logged"
-                        // contract relies on it.
-                        let ctx = agent_approval::ApprovalContext {
-                            db: &state.db,
-                            tenant_id: &tenant_id,
-                            surface: "mcp",
-                            scope_ref: &server.name,
-                            capability_type: cap_type,
-                            capability_name: &cap_name,
-                            auth_ctx: &auth_ctx,
-                            groups: &capability_groups,
-                            policy_window_seconds: window_seconds,
-                            // Bind the retried call to the
-                            // arguments the approver saw.
-                            call_arguments: parsed.get("params").and_then(|p| p.get("arguments")),
-                            binding: None,
-                            run: Some(RunScope::from_chain(
-                                &call_chain,
-                                &current_task_id_str,
-                                trace_root_kind,
-                            )),
-                            // Tell the approver WHY. A bare
-                            // tool name is a queue entry people rubber-stamp;
-                            // "amount 8000 exceeds the 1000 threshold set by
-                            // payments-threshold" is one they can act on.
-                            extra_metadata: arg_policy_approval.as_ref().map(|v| {
-                                json!({
-                                    "policy_id": v.policy_id,
-                                    "policy_name": v.policy_name,
-                                    "rule": v.rule,
-                                    "field": v.field,
-                                    "observed": v.observed,
-                                    "threshold": v.threshold,
-                                    "reason": v.message,
-                                })
-                            }),
-                            run_clock: Some(&state.usage_state),
-                            approvals: &approvals,
-                            downstream: None,
-                        };
-                        let enqueued = match agent_approval::require_or_enqueue(&ctx).await {
-                            agent_approval::ApprovalOutcome::Proceed => {
-                                tracing::debug!(
-                                    cap_type,
-                                    cap_name,
-                                    server_id,
-                                    "MCP capability approved via approval token"
-                                );
-                                None
-                            }
-                            agent_approval::ApprovalOutcome::Envelope(st, body) => {
-                                Some(Ok((st, body)))
-                            }
-                            agent_approval::ApprovalOutcome::Denied(msg) => {
-                                return error_response(
-                                    StatusCode::FORBIDDEN,
-                                    &format!("Approval token invalid: {}", msg),
-                                );
-                            }
-                            agent_approval::ApprovalOutcome::Failed(e) => Some(Err(e)),
-                            // No gate is behind this one.
-                            agent_approval::ApprovalOutcome::Refused(r) => {
-                                return error_response(r.status, &r.message);
-                            }
-                        };
-
-                        if let Some(approval_response) = enqueued {
-                            // Capture the response envelope so the proxy_log
-                            // row's response_body_preview matches the bytes
-                            // the caller actually received — same forensic
-                            // contract as the guardrail-blocked path at
-                            // mcp.rs:1029 and the argument-policy DENY path
-                            // at mcp.rs:1196.
-                            let (status_for_log, success_for_log, err_for_log, envelope_str) =
-                                match &approval_response {
-                                    Ok((status, body)) => (
-                                        status.as_u16(),
-                                        false,
-                                        None,
-                                        serde_json::to_string(body).unwrap_or_default(),
-                                    ),
-                                    Err(e) => (500u16, false, Some(e.as_str()), String::new()),
-                                };
-                            let req_preview = String::from_utf8_lossy(&body_bytes).to_string();
-                            let duration = start.elapsed().as_secs_f64() * 1000.0;
-                            let mut log = proxy_logger::build_proxy_log(
-                                "mcp",
-                                &auth_ctx,
-                                method.as_str(),
-                                "mcp-proxy",
-                                Some(server.base_url.as_str()),
-                                Some(server.id.as_str()),
-                                status_for_log,
-                                duration,
-                                success_for_log,
-                                err_for_log.or(Some("approval_required")),
-                                &correlation_id,
-                            );
-                            log.user_agent = extract_user_agent(&headers);
-                            log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
-                            log.proxy_subtype = Some(
-                                crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string(),
-                            );
-                            log.mcp_method = Some(rpc_method.to_string());
-                            log.mcp_capability_name = Some(cap_name.clone());
-                            log.request_body_preview =
-                                Some(proxy_logger::body_preview(&req_preview));
-                            if !envelope_str.is_empty() {
-                                log.response_body_preview =
-                                    Some(proxy_logger::body_preview(&envelope_str));
-                                log.response_size_bytes = Some(envelope_str.len() as i32);
-                            }
-                            log.request_size_bytes = Some(body_bytes.len() as i32);
-                            proxy_logger::apply_call_chain(
-                                &mut log,
-                                &call_chain,
-                                &current_task_id_str,
-                                trace_continuity,
-                                trace_root_kind,
-                            );
-                            match &residency_decision {
-                                Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
-                                None => proxy_logger::apply_residency_not_evaluated(
-                                    &mut log,
-                                    server_region_for_audit.as_deref(),
-                                ),
-                            }
-                            state
-                                .background_writer
-                                .write_proxy_log(state.db.clone(), log);
-
-                            match approval_response {
-                                Ok((status, body)) => {
-                                    return (status, Json(body)).into_response();
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        error = %e,
-                                        "Failed to create approval request"
-                                    );
-                                    return error_response(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        "Failed to create approval request",
-                                    );
-                                }
-                            }
-                        }
-                    }
+            }
+        }
+        // The call forwards what the policy attachments passed on: the
+        // transformed arguments replace the call's, in the body sent upstream
+        // and in every later reading of it.
+        if let Some(forwarded) = forwarded_call {
+            match serde_json::to_vec(&forwarded) {
+                Ok(bytes) => {
+                    body_bytes = bytes::Bytes::from(bytes);
+                    parsed_body = Some(forwarded);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "the transformed call cannot be written; refusing (fail closed)");
+                    return std::ops::ControlFlow::Break(error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "POLICY_ATTACHMENTS_UNAVAILABLE: the transformed call cannot be forwarded",
+                    ));
                 }
             }
         }
     }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
 
-    // =========================================================================
-    // Per-server concurrency gate (Feature 9)
-    // =========================================================================
-    let max_concurrent = server
-        .max_concurrent_requests
-        .unwrap_or(crate::services::mcp_limits::DEFAULT_MAX_CONCURRENT_REQUESTS);
+    // The server's concurrency allowance was admitted with the call's rate
+    // limits, before the action gate (its slot is in `slot_hold`).
     let concurrency_key = format!("{tenant_id}:{server_id}");
-    let permit = if max_concurrent > 0 {
-        let semaphore = crate::services::mcp_limits::server_permits(
-            &state.mcp_concurrency,
-            &concurrency_key,
-            max_concurrent as usize,
-        );
-        match semaphore.try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                tracing::warn!(
-                    server_id,
-                    max_concurrent,
-                    "MCP concurrency limit reached — 429 returned"
-                );
-                return refuse_mcp_limit(
-                    McpRowCtx {
-                        state: &state,
-                        auth_ctx: &auth_ctx,
-                        headers: &headers,
-                        method: method.as_str(),
-                        target_url: &target_url,
-                        server_id,
-                        group_id: target_group.as_ref().map(|g| g.id.clone()),
-                        correlation_id: &correlation_id,
-                        start,
-                        call_chain: &call_chain,
-                        current_task_id_str: &current_task_id_str,
-                        trace_continuity,
-                        trace_root_kind,
-                    },
-                    &crate::services::mcp_limits::server_instance_block(max_concurrent),
-                    parsed_body.as_ref().and_then(|v| v.get("id")),
-                    mcp_inner_method.as_deref(),
-                    current_tool_name.as_deref(),
-                );
-            }
-        }
-    } else {
-        None // unlimited
-    };
 
     // Forward request — with retry + circuit breaker (Feature 10)
     let timeout_secs = server
@@ -3051,35 +2566,257 @@ async fn proxy_request(
         std::time::Duration::from_secs(server.recovery_timeout_secs.unwrap_or(30) as u64),
     );
 
-    // Estimate in-flight requests for this server by reading how many
-    // permits are available on its concurrency semaphore. A server
-    // configured with `max_concurrent_requests = 10` and 4 free permits
-    // is carrying 6 in-flight calls. We feed that number into the
-    // retry budget so the permitted retry cap scales with traffic.
-    //
-    // When the semaphore isn't initialised yet (first request of the
-    // process lifetime) or the server is unbounded, we fall through to
-    // `0`, which still gets the `min_concurrent_retries` floor on the
-    // budget — so a cold-start still gets a few retries without
-    // amplifying load on an already-shaky upstream.
-    // Look the semaphore up under the key it was STORED
-    // under.
-    //
-    // The map is keyed `{tenant}:{server}` (see the concurrency gate above)
-    // but this read passed the bare `server_id`, so it never matched. The
-    // estimate was therefore always 0 and the retry budget sat permanently at
-    // its cold-start floor of a few concurrent retries per server, no matter
-    // how loaded the upstream actually was — which is precisely backwards,
-    // since the budget exists to stop retries amplifying load on a struggling
-    // server.
-    let active_requests_estimate: i64 = state
-        .mcp_concurrency
-        .get(&concurrency_key)
-        .map(|entry| {
-            let permits = entry.value();
-            (permits.size() as i64 - permits.available_permits() as i64).max(0)
-        })
-        .unwrap_or(0);
+    // This instance's calls in flight to the server (`McpInFlight`), fed to
+    // the retry budget so the permitted retry cap scales with traffic. A
+    // server not yet called reads 0, which still gets the budget's
+    // `min_concurrent_retries` floor: a cold start gets a few retries
+    // without amplifying load on an already-shaky upstream.
+    let active_requests_estimate: i64 = state.mcp_in_flight.current(&concurrency_key);
+
+    // =========================================================================
+    // The upstream credential
+    // =========================================================================
+    // Every check of the call has passed: only now is the credential had
+    // (`member_credentials::credential`), so no refused call obtains, renews
+    // or opens a token, nor leaves a record of one.
+    let mut injected_token = false;
+    // What the call's audit rows record of a service token it carried.
+    let mut upstream_credential: Option<UpstreamCredential> = None;
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
+    match Box::pin(member_credentials::credential(&state, &auth_ctx, &tenant_id, &server, &subject)).await {
+        Ok(Lookup::Token {
+            access_token,
+            idp_user_id,
+        }) => {
+            // A value read from the database must not be able to panic the
+            // handler, and dropping it would forward the call without the
+            // credential the server requires: refused instead.
+            let Ok(value) = format!("Bearer {access_token}").parse() else {
+                tracing::error!(
+                    server_id = %server_id,
+                    "stored OAuth token is not a valid HTTP header value — refusing to forward"
+                );
+                return std::ops::ControlFlow::Break(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Stored OAuth credential for this server is malformed; re-authorize it",
+                ));
+            };
+            upstream_headers.insert(reqwest::header::AUTHORIZATION, value);
+            injected_token = true;
+            // Broker-side on-behalf-of evidence: an agent that drove this
+            // brokered call is stamped on the token row.
+            if let (Some(agent_id), Subject::User { idp_id, .. }) =
+                (auth_ctx.actor_agent_id.as_deref(), &subject)
+            {
+                state
+                    .oauth_token_manager
+                    .record_agent_use(
+                        &state.db,
+                        &tenant_id,
+                        &idp_user_id,
+                        &server.id,
+                        idp_id,
+                        agent_id,
+                    )
+                    .await;
+            }
+        }
+        Ok(Lookup::Service(bearer)) => {
+            // The upstream sees the server's service account; the call's
+            // audit rows keep who called (agent, key, user) and record the
+            // flow and the identity provider the token came from.
+            let Ok(value) = format!("Bearer {}", bearer.token.expose()).parse() else {
+                tracing::error!(
+                    server_id = %server_id,
+                    "service token is not a valid HTTP header value — refusing to forward"
+                );
+                return std::ops::ControlFlow::Break(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "The service token for this server is malformed",
+                ));
+            };
+            upstream_headers.insert(reqwest::header::AUTHORIZATION, value);
+            injected_token = true;
+            upstream_credential = Some(UpstreamCredential {
+                flow_type: crate::services::service_tokens::FLOW_TYPE,
+                idp_server_id: bearer.idp_id,
+            });
+        }
+        Ok(Lookup::NotPerUser) => {}
+        // Refused, and on the record: the call is never sent without the
+        // credential the server requires.
+        Err(refusal) => {
+            // Nothing was sent: the call's price goes back, and its event is
+            // an `error` (no event is ever removed).
+            call_charge.unsent().await;
+            Box::pin(complete_mcp_step(
+                &state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Failed,
+            ))
+            .await;
+            let response = refusal.response(&state.config.public_url);
+            refusal_row(
+                &McpRowCtx {
+                    record: Some(&dispatched.record),
+                    price: Default::default(),
+                    state: &state,
+                    auth_ctx: &auth_ctx,
+                    headers: &headers,
+                    method: method.as_str(),
+                    target_url: &target_url,
+                    server_id,
+                    group_id: target_group.as_ref().map(|g| g.id.clone()),
+                    correlation_id: &correlation_id,
+                    start,
+                    call_chain: &call_chain,
+                    current_task_id_str: &current_task_id_str,
+                    trace_continuity,
+                    trace_root_kind,
+                },
+                response.status().as_u16(),
+                &refusal.to_string(),
+                None,
+            );
+            return std::ops::ControlFlow::Break(response);
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
+
+    // The server's static token, for a server whose `auth_type` is
+    // `bearer` (`McpServer::static_token` yields none for any other: a
+    // `none`, `oauth` or `oauth_client_credentials` server is never sent a
+    // stored static token).
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
+    if !injected_token {
+        match server.static_token(&state.encryption) {
+            Ok(None) => {}
+            Ok(Some(token)) => {
+                // Same reasoning as the user's token above.
+                let Ok(value) = format!("Bearer {token}").parse() else {
+                    tracing::error!(
+                        server_id = %server_id,
+                        "configured auth token is not a valid HTTP header value — refusing to forward"
+                    );
+                    return std::ops::ControlFlow::Break(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Configured auth token for this server is malformed; re-enter it",
+                    ));
+                };
+                upstream_headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+            // A stored value that is not a ciphertext the gateway can open
+            // (one that does not decrypt, or clear text) is not a token.
+            // Forwarding without it would call a server that expects a
+            // credential with none; forwarding it would send a ciphertext
+            // as the bearer. The call is refused and nothing is sent. The
+            // log line names the row, never the value.
+            Err(e) => {
+                tracing::error!(
+                    tenant_id = %tenant_id,
+                    server_id = %server_id,
+                    "stored MCP server token is not a ciphertext this gateway can open ({e}); \
+                     the server is refused until its token is saved again under this \
+                     ENCRYPTION_KEY"
+                );
+                return std::ops::ControlFlow::Break(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Configured auth token for this server cannot be read; re-enter it",
+                ));
+            }
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
+
+    // Background capability discovery for OAuth servers that haven't been discovered yet.
+    // This catches cases where the token was stored in a previous session (before discovery
+    // code existed) or via refresh_token, so the token exchange didn't trigger discovery.
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
+    if injected_token
+        && (!super::oauth::has_capabilities(&server) || super::oauth::capabilities_expired(&server))
+    {
+        let db = state.db.clone();
+        let _http_client = state.http_client.clone();
+        let server_clone = server.clone();
+        // Extract the OAuth token we just injected
+        let oauth_token = upstream_headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(String::from);
+
+        if let Some(token) = oauth_token {
+            let state_clone = state.clone();
+            crate::services::audit_admission::spawn_in_call(async move {
+                tracing::debug!(
+                    mcp_server_id = %server_clone.id,
+                    mcp_server_name = %server_clone.name,
+                    "Background: discovering capabilities for OAuth MCP server"
+                );
+                match Box::pin(super::oauth::discover_capabilities(&state_clone, &server_clone, &token)).await {
+                    Ok(discovery) => {
+                        if let Err(e) = sqlx::query(
+                            "UPDATE mcp_servers SET capabilities = $1, wants_listener = $2, \
+                             protocol_version = $3, dialect = $4, discovered_at = NOW() WHERE id = $5",
+                        )
+                        .bind(&discovery.capabilities)
+                        .bind(discovery.wants_listener)
+                        .bind(&discovery.protocol_version)
+                        .bind(&discovery.dialect)
+                        .bind(&server_clone.id)
+                        .execute(&db)
+                        .await
+                        {
+                            tracing::warn!(
+                                mcp_server_id = %server_clone.id,
+                                error = %e,
+                                "Background: failed to store discovered capabilities"
+                            );
+                        } else {
+                            tracing::debug!(
+                                mcp_server_id = %server_clone.id,
+                                tools = discovery.capabilities.get("tools").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                                resources = discovery.capabilities.get("resources").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                                prompts = discovery.capabilities.get("prompts").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                                resource_templates = discovery.capabilities.get("resource_templates").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                                wants_listener = discovery.wants_listener,
+                                "Background: capabilities discovered and stored"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            mcp_server_id = %server_clone.id,
+                            error = %e,
+                            "Background: capability discovery failed"
+                        );
+                    }
+                }
+            });
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
 
     // Every gate has passed and the tool call leaves for the
     // upstream now. For a two-phase system the `planned` record is sealed
@@ -3095,13 +2832,21 @@ async fn proxy_request(
         );
     }
 
-    // The call is dispatched: what it was admitted against stays spent.
+    // The call is dispatched: what it was admitted against stays spent. Its
+    // declared price is settled on its answer (given back if it never
+    // leaves, or if its price is charged on success and the answer is an
+    // error).
     for hold in mcp_holds.drain(..) {
         hold.commit().await;
     }
+    call_charge.dispatched();
+    if let Some(event) = dispatched.event.as_mut() {
+        event.mark_sent();
+    }
     // What the call holds while in flight; it goes with the answer (the
     // relay task of a stream), and every way the call ends gives it back.
-    let in_flight = crate::services::mcp_limits::McpInFlight::new(permit, slot_hold);
+    let gauge = &state.mcp_in_flight;
+    let in_flight = McpInFlight::new(gauge, &concurrency_key, slot_hold);
 
     // The call's own timeout (`execution.timeout_seconds`) bounds the
     // headers of every attempt together with the server's; for anything but
@@ -3130,7 +2875,9 @@ async fn proxy_request(
     // global number of in-flight retries per server so a partial
     // outage can't amplify itself by fanning out N×(max_retries+1)
     // new requests on every call.
-    let retry_result = {
+    // Boxed: this stage's temporaries live in its own frame.
+    let retry_result = match Box::pin(async {
+    std::ops::ControlFlow::Continue({
         let http_client = &state.http_client;
         let target = &target_url;
         let method_clone = upstream_method.clone();
@@ -3187,10 +2934,18 @@ async fn proxy_request(
             },
         )
         .await
+    })
+    })
+    .await
+    {
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(v) => v,
     };
 
     // Convert retry result to the same Result<Response, Error> shape as before
-    let resp: Result<reqwest::Response, reqwest::Error> = match retry_result {
+    // Boxed: this stage's temporaries live in its own frame.
+    let resp: Result<reqwest::Response, reqwest::Error> = match Box::pin(async {
+    std::ops::ControlFlow::Continue(match retry_result {
         Ok(response) => {
             // Record health success
             state
@@ -3201,6 +2956,18 @@ async fn proxy_request(
         Err(crate::services::retry::RetryError::CircuitOpen(msg)) => {
             let duration = start.elapsed().as_millis() as f64;
             tracing::warn!(server_id, "MCP circuit breaker open — 503 returned");
+            // Nothing was sent: the call's price goes back, and its event is
+            // an `error` (no event is ever removed).
+            call_charge.unsent().await;
+            Box::pin(complete_mcp_step(
+                &state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Failed,
+            ))
+            .await;
             // Mark the server's health as unhealthy and (through the same
             // helper) raise a system alert so the on-call engineer sees
             // the circuit trip — even a zero-traffic server can't ride
@@ -3225,6 +2992,7 @@ async fn proxy_request(
             );
             log.user_agent = extract_user_agent(&headers);
             log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
+            dispatched.record.apply_to_row(&mut log);
             proxy_logger::apply_call_chain(
                 &mut log,
                 &call_chain,
@@ -3239,14 +3007,15 @@ async fn proxy_request(
                     server_region_for_audit.as_deref(),
                 ),
             }
+            UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
-            return (
+            return std::ops::ControlFlow::Break((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"error": "MCP server temporarily unavailable (circuit breaker open)"})),
             )
-                .into_response();
+                .into_response());
         }
         Err(crate::services::retry::RetryError::AllRetriesExhausted {
             last_error,
@@ -3260,6 +3029,18 @@ async fn proxy_request(
             // No answer in time is a timeout (504), any other failure 502.
             let timed_out = timed_out.load(std::sync::atomic::Ordering::Relaxed);
             let err_status: u16 = if timed_out { 504 } else { 502 };
+            let price_columns = call_charge
+                .answered(crate::services::tool_pricing::Answer::Error)
+                .await;
+            Box::pin(complete_mcp_step(
+                &state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Failed,
+            ))
+            .await;
             proxy_metrics::record_request("mcp", method.as_str(), err_status, "mcp");
             proxy_metrics::record_latency("mcp", method.as_str(), "mcp", duration / 1000.0);
             let mut log = proxy_logger::build_proxy_log(
@@ -3278,6 +3059,8 @@ async fn proxy_request(
             log.user_agent = extract_user_agent(&headers);
             log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
             log.request_size_bytes = Some(body_bytes.len() as i32);
+            crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+            dispatched.record.apply_to_row(&mut log);
             proxy_logger::apply_call_chain(
                 &mut log,
                 &call_chain,
@@ -3292,13 +3075,14 @@ async fn proxy_request(
                     server_region_for_audit.as_deref(),
                 ),
             }
+            UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
             if timed_out {
-                return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP server timeout");
+                return std::ops::ControlFlow::Break(error_response(StatusCode::GATEWAY_TIMEOUT, "MCP server timeout"));
             }
-            return error_response(StatusCode::BAD_GATEWAY, &last_error);
+            return std::ops::ControlFlow::Break(error_response(StatusCode::BAD_GATEWAY, &last_error));
         }
         Err(crate::services::retry::RetryError::BudgetExhausted {
             last_error,
@@ -3320,6 +3104,19 @@ async fn proxy_request(
                 error = %last_error,
                 "MCP retry budget exhausted — 503 returned"
             );
+            // The first attempt was sent and failed.
+            let price_columns = call_charge
+                .answered(crate::services::tool_pricing::Answer::Error)
+                .await;
+            Box::pin(complete_mcp_step(
+                &state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Failed,
+            ))
+            .await;
             proxy_metrics::record_request("mcp", method.as_str(), 503, "mcp");
             proxy_metrics::record_latency("mcp", method.as_str(), "mcp", duration / 1000.0);
             let mut log = proxy_logger::build_proxy_log(
@@ -3337,6 +3134,8 @@ async fn proxy_request(
             );
             log.user_agent = extract_user_agent(&headers);
             log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
+            crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+            dispatched.record.apply_to_row(&mut log);
             proxy_logger::apply_call_chain(
                 &mut log,
                 &call_chain,
@@ -3351,36 +3150,46 @@ async fn proxy_request(
                     server_region_for_audit.as_deref(),
                 ),
             }
+            UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
-            return error_response(StatusCode::SERVICE_UNAVAILABLE, "Retry budget exhausted");
+            return std::ops::ControlFlow::Break(error_response(StatusCode::SERVICE_UNAVAILABLE, "Retry budget exhausted"));
         }
         Err(crate::services::retry::RetryError::NonRetryable(response)) => {
             // Non-retryable response (4xx etc) — pass through
             state
                 .mcp_health
                 .record_success(state.db.clone(), &tenant_id, server_id);
-            Ok(response)
+            Ok(*response)
         }
+    })
+    })
+    .await
+    {
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(v) => v,
     };
 
     let duration = start.elapsed().as_millis() as f64;
 
+    // Boxed: the answer's handling is most of this handler; in its own
+    // frame, its temporaries are not in every poll frame above it.
+    // What the answer reads of the handler's own (it moves only what is
+    // its own).
+    let (state, run) = (&state, &run);
+    Box::pin(async move {
     match resp {
         Ok(upstream_resp) => {
             let status = upstream_resp.status().as_u16();
             let resp_headers = upstream_resp.headers().clone();
 
             // Check if this is an SSE stream response
-            let is_sse = resp_headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map(|ct| ct.contains("text/event-stream"))
-                .unwrap_or(false);
+            // Its media type, not a substring of the value.
+            let is_sse = crate::services::proxy_headers::is_event_stream(&resp_headers);
 
             if is_sse {
-                return handle_sse_stream(
+                return Box::pin(handle_sse_stream(
                     upstream_resp,
                     status,
                     &resp_headers,
@@ -3395,36 +3204,55 @@ async fn proxy_request(
                     &body_bytes,
                     &headers,
                     guardrail_configs.clone(),
-                    &state,
+                    state,
                     &tenant_id,
                     target_group.as_ref(),
                     start,
                     &capability_groups,
                     call_chain.clone(),
+                    run.depth(),
                     current_task_id_str.clone(),
                     trace_continuity,
                     trace_root_kind,
                     residency_decision.clone(),
                     server_region_for_audit.clone(),
+                    upstream_credential,
                     in_flight,
                     exec_limits.max_payload_bytes,
                     deadline,
-                )
+                    attachment_scope.take(),
+                    call_charge,
+                    std::mem::take(&mut dispatched),
+                ))
                 .await;
             }
 
-            let mut resp_body = match crate::services::mcp_limits::read_capped(
+            let mut resp_body = match Box::pin(crate::services::mcp_limits::read_capped(
                 upstream_resp,
                 exec_limits.max_payload_bytes,
                 deadline,
-            )
+            ))
             .await
             {
                 Ok(b) => b,
                 Err(e) => {
+                    let price = call_charge
+                        .answered(crate::services::tool_pricing::Answer::Error)
+                        .await;
+                    Box::pin(complete_mcp_step(
+                        state,
+                        &mut dispatched,
+                        &server,
+                        called_tool(parsed_body.as_ref()),
+                        crate::services::run_history::Surface::Mcp,
+                        McpAnswer::Failed,
+                    ))
+                    .await;
                     return refuse_upstream_answer(
                         McpRowCtx {
-                            state: &state,
+                            record: Some(&dispatched.record),
+                            price,
+                            state,
                             auth_ctx: &auth_ctx,
                             headers: &headers,
                             method: method.as_str(),
@@ -3452,150 +3280,162 @@ async fn proxy_request(
                 "MCP upstream response received"
             );
 
+            // The upstream answered: the call's declared price is settled on
+            // how (an error result is not charged where its price is charged
+            // on success), and every row it writes records it.
+            let price_columns = call_charge
+                .answered(crate::services::tool_pricing::jsonrpc_answer(
+                    status, &resp_body,
+                ))
+                .await;
+
             // =========================================================================
             // Capability-level filtering on list responses (multi-group allow-wins)
             // =========================================================================
-            if is_mcp && (200..300).contains(&status) {
-                if let Ok(req_parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+            if is_mcp && (200..300).contains(&status)
+                && let Ok(req_parsed) = serde_json::from_slice::<Value>(&body_bytes) {
                     let rpc_method = req_parsed
                         .get("method")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
 
-                    // Helper: filter an array in the response JSON by capability name
-                    // Works for both wrapped (result.key) and top-level (key) responses
-                    macro_rules! filter_list_response {
-                        ($resp_json:expr, $json_key:expr, $cap_type:expr, $name_field:expr, $enabled_set:expr) => {
-                            let mut filtered = false;
-                            if let Some(result) = $resp_json.get_mut("result") {
-                                if let Some(items) =
-                                    result.get_mut($json_key).and_then(|t| t.as_array_mut())
-                                {
-                                    items.retain(|item| {
-                                        item.get($name_field)
-                                            .and_then(|n| n.as_str())
-                                            .map(|n| $enabled_set.contains(n))
-                                            .unwrap_or(true)
-                                    });
-                                    filtered = true;
-                                }
-                            }
-                            if !filtered {
-                                if let Some(items) =
-                                    $resp_json.get_mut($json_key).and_then(|t| t.as_array_mut())
-                                {
-                                    items.retain(|item| {
-                                        item.get($name_field)
-                                            .and_then(|n| n.as_str())
-                                            .map(|n| $enabled_set.contains(n))
-                                            .unwrap_or(true)
-                                    });
-                                }
-                            }
-                        };
-                    }
-
                     // Remember what the upstream announced, before any
                     // group filter, so later tools/call rows can say which
                     // definition was in force.
-                    if rpc_method == "initialize" || rpc_method == "tools/list" {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&resp_body) {
+                    if (rpc_method == "initialize" || rpc_method == "tools/list")
+                        && let Ok(v) = serde_json::from_slice::<Value>(&resp_body) {
                             if rpc_method == "initialize" {
                                 crate::services::tool_provenance::record_initialize(&server.id, &v);
                             } else {
                                 crate::services::tool_provenance::record_tools_list(&server.id, &v);
                             }
                         }
-                    }
 
-                    // tools/list
-                    if rpc_method == "tools/list" {
-                        if let Some(enabled) = usage::get_enabled_capabilities(
-                            &state.db,
-                            &server.id,
-                            "tool",
-                            &capability_groups,
-                        )
-                        .await
-                        {
-                            if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
-                                filter_list_response!(resp_json, "tools", "tool", "name", enabled);
-                                resp_body = bytes::Bytes::from(
-                                    serde_json::to_vec(&resp_json).unwrap_or_default(),
-                                );
-                            }
+                    // A list shows what its call would serve this caller
+                    // (`mcp_listing`).
+                    if let Some((cap_type, json_key, name_field)) =
+                        crate::services::mcp_listing::list_spec(rpc_method)
+                        && let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
+                            Box::pin(crate::services::mcp_listing::CapabilityListing::load(
+                                state,
+                                &auth_ctx,
+                                &tenant_id,
+                                &server.id,
+                                server.capabilities.as_ref(),
+                                cap_type,
+                                &capability_groups,
+                                crate::services::mcp_listing::autonomy_group(
+                                    &auth_ctx,
+                                    target_group.as_ref(),
+                                ),
+                                run.depth(),
+                            ))
+                            .await
+                            .filter(&mut resp_json, json_key, name_field)
+                            .await;
+                            // Each listed item carries the price its call is
+                            // charged (`tool_pricing::stamp_list`).
+                            crate::services::tool_pricing::stamp_list_result(
+                                cap_type,
+                                &mut resp_json,
+                                &server.pricing(),
+                            );
+                            resp_body = bytes::Bytes::from(
+                                serde_json::to_vec(&resp_json).unwrap_or_default(),
+                            );
                         }
-                    }
 
-                    // resources/list
-                    if rpc_method == "resources/list" {
-                        if let Some(enabled) = usage::get_enabled_capabilities(
-                            &state.db,
-                            &server.id,
-                            "resource",
-                            &capability_groups,
-                        )
-                        .await
-                        {
-                            if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
-                                filter_list_response!(
-                                    resp_json,
-                                    "resources",
-                                    "resource",
-                                    "uri",
-                                    enabled
-                                );
-                                resp_body = bytes::Bytes::from(
-                                    serde_json::to_vec(&resp_json).unwrap_or_default(),
-                                );
-                            }
-                        }
+                    // The MCP Skills extension is not passed through: not
+                    // announced in the upstream's capabilities, no
+                    // `skill://` resource listed (`mcp_skills_ext`).
+                    if crate::services::mcp_skills_ext::rewrites_answer(rpc_method)
+                        && let Some(stripped) =
+                            crate::services::mcp_skills_ext::strip_json_body(&resp_body)
+                    {
+                        resp_body = bytes::Bytes::from(stripped);
                     }
+                }
 
-                    // prompts/list
-                    if rpc_method == "prompts/list" {
-                        if let Some(enabled) = usage::get_enabled_capabilities(
-                            &state.db,
-                            &server.id,
-                            "prompt",
-                            &capability_groups,
-                        )
-                        .await
-                        {
-                            if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
-                                filter_list_response!(
-                                    resp_json, "prompts", "prompt", "name", enabled
-                                );
-                                resp_body = bytes::Bytes::from(
-                                    serde_json::to_vec(&resp_json).unwrap_or_default(),
-                                );
-                            }
-                        }
+            // The policy attachments judge a tool result first: the output
+            // guardrails, the facts and the reply judge and carry what they
+            // let through. A refusal is the output refusal with their code.
+            if is_mcp
+                && (200..300).contains(&status)
+                && attachment_scope.is_some()
+                && !response_content_type_is_event_stream(&resp_headers)
+            {
+                let message = serde_json::from_slice::<Value>(&resp_body).ok();
+                let judged = match &message {
+                    Some(m) => Box::pin(judge_tool_result(state, attachment_scope.as_ref(), m)).await,
+                    // An answer that is not a JSON-RPC message cannot be
+                    // judged: refused (fail closed).
+                    None => ToolResultJudgement::Refused(
+                        crate::services::policy_attachments::AttachmentRefusal::unavailable(),
+                    ),
+                };
+                match judged {
+                    ToolResultJudgement::Unchanged => {}
+                    ToolResultJudgement::Transformed(m) => {
+                        resp_body = bytes::Bytes::from(serde_json::to_vec(&m).unwrap_or_default());
                     }
-
-                    // resources/templates/list
-                    if rpc_method == "resources/templates/list" {
-                        if let Some(enabled) = usage::get_enabled_capabilities(
-                            &state.db,
-                            &server.id,
-                            "resource_template",
-                            &capability_groups,
-                        )
-                        .await
-                        {
-                            if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
-                                filter_list_response!(
-                                    resp_json,
-                                    "resourceTemplates",
-                                    "resource_template",
-                                    "uriTemplate",
-                                    enabled
-                                );
-                                resp_body = bytes::Bytes::from(
-                                    serde_json::to_vec(&resp_json).unwrap_or_default(),
-                                );
-                            }
+                    ToolResultJudgement::Refused(r) => {
+                        let duration = start.elapsed().as_secs_f64() * 1000.0;
+                        let rpc_id = parsed_body.as_ref().and_then(|p| p.get("id")).cloned();
+                        let rpc_body = attachment_refusal_body(&r, rpc_id.as_ref());
+                        let rejection = serde_json::to_string(&rpc_body).unwrap_or_default();
+                        let mut log = proxy_logger::build_proxy_log(
+                            "mcp",
+                            &auth_ctx,
+                            method.as_str(),
+                            path.unwrap_or("/"),
+                            Some(&target_url),
+                            Some(server_id),
+                            r.status().as_u16(),
+                            duration,
+                            false,
+                            Some(&r.message()),
+                            &correlation_id,
+                        );
+                        log.user_agent = extract_user_agent(&headers);
+                        log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
+                        log.request_size_bytes = Some(body_bytes.len() as i32);
+                        log.response_size_bytes = Some(rejection.len() as i32);
+                        log.request_body_preview = Some(proxy_logger::body_preview(
+                            &String::from_utf8_lossy(&body_bytes),
+                        ));
+                        log.response_body_preview = Some(proxy_logger::body_preview(&rejection));
+                        log.mcp_method = mcp_inner_method.clone();
+                        log.mcp_capability_name = current_tool_name.clone();
+                        proxy_logger::apply_call_chain(
+                            &mut log,
+                            &call_chain,
+                            &current_task_id_str,
+                            trace_continuity,
+                            trace_root_kind,
+                        );
+                        match &residency_decision {
+                            Some(d) => proxy_logger::apply_residency_audit(&mut log, d),
+                            None => proxy_logger::apply_residency_not_evaluated(
+                                &mut log,
+                                server_region_for_audit.as_deref(),
+                            ),
                         }
+                        r.apply_to_row(&mut log);
+                        state
+                            .background_writer
+                            .write_proxy_log(state.db.clone(), log);
+                        proxy_metrics::record_request(
+                            "mcp",
+                            method.as_str(),
+                            r.status().as_u16(),
+                            "n/a",
+                        );
+                        let mut response = (r.status(), Json(rpc_body)).into_response();
+                        crate::services::refusal_envelope::attach_header(
+                            &mut response,
+                            &r.to_refusal(),
+                        );
+                        return response;
                     }
                 }
             }
@@ -3603,65 +3443,52 @@ async fn proxy_request(
             // =========================================================================
             // Output-side guardrails (POLICY-13 — response redaction / blocking)
             //
-            // Run check_output on the JSON-RPC `result.content[*].text`
-            // fields if (a) the surface toggle `mcp_output_enabled` is
-            // on for any active config, (b) the response is JSON (not
-            // SSE — streaming output redaction needs per-chunk
-            // rewriting which we don't do yet), and (c) the status is
-            // 2xx (don't redact error bodies). On Block we return a
-            // JSON-RPC error with `data.direction = "output"` so a
-            // client can tell its outbound tool call was forbidden by
-            // upstream response content. On Redacted we replace each
-            // text field in place and re-serialise resp_body — the
-            // existing logging block downstream captures the redacted
-            // form in response_body_preview automatically.
-            //
-            // The surface gate inside `check_output` -> `evaluate` ->
-            // `surface_enabled` does its own filter by direction +
-            // mcp_output_enabled, so we don't need to pre-gate
-            // configs here.
+            // The output guardrails judge every string of the answer's
+            // `result` and `error` (content, structuredContent,
+            // resources/read contents, prompts/get messages, embedded
+            // resources; binary payloads aside), as a client reads it: a
+            // BOM stripped, keys a reader could take two ways refused. An
+            // answer they cannot read is refused when an output guardrail
+            // applies, like the policy attachments above. On Block a
+            // JSON-RPC error with `data.direction = "output"`; on Redacted
+            // the redacted answer is what is relayed and logged.
             if is_mcp
                 && (200..300).contains(&status)
-                && !guardrail_configs.is_empty()
                 && !resp_body.is_empty()
                 && !response_content_type_is_event_stream(&resp_headers)
             {
-                if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
-                    // Collect each text-content slot's indexed path so
-                    // we can rewrite in place after the check. MCP
-                    // tool results use {result: {content: [{type:
-                    // "text", text: "..."}]}}; we only touch text
-                    // entries — image / resource refs are passed
-                    // through unchanged.
-                    let mut text_indices: Vec<usize> = Vec::new();
-                    let mut combined = String::new();
-                    if let Some(content) = resp_json
-                        .get("result")
-                        .and_then(|r| r.get("content"))
-                        .and_then(|c| c.as_array())
-                    {
-                        for (i, item) in content.iter().enumerate() {
-                            if item.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                                    if !combined.is_empty() {
-                                        combined.push('\n');
+                // The answer as a client reads it, every string of it
+                // (`mcp_answer`); one the guardrails cannot read is
+                // refused, never relayed unjudged.
+                if let Some((guarded, redacted_body)) = Box::pin(
+                    crate::services::mcp_answer::guard_buffered(
+                        &resp_body,
+                        &guardrail_configs,
+                        "mcp",
+                        &state.http_client,
+                    ),
+                )
+                .await
+                {
+                    let outcome = match guarded {
+                        crate::services::mcp_answer::Guarded::Block(v) => {
+                            guardrails::CheckOutcome::Block(v)
+                        }
+                        crate::services::mcp_answer::Guarded::Relay { changed, warnings } => {
+                            match redacted_body {
+                                Some(body) if changed => {
+                                    resp_body = bytes::Bytes::from(body);
+                                    guardrails::CheckOutcome::Redacted {
+                                        content: String::new(),
+                                        warnings,
                                     }
-                                    combined.push_str(t);
-                                    text_indices.push(i);
                                 }
+                                _ if warnings.is_empty() => guardrails::CheckOutcome::Pass,
+                                _ => guardrails::CheckOutcome::Warn { warnings },
                             }
                         }
-                    }
-
-                    if !combined.is_empty() {
-                        let outcome = guardrails::check_output(
-                            &combined,
-                            &guardrail_configs,
-                            "mcp",
-                            &state.http_client,
-                        )
-                        .await;
-                        match outcome {
+                    };
+                    match outcome {
                             guardrails::CheckOutcome::Block(violation) => {
                                 let duration = start.elapsed().as_secs_f64() * 1000.0;
                                 tracing::warn!(
@@ -3734,6 +3561,21 @@ async fn proxy_request(
                                 if violation.check == "pii" {
                                     proxy_logger::apply_pii_detected(&mut log);
                                 }
+                                Box::pin(complete_mcp_step(
+                                    state,
+                                    &mut dispatched,
+                                    &server,
+                                    called_tool(parsed_body.as_ref()),
+                                    crate::services::run_history::Surface::Mcp,
+                                    McpAnswer::Failed,
+                                ))
+                                .await;
+                                crate::services::tool_pricing::apply_to_row(
+                                    &mut log,
+                                    price_columns,
+                                );
+                                dispatched.record.apply_to_row(&mut log);
+                                UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
                                 state
                                     .background_writer
                                     .write_proxy_log(state.db.clone(), log);
@@ -3741,7 +3583,7 @@ async fn proxy_request(
                                 return (StatusCode::FORBIDDEN, Json(rpc_body)).into_response();
                             }
                             guardrails::CheckOutcome::Redacted {
-                                content: redacted,
+                                content: _,
                                 warnings,
                             } => {
                                 if warnings.iter().any(|w| w.check == "pii") {
@@ -3750,51 +3592,7 @@ async fn proxy_request(
                                 for w in &warnings {
                                     tracing::warn!(target: "guardrails", check=%w.check, surface=%w.surface, direction="output", "{}", w.message);
                                 }
-                                // Split the redacted blob back on the
-                                // separator we joined with. Falls back
-                                // to overwriting only the first text
-                                // entry if the split count drifted
-                                // (shouldn't happen — the detector
-                                // doesn't add or drop newlines — but
-                                // belt-and-braces beats panicking on
-                                // a live response).
-                                let parts: Vec<&str> = redacted.split('\n').collect();
-                                if parts.len() == text_indices.len() {
-                                    if let Some(content) = resp_json
-                                        .get_mut("result")
-                                        .and_then(|r| r.get_mut("content"))
-                                        .and_then(|c| c.as_array_mut())
-                                    {
-                                        for (slot, part) in text_indices.iter().zip(parts.iter()) {
-                                            if let Some(item) = content.get_mut(*slot) {
-                                                if let Some(obj) = item.as_object_mut() {
-                                                    obj.insert(
-                                                        "text".into(),
-                                                        Value::String((*part).to_string()),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if let Some(content) = resp_json
-                                    .get_mut("result")
-                                    .and_then(|r| r.get_mut("content"))
-                                    .and_then(|c| c.as_array_mut())
-                                {
-                                    if let Some(first_idx) = text_indices.first() {
-                                        if let Some(item) = content.get_mut(*first_idx) {
-                                            if let Some(obj) = item.as_object_mut() {
-                                                obj.insert(
-                                                    "text".into(),
-                                                    Value::String(redacted.clone()),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                resp_body = bytes::Bytes::from(
-                                    serde_json::to_vec(&resp_json).unwrap_or_default(),
-                                );
+                                // The redaction is already in `resp_body` (`mcp_answer::guard`).
                             }
                             guardrails::CheckOutcome::Warn { warnings } => {
                                 if warnings.iter().any(|w| w.check == "pii") {
@@ -3806,7 +3604,6 @@ async fn proxy_request(
                             }
                             guardrails::CheckOutcome::Pass => {}
                         }
-                    }
                 }
             }
 
@@ -3832,8 +3629,7 @@ async fn proxy_request(
                 && (200..300).contains(&status)
                 && !resp_body.is_empty()
                 && !response_content_type_is_event_stream(&resp_headers)
-            {
-                if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
+                && let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_body) {
                     // Tasks extension: audit marker
                     // when a tools/call returns a task handle instead of
                     // a synchronous result; tasks/get / tasks/cancel
@@ -3860,6 +3656,15 @@ async fn proxy_request(
                                 "MRTR requestState exceeds gateway ceiling — response rejected"
                             );
                             proxy_metrics::record_request("mcp", method.as_str(), 502, "mcp");
+                            Box::pin(complete_mcp_step(
+                                state,
+                                &mut dispatched,
+                                &server,
+                                called_tool(parsed_body.as_ref()),
+                                crate::services::run_history::Surface::Mcp,
+                                McpAnswer::Failed,
+                            ))
+                            .await;
                             let rpc_id = extract_rpc_id(&body_bytes);
                             return (
                                 StatusCode::BAD_GATEWAY,
@@ -3900,12 +3705,12 @@ async fn proxy_request(
                                 }
                             }
                             if !combined.is_empty() {
-                                match guardrails::check_output(
+                                match Box::pin(guardrails::check_output(
                                     &combined,
                                     &guardrail_configs,
                                     "mcp",
                                     &state.http_client,
-                                )
+                                ))
                                 .await
                                 {
                                     guardrails::CheckOutcome::Block(violation) => {
@@ -3918,6 +3723,15 @@ async fn proxy_request(
                                             "mcp",
                                             &violation.check,
                                         );
+                                        Box::pin(complete_mcp_step(
+                                            state,
+                                            &mut dispatched,
+                                            &server,
+                                            called_tool(parsed_body.as_ref()),
+                                            crate::services::run_history::Surface::Mcp,
+                                            McpAnswer::Failed,
+                                        ))
+                                        .await;
                                         let rpc_id = extract_rpc_id(&body_bytes);
                                         let rpc_body = guardrail_violation_body(
                                             &violation,
@@ -3966,7 +3780,22 @@ async fn proxy_request(
                         }
                     }
                 }
-            }
+
+            // The step's outcome, before its reply (after the output
+            // guardrails: a redacted result yields facts from the redacted
+            // text).
+            Box::pin(complete_mcp_step(
+                state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Body {
+                    relayed: &resp_body,
+                    result_frame: true,
+                },
+            ))
+            .await;
 
             // Background logging
             let mut log = proxy_logger::build_proxy_log(
@@ -3985,21 +3814,16 @@ async fn proxy_request(
 
             let ua = extract_user_agent(&headers);
             log.proxy_subtype = Some(resolve_proxy_subtype(&headers, is_mcp));
+            crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+            dispatched.record.apply_to_row(&mut log);
             log.user_agent = ua.clone();
             log.resource_group_id = target_group.as_ref().map(|g| g.id.clone());
             log.request_size_bytes = Some(body_bytes.len() as i32);
             log.response_size_bytes = Some(resp_body.len() as i32);
             log.request_headers = Some(proxy_logger::sanitize_headers(&headers));
-            let resp_hdr_str = {
-                let mut map = serde_json::Map::new();
-                for (k, v) in resp_headers.iter() {
-                    if let Ok(vs) = v.to_str() {
-                        map.insert(k.as_str().to_string(), serde_json::json!(vs));
-                    }
-                }
-                serde_json::to_string(&map).unwrap_or_default()
-            };
-            log.response_headers = Some(resp_hdr_str);
+            // Redacted as the request's are: an upstream's `Set-Cookie` is
+            // its session.
+            log.response_headers = Some(proxy_logger::sanitize_headers(&resp_headers));
 
             // Request/response body previews
             let req_preview = String::from_utf8_lossy(&body_bytes);
@@ -4010,8 +3834,8 @@ async fn proxy_request(
             // Extract MCP method, request ID, and capability name if JSON-RPC
             let mut log_mcp_method: Option<String> = None;
             let mut log_mcp_capability: Option<String> = None;
-            if is_mcp {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+            if is_mcp
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
                     log_mcp_method = parsed
                         .get("method")
                         .and_then(|v| v.as_str())
@@ -4031,7 +3855,6 @@ async fn proxy_request(
                         .map(String::from);
                     log.mcp_capability_name = log_mcp_capability.clone();
                 }
-            }
 
             // Detect a GET that came back without an
             // `text/event-stream` content type — i.e. the upstream
@@ -4063,7 +3886,7 @@ async fn proxy_request(
                 // replica even if the UPDATE fails.
                 let db = state.db.clone();
                 let server_id_for_update = server.id.clone();
-                tokio::spawn(async move {
+                crate::services::audit_admission::spawn_in_call(async move {
                     if let Err(e) =
                         sqlx::query("UPDATE mcp_servers SET wants_listener = false WHERE id = $1")
                             .bind(&server_id_for_update)
@@ -4105,6 +3928,7 @@ async fn proxy_request(
                         server_region_for_audit.as_deref(),
                     ),
                 }
+                UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
                 state
                     .background_writer
                     .write_proxy_log(state.db.clone(), log);
@@ -4143,6 +3967,7 @@ async fn proxy_request(
             if input_pii_detected {
                 proxy_logger::apply_pii_detected(&mut log);
             }
+            UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
@@ -4208,6 +4033,7 @@ async fn proxy_request(
                     duration,
                     Some(body_bytes.len() as i32),
                     Some(resp_body.len() as i32),
+                    price_columns.tool_cost_usd,
                 );
                 if let Some(ref g) = target_group {
                     usage::spawn_alert_evaluation(
@@ -4224,19 +4050,19 @@ async fn proxy_request(
             let axum_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = axum::response::Response::builder().status(axum_status);
 
-            // Forward response headers (strip encoding headers since we decompress upstream)
-            for (key, value) in resp_headers.iter() {
-                let key_str = key.as_str().to_lowercase();
-                if !matches!(
-                    key_str.as_str(),
-                    "transfer-encoding"
-                        | "connection"
-                        | "keep-alive"
-                        | "content-encoding"
-                        | "content-length"
-                ) {
-                    response = response.header(key.as_str(), value);
-                }
+            // The upstream's answer headers by allow-list: never a cookie or
+            // other state of the gateway's origin, a content type the route
+            // serves, `nosniff` and a sandboxing CSP.
+            let relayed = crate::services::proxy_headers::relay_response_headers(
+                if is_mcp {
+                    crate::services::proxy_headers::Surface::Mcp
+                } else {
+                    crate::services::proxy_headers::Surface::HttpApi
+                },
+                &resp_headers,
+            );
+            if let Some(h) = response.headers_mut() {
+                h.extend(relayed);
             }
 
             response =
@@ -4269,6 +4095,18 @@ async fn proxy_request(
                 server_id,
                 &e.to_string(),
             );
+            let price_columns = call_charge
+                .answered(crate::services::tool_pricing::Answer::Error)
+                .await;
+            Box::pin(complete_mcp_step(
+                state,
+                &mut dispatched,
+                &server,
+                called_tool(parsed_body.as_ref()),
+                crate::services::run_history::Surface::Mcp,
+                McpAnswer::Failed,
+            ))
+            .await;
 
             let mut log = proxy_logger::build_proxy_log(
                 "mcp",
@@ -4288,6 +4126,8 @@ async fn proxy_request(
             log.request_size_bytes = Some(body_bytes.len() as i32);
             let req_preview = String::from_utf8_lossy(&body_bytes);
             log.request_body_preview = Some(body_preview(&req_preview));
+            crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+            dispatched.record.apply_to_row(&mut log);
             proxy_logger::apply_call_chain(
                 &mut log,
                 &call_chain,
@@ -4302,6 +4142,7 @@ async fn proxy_request(
                     server_region_for_audit.as_deref(),
                 ),
             }
+            UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
@@ -4319,6 +4160,22 @@ async fn proxy_request(
             }
         }
     }
+    })
+    .await
+    }
+    .await;
+    crate::services::run_policy::stamp_warning(
+        response.headers_mut(),
+        run_policy_warning.as_deref(),
+    );
+    Box::pin(crate::services::run_identity::stamp(
+        &state,
+        response.headers_mut(),
+        &run,
+        acting_group_id.as_deref(),
+    ))
+    .await;
+    response
 }
 
 /// Handle a request to a system-managed virtual MCP server.
@@ -4340,9 +4197,11 @@ async fn handle_system_server(
     correlation_id: &str,
     enforcement: &crate::models::proxy::UsageEnforcementResult,
     start: Instant,
-    call_chain: &CallChain,
-    current_task_id_str: &str,
-    trace_continuity: TraceContinuity,
+    // The run the route resolved: every row of the system tool lands on it.
+    // A `skills__run_script` retry that carries its approval tokens in the
+    // tool's argument joins the held call's run here, as a retry carrying
+    // them in headers does at resolution.
+    run_resolved: &mut crate::services::run_identity::RunResolution,
     trace_root_kind: Option<&'static str>,
     residency_decision: &Option<crate::services::residency::ResidencyDecision>,
     server_region_for_audit: &Option<String>,
@@ -4354,6 +4213,12 @@ async fn handle_system_server(
     mcp_limit_sources: &crate::services::mcp_limits::McpLimitSources,
     exec_limits: &crate::services::mcp_limits::McpExecLimits,
 ) -> Response {
+    // The tool call's declared price (Brutor's own tools are free),
+    // admitted with its run step and recorded on its row.
+    let mut sys_charge = crate::services::run_controls::StepCharge::none();
+    // The dispatched tool's event and record (the action gate's): the
+    // record goes on its row, the event is completed with its outcome.
+    let mut sys_dispatched = crate::services::action_gate::Dispatched::default();
     // The request body, under the same ceiling as external proxying.
     let body_limit = exec_limits.request_body_limit();
     let body_bytes = match axum::body::to_bytes(body, body_limit).await {
@@ -4361,6 +4226,8 @@ async fn handle_system_server(
         Err(_) => {
             return refuse_request_payload(
                 McpRowCtx {
+                    record: None,
+                    price: Default::default(),
                     state,
                     auth_ctx,
                     headers,
@@ -4370,9 +4237,9 @@ async fn handle_system_server(
                     group_id: target_group.map(|g| g.id.clone()),
                     correlation_id,
                     start,
-                    call_chain,
-                    current_task_id_str,
-                    trace_continuity,
+                    call_chain: &run_resolved.chain,
+                    current_task_id_str: &run_resolved.current_task_id.to_string(),
+                    trace_continuity: run_resolved.trace_continuity,
                     trace_root_kind,
                 },
                 body_limit,
@@ -4396,12 +4263,53 @@ async fn handle_system_server(
             crate::services::jsonrpc_body::RpcBody::Unreadable(reason) => {
                 return unreadable_refused(reason);
             }
+            crate::services::jsonrpc_body::RpcBody::Invalid(reason) => {
+                return invalid_refused(reason);
+            }
             crate::services::jsonrpc_body::RpcBody::Other(value) => (body_bytes, value),
         };
+
+    // The request's approvals: its `X-Approval-Token` headers and, for
+    // `skills__run_script`, the tool's `approval_token` argument. One object,
+    // read once, for the run a retry joins, the tool's gate here and the
+    // skill's gates behind it (`agent_approval::RequestApprovals`).
+    let run_script_arguments = parsed_rpc
+        .as_ref()
+        .filter(|p| p.get("method").and_then(|m| m.as_str()) == Some("tools/call"))
+        .and_then(|p| p.get("params"))
+        .filter(|p| {
+            p.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(system_server::is_run_script)
+        })
+        .and_then(|p| p.get("arguments"));
+    let argument_tokens = run_script_arguments.and_then(system_server::run_script_tokens);
+    let approvals = std::sync::Arc::new(
+        agent_approval::RequestApprovals::from_headers(headers).with(argument_tokens),
+    );
+    // A retry of a held `skills__run_script` that carries its tokens in the
+    // tool's argument and names no run joins the held call's run (one that
+    // carries them in headers joined it at resolution).
+    if argument_tokens.is_some() {
+        Box::pin(crate::services::run_identity::resume_held_run_with(
+            state,
+            auth_ctx,
+            tenant_id,
+            approvals.tokens(),
+            run_resolved,
+        ))
+        .await;
+    }
+    let run: &crate::services::run_identity::RunResolution = run_resolved;
+    let call_chain = &run.chain;
+    let current_task_id_str = &run.current_task_id.to_string();
+    let trace_continuity = run.trace_continuity;
     let rpc_id: Option<Value> = parsed_rpc.as_ref().and_then(|v| v.get("id").cloned());
 
     // Guardrails — check MCP input (same as external path)
-    let guardrail_configs = match state
+    // Boxed: this stage's temporaries live in its own frame.
+    let guardrail_configs = match Box::pin(async {
+    std::ops::ControlFlow::Continue(match state
         .guardrails_cache
         .get_configs(
             tenant_id,
@@ -4415,8 +4323,10 @@ async fn handle_system_server(
         // Fail closed — see `configs_unavailable`.
         Err(e) => {
             tracing::error!(error = %e, "guardrail configs unavailable; refusing the system-server call");
-            return refuse_unchecked_mcp(
+            return std::ops::ControlFlow::Break(refuse_unchecked_mcp(
                 McpRowCtx {
+                    record: None,
+                    price: Default::default(),
                     state,
                     auth_ctx,
                     headers,
@@ -4432,8 +4342,14 @@ async fn handle_system_server(
                     trace_root_kind,
                 },
                 "guardrails_unavailable: refusing to proxy a call we cannot check",
-            );
+            ));
         }
+    })
+    })
+    .await
+    {
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(v) => v,
     };
 
     // PII detected on a PASSED
@@ -4444,6 +4360,11 @@ async fn handle_system_server(
     // tool has run.
     let mut slot_hold: Option<crate::services::cache::usage_state::HoldGuard> = None;
 
+    // Boxed: this stage's temporaries live in its own frame. Its value: the
+    // call with the input guardrails' redaction written into its `params`,
+    // when one redacted it.
+    let redacted_rpc: Option<Value> = match Box::pin(async {
+    let mut redacted: Option<Value> = None;
     if !guardrail_configs.is_empty() && !body_bytes.is_empty() {
         let input_text = parsed_rpc
             .as_ref()
@@ -4459,14 +4380,41 @@ async fn handle_system_server(
             .unwrap_or_default();
 
         if !input_text.is_empty() {
-            match guardrails::check_input(
+            let outcome = Box::pin(guardrails::check_input(
                 &input_text,
                 &guardrail_configs,
                 "mcp",
                 &state.http_client,
-            )
-            .await
-            {
+            ))
+            .await;
+            // The scanned text is `params` (a string, or its JSON text), so a
+            // redaction is written back as the redacted string, or as the
+            // redacted JSON text read back as one JSON value. One that does
+            // not read back (a redacted number is no longer JSON) is refused
+            // as a block: the original is never dispatched in its place.
+            let outcome = match outcome {
+                guardrails::CheckOutcome::Redacted { content, warnings } => {
+                    let params = parsed_rpc.as_ref().and_then(|p| p.get("params"));
+                    let written = match params {
+                        Some(Value::String(_)) => Some(Value::String(content.clone())),
+                        Some(_) => serde_json::from_str::<Value>(&content).ok(),
+                        None => None,
+                    };
+                    match (written, parsed_rpc.as_ref()) {
+                        (Some(written), Some(rpc)) => {
+                            let mut rpc = rpc.clone();
+                            rpc["params"] = written;
+                            redacted = Some(rpc);
+                            guardrails::CheckOutcome::Redacted { content, warnings }
+                        }
+                        _ => guardrails::CheckOutcome::Block(guardrails::write_back::unwritable(
+                            &warnings, "mcp",
+                        )),
+                    }
+                }
+                other => other,
+            };
+            match outcome {
                 guardrails::CheckOutcome::Block(violation) => {
                     let duration = start.elapsed().as_secs_f64() * 1000.0;
                     tracing::warn!(
@@ -4506,7 +4454,7 @@ async fn handle_system_server(
                     let sys_target_url = build_target_url(server, path);
                     let mut log = proxy_logger::build_proxy_log(
                         "mcp",
-                        &auth_ctx,
+                        auth_ctx,
                         "POST",
                         "mcp-system-server",
                         Some(&sys_target_url),
@@ -4518,9 +4466,9 @@ async fn handle_system_server(
                             "Guardrail violation ({}): {}",
                             violation.check, violation.message
                         )),
-                        &correlation_id,
+                        correlation_id,
                     );
-                    log.user_agent = extract_user_agent(&headers);
+                    log.user_agent = extract_user_agent(headers);
                     log.resource_group_id = target_group.map(|g| g.id.clone());
                     let req_preview = String::from_utf8_lossy(&body_bytes);
                     log.request_body_preview = Some(proxy_logger::body_preview(&req_preview));
@@ -4539,8 +4487,8 @@ async fn handle_system_server(
                     }
                     proxy_logger::apply_call_chain(
                         &mut log,
-                        &call_chain,
-                        &current_task_id_str,
+                        call_chain,
+                        current_task_id_str,
                         trace_continuity,
                         trace_root_kind,
                     );
@@ -4561,7 +4509,7 @@ async fn handle_system_server(
                         .background_writer
                         .write_proxy_log(state.db.clone(), log);
 
-                    return (StatusCode::FORBIDDEN, Json(rpc_body)).into_response();
+                    return std::ops::ControlFlow::Break((StatusCode::FORBIDDEN, Json(rpc_body)).into_response());
                 }
                 guardrails::CheckOutcome::Redacted {
                     content: _,
@@ -4579,6 +4527,26 @@ async fn handle_system_server(
             }
         }
     }
+    std::ops::ControlFlow::Continue(redacted)
+    })
+    .await
+    {
+        std::ops::ControlFlow::Break(early) => return early,
+        std::ops::ControlFlow::Continue(redacted) => redacted,
+    };
+    // Every later stage (rate limits, argument policy, approval hold, the
+    // system server itself) reads the call as the input guardrails left it.
+    let parsed_rpc = redacted_rpc.or(parsed_rpc);
+    let run_script_arguments = parsed_rpc
+        .as_ref()
+        .filter(|p| p.get("method").and_then(|m| m.as_str()) == Some("tools/call"))
+        .and_then(|p| p.get("params"))
+        .filter(|p| {
+            p.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(system_server::is_run_script)
+        })
+        .and_then(|p| p.get("arguments"));
 
     // Operator governance of the system server's TOOLS (the four
     // `skills__*` verbs, the `search__*` tools, …). The normal MCP per-tool
@@ -4590,24 +4558,12 @@ async fn handle_system_server(
     // Skill-level governance (per-skill guardrails/quota/approval) still runs
     // inside the L3 handlers; this is the additional verb-level layer.
     //
-    // The request's approvals: its `X-Approval-Token` headers and, for
-    // `skills__run_script`, the tool's `approval_token` argument. One object
-    // for the tool's gate here and the skill's gates behind it
-    // (`agent_approval::RequestApprovals`).
-    let run_script_arguments = parsed_rpc
-        .as_ref()
-        .filter(|p| p.get("method").and_then(|m| m.as_str()) == Some("tools/call"))
-        .and_then(|p| p.get("params"))
-        .filter(|p| {
-            p.get("name")
-                .and_then(|n| n.as_str())
-                .is_some_and(system_server::is_run_script)
-        })
-        .and_then(|p| p.get("arguments"));
-    let approvals = std::sync::Arc::new(
-        agent_approval::RequestApprovals::from_headers(headers)
-            .with(run_script_arguments.and_then(system_server::run_script_tokens)),
-    );
+    // The call as a policy attachment transformed it, when one did.
+    let mut forwarded_rpc: Option<Value> = None;
+    // The tool call the policy attachments judge the result of.
+    let mut attachment_scope: Option<crate::services::policy_attachments::StepScope> = None;
+    // Boxed: this stage's temporaries live in its own frame.
+    if let std::ops::ControlFlow::Break(early) = Box::pin(async {
     {
         let inner_method = parsed_rpc
             .as_ref()
@@ -4621,175 +4577,6 @@ async fn handle_system_server(
                 .and_then(|n| n.as_str())
                 .map(String::from);
 
-            // Run-scoped controls — the run budget and an operator's abort
-            // — for EVERY tool of EVERY system server, before the rate
-            // limits, the argument policy and anything a tool does.
-            // Only `skills__run_script`
-            // reached them (inside `execute_skill`); the other skill tools
-            // and the whole Web Search server never did, so an aborted or
-            // over-budget run went on loading skills and searching. Before
-            // the argument policy, as on the proxy path: a stopped run must
-            // not even queue an approval. One verdict, one shape — the same
-            // refusal the proxy path answers for an external server.
-            //
-            // The tool call is one action of the run, whatever the tool
-            // does (a script it runs is part of it). Its unit is held with
-            // the request's other holds: kept when the tool is run, given
-            // back if a later gate refuses or holds the call.
-            let starter = crate::services::run_controls::run_starter(
-                auth_ctx,
-                trace_continuity == TraceContinuity::Verified,
-            );
-            let step = crate::services::run_controls::check(
-                state,
-                crate::services::run_controls::Step {
-                    tenant_id,
-                    group_id: target_group.map(|g| g.id.as_str()),
-                    run_id: &call_chain.root_task_id.to_string(),
-                    depth: call_chain.depth,
-                    kind: crate::services::run_controls::StepKind::Action,
-                    starter: starter.as_deref(),
-                },
-            )
-            .await;
-            let refusal = match step {
-                Ok(admitted) => {
-                    mcp_holds.extend(admitted.into_hold());
-                    None
-                }
-                Err(refusal) => Some(refusal),
-            };
-            if let Some(refusal) = refusal {
-                let duration = start.elapsed().as_secs_f64() * 1000.0;
-                let sys_target_url = build_target_url(server, path);
-                let mut log = proxy_logger::build_proxy_log(
-                    "mcp",
-                    auth_ctx,
-                    method.as_str(),
-                    "mcp-system-server",
-                    Some(&sys_target_url),
-                    Some(server_id),
-                    refusal.status().as_u16(),
-                    duration,
-                    false,
-                    Some(refusal.message()),
-                    correlation_id,
-                );
-                log.user_agent = extract_user_agent(headers);
-                log.resource_group_id = target_group.map(|g| g.id.clone());
-                log.mcp_method = Some("tools/call".to_string());
-                log.mcp_capability_name = inner_tool.clone();
-                // A run refusal is `denied`, not a failed
-                // call.
-                log.proxy_subtype = Some(refusal.subtype().to_string());
-                proxy_logger::apply_call_chain(
-                    &mut log,
-                    call_chain,
-                    current_task_id_str,
-                    trace_continuity,
-                    trace_root_kind,
-                );
-                state
-                    .background_writer
-                    .write_proxy_log(state.db.clone(), log);
-                // One run too many for the credential is a rate refusal,
-                // answered as this branch answers a tool's rate limit.
-                return match refusal.rate_block() {
-                    Some(block) => (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        Json(system_tool_rate_limit_body(block, rpc_id.as_ref())),
-                    )
-                        .into_response(),
-                    None => error_response(refusal.status(), refusal.message()),
-                };
-            }
-
-            // The run's data scope, as on the proxy path.
-            // A system server's tools are MCP tools like any other:
-            // a rule (or an `unscoped_tools` entry) that names `search__web`
-            // or `skills__load` is judged here, under the tool's MCP name.
-            // This branch left the route before the gate, so only a script
-            // run was judged (in `execute_skill`, under the skill's name).
-            let root_task_id = call_chain.root_task_id.to_string();
-            let scope_tenant = target_group.map_or(tenant_id, |g| g.tenant_id.as_str());
-            let conflicts = crate::services::data_scope::capture(
-                &state.db,
-                scope_tenant,
-                &root_task_id,
-                headers
-                    .get(crate::services::data_scope::SCOPE_HEADER)
-                    .and_then(|v| v.to_str().ok()),
-            )
-            .await;
-            if let (Some(tool), Some(group)) = (inner_tool.as_deref(), target_group) {
-                let arguments = parsed_rpc
-                    .as_ref()
-                    .and_then(|p| p.get("params"))
-                    .and_then(|p| p.get("arguments"))
-                    .unwrap_or(&Value::Null);
-                let refusal = crate::services::data_scope::gate(
-                    &state.db,
-                    crate::services::data_scope::Call {
-                        tenant_id: &group.tenant_id,
-                        ai_system_id: &group.id,
-                        tool,
-                        arguments: &[arguments],
-                        root_task_id: &root_task_id,
-                        conflicts: &conflicts,
-                        auth_ctx,
-                        correlation_id,
-                    },
-                )
-                .await;
-                if let Some(crate::services::data_scope::Refusal { message, detail }) = refusal {
-                    proxy_metrics::record_request("mcp", "POST", 403, "n/a");
-                    let rpc_body = json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id.clone().unwrap_or(json!(null)),
-                        "error": {
-                            "code": JSONRPC_GUARDRAIL_BLOCKED,
-                            "message": message,
-                            "data": { "data_scope": detail }
-                        }
-                    });
-                    let body_str = serde_json::to_string(&rpc_body).unwrap_or_default();
-                    let sys_target_url = build_target_url(server, path);
-                    let mut log = proxy_logger::build_proxy_log(
-                        "mcp",
-                        auth_ctx,
-                        "POST",
-                        "mcp-system-server",
-                        Some(&sys_target_url),
-                        Some(server_id),
-                        403,
-                        start.elapsed().as_secs_f64() * 1000.0,
-                        false,
-                        Some(&message),
-                        correlation_id,
-                    );
-                    log.user_agent = extract_user_agent(headers);
-                    log.resource_group_id = Some(group.id.clone());
-                    log.mcp_method = Some("tools/call".to_string());
-                    log.mcp_capability_name = Some(tool.to_string());
-                    log.request_body_preview = Some(proxy_logger::body_preview(
-                        &String::from_utf8_lossy(&body_bytes),
-                    ));
-                    log.response_body_preview = Some(proxy_logger::body_preview(&body_str));
-                    proxy_logger::apply_policy_deny(&mut log);
-                    proxy_logger::apply_call_chain(
-                        &mut log,
-                        call_chain,
-                        current_task_id_str,
-                        trace_continuity,
-                        trace_root_kind,
-                    );
-                    state
-                        .background_writer
-                        .write_proxy_log(state.db.clone(), log);
-                    return (StatusCode::FORBIDDEN, Json(rpc_body)).into_response();
-                }
-            }
-
             let inner_args = parsed_rpc
                 .as_ref()
                 .and_then(|p| p.get("params"))
@@ -4797,12 +4584,12 @@ async fn handle_system_server(
                 .cloned()
                 .unwrap_or(Value::Null);
 
+            // The per-tool rate limits (token bucket / fixed-window quota /
+            // cooldown) and the concurrency allowances, same as the external
+            // path, under a hold: before the gate, as on the proxy path.
             if let (Some(tool), Some(group)) = (inner_tool.as_deref(), target_group) {
-                // Per-tool rate limits (token bucket / fixed-window quota /
-                // cooldown) and the concurrency allowances, same as the
-                // external path, under a hold.
                 let mut rate_hold = crate::services::limits::PendingHold::of(
-                    crate::services::limits::HoldId::new(&tenant_id, "mcp-rate"),
+                    crate::services::limits::HoldId::new(tenant_id, "mcp-rate"),
                 );
                 let slots = exec_limits.slot_dims(
                     &group.tenant_id,
@@ -4811,7 +4598,7 @@ async fn handle_system_server(
                     &crate::services::mcp_limits::principal_key(auth_ctx),
                 );
                 let carries_slots = !slots.is_empty();
-                let block = usage::admit_mcp_rate_limits(
+                let block = Box::pin(usage::admit_mcp_rate_limits(
                     &state.usage_state,
                     group,
                     server_id,
@@ -4819,7 +4606,7 @@ async fn handle_system_server(
                     mcp_limit_sources,
                     slots,
                     Some(&mut rate_hold),
-                )
+                ))
                 .await;
                 let held = rate_hold.held().map(|h| state.usage_state.adopt_hold(h));
                 if carries_slots {
@@ -4835,24 +4622,25 @@ async fn handle_system_server(
                         scope = block.scope,
                         "System-server tool rate limit exceeded — 429 returned"
                     );
-                    proxy_metrics::record_request("mcp", "POST", 429, "n/a");
+                    let status = crate::services::limits::refusal_status(Some(block.limit_type));
+                    proxy_metrics::record_request("mcp", "POST", status.as_u16(), "n/a");
                     let rpc_body = system_tool_rate_limit_body(&block, rpc_id.as_ref());
                     let body_str = serde_json::to_string(&rpc_body).unwrap_or_default();
                     let sys_target_url = build_target_url(server, path);
                     let mut log = proxy_logger::build_proxy_log(
                         "mcp",
-                        &auth_ctx,
+                        auth_ctx,
                         "POST",
                         "mcp-system-server",
                         Some(&sys_target_url),
                         Some(server_id),
-                        429,
+                        status.as_u16(),
                         duration,
                         false,
                         Some(&block.message),
-                        &correlation_id,
+                        correlation_id,
                     );
-                    log.user_agent = extract_user_agent(&headers);
+                    log.user_agent = extract_user_agent(headers);
                     log.resource_group_id = Some(group.id.clone());
                     log.proxy_subtype = Some(format!("rate_limit_{}", block.scope));
                     log.mcp_method = Some("tools/call".to_string());
@@ -4860,254 +4648,578 @@ async fn handle_system_server(
                     log.response_body_preview = Some(proxy_logger::body_preview(&body_str));
                     proxy_logger::apply_call_chain(
                         &mut log,
-                        &call_chain,
-                        &current_task_id_str,
+                        call_chain,
+                        current_task_id_str,
                         trace_continuity,
                         trace_root_kind,
                     );
                     state
                         .background_writer
                         .write_proxy_log(state.db.clone(), log);
-                    return (StatusCode::TOO_MANY_REQUESTS, Json(rpc_body)).into_response();
+                    return std::ops::ControlFlow::Break((status, Json(rpc_body)).into_response());
                 }
+            }
 
-                // McpInput argument policy (SQL/URL/shell analyzers) on the args.
-                if let Some(v) = crate::services::argument_policy::enforce(
-                    &state.argument_policy_cache,
+            // The action gate (`services::action_gate`): the run step, the
+            // argument policy and the data scope, in the order every surface
+            // takes, for EVERY tool of EVERY system server, keyed on the
+            // inner tool name (`params.name`) as on the proxy path. Skill-level
+            // governance (per-skill guardrails, quota, approval) still runs in
+            // the skill's own gates behind `skills__run_script`; this is the
+            // verb-level layer.
+            //
+            // The tool call is one action of the run, whatever the tool does
+            // (a script it runs is part of it). Its unit is held with the
+            // request's other holds: kept when the tool is run, given back if a
+            // later step refuses or holds the call.
+            {
+                use crate::services::action_gate::{
+                    self, Access, ApprovalRefusal, ArgumentAsk, GateInput, GateOutcome,
+                    GateRefusal, GateSurface, GrantAsk, GrantRefusal, HoldSpec, Judged, Pass,
+                    ScopeAsk,
+                };
+                let scope = run.run_scope(None);
+                let tool_name = inner_tool.as_deref().unwrap_or_default();
+                let action = crate::services::run_budget::canonical_action(
+                    crate::services::run_budget::BookingSurface::System,
+                    tool_name,
+                    None,
+                );
+                // The run's data scope declaration, captured on every call.
+                let scope_tenant = target_group.map_or(tenant_id, |g| g.tenant_id.as_str());
+                let conflicts = Box::pin(crate::services::data_scope::capture(
                     &state.db,
-                    &group.tenant_id,
-                    &group.id,
-                    crate::services::argument_policy::policy::Surface::McpInput,
-                    tool,
-                    &inner_args,
-                )
-                .await
-                {
-                    use crate::services::argument_policy::policy::Severity;
-                    // What stops the call, if anything does: the response,
-                    // the bytes of it the audit row previews, the row's
-                    // error text and subtype, and whether it is a policy
-                    // denial.
-                    let stopped: Option<(Response, String, String, Option<&'static str>, bool)> =
-                        match v.severity {
-                            Severity::Warn => {
-                                tracing::warn!(
-                                    server_id, tool, policy = %v.policy_name, rule = %v.rule,
-                                    "System-server tool argument policy warn (logged, not blocked)"
-                                );
-                                None
-                            }
-                            Severity::Deny => {
-                                tracing::warn!(
-                                    server_id, tool, policy = %v.policy_name, rule = %v.rule,
-                                    "System-server tool argument policy deny — 403 returned"
-                                );
-                                proxy_metrics::record_request("mcp", "POST", 403, "n/a");
-                                let rpc_body = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": rpc_id.clone().unwrap_or(json!(null)),
-                                    "error": {
-                                        "code": JSONRPC_GUARDRAIL_BLOCKED,
-                                        "message": v.message,
-                                        "data": {"argument_policy": {
-                                            "policy": v.policy_name,
-                                            "tool": v.tool,
-                                            "argument": v.argument_key,
-                                            "analyzer": v.analyzer,
-                                            "rule": v.rule,
-                                            "facts": v.facts,
-                                        }}
-                                    }
-                                });
-                                let preview = serde_json::to_string(&rpc_body).unwrap_or_default();
-                                Some((
-                                    (StatusCode::FORBIDDEN, Json(rpc_body)).into_response(),
-                                    preview,
-                                    format!(
-                                        "Argument policy ({}/{}): {}",
-                                        v.policy_name, v.rule, v.message
-                                    ),
-                                    None,
-                                    true,
-                                ))
-                            }
-                            // The band asks for a
-                            // person. This arm did not exist: only `Deny` was
-                            // acted on, so a rule that should hold the call
-                            // let the tool run, with no log line. Same shared
-                            // lifecycle as the MCP proxy: a valid one-time
-                            // token (bound to these arguments) proceeds,
-                            // otherwise the call is held and the envelope
-                            // tells the caller where to poll.
-                            Severity::ApprovalRequired => {
-                                tracing::info!(
-                                    server_id, tool, policy = %v.policy_name, rule = %v.rule,
-                                    field = ?v.field, observed = ?v.observed,
-                                    threshold = ?v.threshold,
-                                    "System-server tool argument policy requires approval"
-                                );
-                                // What the call asks to do: its arguments
-                                // (a script run's without its token
-                                // argument). A script run passes the
-                                // skill's own gates after this one; they
-                                // are named here so both holds are raised
-                                // in one answer.
-                                let content = parsed_rpc
-                                    .as_ref()
-                                    .and_then(|p| p.get("params"))
-                                    .and_then(|p| p.get("arguments"))
-                                    .map(|a| match run_script_arguments {
-                                        Some(_) => system_server::run_script_content(a),
-                                        None => std::borrow::Cow::Borrowed(a),
-                                    });
-                                let skill_caller = system_server::with_tenant(auth_ctx, server);
-                                let skill_run = RunScope::from_chain(
-                                    call_chain,
-                                    current_task_id_str,
-                                    trace_root_kind,
-                                );
-                                let skill_request = run_script_arguments.map(|a| {
-                                    system_server::run_script_request(a, correlation_id, &approvals)
-                                });
-                                let skill_gates = skill_request.as_ref().map(|request| {
-                                    crate::services::skill_orchestrator::SkillGates {
-                                        state,
-                                        auth: &skill_caller,
-                                        request,
-                                        correlation_id,
-                                        run: &skill_run,
-                                    }
-                                });
-                                let ctx = agent_approval::ApprovalContext {
-                                    db: &state.db,
-                                    tenant_id,
-                                    surface: "mcp",
-                                    scope_ref: &server.name,
-                                    capability_type: "tool",
-                                    capability_name: tool,
-                                    auth_ctx,
-                                    groups: std::slice::from_ref(group),
-                                    // The policy states no window: the hold
-                                    // takes the group / tenant / platform
-                                    // default (`approval_window`).
-                                    policy_window_seconds: None,
-                                    call_arguments: content.as_deref(),
-                                    binding: None,
-                                    run: Some(RunScope::from_chain(
-                                        call_chain,
-                                        current_task_id_str,
-                                        trace_root_kind,
-                                    )),
-                                    extra_metadata: Some(v.approval_metadata()),
-                                    run_clock: Some(&state.usage_state),
-                                    approvals: &approvals,
-                                    downstream: skill_gates
-                                        .as_ref()
-                                        .map(|g| g as &dyn agent_approval::Downstream),
-                                };
-                                match agent_approval::require_or_enqueue(&ctx).await {
-                                    agent_approval::ApprovalOutcome::Proceed => None,
-                                    agent_approval::ApprovalOutcome::Envelope(st, envelope) => {
-                                        let preview =
-                                            serde_json::to_string(&envelope).unwrap_or_default();
-                                        Some((
-                                            (st, Json(envelope)).into_response(),
-                                            preview,
-                                            "approval_required".to_string(),
-                                            Some(constants::proxy_subtype::APPROVAL_REQUIRED),
-                                            false,
-                                        ))
-                                    }
-                                    agent_approval::ApprovalOutcome::Denied(msg) => {
-                                        let msg = format!("Approval token invalid: {msg}");
-                                        Some((
-                                            error_response(StatusCode::FORBIDDEN, &msg),
-                                            msg.clone(),
-                                            msg,
-                                            Some(constants::proxy_subtype::APPROVAL_TOKEN_INVALID),
-                                            false,
-                                        ))
-                                    }
-                                    agent_approval::ApprovalOutcome::Failed(e) => {
-                                        tracing::error!(
-                                            error = %e,
-                                            "Failed to create approval request"
-                                        );
-                                        Some((
-                                            error_response(
-                                                StatusCode::INTERNAL_SERVER_ERROR,
-                                                "Failed to create approval request",
-                                            ),
-                                            String::new(),
-                                            e,
-                                            Some(constants::proxy_subtype::ENGINE_FAILURE),
-                                            false,
-                                        ))
-                                    }
-                                    // The skill the script run reaches
-                                    // would refuse it: refused here, with
-                                    // nothing held and no token redeemed.
-                                    agent_approval::ApprovalOutcome::Refused(r) => Some((
-                                        match &r.body {
-                                            Some(body) => {
-                                                (r.status, Json(body.clone())).into_response()
-                                            }
-                                            None => error_response(r.status, &r.message),
-                                        },
-                                        r.message.clone(),
-                                        r.message,
-                                        r.subtype,
-                                        r.argument_policy_denied,
-                                    )),
-                                }
-                            }
-                        };
-                    if let Some((response, preview, error, subtype, policy_deny)) = stopped {
-                        let duration = start.elapsed().as_secs_f64() * 1000.0;
-                        let sys_target_url = build_target_url(server, path);
-                        let mut log = proxy_logger::build_proxy_log(
-                            "mcp",
-                            &auth_ctx,
-                            "POST",
-                            "mcp-system-server",
-                            Some(&sys_target_url),
-                            Some(server_id),
-                            response.status().as_u16(),
-                            duration,
-                            false,
-                            Some(&error),
-                            &correlation_id,
-                        );
-                        log.user_agent = extract_user_agent(&headers);
-                        log.resource_group_id = Some(group.id.clone());
-                        log.proxy_subtype = subtype.map(str::to_owned);
-                        log.mcp_method = Some("tools/call".to_string());
-                        log.mcp_capability_name = Some(tool.to_string());
-                        log.request_body_preview = Some(proxy_logger::body_preview(
-                            &String::from_utf8_lossy(&body_bytes),
-                        ));
-                        if !preview.is_empty() {
-                            log.response_body_preview = Some(proxy_logger::body_preview(&preview));
-                        }
-                        if policy_deny {
-                            proxy_logger::apply_policy_deny(&mut log);
-                        }
-                        proxy_logger::apply_call_chain(
-                            &mut log,
-                            &call_chain,
-                            &current_task_id_str,
-                            trace_continuity,
-                            trace_root_kind,
-                        );
-                        state
-                            .background_writer
-                            .write_proxy_log(state.db.clone(), log);
-                        return response;
+                    scope_tenant,
+                    &call_chain.root_task_id.to_string(),
+                    headers
+                        .get(crate::services::data_scope::SCOPE_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                ))
+                .await;
+                let scope_arguments = [&inner_args];
+                // What the call asks to do: its arguments (a script run's
+                // without its token argument). A script run passes the skill's
+                // own gates after this one; they are named here so a hold of
+                // both is raised in one answer.
+                let content = parsed_rpc
+                    .as_ref()
+                    .and_then(|p| p.get("params"))
+                    .and_then(|p| p.get("arguments"))
+                    .map(|a| match run_script_arguments {
+                        Some(_) => system_server::run_script_content(a),
+                        None => std::borrow::Cow::Borrowed(a),
+                    });
+                let skill_caller = system_server::with_tenant(auth_ctx, server);
+                let skill_run = run.run_scope(trace_root_kind);
+                let skill_request = run_script_arguments
+                    .map(|a| system_server::run_script_request(a, correlation_id, &approvals));
+                let skill_gates = skill_request.as_ref().map(|request| {
+                    crate::services::skill_orchestrator::SkillGates {
+                        state,
+                        auth: &skill_caller,
+                        request,
+                        correlation_id,
+                        run: &skill_run,
                     }
+                });
+                let governed = inner_tool.as_deref().zip(target_group);
+                // The data scope knows a system tool as any MCP tool, by its
+                // server and its name.
+                let data_scope_name = inner_tool
+                    .as_deref()
+                    .map(|tool| crate::services::data_scope::mcp_name(&server.id, tool));
+                // A system tool is an MCP tool: its risk is the one its seeded
+                // definition declares (the server's stored capabilities, as on
+                // the proxy path), and an agent calls it only under an
+                // `mcp_tool` grant whose target matches its name. A call that
+                // names no tool is asked for the empty name, which no grant
+                // serves.
+                let tool_risk = crate::services::mcp_listing::capability_risk(
+                    &state.db,
+                    tenant_id,
+                    &server.id,
+                    server.capabilities.as_ref(),
+                    "tool",
+                    tool_name,
+                )
+                .await;
+                // The skill activation the call presents: a skill verb's
+                // `activation` argument, `_meta`, or the header.
+                let presented = crate::services::skill_activation::presented(
+                    Some(&inner_args),
+                    parsed_rpc
+                        .as_ref()
+                        .and_then(|p| p.get("params"))
+                        .and_then(|p| p.get("_meta")),
+                    Some(headers),
+                );
+                let outcome = match Judged::of(auth_ctx) {
+                    Err(e) => GateOutcome::not_judged(e),
+                    Ok(auth) => {
+                        Box::pin(action_gate::decide(GateInput {
+                            state,
+                            auth,
+                            activation: &presented,
+                            run: Some(&scope),
+                            step: Some(crate::services::run_controls::StepKind::Action),
+                            tenant_id,
+                            group_id: target_group.map(|g| g.id.as_str()),
+                            surface: GateSurface::System,
+                            // Brutor's own tools are declared free by the platform.
+                            price: crate::services::tool_pricing::StepPrice::Priced {
+                                kind: crate::services::tool_pricing::PriceKind::Tool,
+                                price: crate::services::tool_pricing::Price::FREE,
+                                item: inner_tool.as_deref().unwrap_or_default(),
+                            },
+                            action: &action,
+                            action_name: &action,
+                            // Judged by the data scope under the tool's
+                            // server-qualified MCP name, as on the proxy path.
+                            data_scope_name: data_scope_name.as_deref(),
+                            policy_args: Some(&inner_args),
+                            delegates: false,
+                            call_kind: crate::services::autonomy::classify(
+                                crate::services::mcp_listing::MCP_ACTION,
+                                tool_risk.classes(),
+                            ),
+                            // The agent's `mcp_tool` grants (default deny), or
+                            // the autonomy of the AI System a caller that is no
+                            // agent calls in. A system server has no capability
+                            // filter of its own; what runs behind a tool (a
+                            // skill) also passes its own gates.
+                            grant: Some(GrantAsk {
+                                action_type: crate::services::mcp_listing::MCP_ACTION,
+                                target: tool_name,
+                                server_id: Some(&server.id),
+                                tool_risk: &tool_risk,
+                                autonomy_group: crate::services::mcp_listing::autonomy_group(
+                                    auth_ctx,
+                                    target_group,
+                                ),
+                            }),
+                            access: Access::None,
+                            attachment: Some(crate::services::policy_attachments::AttachmentAsk {
+                                point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                                arguments: Some(&inner_args),
+                                messages: None,
+                                model: None,
+                                can_transform: true,
+                            }),
+                            argument: governed.map(|(tool, group)| ArgumentAsk {
+                                surface:
+                                    crate::services::argument_policy::policy::Surface::McpInput,
+                                group_id: &group.id,
+                                target: tool,
+                                server_id: Some(&server.id),
+                                arguments: crate::services::argument_policy::Arguments::Whole(
+                                    &inner_args,
+                                ),
+                            }),
+                            scope: governed.map(|(_, group)| ScopeAsk {
+                                group_id: &group.id,
+                                arguments: &scope_arguments,
+                                conflicts: &conflicts,
+                            }),
+                            approvals: &approvals,
+                            hold: HoldSpec {
+                                scope_ref: &server.name,
+                                capability_type: "tool",
+                                capability_name: tool_name,
+                                groups: target_group.map(std::slice::from_ref).unwrap_or_default(),
+                                call_arguments: content.as_deref(),
+                                binding: None,
+                                subject: None,
+                                run: run.run_scope(trace_root_kind),
+                                downstream: skill_gates
+                                    .as_ref()
+                                    .map(|g| g as &dyn agent_approval::Downstream),
+                            },
+                            extension_hold: None,
+                            extension_refusal: None,
+                            pass: Pass::Execute,
+                            correlation_id,
+                            provenance: crate::services::run_history::Provenance::GatewayObserved,
+                            effect: action_gate::GateEffect::Enforce,
+                        }))
+                        .await
+                    }
+                };
+                let sys_target_url = build_target_url(server, path);
+                let row = |status: u16, error: &str| {
+                    let mut log = proxy_logger::build_proxy_log(
+                        "mcp",
+                        auth_ctx,
+                        "POST",
+                        "mcp-system-server",
+                        Some(&sys_target_url),
+                        Some(server_id),
+                        status,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        false,
+                        Some(error),
+                        correlation_id,
+                    );
+                    log.user_agent = extract_user_agent(headers);
+                    log.resource_group_id = target_group.map(|g| g.id.clone());
+                    log.mcp_method = Some("tools/call".to_string());
+                    log.mcp_capability_name = inner_tool.clone();
+                    proxy_logger::apply_call_chain(
+                        &mut log,
+                        call_chain,
+                        current_task_id_str,
+                        trace_continuity,
+                        trace_root_kind,
+                    );
+                    log
+                };
+                // What stops the call, if anything does: the response, the
+                // bytes of it the audit row previews, the row's error text and
+                // subtype, and whether it is a policy denial.
+                let rpc_error = |message: &str, data: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id.clone().unwrap_or(json!(null)),
+                        "error": {
+                            "code": JSONRPC_GUARDRAIL_BLOCKED,
+                            "message": message,
+                            "data": data,
+                        }
+                    })
+                };
+                let stopped_record = outcome.record().cloned().unwrap_or_default();
+                // dry_run: the would-block of an observed agent is recorded,
+                // whatever became of the call (as on the proxy path).
+                if let Some(o) = outcome.shadow() {
+                    let mut log = row(200, &o.reason);
+                    log.success = true;
+                    proxy_logger::apply_agent_authz_decision(&mut log, o, false);
+                    log.proxy_subtype =
+                        Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
+                    state
+                        .background_writer
+                        .write_proxy_log(state.db.clone(), log);
+                }
+                // The grants or the autonomy refuse the tool: answered and
+                // recorded as on the proxy path, before the tool does anything.
+                if let GateOutcome::Refused {
+                    refusal: GateRefusal::Grants(refusal),
+                    ..
+                } = &outcome
+                {
+                    let (error, response) = match refusal {
+                        GrantRefusal::Denied(o) => {
+                            let mut log = row(403, &o.reason);
+                            stopped_record.apply_to_row(&mut log);
+                            proxy_logger::apply_agent_authz_decision(&mut log, o, true);
+                            log.request_body_preview = Some(proxy_logger::body_preview(
+                                &String::from_utf8_lossy(&body_bytes),
+                            ));
+                            log.response_body_preview = Some(proxy_logger::body_preview(&o.reason));
+                            state
+                                .background_writer
+                                .write_proxy_log(state.db.clone(), log);
+                            return std::ops::ControlFlow::Break(error_response(
+                                StatusCode::FORBIDDEN,
+                                &format!("agent_not_authorized: {}", o.reason),
+                            ));
+                        }
+                        GrantRefusal::Autonomy { reason, resolution } => {
+                            let mut log = row(403, reason);
+                            stopped_record.apply_to_row(&mut log);
+                            proxy_logger::apply_autonomy(&mut log, resolution, true);
+                            log.request_body_preview = Some(proxy_logger::body_preview(
+                                &String::from_utf8_lossy(&body_bytes),
+                            ));
+                            log.response_body_preview = Some(proxy_logger::body_preview(reason));
+                            state
+                                .background_writer
+                                .write_proxy_log(state.db.clone(), log);
+                            return std::ops::ControlFlow::Break(error_response(
+                                StatusCode::FORBIDDEN,
+                                &format!("autonomy_denied: {reason}"),
+                            ));
+                        }
+                        GrantRefusal::Unavailable => (
+                            "agent_authz_unavailable".to_string(),
+                            error_response(StatusCode::FORBIDDEN, "agent_authz_unavailable"),
+                        ),
+                        // No capability filter or A2A policy is asked for a
+                        // system tool (`Access::None`).
+                        GrantRefusal::CapabilityDisabled { message }
+                        | GrantRefusal::A2aPolicy(message) => (
+                            message.clone(),
+                            error_response(StatusCode::FORBIDDEN, message),
+                        ),
+                    };
+                    let mut log = row(403, &error);
+                    stopped_record.apply_to_row(&mut log);
+                    log.proxy_subtype =
+                        Some(crate::constants::proxy_subtype::ACCESS_DENIED.to_string());
+                    state
+                        .background_writer
+                        .write_proxy_log(state.db.clone(), log);
+                    return std::ops::ControlFlow::Break(response);
+                }
+                // The code a refusal the gate foresaw names (the skill's
+                // policy attachments'), for the row's `error_type`.
+                let mut stopped_code: Option<&'static str> = None;
+                let stopped: Option<(Response, String, String, Option<&'static str>, bool)> =
+                    match outcome {
+                        GateOutcome::Proceed(proceed) => {
+                            if let Some(args) = proceed.transformed_arguments {
+                                let mut call = parsed_rpc.clone().unwrap_or(Value::Null);
+                                call["params"]["arguments"] = args;
+                                forwarded_rpc = Some(call);
+                                crate::services::policy_attachments::name_transform(
+                                    &proceed.transformed_by,
+                                );
+                            }
+                            let forwarded_arguments = forwarded_rpc
+                                .as_ref()
+                                .and_then(|c| c.pointer("/params/arguments"))
+                                .unwrap_or(&inner_args);
+                            attachment_scope = Box::pin(crate::services::policy_attachments::StepScope::of(
+                                state,
+                                crate::services::policy_attachments::StepAsk {
+                                    tenant_id,
+                                    group_id: target_group.map(|g| g.id.as_str()),
+                                    auth: auth_ctx,
+                                    run: Some(&scope),
+                                    surface: GateSurface::System,
+                                    point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                                    action: &action,
+                                    arguments: Some(forwarded_arguments),
+                                    messages: None,
+                                    model: None,
+                                    effect: action_gate::GateEffect::Enforce,
+                                },
+                            ))
+                            .await;
+                            let (hold, charge) = proceed.admitted.split();
+                            mcp_holds.extend(hold);
+                            sys_charge = charge;
+                            sys_dispatched = crate::services::action_gate::Dispatched {
+                                event: proceed.event,
+                                record: proceed.record,
+                                delegate: proceed.delegate,
+                            };
+                            None
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::RunPolicy(r),
+                            ..
+                        } => {
+                            let mut log = row(r.refusal.status, &r.refusal.message());
+                            log.request_body_preview = Some(proxy_logger::body_preview(
+                                &String::from_utf8_lossy(&body_bytes),
+                            ));
+                            r.apply_to_row(&mut log);
+                            state
+                                .background_writer
+                                .write_proxy_log(state.db.clone(), log);
+                            proxy_metrics::record_request("mcp", "POST", r.refusal.status, "n/a");
+                            return std::ops::ControlFlow::Break(r.mcp_response(rpc_id.as_ref()));
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::PolicyAttachment(r),
+                            ..
+                        } => {
+                            // The row names the refusal's code; it takes
+                            // the id the refused step's event names.
+                            let mut log = row(r.status().as_u16(), &r.message());
+                            stopped_record.apply_to_row(&mut log);
+                            r.apply_to_row(&mut log);
+                            log.request_body_preview = Some(proxy_logger::body_preview(
+                                &String::from_utf8_lossy(&body_bytes),
+                            ));
+                            state
+                                .background_writer
+                                .write_proxy_log(state.db.clone(), log);
+                            return std::ops::ControlFlow::Break(
+                                r.respond(error_response(r.status(), &r.message())).await,
+                            );
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::Run(refusal),
+                            ..
+                        } => {
+                            let mut log = row(refusal.status().as_u16(), &refusal.message());
+                            // A run refusal is `denied`, not a failed call.
+                            refusal.apply_to_row(&mut log);
+                            state
+                                .background_writer
+                                .write_proxy_log(state.db.clone(), log);
+                            // One run too many for the credential is a rate
+                            // refusal, answered as this branch answers a
+                            // tool's rate limit.
+                            return std::ops::ControlFlow::Break(match refusal.rate_block() {
+                                Some(block) => (
+                                    crate::services::limits::refusal_status(Some(block.limit_type)),
+                                    Json(system_tool_rate_limit_body(block, rpc_id.as_ref())),
+                                )
+                                    .into_response(),
+                                None => refusal.canonical().unwrap_or_else(|| {
+                                    error_response(refusal.status(), &refusal.message())
+                                }),
+                            });
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::ArgumentPolicy(v),
+                            ..
+                        } => {
+                            proxy_metrics::record_request("mcp", "POST", 403, "n/a");
+                            let rpc_body = rpc_error(
+                                &v.message,
+                                json!({"argument_policy": {
+                                    "policy": v.policy_name,
+                                    "tool": v.tool,
+                                    "argument": v.argument_key,
+                                    "analyzer": v.analyzer,
+                                    "rule": v.rule,
+                                    "facts": v.facts,
+                                }}),
+                            );
+                            let preview = serde_json::to_string(&rpc_body).unwrap_or_default();
+                            Some((
+                                (StatusCode::FORBIDDEN, Json(rpc_body)).into_response(),
+                                preview,
+                                format!(
+                                    "Argument policy ({}/{}): {}",
+                                    v.policy_name, v.rule, v.message
+                                ),
+                                None,
+                                true,
+                            ))
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::DataScope(r),
+                            ..
+                        } => {
+                            proxy_metrics::record_request("mcp", "POST", 403, "n/a");
+                            let rpc_body = rpc_error(&r.message, json!({ "data_scope": r.detail }));
+                            let preview = serde_json::to_string(&rpc_body).unwrap_or_default();
+                            Some((
+                                (StatusCode::FORBIDDEN, Json(rpc_body)).into_response(),
+                                preview,
+                                r.message,
+                                None,
+                                true,
+                            ))
+                        }
+                        GateOutcome::Held { hold, .. } => {
+                            let preview = serde_json::to_string(&hold.envelope).unwrap_or_default();
+                            Some((
+                                (hold.status, Json(hold.envelope)).into_response(),
+                                preview,
+                                "approval_required".to_string(),
+                                Some(constants::proxy_subtype::APPROVAL_REQUIRED),
+                                false,
+                            ))
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::Approval(ApprovalRefusal::TokenRefused(msg)),
+                            ..
+                        } => {
+                            let msg = format!("Approval token invalid: {msg}");
+                            Some((
+                                error_response(StatusCode::FORBIDDEN, &msg),
+                                msg.clone(),
+                                msg,
+                                Some(constants::proxy_subtype::APPROVAL_TOKEN_INVALID),
+                                false,
+                            ))
+                        }
+                        GateOutcome::Refused {
+                            refusal:
+                                GateRefusal::Approval(ApprovalRefusal::HoldFailed { reason, .. }),
+                            ..
+                        } => Some((
+                            error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Failed to create approval request",
+                            ),
+                            String::new(),
+                            reason,
+                            Some(constants::proxy_subtype::ENGINE_FAILURE),
+                            false,
+                        )),
+                        // The skill the script run reaches would refuse it:
+                        // refused here, with nothing held and no token redeemed.
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::Approval(ApprovalRefusal::RefusedLater(r)),
+                            ..
+                        } => {
+                            stopped_code = r.error_type;
+                            Some((
+                                match &r.body {
+                                    Some(body) => (r.status, Json(body.clone())).into_response(),
+                                    None => error_response(r.status, &r.message),
+                                },
+                                r.message.clone(),
+                                r.message,
+                                r.subtype,
+                                r.argument_policy_denied,
+                            ))
+                        }
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::Identity(e),
+                            ..
+                        } => Some((
+                            error_response(StatusCode::FORBIDDEN, e.message()),
+                            String::new(),
+                            e.message().to_string(),
+                            Some(constants::proxy_subtype::ACCESS_DENIED),
+                            false,
+                        )),
+                        // Answered above.
+                        GateOutcome::Refused {
+                            refusal: GateRefusal::Grants(_),
+                            ..
+                        }
+                        | GateOutcome::WouldHold(_)
+                        | GateOutcome::Evaluated(_) => Some((
+                            error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "the action gate answered a question it was not asked",
+                            ),
+                            String::new(),
+                            "action_gate_unexpected_outcome".to_string(),
+                            Some(constants::proxy_subtype::ENGINE_FAILURE),
+                            false,
+                        )),
+                    };
+                if let Some((response, preview, error, subtype, policy_deny)) = stopped {
+                    let mut log = row(response.status().as_u16(), &error);
+                    stopped_record.apply_to_row(&mut log);
+                    log.proxy_subtype = subtype.map(str::to_owned);
+                    log.request_body_preview = Some(proxy_logger::body_preview(
+                        &String::from_utf8_lossy(&body_bytes),
+                    ));
+                    if !preview.is_empty() {
+                        log.response_body_preview = Some(proxy_logger::body_preview(&preview));
+                    }
+                    if policy_deny {
+                        proxy_logger::apply_policy_deny(&mut log);
+                    }
+                    if let Some(code) = stopped_code {
+                        log.error_type = Some(code.to_owned());
+                    }
+                    state
+                        .background_writer
+                        .write_proxy_log(state.db.clone(), log);
+                    return std::ops::ControlFlow::Break(response);
                 }
             }
         }
     }
+    std::ops::ControlFlow::Continue(())
+    })
+    .await
+    {
+        return early;
+    }
+    // What the policy attachments passed on is what the tool runs with.
+    let parsed_rpc = forwarded_rpc.or(parsed_rpc);
 
     // Delegate to system server handler. Pass the whole SharedState
     // so the L3 skill tools can run guardrails / arg policy / quota / audit.
@@ -5119,8 +5231,13 @@ async fn handle_system_server(
     for hold in mcp_holds.drain(..) {
         hold.commit().await;
     }
+    sys_charge.dispatched();
+    if let Some(event) = sys_dispatched.event.as_mut() {
+        event.mark_sent();
+    }
     // The call's slots are held while the tool runs.
-    let in_flight = crate::services::mcp_limits::McpInFlight::new(None, slot_hold);
+    let gauge_key = format!("{tenant_id}:{server_id}");
+    let in_flight = McpInFlight::new(&state.mcp_in_flight, &gauge_key, slot_hold);
     // The semantic-policy judge calls the governed LLM
     // surface as this caller, so it needs the caller's credentials. And the
     // run: a signed child of this step's chain, as
@@ -5128,28 +5245,84 @@ async fn handle_system_server(
     // script run over MCP is a step of the caller's run and not a run of
     // its own. A step id that does not parse cannot be forked from; the
     // call then carries the credential alone.
-    let judge_headers = match ulid::Ulid::from_string(current_task_id_str) {
-        Ok(step) => crate::routes::llm_helpers::judge_self_call_headers(
-            headers,
-            call_chain,
-            step,
-            &derive_tenant_key(state.config.encryption_key.as_bytes(), tenant_id),
-        ),
-        Err(_) => crate::routes::llm_helpers::extract_cache_auth_headers(headers),
-    };
-    let (sys_resp, skill_verdict) = system_server::run_with_verdict(system_server::handle_request(
-        state,
-        server,
-        auth_ctx,
-        method.as_str(),
-        parsed_rpc.as_ref(),
-        correlation_id,
-        &judge_headers,
-        &RunScope::from_chain(call_chain, current_task_id_str, trace_root_kind),
-        &approvals,
-    ))
-    .await;
+    let judge_headers = crate::routes::llm_helpers::judge_self_call_headers(state, headers, run);
+    let (mut sys_resp, skill_verdict) =
+        // Boxed: the request's future is large (skills, scripts, approvals).
+        Box::pin(system_server::run_with_verdict(Box::pin(system_server::handle_request(
+            state,
+            server,
+            auth_ctx,
+            method.as_str(),
+            parsed_rpc.as_ref(),
+            correlation_id,
+            &judge_headers,
+            &run.run_scope(trace_root_kind),
+            &approvals,
+        ))))
+        .await;
     in_flight.finish().await;
+
+    // The policy attachments judge the tool's result before it is returned
+    // (and recorded): a transform is what the caller receives; a refusal is
+    // the output refusal with their code.
+    let mut attachment_refused: Option<crate::services::policy_attachments::AttachmentRefusal> =
+        None;
+    if attachment_scope.is_some() {
+        let judged = match serde_json::from_slice::<Value>(&sys_resp.body) {
+            Ok(m) => Box::pin(judge_tool_result(state, attachment_scope.as_ref(), &m)).await,
+            Err(_) => ToolResultJudgement::Refused(
+                crate::services::policy_attachments::AttachmentRefusal::unavailable(),
+            ),
+        };
+        match judged {
+            ToolResultJudgement::Unchanged => {}
+            ToolResultJudgement::Transformed(m) => {
+                sys_resp.body = serde_json::to_vec(&m).unwrap_or_default();
+            }
+            ToolResultJudgement::Refused(r) => {
+                let rpc_id = parsed_rpc.as_ref().and_then(|p| p.get("id")).cloned();
+                sys_resp.body = serde_json::to_vec(&attachment_refusal_body(&r, rpc_id.as_ref()))
+                    .unwrap_or_default();
+                sys_resp.status_code = r.status().as_u16();
+                if !r.policy_ref.is_empty() {
+                    sys_resp.headers.push((
+                        crate::services::policy_attachments::POLICY_HEADER.to_owned(),
+                        crate::services::policy_attachments::header_ref(&r.policy_ref),
+                    ));
+                }
+                attachment_refused = Some(r);
+            }
+        }
+    }
+
+    // A list shows what its call would serve this caller (`mcp_listing`): a
+    // system tool an agent holds no grant for, or one the caller's autonomy
+    // stops, is not listed. A system server has no capability filter of its
+    // own, so no group's filter rows are read.
+    if let Some((cap_type, json_key, name_field)) = parsed_rpc
+        .as_ref()
+        .and_then(|p| p.get("method"))
+        .and_then(|m| m.as_str())
+        .and_then(crate::services::mcp_listing::list_spec)
+        .filter(|(cap_type, _, _)| *cap_type == "tool")
+        && let Ok(mut listed) = serde_json::from_slice::<Value>(&sys_resp.body)
+    {
+        crate::services::mcp_listing::CapabilityListing::load(
+            state,
+            auth_ctx,
+            tenant_id,
+            &server.id,
+            server.capabilities.as_ref(),
+            cap_type,
+            &[],
+            crate::services::mcp_listing::autonomy_group(auth_ctx, target_group),
+            run.depth(),
+        )
+        .await
+        .filter(&mut listed, json_key, name_field)
+        .await;
+        sys_resp.body = serde_json::to_vec(&listed).unwrap_or_default();
+    }
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     // The MCP transport is always 200; a skill governance verdict (403 block /
@@ -5165,7 +5338,54 @@ async fn handle_system_server(
     // (MCP tools/call is always a 200 JSON-RPC envelope); only the audit row
     // above uses the governance verdict (`log_status`).
     let status = sys_resp.status_code;
+    // A system tool is declared free: its row records the price 0.
+    let price_columns = sys_charge
+        .answered(crate::services::tool_pricing::jsonrpc_answer(
+            log_status,
+            &sys_resp.body,
+        ))
+        .await;
+    // Brutor's own tools are listed with the price they are charged: free.
+    if sys_resp.mcp_method.as_deref() == Some("tools/list")
+        && let Ok(mut listed) = serde_json::from_slice::<Value>(&sys_resp.body)
+    {
+        crate::services::tool_pricing::stamp_list_result(
+            "tool",
+            &mut listed,
+            &crate::services::tool_pricing::system_server_pricing(),
+        );
+        if let Ok(body) = serde_json::to_vec(&listed) {
+            sys_resp.body = body;
+        }
+    }
     let resp_body_len = sys_resp.body.len();
+
+    // The system tool's outcome, before its response. Brutor's own tools are
+    // no fact source.
+    if let Some(step) = sys_dispatched.event.take() {
+        let parsed = serde_json::from_slice::<Value>(&sys_resp.body).ok();
+        let replies = match &parsed {
+            Some(v) => [crate::services::run_history::Reply::Body {
+                body: v,
+                result_frame: true,
+            }],
+            None => [crate::services::run_history::Reply::Failed],
+        };
+        sys_dispatched.record.run_events.push(
+            Box::pin(crate::services::run_history::complete(
+                state,
+                step,
+                crate::services::run_history::Answer {
+                    surface: crate::services::run_history::Surface::System,
+                    replies: &replies,
+                    source: None,
+                    result: crate::services::run_facts::Relayed::NotJson,
+                    task_id: None,
+                },
+            ))
+            .await,
+        );
+    }
 
     // Background: proxy log
     let mut log = proxy_logger::build_proxy_log(
@@ -5196,8 +5416,8 @@ async fn handle_system_server(
     log.mcp_capability_name = sys_resp.mcp_capability_name.clone();
     proxy_logger::apply_call_chain(
         &mut log,
-        &call_chain,
-        &current_task_id_str,
+        call_chain,
+        current_task_id_str,
         trace_continuity,
         trace_root_kind,
     );
@@ -5211,11 +5431,25 @@ async fn handle_system_server(
     if input_pii_detected {
         proxy_logger::apply_pii_detected(&mut log);
     }
+    crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+    sys_dispatched.record.apply_to_row(&mut log);
     // Fold the skill-layer verdict onto this single row: the skill id, the real
     // subtype (skill_load / skill_run / …), the denial reason, and the
     // guardrail/PII/policy flags that stamp the compliance tags — so no second
     // `skill` row is needed and none of that governance evidence is lost.
+    if let Some(r) = &attachment_refused {
+        log.success = false;
+        log.http_status_code = Some(i32::from(r.status().as_u16()));
+        log.error_message = Some(r.message());
+    }
     if let Some(v) = &skill_verdict {
+        if let Some(r) = &v.run_record {
+            r.fold_into_row(&mut log);
+        }
+        // The row names the skill refusal's code (a policy attachment's).
+        if let Some(code) = v.error_type {
+            log.error_type = Some(code.to_owned());
+        }
         log.skill_id = v.skill_id.clone();
         if let Some(sub) = &v.subtype {
             log.proxy_subtype = Some(sub.clone());
@@ -5239,6 +5473,9 @@ async fn handle_system_server(
         if v.policy_deny {
             proxy_logger::apply_policy_deny(&mut log);
         }
+    }
+    if let Some(r) = &attachment_refused {
+        r.apply_to_row(&mut log);
     }
     state
         .background_writer
@@ -5301,6 +5538,7 @@ async fn handle_system_server(
             duration_ms,
             Some(body_bytes.len() as i32),
             Some(resp_body_len as i32),
+            price_columns.tool_cost_usd,
         );
         if let Some(g) = target_group {
             usage::spawn_alert_evaluation(
@@ -5329,6 +5567,9 @@ async fn handle_system_server(
         auth_ctx.auth_type.to_string(),
     );
     response = response.header(constants::headers::X_REQUEST_TYPE, "mcp-system");
+    if let Some(w) = sys_dispatched.record.warning_header() {
+        response = response.header(crate::services::run_policy::HEADER_WARNING, w);
+    }
 
     // Attach usage warning headers if quota is approaching limits
     for (name, value) in &enforcement.warning_headers {
@@ -5370,11 +5611,15 @@ async fn handle_sse_stream(
     start: Instant,
     capability_groups: &[crate::models::db::ResourceGroup],
     call_chain: CallChain,
+    // The step's effective delegation depth (`RunResolution::depth`).
+    depth: u32,
     current_task_id_str: String,
     trace_continuity: TraceContinuity,
     trace_root_kind: Option<&'static str>,
     residency_decision: Option<crate::services::residency::ResidencyDecision>,
     server_region_for_audit: Option<String>,
+    // The service token the call carried, for its audit row.
+    upstream_credential: Option<UpstreamCredential>,
     // What the call holds while in flight: the relay task owns it and ends
     // it when the stream is over. A GET listener gives its server permit
     // back at headers.
@@ -5383,6 +5628,14 @@ async fn handle_sse_stream(
     payload_limit: Option<usize>,
     // The call's deadline (none for a GET listener).
     deadline: Option<tokio::time::Instant>,
+    // The tool call the policy attachments judge the result of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
+    // The call's declared price, settled in the relay task on the response
+    // the stream carries.
+    mut call_charge: crate::services::run_controls::StepCharge,
+    // The dispatched step's event and record: the event is completed before
+    // the result frame is forwarded, the record goes on the stream's row.
+    mut dispatched: crate::services::action_gate::Dispatched,
 ) -> Response {
     tracing::debug!(
         status,
@@ -5390,7 +5643,7 @@ async fn handle_sse_stream(
         "MCP SSE stream started — streaming response to client"
     );
     let payload_limit = if *method == Method::GET {
-        in_flight.release_permit();
+        in_flight.release_listener();
         None
     } else {
         payload_limit
@@ -5401,54 +5654,62 @@ async fn handle_sse_stream(
     let mut log_mcp_request_id: Option<String> = None;
     let mut log_mcp_capability: Option<String> = None;
     let mut rpc_id: Option<Value> = None;
-    if is_mcp {
-        if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
-            rpc_id = parsed.get("id").cloned();
-            log_mcp_method = parsed
-                .get("method")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            log_mcp_request_id = parsed.get("id").map(|v| {
-                if v.is_string() {
-                    v.as_str().unwrap().to_string()
-                } else {
-                    v.to_string()
-                }
-            });
-            log_mcp_capability = parsed
-                .get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-        }
+    if is_mcp && let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
+        rpc_id = parsed.get("id").cloned();
+        log_mcp_method = parsed
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        log_mcp_request_id = parsed.get("id").map(|v| {
+            if v.is_string() {
+                v.as_str().unwrap().to_string()
+            } else {
+                v.to_string()
+            }
+        });
+        log_mcp_capability = parsed
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
     }
 
-    // Pre-compute capability filter for list responses (if applicable).
-    // We resolve this BEFORE starting the stream so we don't need DB access inside the async stream task.
-    let sse_cap_filter: Option<(String, String, std::collections::HashSet<String>)> = {
-        let rpc_method = log_mcp_method.as_deref().unwrap_or("");
-        let filter_spec: Option<(&str, &str, &str)> = match rpc_method {
-            "tools/list" => Some(("tool", "tools", "name")),
-            "resources/list" => Some(("resource", "resources", "uri")),
-            "prompts/list" => Some(("prompt", "prompts", "name")),
-            "resources/templates/list" => {
-                Some(("resource_template", "resourceTemplates", "uriTemplate"))
-            }
-            _ => None,
-        };
-        if let Some((cap_type, json_key, name_field)) = filter_spec {
-            if let Some(enabled_set) =
-                usage::get_enabled_capabilities(&state.db, &server.id, cap_type, capability_groups)
-                    .await
-            {
-                Some((json_key.to_string(), name_field.to_string(), enabled_set))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    // The rules a list response is filtered by (`mcp_listing`), read BEFORE
+    // the stream starts so nothing is read inside the stream task.
+    let sse_cap_filter: Option<(
+        &'static str,
+        &'static str,
+        &'static str,
+        crate::services::mcp_listing::CapabilityListing,
+    )> = match crate::services::mcp_listing::list_spec(log_mcp_method.as_deref().unwrap_or("")) {
+        Some((cap_type, json_key, name_field)) => Some((
+            cap_type,
+            json_key,
+            name_field,
+            crate::services::mcp_listing::CapabilityListing::load(
+                state,
+                auth_ctx,
+                tenant_id,
+                &server.id,
+                server.capabilities.as_ref(),
+                cap_type,
+                capability_groups,
+                crate::services::mcp_listing::autonomy_group(auth_ctx, target_group),
+                depth,
+            )
+            .await,
+        )),
+        None => None,
     };
+
+    // The server's prices, for the items of a list the stream carries.
+    let sse_pricing = server.pricing();
+    // A price charged on success is settled on the response the stream
+    // carries for this request.
+    let mut answer_watch = call_charge
+        .charge()
+        .settles_on_answer()
+        .then(|| crate::services::tool_pricing::SseAnswerWatch::new(rpc_id.clone()));
 
     // Capture values needed for background logging after stream ends
     let ua = extract_user_agent(req_headers);
@@ -5462,14 +5723,18 @@ async fn handle_sse_stream(
     let resp_hdr_count = resp_headers.len() as i32;
     let is_success = (200..300).contains(&status);
 
-    // Output-side guardrails on an SSE-delivered tool result. Gated to
-    // `tools/call` only — its result is a single short event (like a
-    // capability list), so buffer-and-guard is safe; long-lived listener GETs
-    // and other methods must keep streaming unbuffered.
+    // Output-side controls on the SSE answer to a request: the output
+    // guardrails judge the answer of every method, the policy attachments a
+    // tool result. The answer to a POSTed request is buffered and judged;
+    // a long-lived listener GET carries no request and keeps streaming
+    // unbuffered.
+    let guards_output =
+        crate::services::guardrails::output_judge(&guardrail_configs, "mcp", &state.http_client)
+            .is_some();
     let needs_output_guard = is_mcp
         && is_success
-        && log_mcp_method.as_deref() == Some("tools/call")
-        && !guardrail_configs.is_empty();
+        && log_mcp_method.is_some()
+        && (guards_output || attachments.is_some());
     let bg_guardrail_configs = guardrail_configs;
 
     // Clone values for the background task
@@ -5482,6 +5747,7 @@ async fn handle_sse_stream(
     let bg_target_url = target_url.to_string();
     let bg_server_id = server_id.to_string();
     let bg_server_name = server.name.clone();
+    let bg_server = server.clone();
     let bg_server_real_id = server.id.clone();
     let bg_tenant_id = tenant_id.to_string();
     let bg_correlation_id = correlation_id.to_string();
@@ -5508,19 +5774,19 @@ async fn handle_sse_stream(
     let axum_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = axum::response::Response::builder().status(axum_status);
 
-    // Forward response headers (including content-type: text/event-stream)
-    for (key, value) in resp_headers.iter() {
-        let key_str = key.as_str().to_lowercase();
-        if !matches!(
-            key_str.as_str(),
-            "transfer-encoding"
-                | "connection"
-                | "keep-alive"
-                | "content-encoding"
-                | "content-length"
-        ) {
-            response = response.header(key.as_str(), value);
-        }
+    // The upstream's answer headers by allow-list (the event stream keeps
+    // its content type): never a cookie or other state of the gateway's
+    // origin, `nosniff` and a sandboxing CSP.
+    let relayed = crate::services::proxy_headers::relay_response_headers(
+        if is_mcp {
+            crate::services::proxy_headers::Surface::Mcp
+        } else {
+            crate::services::proxy_headers::Surface::HttpApi
+        },
+        resp_headers,
+    );
+    if let Some(h) = response.headers_mut() {
+        h.extend(relayed);
     }
 
     response = response.header(crate::constants::headers::X_CORRELATION_ID, correlation_id);
@@ -5533,15 +5799,14 @@ async fn handle_sse_stream(
     // Stream the upstream response body directly to the client.
     // Use a channel-based approach to track stream end.
     let byte_stream = upstream_resp.bytes_stream();
-    let mapped_stream = futures::StreamExt::map(byte_stream, |chunk| {
-        chunk.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-    });
+    let mapped_stream =
+        futures::StreamExt::map(byte_stream, |chunk| chunk.map_err(std::io::Error::other));
 
     // Spawn a task that forwards chunks, accumulates the response body,
     // and writes proxy log + metric after the stream ends.
     let shutdown_token = state.shutdown_token.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
-    tokio::spawn(async move {
+    crate::services::audit_admission::spawn_in_call(async move {
         use futures::StreamExt;
         let mut stream = mapped_stream;
         let mut accumulated_body = Vec::new();
@@ -5554,26 +5819,45 @@ async fn handle_sse_stream(
         // Buffer for either capability filtering (list responses) or output
         // guardrails (tools/call results) — both rewrite the JSON-RPC body
         // post-stream before forwarding.
-        let needs_buffering = needs_filtering || needs_output_guard;
+        // A tools/call whose step is recorded in its run's history is
+        // buffered too: its event is completed before its result frame is
+        // forwarded (a caller that has the result sees it in the history).
+        let records_event = dispatched.event.is_some();
+        // The answer to a handshake or a resource list loses the MCP Skills
+        // extension (`mcp_skills_ext`) before it is relayed.
+        let strips_skills = is_mcp
+            && bg_mcp_method
+                .as_deref()
+                .is_some_and(crate::services::mcp_skills_ext::rewrites_answer);
+        let needs_buffering =
+            needs_filtering || needs_output_guard || records_event || strips_skills;
         let mut filter_buffer: Vec<u8> = Vec::new();
         // Why the relay stopped before the upstream's end, if it did.
         let mut cut: Option<SseCut> = None;
         let mut output_blocked = false;
+        // The policy attachments refused the result frame.
+        let mut attachment_refused: Option<crate::services::policy_attachments::AttachmentRefusal> =
+            None;
         // Set when the SSE output
         // guardrail matched a PII category (block or redact). Stamped
         // on the audit row below.
         let mut output_pii_detected = false;
+        // The relay stopped for its own end (shutdown, the client gone), not
+        // the upstream's: the call may still be answered upstream.
+        let mut abandoned = false;
 
         loop {
             tokio::select! {
                 _ = shutdown_token.cancelled() => {
                     tracing::debug!("MCP SSE stream terminated by shutdown");
+                    abandoned = true;
                     break;
                 }
                 // The client hung up. Seen here, not only when a chunk is
                 // forwarded: while the relay buffers it forwards nothing.
                 _ = tx.closed() => {
                     tracing::debug!("MCP SSE client hung up");
+                    abandoned = true;
                     break;
                 }
                 // The call's time is up.
@@ -5593,11 +5877,13 @@ async fn handle_sse_stream(
                                 Ok(ref data) => {
                                     // Over the payload limit: this chunk is not
                                     // forwarded and the upstream is dropped.
-                                    if let Some(limit) = payload_limit {
-                                        if total_bytes + data.len() > limit {
+                                    if let Some(limit) = payload_limit
+                                        && total_bytes + data.len() > limit {
                                             cut = Some(SseCut::Payload(limit));
                                             break;
                                         }
+                                    if let Some(watch) = answer_watch.as_mut() {
+                                        watch.feed(data);
                                     }
                                     // Cap accumulation at 10KB to avoid memory issues on long streams
                                     if accumulated_body.len() < 10 * 1024 {
@@ -5619,12 +5905,12 @@ async fn handle_sse_stream(
                                 }
                                 Err(_) => {}
                             }
-                            if !needs_buffering {
-                                if tx.send(chunk).await.is_err() {
+                            if !needs_buffering
+                                && tx.send(chunk).await.is_err() {
                                     // Client disconnected
+                                    abandoned = true;
                                     break;
                                 }
-                            }
                         }
                         None => break, // Stream ended naturally
                     }
@@ -5632,84 +5918,156 @@ async fn handle_sse_stream(
             }
         }
 
+        if strips_skills && cut.is_none() {
+            filter_buffer = crate::services::mcp_skills_ext::strip_sse_body(&filter_buffer);
+        }
         // A cut stream ends with one error event answering the call (after
         // a blank line, which ends an event the cut left half-sent).
-        if let Some(c) = &cut {
+        let send: Option<Vec<u8>> = if let Some(c) = &cut {
             let event = format!(
                 "\n\nevent: message\ndata: {}\n\n",
                 serde_json::to_string(&c.error(rpc_id.as_ref())).unwrap_or_default()
             );
-            let _ = tx.send(Ok(bytes::Bytes::from(event))).await;
+            Some(event.into_bytes())
         // If we buffered SSE data for filtering, process and send it now
         } else if needs_filtering && !filter_buffer.is_empty() {
-            if let Some((json_key, name_field, enabled_set)) = sse_cap_filter {
-                let filtered_data =
-                    filter_sse_data(&filter_buffer, &json_key, &name_field, &enabled_set);
-                let _ = tx.send(Ok(bytes::Bytes::from(filtered_data))).await;
+            if let Some((cap_type, json_key, name_field, listing)) = sse_cap_filter {
+                let shown = listing
+                    .shown(&sse_item_names(&filter_buffer, json_key, name_field))
+                    .await;
+                let filtered_data = filter_sse_data(
+                    &filter_buffer,
+                    cap_type,
+                    json_key,
+                    name_field,
+                    &shown,
+                    &sse_pricing,
+                );
+                // The output guardrails judge the list as it is shown.
+                let rpc_id = bg_mcp_request_id.as_ref().map(|s| Value::String(s.clone()));
+                let (bytes, blocked, pii) = guard_sse_relay(
+                    &filtered_data,
+                    &bg_guardrail_configs,
+                    &bg_state.http_client,
+                    rpc_id.as_ref(),
+                )
+                .await;
+                output_blocked |= blocked;
+                output_pii_detected |= pii;
+                Some(bytes)
+            } else {
+                None
             }
         } else if needs_output_guard && !filter_buffer.is_empty() {
-            // Output-side guardrails on the buffered tools/call result. Mirrors
-            // the buffered (application/json) path: scan result.content[*].text,
-            // then redact in place or block (JSON-RPC error). Closes the gap
-            // where SSE tool results were forwarded ungoverned.
-            let send_bytes: Vec<u8> = match sse_tool_result_combined_text(&filter_buffer) {
-                Some(combined) if !combined.is_empty() => {
-                    match guardrails::check_output(
-                        &combined,
-                        &bg_guardrail_configs,
-                        "mcp",
-                        &bg_state.http_client,
+            // The policy attachments judge the result frame first (progress
+            // notifications pass); the output guardrails judge what they let
+            // through.
+            let rpc_id = bg_mcp_request_id.as_ref().map(|s| Value::String(s.clone()));
+            let judged = match sse_tool_result_message(&filter_buffer) {
+                Some(message) => judge_tool_result(&bg_state, attachments.as_ref(), &message).await,
+                None if attachments.is_some() => {
+                    // A tool call answered with no result frame cannot be
+                    // judged: refused (fail closed).
+                    ToolResultJudgement::Refused(
+                        crate::services::policy_attachments::AttachmentRefusal::unavailable(),
                     )
-                    .await
-                    {
-                        guardrails::CheckOutcome::Block(violation) => {
-                            tracing::warn!(
-                                check = %violation.check,
-                                config = %violation.config_name,
-                                message = %violation.message,
-                                "Guardrail violation on MCP SSE output — blocked"
-                            );
-                            proxy_metrics::record_guardrail_block("mcp", &violation.check);
-                            output_blocked = true;
-                            if violation.check == "pii" {
-                                output_pii_detected = true;
-                            }
-                            let rpc_id =
-                                bg_mcp_request_id.as_ref().map(|s| Value::String(s.clone()));
-                            let rpc_body =
-                                guardrail_violation_body(&violation, rpc_id.as_ref(), "output");
-                            format!(
-                                "event: message\ndata: {}\n\n",
-                                serde_json::to_string(&rpc_body).unwrap_or_default()
-                            )
-                            .into_bytes()
-                        }
-                        guardrails::CheckOutcome::Redacted { content, warnings } => {
-                            if warnings.iter().any(|w| w.check == "pii") {
-                                output_pii_detected = true;
-                            }
-                            redact_sse_tool_result(&filter_buffer, &content)
-                        }
-                        // Pass / Warn (warn = log-only): forward unchanged.
-                        guardrails::CheckOutcome::Pass => filter_buffer.clone(),
-                        guardrails::CheckOutcome::Warn { warnings } => {
-                            if warnings.iter().any(|w| w.check == "pii") {
-                                output_pii_detected = true;
-                            }
-                            filter_buffer.clone()
-                        }
-                    }
                 }
-                // No text result to scan (e.g. image/resource-only) — forward.
-                _ => filter_buffer.clone(),
+                None => ToolResultJudgement::Unchanged,
             };
-            let _ = tx.send(Ok(bytes::Bytes::from(send_bytes))).await;
+            match judged {
+                ToolResultJudgement::Unchanged => {}
+                ToolResultJudgement::Transformed(message) => {
+                    filter_buffer = replace_sse_tool_result(&filter_buffer, &message);
+                }
+                ToolResultJudgement::Refused(r) => {
+                    output_blocked = true;
+                    attachment_refused = Some(r);
+                }
+            }
+            let send_bytes: Vec<u8> = if let Some(r) = &attachment_refused {
+                let body = attachment_refusal_body(r, rpc_id.as_ref());
+                format!(
+                    "event: message\ndata: {}\n\n",
+                    serde_json::to_string(&body).unwrap_or_default()
+                )
+                .into_bytes()
+            } else {
+                let (bytes, blocked, pii) = guard_sse_relay(
+                    &filter_buffer,
+                    &bg_guardrail_configs,
+                    &bg_state.http_client,
+                    rpc_id.as_ref(),
+                )
+                .await;
+                output_blocked |= blocked;
+                output_pii_detected |= pii;
+                bytes
+            };
+            Some(send_bytes)
+        } else if needs_buffering && !filter_buffer.is_empty() {
+            Some(filter_buffer.clone())
+        } else {
+            None
+        };
+        // The step's outcome, before its result frame is forwarded. A relay
+        // the client left has delivered no result: the event stays pending
+        // (a lost outcome never loosens a rule).
+        if !abandoned {
+            let failed = cut.is_some() || output_blocked;
+            let frame = send
+                .as_deref()
+                .filter(|_| !failed)
+                .and_then(sse_result_frame);
+            let answer = match &frame {
+                _ if failed => McpAnswer::Failed,
+                Some(frame) => McpAnswer::Body {
+                    relayed: frame,
+                    result_frame: true,
+                },
+                None => McpAnswer::Body {
+                    relayed: b"null",
+                    result_frame: false,
+                },
+            };
+            complete_mcp_step(
+                &bg_state,
+                &mut dispatched,
+                &bg_server,
+                bg_mcp_capability.as_deref(),
+                crate::services::run_history::Surface::McpSse,
+                answer,
+            )
+            .await;
+        } else if let Some(step) = dispatched.event.take() {
+            tracing::warn!(
+                seq = step.event().seq,
+                "an MCP stream's client left before its result: the step's event stays pending"
+            );
+            drop(step);
+        }
+        if let Some(bytes) = send {
+            let _ = tx.send(Ok(bytes::Bytes::from(bytes))).await;
         }
         // Drop tx to signal stream end
         drop(tx);
         // The upstream is dropped and the call's hold on the server ends.
         drop(stream);
         in_flight.finish().await;
+
+        // How the call went, for its price: the response the stream carried
+        // for it; with none, an error when the stream was cut or ended, and
+        // a success (the price kept) when the relay itself stopped first.
+        let answer = match answer_watch {
+            Some(watch) => match watch.finish() {
+                crate::services::tool_pricing::Answer::Error if abandoned && cut.is_none() => {
+                    crate::services::tool_pricing::Answer::Success
+                }
+                answer => answer,
+            },
+            None if is_success && cut.is_none() => crate::services::tool_pricing::Answer::Success,
+            None => crate::services::tool_pricing::Answer::Error,
+        };
+        let price_columns = call_charge.answered(answer).await;
 
         let duration = start.elapsed().as_millis() as f64;
         proxy_metrics::stream_closed();
@@ -5724,6 +6082,12 @@ async fn handle_sse_stream(
         let (log_status, log_success, log_error): (u16, bool, Option<&str>) = if let Some(c) = &cut
         {
             (c.status(), false, cut_message.as_deref())
+        } else if let Some(r) = &attachment_refused {
+            (
+                r.status().as_u16(),
+                false,
+                Some("Tool result refused by a policy attachment"),
+            )
         } else if output_blocked {
             (403, false, Some("Guardrail violation on MCP SSE output"))
         } else {
@@ -5746,6 +6110,9 @@ async fn handle_sse_stream(
             Some(SseCut::Payload(_)) => "payload_limit".to_string(),
             _ => crate::constants::proxy_subtype::SSE_STREAM.to_string(),
         });
+        if let Some(r) = &attachment_refused {
+            r.apply_to_row(&mut log);
+        }
         log.user_agent = ua;
         log.resource_group_id = bg_target_group.as_ref().map(|g| g.id.clone());
         log.request_size_bytes = Some(req_size);
@@ -5782,6 +6149,9 @@ async fn handle_sse_stream(
         if output_pii_detected {
             proxy_logger::apply_pii_detected(&mut log);
         }
+        crate::services::tool_pricing::apply_to_row(&mut log, price_columns);
+        dispatched.record.apply_to_row(&mut log);
+        UpstreamCredential::stamp(upstream_credential.as_ref(), &mut log);
         bg_state
             .background_writer
             .write_proxy_log(bg_db.clone(), log);
@@ -5836,6 +6206,7 @@ async fn handle_sse_stream(
                 duration,
                 Some(req_size),
                 Some(total_bytes as i32),
+                price_columns.tool_cost_usd,
             );
             if let Some(ref g) = bg_target_group {
                 usage::spawn_alert_evaluation(
@@ -5858,24 +6229,21 @@ async fn handle_sse_stream(
 ///
 /// This function is the single source of truth for how the gateway's
 /// two MCP routes ([`proxy_root`] and [`proxy_with_path`]) map onto
-/// upstream URLs. Three cases, distinguished by `path`:
+/// upstream URLs. Two cases, distinguished by `path`:
 ///
 /// | Inbound path                          | Upstream URL                                            | Used for                                  |
 /// |---------------------------------------|---------------------------------------------------------|-------------------------------------------|
 /// | `None` / `Some("")`                   | `base_url + mcp_endpoint_path`                          | Canonical JSON-RPC + Streamable HTTP      |
-/// | `Some(p)` where `p.starts_with('.')`  | `<scheme>://<origin>/p` (drops `mcp_endpoint_path`)     | OAuth `.well-known/*` discovery           |
 /// | `Some(p)` (any other)                 | `base_url + "/" + p`                                    | REST-style passthrough                    |
 ///
-/// ## Why the origin rewrite for `.`-prefixed paths
+/// A path with a segment that starts with a dot (OAuth discovery among
+/// them) never gets here: [`proxy_with_path`] answers it ([`well_known`]).
 ///
-/// OAuth protected-resource discovery ([RFC 9728]) and authorization-server
-/// metadata ([RFC 8414]) are **resource-level** concepts: the metadata document
-/// lives at the server origin, never under a nested API path. A server
-/// registered with `base_url = https://example.com/api/mcp` and
-/// `mcp_endpoint_path = /mcp` publishes its metadata at
-/// `https://example.com/.well-known/...`, never at
-/// `…/api/mcp/.well-known/...`. The `.`-prefix branch enforces this rewrite
-/// regardless of how deeply the MCP endpoint itself is nested.
+/// The join is a URL parser's, never a string concatenation, and the
+/// joined URL is what the outbound policy judges
+/// ([`crate::services::mcp_upstream_url::target`]): an endpoint path that is
+/// not a plain path (`@169.254.169.254/…`, `\`, `//`, `?`, `#`) is refused,
+/// and no path changes the base's origin.
 ///
 /// ## Why the canonical client URL omits `mcp_endpoint_path`
 ///
@@ -5899,53 +6267,23 @@ async fn handle_sse_stream(
 /// Sticking to the canonical URL avoids having to reason about either
 /// case.
 ///
-/// [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
-/// [RFC 9728]: https://www.rfc-editor.org/rfc/rfc9728
+fn upstream_url(
+    server: &McpServer,
+    path: Option<&str>,
+) -> Result<String, crate::services::outbound_policy::Denied> {
+    crate::services::mcp_upstream_url::target(
+        &server.base_url,
+        server.mcp_endpoint_path.as_deref(),
+        path,
+    )
+    .map(String::from)
+}
+
+/// [`upstream_url`] for an audit row of a request answered before it was
+/// sent: the URL it would have gone to, or the server's base URL when that
+/// is refused (shown, never fetched: the send path refuses it).
 fn build_target_url(server: &McpServer, path: Option<&str>) -> String {
-    // Normalise base_url: drop trailing slash so the join with the
-    // endpoint path can't produce `host//mcp`. Operators occasionally
-    // copy URLs from a browser address bar that include a trailing
-    // `/`, and that surfaces later as a duplicate-server check
-    // misfiring on the malformed URL ("`host:8080//mcp`" vs
-    // "`host:8080/mcp`"). Trim once, here, where the upstream URL is
-    // actually assembled.
-    let base = server.base_url.trim_end_matches('/');
-    match path {
-        // Canonical client URL: /v1/proxy/mcp/{server_id}
-        // Append the configured MCP endpoint path so operators can
-        // change the upstream layout without breaking clients.
-        None | Some("") => {
-            if let Some(ref mcp_path) = server.mcp_endpoint_path {
-                if mcp_path.is_empty() {
-                    base.to_string()
-                } else if mcp_path.starts_with('/') {
-                    // Already canonical: `<base>/<mcp_path>`.
-                    format!("{base}{mcp_path}")
-                } else {
-                    // Operator stored `mcp` (no slash). Insert one so
-                    // we don't accidentally collapse to `<base>mcp`.
-                    format!("{base}/{mcp_path}")
-                }
-            } else {
-                base.to_string()
-            }
-        }
-        // OAuth discovery: /v1/proxy/mcp/{server_id}/.well-known/...
-        // Rewrite to the server origin per RFC 8414 / 9728 — the
-        // metadata document MUST live at the origin, not under
-        // mcp_endpoint_path.
-        Some(p) if p.starts_with('.') => {
-            let url = url::Url::parse(&server.base_url)
-                .unwrap_or_else(|_| url::Url::parse("http://localhost").unwrap());
-            format!("{}://{}/{}", url.scheme(), url.authority(), p)
-        }
-        // REST-style passthrough: /v1/proxy/mcp/{server_id}/<anything>
-        // Append verbatim to base_url. Escape hatch for non-Streamable-HTTP
-        // MCP servers; rarely needed.
-        Some(p) => {
-            format!("{base}/{p}")
-        }
-    }
+    upstream_url(server, path).unwrap_or_else(|_| server.base_url.clone())
 }
 
 /// JSON-RPC 2.0 `Invalid Request` for a batch. Batching was removed from MCP
@@ -5972,6 +6310,16 @@ fn unreadable_refused(reason: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(crate::services::jsonrpc_body::unreadable_error(reason)),
+    )
+        .into_response()
+}
+
+/// JSON-RPC 2.0 `Invalid Request` for a message the gate cannot judge
+/// (`jsonrpc_body::RpcBody::Invalid`).
+fn invalid_refused(reason: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(crate::services::jsonrpc_body::invalid_error(reason)),
     )
         .into_response()
 }
@@ -6091,165 +6439,109 @@ pub(crate) fn resolve_proxy_subtype(headers: &HeaderMap, is_mcp: bool) -> String
     }
 }
 
-/// The window the POLICY states for a hold on this capability, if any.
-///
-/// If the filter itself is `approval_required`, the window it states (its
-/// rows' smallest `approval_timeout_seconds`, or the group-wide default's)
-/// is the operator's statement for this tool. Otherwise — an
-/// argument-policy band or an agent grant demanded the
-/// human, and neither carries a per-action window — the filter row's
-/// `approval_timeout_seconds` (which the control plane accepts on an
-/// `enabled` row too) lends its window. `None` = no policy states one: the
-/// hold takes the Resource Group / tenant / platform default, which
-/// `agent_approval::require_or_enqueue` resolves through
-/// `approval_window::resolve` — never a literal here.
-///
-/// Pure function so it can be unit-tested without a database.
-pub(crate) fn policy_hold_window(
-    access: &usage::CapabilityAccess,
-    filter_hold_window: Option<i32>,
-) -> Option<i32> {
-    let lent = filter_hold_window.filter(|t| *t > 0);
-    match access {
-        usage::CapabilityAccess::ApprovalRequired { window_seconds } => {
-            window_seconds.filter(|t| *t > 0).or(lent)
-        }
-        _ => lent,
+/// The trust of an MCP server's tool as a source of run facts: the server's
+/// flag, overridden per tool (`mcp_server_tool_fact_trust`). Read only when
+/// the step's AI System extracts facts from its action; an override that
+/// cannot be read is no trust (no facts, fail closed).
+async fn mcp_fact_source(
+    state: &SharedState,
+    server: &McpServer,
+    tool: Option<&str>,
+    step: &crate::services::run_history::StepEvent,
+) -> Option<crate::services::run_facts::TrustedSource> {
+    if !step.reads_facts() {
+        return None;
     }
-}
-
-/// Merge the two planes that can demand approval (an
-/// argument-policy band and the capability filter) into one decision, so a
-/// single call produces a single queue entry.
-///
-/// * The filter's `Denied` is the stricter statement; a band cannot soften a
-///   disabled tool.
-/// * Both want a human → one hold, on the filter's stated window.
-/// * The band alone → one hold, on the filter row's window if the operator
-///   set one, else no stated window (see [`policy_hold_window`]).
-/// * No band → the filter's decision, unchanged.
-pub(crate) fn merge_band_with_capability_access(
-    band_requires_approval: bool,
-    resolution: &usage::CapabilityAccessResolution,
-) -> usage::CapabilityAccess {
-    match (band_requires_approval, &resolution.access) {
-        (_, usage::CapabilityAccess::Denied) => usage::CapabilityAccess::Denied,
-        (true, access) => usage::CapabilityAccess::ApprovalRequired {
-            window_seconds: policy_hold_window(access, resolution.hold_window_seconds),
+    let tool_trust = match tool {
+        Some(tool) => match sqlx::query_scalar::<_, bool>(
+            "SELECT trusted FROM mcp_server_tool_fact_trust \
+             WHERE tenant_id = $1 AND mcp_server_id = $2 AND tool_name = $3",
+        )
+        .bind(&server.tenant_id)
+        .bind(&server.id)
+        .bind(tool)
+        .fetch_optional(&state.db)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(server_id = %server.id, error = %e, "a tool's fact-source trust cannot be read; its result yields no facts");
+                return None;
+            }
         },
-        (false, other) => other.clone(),
-    }
+        None => None,
+    };
+    crate::services::run_facts::TrustedSource::from_mcp(server.trusted_fact_source, tool_trust)
 }
 
-#[cfg(test)]
-mod band_hold_window_tests {
-    use super::{merge_band_with_capability_access, policy_hold_window};
-    use crate::services::usage::{CapabilityAccess, CapabilityAccessResolution};
+/// What the upstream of an MCP step answered, for its event.
+enum McpAnswer<'a> {
+    /// No answer (transport failure, timeout, a guardrail blocked the
+    /// result, an answer the gateway refused to relay).
+    Failed,
+    /// The upstream's JSON-RPC answer as relayed (after the output
+    /// guardrails); for a stream, whether a result frame was seen.
+    Body {
+        relayed: &'a [u8],
+        result_frame: bool,
+    },
+}
 
-    fn res(access: CapabilityAccess, window: Option<i32>) -> CapabilityAccessResolution {
-        CapabilityAccessResolution {
-            access,
-            hold_window_seconds: window,
-        }
-    }
+/// Complete a dispatched MCP step's event with its upstream's answer before
+/// the reply (every response path of a `tools/call`, buffered and SSE, the
+/// vMCP's too), with the facts its server's trust allows; the event's
+/// durable record is put on the step's record for its row.
+async fn complete_mcp_step(
+    state: &SharedState,
+    dispatched: &mut crate::services::action_gate::Dispatched,
+    server: &McpServer,
+    tool: Option<&str>,
+    surface: crate::services::run_history::Surface,
+    answer: McpAnswer<'_>,
+) {
+    use crate::services::run_facts::Relayed;
+    use crate::services::run_history::{self, Answer, Reply};
+    let Some(step) = dispatched.event.take() else {
+        return;
+    };
+    let parsed = match &answer {
+        // The upstream's answer as relayed to the caller (`McpAnswer::Body`),
+        // not the caller's request body: the request was read once, before
+        // dispatch, and is not parsed again here.
+        McpAnswer::Body { relayed, .. } => serde_json::from_slice::<Value>(relayed).ok(),
+        McpAnswer::Failed => None,
+    };
+    let replies = match (&answer, &parsed) {
+        (McpAnswer::Body { result_frame, .. }, Some(v)) => [Reply::Body {
+            body: v,
+            result_frame: *result_frame,
+        }],
+        _ => [Reply::Failed],
+    };
+    let source = match &parsed {
+        Some(_) => mcp_fact_source(state, server, tool, &step).await,
+        None => None,
+    };
+    let record = run_history::complete(
+        state,
+        step,
+        Answer {
+            surface,
+            replies: &replies,
+            source: source.as_ref(),
+            result: parsed.as_ref().map_or(Relayed::NotJson, Relayed::Json),
+            task_id: None,
+        },
+    )
+    .await;
+    dispatched.record.run_events.push(record);
+}
 
-    #[test]
-    fn enabled_filter_with_a_window_lends_it_to_the_band() {
-        // The tool stays `enabled` (no hold on its own), but the operator
-        // set approval_timeout_seconds so a band-only hold gives the
-        // underwriter more than the default.
-        assert_eq!(
-            merge_band_with_capability_access(true, &res(CapabilityAccess::Allowed, Some(3600))),
-            CapabilityAccess::ApprovalRequired {
-                window_seconds: Some(3600)
-            }
-        );
-    }
-
-    #[test]
-    fn enabled_filter_without_a_window_states_none() {
-        // No literal default here: the hold takes the group / tenant /
-        // platform window from `approval_window::resolve`.
-        assert_eq!(
-            merge_band_with_capability_access(true, &res(CapabilityAccess::Allowed, None)),
-            CapabilityAccess::ApprovalRequired {
-                window_seconds: None
-            }
-        );
-    }
-
-    #[test]
-    fn approval_required_filter_keeps_its_own_window() {
-        assert_eq!(
-            merge_band_with_capability_access(
-                true,
-                &res(
-                    CapabilityAccess::ApprovalRequired {
-                        window_seconds: Some(900)
-                    },
-                    Some(900)
-                )
-            ),
-            CapabilityAccess::ApprovalRequired {
-                window_seconds: Some(900)
-            }
-        );
-    }
-
-    #[test]
-    fn a_band_cannot_soften_a_disabled_tool() {
-        assert_eq!(
-            merge_band_with_capability_access(true, &res(CapabilityAccess::Denied, Some(3600))),
-            CapabilityAccess::Denied
-        );
-    }
-
-    #[test]
-    fn no_band_leaves_the_filter_decision_untouched() {
-        assert_eq!(
-            merge_band_with_capability_access(false, &res(CapabilityAccess::Allowed, Some(3600))),
-            CapabilityAccess::Allowed
-        );
-        assert_eq!(
-            merge_band_with_capability_access(
-                false,
-                &res(
-                    CapabilityAccess::ApprovalRequired {
-                        window_seconds: Some(42)
-                    },
-                    None
-                )
-            ),
-            CapabilityAccess::ApprovalRequired {
-                window_seconds: Some(42)
-            }
-        );
-    }
-
-    #[test]
-    fn a_non_positive_window_is_not_a_window() {
-        assert_eq!(
-            policy_hold_window(&CapabilityAccess::Allowed, Some(0)),
-            None
-        );
-        assert_eq!(
-            policy_hold_window(&CapabilityAccess::Allowed, Some(-5)),
-            None
-        );
-        assert_eq!(
-            policy_hold_window(&CapabilityAccess::Allowed, Some(86400)),
-            Some(86400)
-        );
-        assert_eq!(
-            policy_hold_window(
-                &CapabilityAccess::ApprovalRequired {
-                    window_seconds: None
-                },
-                None
-            ),
-            None
-        );
-    }
+/// The `tools/call` tool a request names.
+fn called_tool(parsed_body: Option<&Value>) -> Option<&str> {
+    parsed_body
+        .and_then(|v| v.pointer("/params/name"))
+        .and_then(Value::as_str)
 }
 
 #[cfg(test)]
@@ -6474,14 +6766,13 @@ mod build_target_url_tests {
     //!
     //! The function is the single source of truth for the inbound→upstream
     //! URL mapping and is heavily relied on by the rest of mcp.rs. These
-    //! tests pin down the three dispatch branches (root, .well-known,
-    //! sub-path) plus the normalisation behaviour that fixed the v0.7.95
+    //! tests pin down the two dispatch branches (root, sub-path) plus the normalisation behaviour that fixed the v0.7.95
     //! bench finding about `host//mcp` from trailing slashes.
     //!
     //! Test fixtures construct an `McpServer` with the minimum required
     //! fields; the rest are defaulted via the `mk_server` helper. The
     //! macro means the field set can grow without churning every test.
-    use super::build_target_url;
+    use super::{build_target_url, upstream_url};
     use crate::models::db::McpServer;
 
     fn mk_server(base_url: &str, mcp_endpoint_path: Option<&str>) -> McpServer {
@@ -6508,6 +6799,9 @@ mod build_target_url_tests {
             region: None,
             protocol_version: None,
             dialect: None,
+            tool_pricing: None,
+            trusted_fact_source: false,
+            service_oauth_client_id: None,
         }
     }
 
@@ -6520,7 +6814,7 @@ mod build_target_url_tests {
         let s = mk_server("https://knowledge-mcp.global.api.aws", None);
         assert_eq!(
             build_target_url(&s, None),
-            "https://knowledge-mcp.global.api.aws"
+            "https://knowledge-mcp.global.api.aws/"
         );
     }
 
@@ -6529,7 +6823,7 @@ mod build_target_url_tests {
         let s = mk_server("https://knowledge-mcp.global.api.aws", Some(""));
         assert_eq!(
             build_target_url(&s, None),
-            "https://knowledge-mcp.global.api.aws"
+            "https://knowledge-mcp.global.api.aws/"
         );
     }
 
@@ -6558,32 +6852,25 @@ mod build_target_url_tests {
     #[test]
     fn root_trims_trailing_slash_with_no_endpoint_path() {
         let s = mk_server("https://example.com/", None);
-        assert_eq!(build_target_url(&s, None), "https://example.com");
+        assert_eq!(build_target_url(&s, None), "https://example.com/");
     }
 
-    // ──────────────────────────────────────────────────────────────
-    // OAuth discovery branch (path starts with `.`)
-    // ──────────────────────────────────────────────────────────────
-
+    /// An endpoint path that would move the request to another host when
+    /// concatenated (`base@169.254.169.254/…`) is refused (R2-rv1-1); the
+    /// audit URL of a refused one is the base, never the joined string.
     #[test]
-    fn well_known_rewrites_to_origin_dropping_endpoint_path() {
-        // The whole reason this branch exists: discovery metadata
-        // lives at the server origin per RFC 8414 / 9728, never
-        // under mcp_endpoint_path.
-        let s = mk_server("https://example.com/api/mcp", Some("/mcp"));
-        assert_eq!(
-            build_target_url(&s, Some(".well-known/oauth-protected-resource")),
-            "https://example.com/.well-known/oauth-protected-resource"
-        );
-    }
-
-    #[test]
-    fn well_known_uses_origin_for_authorization_server_metadata() {
-        let s = mk_server("https://example.com/path", Some("/mcp"));
-        assert_eq!(
-            build_target_url(&s, Some(".well-known/oauth-authorization-server")),
-            "https://example.com/.well-known/oauth-authorization-server"
-        );
+    fn an_endpoint_path_that_is_not_a_plain_path_is_refused() {
+        for path in [
+            "@127.0.0.1/",
+            "@169.254.169.254/latest",
+            "%40127.0.0.1/",
+            "\\@127.0.0.1/",
+            "/..;@127.0.0.1/",
+        ] {
+            let s = mk_server("http://a.example", Some(path));
+            assert!(upstream_url(&s, None).is_err(), "{path:?}");
+            assert_eq!(build_target_url(&s, None), "http://a.example", "{path:?}");
+        }
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -6747,156 +7034,479 @@ mod outbound_accept_enforcement_tests {
     }
 }
 
-/// Filter SSE data by modifying JSON-RPC result arrays in `data:` lines.
-///
-/// SSE format: lines like `event: message\ndata: {...}\n\n`
-/// We parse each `data:` line as JSON, filter the capability array, re-serialize.
+/// The `data:` lines of an SSE buffer that carry JSON.
+fn sse_json_events(raw: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(raw)
+        .split('\n')
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|json| serde_json::from_str::<Value>(json).ok())
+        .collect()
+}
+
+/// The names the list items of an SSE-delivered list result carry.
+fn sse_item_names(raw: &[u8], json_key: &str, name_field: &str) -> Vec<String> {
+    sse_json_events(raw)
+        .iter()
+        .flat_map(|event| crate::services::mcp_listing::item_names(event, json_key, name_field))
+        .collect()
+}
+
+/// Keep, in every JSON `data:` line of an SSE buffer, the list items whose
+/// name is in `shown` (`mcp_listing::retain_shown`); every other line passes
+/// through unchanged.
 fn filter_sse_data(
     raw: &[u8],
+    cap_type: &str,
     json_key: &str,
     name_field: &str,
-    enabled_set: &std::collections::HashSet<String>,
+    shown: &std::collections::HashSet<String>,
+    pricing: &crate::services::tool_pricing::CompiledPricing,
 ) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let mut output = String::with_capacity(text.len());
-
     for line in text.split('\n') {
-        if let Some(json_str) = line.strip_prefix("data: ") {
-            // Try to parse and filter the JSON
-            if let Ok(mut json_val) = serde_json::from_str::<Value>(json_str) {
-                let mut filtered = false;
-                // Try result.{json_key} first (standard JSON-RPC wrapper)
-                if let Some(result) = json_val.get_mut("result") {
-                    if let Some(items) = result.get_mut(json_key).and_then(|v| v.as_array_mut()) {
-                        items.retain(|item| {
-                            item.get(name_field)
-                                .and_then(|n| n.as_str())
-                                .map(|n| enabled_set.contains(n))
-                                .unwrap_or(true)
-                        });
-                        filtered = true;
-                    }
-                }
-                // Fallback: try top-level {json_key}
-                if !filtered {
-                    if let Some(items) = json_val.get_mut(json_key).and_then(|v| v.as_array_mut()) {
-                        items.retain(|item| {
-                            item.get(name_field)
-                                .and_then(|n| n.as_str())
-                                .map(|n| enabled_set.contains(n))
-                                .unwrap_or(true)
-                        });
-                    }
-                }
-                output.push_str("data: ");
-                output.push_str(
-                    &serde_json::to_string(&json_val).unwrap_or_else(|_| json_str.to_string()),
-                );
-                output.push('\n');
-            } else {
-                // Not valid JSON, pass through unchanged
-                output.push_str(line);
-                output.push('\n');
-            }
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-
-    output.into_bytes()
-}
-
-/// Extract the combined `result.content[*].text` from an SSE buffer carrying a
-/// JSON-RPC tool result, so output guardrails can run on an SSE-delivered
-/// `tools/call` response. The buffered (application/json) path already does
-/// this; SSE tool results were previously forwarded ungoverned. Returns `None`
-/// when the buffer has no text tool-result.
-fn sse_tool_result_combined_text(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let mut combined = String::new();
-    let mut found = false;
-    for line in text.split('\n') {
-        let json_str = match line.strip_prefix("data:") {
-            Some(s) => s.strip_prefix(' ').unwrap_or(s),
-            None => continue,
-        };
-        let Ok(json_val) = serde_json::from_str::<Value>(json_str) else {
-            continue;
-        };
-        if let Some(content) = json_val
-            .get("result")
-            .and_then(|r| r.get("content"))
-            .and_then(|c| c.as_array())
+        match line
+            .strip_prefix("data: ")
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
         {
-            for item in content {
-                if item.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                        if found {
-                            combined.push('\n');
-                        }
-                        combined.push_str(t);
-                        found = true;
-                    }
-                }
-            }
-        }
-    }
-    if found { Some(combined) } else { None }
-}
-
-/// Re-splice redacted text into the `result.content[*].text` fields of an SSE
-/// tool-result buffer, returning rewritten SSE bytes. The redacted blob is
-/// split on `\n` across the text slots in order (mirrors the buffered path).
-/// If the slot count drifts from the redacted segment count, the original
-/// buffer is returned unchanged — better to forward than corrupt.
-fn redact_sse_tool_result(raw: &[u8], redacted_combined: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let parts: Vec<&str> = redacted_combined.split('\n').collect();
-    let mut idx = 0usize;
-    let mut output = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let json_str = rest.strip_prefix(' ').unwrap_or(rest);
-            if let Ok(mut json_val) = serde_json::from_str::<Value>(json_str) {
-                if let Some(content) = json_val
-                    .get_mut("result")
-                    .and_then(|r| r.get_mut("content"))
-                    .and_then(|c| c.as_array_mut())
-                {
-                    for item in content.iter_mut() {
-                        if item.get("type").and_then(|t| t.as_str()) == Some("text")
-                            && item.get("text").and_then(|t| t.as_str()).is_some()
-                        {
-                            if let Some(p) = parts.get(idx) {
-                                if let Some(slot) = item.get_mut("text") {
-                                    *slot = Value::String((*p).to_string());
-                                }
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
-                output.push_str("data: ");
-                output.push_str(
-                    &serde_json::to_string(&json_val).unwrap_or_else(|_| json_str.to_string()),
+            Some(mut json_val) => {
+                crate::services::mcp_listing::retain_shown(
+                    &mut json_val,
+                    json_key,
+                    name_field,
+                    shown,
                 );
-                output.push('\n');
-                continue;
+                // Each listed item carries the price its call is charged.
+                crate::services::tool_pricing::stamp_list_result(cap_type, &mut json_val, pricing);
+                output.push_str("data: ");
+                output.push_str(&serde_json::to_string(&json_val).unwrap_or_default());
             }
+            None => output.push_str(line),
         }
-        output.push_str(line);
         output.push('\n');
     }
-    if idx != parts.len() {
-        // Slot/segment mismatch — don't risk corrupting the body.
-        return raw.to_vec();
-    }
     output.into_bytes()
+}
+
+/// The JSON-RPC response frame (the one with `result` or `error`) of an SSE
+/// buffer: the last such `data:` line, as JSON bytes.
+fn sse_result_frame(raw: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(raw);
+    text.split('\n')
+        .filter_map(|line| {
+            let json = line.strip_prefix("data:")?;
+            let json = json.strip_prefix(' ').unwrap_or(json);
+            let v: Value = serde_json::from_str(json).ok()?;
+            (v.get("result").is_some() || v.get("error").is_some())
+                .then(|| json.as_bytes().to_vec())
+        })
+        .next_back()
+}
+
+/// The `.well-known/*` of a governed route. `oauth-protected-resource` is
+/// its RFC 9728 metadata ([`governed_metadata`]); every other name is `404`.
+async fn well_known(
+    state: &SharedState,
+    tenant: Option<axum::Extension<TenantContext>>,
+    server_id: &str,
+    method: &Method,
+    path: &str,
+) -> Response {
+    if method != Method::GET || path != PROTECTED_RESOURCE_PATH {
+        return error_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    // Public metadata: without a tenant named, the server id's
+    // (`services::public_route_tenant`); an id with none is not found, as an
+    // unknown server of a named tenant is.
+    let tenant_id = match tenant {
+        Some(t) => t.tenant_id.clone(),
+        None => match crate::services::public_route_tenant::tenant_of(
+            state,
+            crate::services::mcp_access_token::RouteKind::Mcp,
+            server_id,
+        )
+        .await
+        {
+            Ok(Some(t)) => t,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "Not found"),
+            Err(e) => return crate::services::db_errors::unavailable("the MCP server", &e),
+        },
+    };
+    match governed_metadata(state, &tenant_id, server_id).await {
+        Ok(doc) => Json(doc).into_response(),
+        Err(resp) => resp.into(),
+    }
+}
+
+/// The RFC 9728 protected-resource metadata of the governed route of MCP
+/// server `server_id`: for a per-user OAuth server with an identity
+/// provider, the governed route is the resource and the gateway's facade
+/// for the server and its identity provider the authorization server. Any
+/// other server, and an unknown or disabled one, has none (`Err`: `404`).
+pub(crate) async fn governed_metadata(
+    state: &SharedState,
+    tenant_id: &str,
+    server_id: &str,
+) -> Result<Value, ErrResponse> {
+    let server: Option<McpServer> = sqlx::query_as(
+        "SELECT * FROM mcp_servers WHERE id = $1 AND tenant_id = $2 AND enabled = true",
+    )
+    .bind(crate::services::public_route_tenant::bindable(server_id))
+    .bind(tenant_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| crate::services::db_errors::unavailable("the MCP server", &e))?;
+    let Some((server, idp_id)) = server.and_then(|s| {
+        let idp = per_user_idp(&s)?.to_string();
+        Some((s, idp))
+    }) else {
+        return Err(error_response(StatusCode::NOT_FOUND, "Not found").into());
+    };
+    let mut doc =
+        super::oauth::protected_resource_metadata(state, tenant_id, &server.id, &idp_id).await?;
+    doc["resource"] = json!(governed_url(state, "mcp", &server.id));
+    Ok(doc)
+}
+
+/// The answer to a call to governed route `kind` of `id` that names no
+/// tenant. A call that carries a credential is refused as the tenant layer
+/// refuses a request without a tenant: the server id never stands in for
+/// the tenant of a credential. A call that carries none is answered the 401
+/// a call without a credential gets, told where the route's protected-
+/// resource metadata is when the server id's tenant has it
+/// (`services::public_route_tenant`); an unknown or malformed id gets the
+/// same 401 without it. Nothing else is ever done with that tenant.
+pub(crate) async fn untenanted_call(
+    state: &SharedState,
+    headers: &HeaderMap,
+    caller: &crate::routes::request::Caller,
+    kind: crate::services::mcp_access_token::RouteKind,
+    id: &str,
+) -> Response {
+    use crate::services::mcp_access_token::RouteKind;
+    use crate::services::public_route_tenant as prt;
+    if prt::carries_credential(headers, caller) {
+        return crate::middleware::tenant::no_tenant_response();
+    }
+    let refusal = error_response(
+        StatusCode::UNAUTHORIZED,
+        &auth::AuthError::Unauthenticated.to_string(),
+    );
+    let tenant_id = match prt::tenant_of(state, kind, id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return refusal,
+        Err(e) => return crate::services::db_errors::unavailable("the server", &e),
+    };
+    let has_metadata = match kind {
+        RouteKind::Mcp => governed_metadata(state, &tenant_id, id).await.is_ok(),
+        RouteKind::Vmcp => super::vmcp::metadata(state, &tenant_id, id).await.is_ok(),
+    };
+    if has_metadata {
+        with_resource_metadata(refusal, &resource_metadata_url(state, kind.as_str(), id))
+    } else {
+        refusal
+    }
+}
+
+/// The root-level form (RFC 9728 §3.1: the well-known name between the host
+/// and the resource's path) of the governed routes' protected-resource
+/// metadata, nested at `/.well-known/oauth-protected-resource`. Each answers
+/// exactly what the route's own `/.well-known/oauth-protected-resource`
+/// answers.
+pub fn protected_resource_router() -> Router<SharedState> {
+    Router::new()
+        .route("/v1/proxy/mcp/{server_id}", get(root_protected_resource))
+        .route(
+            "/v1/proxy/vmcp/{virtual_server_id}",
+            get(root_vmcp_protected_resource),
+        )
+}
+
+#[utoipa::path(
+    get,
+    path = "/.well-known/oauth-protected-resource/v1/proxy/mcp/{server_id}",
+    tag = "MCP",
+    summary = "Protected-resource metadata of an MCP server's governed route",
+    description = "RFC 9728 metadata of `/v1/proxy/mcp/{server_id}`, at the well-known location \
+RFC 9728 defines for it. For a server with per-user OAuth, the governed route is the `resource` and \
+the gateway's OAuth facade for the server and its identity provider the authorization server. The \
+same document as `/v1/proxy/mcp/{server_id}/.well-known/oauth-protected-resource`. Public: \
+without `X-Tenant-ID`, the server's tenant is found from its id; an unknown, disabled or \
+malformed id is `404` alike.",
+    params(("server_id" = String, Path, description = "MCP server ID")),
+    responses(
+        (status = 200, description = "The route's protected-resource metadata"),
+        (status = 404, description = "Unknown or disabled server, or a server without per-user OAuth"),
+    )
+)]
+pub(crate) async fn root_protected_resource(
+    State(state): State<SharedState>,
+    tenant: Option<axum::Extension<TenantContext>>,
+    Path(server_id): Path<String>,
+) -> Response {
+    well_known(
+        &state,
+        tenant,
+        &server_id,
+        &Method::GET,
+        PROTECTED_RESOURCE_PATH,
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/.well-known/oauth-protected-resource/v1/proxy/vmcp/{virtual_server_id}",
+    tag = "Virtual MCP",
+    summary = "Protected-resource metadata of a virtual MCP server",
+    description = "RFC 9728 metadata of `/v1/proxy/vmcp/{virtual_server_id}`, at the well-known \
+location RFC 9728 defines for it. The same document as \
+`/v1/proxy/vmcp/{virtual_server_id}/.well-known/oauth-protected-resource`. Public: without \
+`X-Tenant-ID`, the virtual server's tenant is found from its id.",
+    params(("virtual_server_id" = String, Path, description = "Virtual MCP server ID")),
+    responses(
+        (status = 200, description = "The virtual server's protected-resource metadata"),
+        (status = 404, description = "Unknown or disabled virtual server, or one without a per-user OAuth member"),
+    )
+)]
+pub(crate) async fn root_vmcp_protected_resource(
+    state: State<SharedState>,
+    tenant: Option<axum::Extension<TenantContext>>,
+    virtual_server_id: Path<String>,
+) -> Response {
+    super::vmcp::protected_resource(state, tenant, virtual_server_id).await
+}
+
+/// Where the protected-resource metadata of governed route `kind` (`mcp`,
+/// `vmcp`) of `id` is: its root-level form.
+pub(crate) fn resource_metadata_url(state: &SharedState, kind: &str, id: &str) -> String {
+    format!(
+        "{}/{PROTECTED_RESOURCE_PATH}/v1/proxy/{kind}/{id}",
+        state.config.public_url.trim_end_matches('/')
+    )
+}
+
+/// A 401 of a governed route that has an authorization server, told where
+/// the route's protected-resource metadata is (RFC 9728 §5.1), so an MCP
+/// client can find the authorization server and obtain a credential. The
+/// application's challenge layer states the refusal in the same header (or
+/// no error, to a call that carried no credential) and keeps this.
+pub(crate) fn with_resource_metadata(mut response: Response, url: &str) -> Response {
+    let challenge = format!(
+        "Bearer realm=\"{}\", resource_metadata=\"{url}\"",
+        crate::services::error_envelope::BEARER_REALM
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&challenge) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::WWW_AUTHENTICATE, value);
+    }
+    response
+}
+
+/// The well-known name of RFC 9728 protected-resource metadata.
+pub(crate) const PROTECTED_RESOURCE_PATH: &str = ".well-known/oauth-protected-resource";
+
+/// The identity provider of a per-user OAuth server, if it names one.
+pub(crate) fn per_user_idp(server: &McpServer) -> Option<&str> {
+    crate::services::member_credentials::is_per_user(server)
+        .then_some(server.idp_id.as_deref())
+        .flatten()
+        .filter(|i| !i.is_empty())
+}
+
+/// The public URL of governed route `kind` (`mcp`, `vmcp`) of `id`.
+pub(crate) fn governed_url(state: &SharedState, kind: &str, id: &str) -> String {
+    format!(
+        "{}/v1/proxy/{kind}/{id}",
+        state.config.public_url.trim_end_matches('/')
+    )
+}
+
+/// The virtual server whose delegation of the call's MCP access token to
+/// member `server_id` the request proves (`x-brutor-vmcp-delegation`, sent by
+/// the gateway's own virtual MCP route), if any.
+fn mcp_delegation(
+    state: &SharedState,
+    headers: &HeaderMap,
+    tenant_id: &str,
+    server_id: &str,
+) -> Option<String> {
+    let proof = headers
+        .get(crate::services::mcp_access_token::DELEGATION_HEADER)?
+        .to_str()
+        .ok()?;
+    let token = headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    crate::services::mcp_access_token::delegated_by_keyring(
+        &state.encryption,
+        tenant_id,
+        server_id,
+        token,
+        proof,
+        brutor_time::UtcDateTime::now().unix_seconds(),
+    )
+}
+
+/// The gateway's OAuth facade for `server_id` and its identity provider.
+pub(crate) fn facade_url(state: &SharedState, server_id: &str, idp_id: &str) -> String {
+    format!(
+        "{}/v1/proxy/oauth/{server_id}/{idp_id}",
+        state.config.public_url.trim_end_matches('/')
+    )
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
     crate::services::error_envelope::canonical_error_response(status, message)
+}
+
+/// What a tool result's response path does after the policy attachments.
+enum ToolResultJudgement {
+    Unchanged,
+    /// The JSON-RPC response message with the transformed result (or error).
+    Transformed(Value),
+    Refused(crate::services::policy_attachments::AttachmentRefusal),
+}
+
+/// Judge a `tools/call` JSON-RPC response message: its `result` (or its
+/// `error`, judged as an error). A transform is written back in its place.
+async fn judge_tool_result(
+    state: &SharedState,
+    scope: Option<&crate::services::policy_attachments::StepScope>,
+    message: &Value,
+) -> ToolResultJudgement {
+    use crate::services::policy_attachments::{ResponseJudgement, ResponsePoint};
+    if scope.is_none() {
+        return ToolResultJudgement::Unchanged;
+    }
+    let (key, is_error) = match (message.get("result"), message.get("error")) {
+        (Some(r), _) => (
+            "result",
+            r.get("isError").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        (None, Some(_)) => ("error", true),
+        (None, None) => ("result", false),
+    };
+    let value = message.get(key).cloned().unwrap_or(Value::Null);
+    match crate::services::policy_attachments::judge_response(
+        state,
+        scope,
+        ResponsePoint::PostToolCall,
+        &value,
+        is_error,
+    )
+    .await
+    {
+        ResponseJudgement::Unchanged => ToolResultJudgement::Unchanged,
+        ResponseJudgement::Refused(r) => ToolResultJudgement::Refused(r),
+        ResponseJudgement::Transformed(v) => {
+            let mut message = message.clone();
+            message[key] = v;
+            ToolResultJudgement::Transformed(message)
+        }
+    }
+}
+
+/// The JSON-RPC refusal of a tool result the policy attachments refused:
+/// the output-guardrail block's shape, with the extension's code.
+fn attachment_refusal_body(
+    refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    request_id: Option<&Value>,
+) -> Value {
+    let mut body = json!({
+        "jsonrpc": "2.0",
+        "id": request_id.cloned().unwrap_or(Value::Null),
+        "error": {
+            "code": JSONRPC_GUARDRAIL_BLOCKED,
+            "message": refusal.message(),
+            "data": {
+                "code": refusal.code,
+                "direction": "output",
+            }
+        }
+    });
+    if !refusal.policy_ref.is_empty() {
+        body["error"]["data"]["policy_ref"] = Value::from(refusal.policy_ref.as_str());
+    }
+    crate::services::refusal_envelope::attach(&mut body, &refusal.to_refusal());
+    body
+}
+
+/// A buffered SSE answer as the output guardrails let it through
+/// (`mcp_answer::guard_sse`): the bytes to relay, whether it was refused,
+/// whether personal data was seen. No output guardrail on the surface: the
+/// answer as it came.
+async fn guard_sse_relay(
+    raw: &[u8],
+    configs: &[crate::models::db::GuardrailConfig],
+    http_client: &reqwest::Client,
+    rpc_id: Option<&Value>,
+) -> (Vec<u8>, bool, bool) {
+    use crate::services::mcp_answer::{Guarded, guard_sse};
+    match guard_sse(raw, configs, "mcp", http_client).await {
+        None => (raw.to_vec(), false, false),
+        Some((Guarded::Relay { warnings, .. }, relayed)) => {
+            for w in &warnings {
+                tracing::warn!(target: "guardrails", check=%w.check, surface=%w.surface, direction="output", "{}", w.message);
+            }
+            (relayed, false, warnings.iter().any(|w| w.check == "pii"))
+        }
+        Some((Guarded::Block(violation), _)) => {
+            tracing::warn!(
+                check = %violation.check,
+                config = %violation.config_name,
+                message = %violation.message,
+                "Guardrail violation on MCP SSE output — blocked"
+            );
+            proxy_metrics::record_guardrail_block("mcp", &violation.check);
+            let body = guardrail_violation_body(&violation, rpc_id, "output");
+            (
+                format!(
+                    "event: message\ndata: {}\n\n",
+                    serde_json::to_string(&body).unwrap_or_default()
+                )
+                .into_bytes(),
+                true,
+                violation.check == "pii",
+            )
+        }
+    }
+}
+
+/// The JSON-RPC response message of a buffered SSE `tools/call` answer: the
+/// `data:` frame carrying `result` or `error` (progress notifications are
+/// not it).
+fn sse_tool_result_message(raw: &[u8]) -> Option<Value> {
+    use crate::services::mcp_answer::{is_response, parse_sse, read_message};
+    parse_sse(raw)
+        .ok()?
+        .iter()
+        .filter_map(|e| e.data.as_deref())
+        .filter_map(|data| read_message(data.as_bytes()).ok())
+        .find(is_response)
+}
+
+/// Replace the JSON-RPC response message of a buffered SSE `tools/call`
+/// answer with `message`; every other event is kept as it came (written
+/// back as the events the reading found: `mcp_answer::write_sse`).
+fn replace_sse_tool_result(raw: &[u8], message: &Value) -> Vec<u8> {
+    use crate::services::mcp_answer::{is_response, parse_sse, read_message, write_sse};
+    let Ok(mut events) = parse_sse(raw) else {
+        return raw.to_vec();
+    };
+    if let Some(event) = events.iter_mut().find(|e| {
+        e.data
+            .as_deref()
+            .and_then(|d| read_message(d.as_bytes()).ok())
+            .is_some_and(|m| is_response(&m))
+    }) {
+        event.data = Some(message.to_string());
+    }
+    write_sse(&events)
 }
 
 /// JSON-RPC 2.0 server-error code reserved for "server-defined"
@@ -6952,6 +7562,15 @@ fn guardrail_violation_body(
 /// JSON-RPC. Returns `None` for non-JSON-RPC bodies or bodies that
 /// omit `id` (notifications). The id type is opaque per spec
 /// (string | number | null) so we pass the raw Value through.
+/// A JSON-RPC id as an audit row records it: a string as it is, any other
+/// id as its JSON text.
+fn rpc_request_id(id: &Value) -> String {
+    match id.as_str() {
+        Some(s) => s.to_string(),
+        None => id.to_string(),
+    }
+}
+
 fn extract_rpc_id(body: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(body)
         .ok()
@@ -6973,7 +7592,7 @@ fn usage_limit_response(enforcement: &crate::models::proxy::UsageEnforcementResu
         enforcement.limit_type.as_deref(),
     );
     (
-        StatusCode::TOO_MANY_REQUESTS,
+        crate::services::limits::refusal_status(enforcement.limit_type.as_deref()),
         [("Retry-After", retry_after.to_string())],
         Json(body),
     )
@@ -7023,7 +7642,11 @@ fn mcp_rate_limit_response(
             "code": JSONRPC_RATE_LIMITED,
             "message": block.message,
             "data": {
-                "code": "rate_limit_exceeded",
+                "code": if crate::services::limits::is_unavailable(block.limit_type) {
+                    crate::services::limits::LIMITS_UNAVAILABLE
+                } else {
+                    "rate_limit_exceeded"
+                },
                 "scope": block.scope,
                 "limit_type": block.limit_type,
                 "retry_after_secs": block.retry_after_secs,
@@ -7031,75 +7654,11 @@ fn mcp_rate_limit_response(
         }
     });
     (
-        StatusCode::TOO_MANY_REQUESTS,
+        crate::services::limits::refusal_status(Some(block.limit_type)),
         [("Retry-After", block.retry_after_secs.max(1).to_string())],
         Json(body),
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod sse_output_guard_tests {
-    use super::{redact_sse_tool_result, sse_tool_result_combined_text};
-
-    const SSE: &str = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"my ssn is 123-45-6789\"}]}}\n\n";
-
-    #[test]
-    fn extracts_tool_result_text() {
-        let got = sse_tool_result_combined_text(SSE.as_bytes());
-        assert_eq!(got.as_deref(), Some("my ssn is 123-45-6789"));
-    }
-
-    #[test]
-    fn extracts_none_when_no_text_result() {
-        // A notification / non-result event has no result.content text.
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
-        assert!(sse_tool_result_combined_text(sse.as_bytes()).is_none());
-    }
-
-    #[test]
-    fn redacts_text_in_place_preserving_sse_framing() {
-        let out = redact_sse_tool_result(SSE.as_bytes(), "my ssn is [REDACTED-SSN]");
-        let out_str = String::from_utf8(out).unwrap();
-        assert!(
-            out_str.contains("[REDACTED-SSN]"),
-            "redacted text spliced: {out_str}"
-        );
-        assert!(!out_str.contains("123-45-6789"), "original PII removed");
-        // Still parseable JSON-RPC with the redaction applied.
-        let data_line = out_str
-            .lines()
-            .find_map(|l| l.strip_prefix("data: "))
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(data_line).unwrap();
-        assert_eq!(
-            v["result"]["content"][0]["text"],
-            "my ssn is [REDACTED-SSN]"
-        );
-    }
-
-    #[test]
-    fn redact_bails_to_original_on_slot_count_mismatch() {
-        // Redacted blob has 2 segments but the result has 1 text slot →
-        // return original unchanged rather than corrupt.
-        let out = redact_sse_tool_result(SSE.as_bytes(), "a\nb");
-        assert_eq!(out, SSE.as_bytes());
-    }
-
-    #[test]
-    fn multi_text_slots_round_trip() {
-        let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"image\",\"data\":\"x\"},{\"type\":\"text\",\"text\":\"two\"}]}}\n\n";
-        assert_eq!(
-            sse_tool_result_combined_text(sse.as_bytes()).as_deref(),
-            Some("one\ntwo")
-        );
-        let out = String::from_utf8(redact_sse_tool_result(sse.as_bytes(), "ONE\nTWO")).unwrap();
-        let data_line = out.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(data_line).unwrap();
-        assert_eq!(v["result"]["content"][0]["text"], "ONE");
-        assert_eq!(v["result"]["content"][1]["type"], "image"); // untouched
-        assert_eq!(v["result"]["content"][2]["text"], "TWO");
-    }
 }
 
 #[cfg(test)]
@@ -7195,8 +7754,28 @@ fn tg_tenant_or(
         .unwrap_or_else(|| auth_ctx.tenant_id.clone())
 }
 
+/// The service token a call carried upstream, as its audit rows record it.
+struct UpstreamCredential {
+    flow_type: &'static str,
+    idp_server_id: String,
+}
+
+impl UpstreamCredential {
+    fn stamp(this: Option<&Self>, log: &mut crate::models::db::ProxyLogInsert) {
+        if let Some(c) = this {
+            log.oauth_flow_type = Some(c.flow_type.to_string());
+            log.idp_server_id = Some(c.idp_server_id.clone());
+        }
+    }
+}
+
 /// What a refusal row of one MCP request carries.
 struct McpRowCtx<'a> {
+    /// The call's declared price columns: set on a row written after the
+    /// call was dispatched, empty on a refusal before.
+    price: crate::services::tool_pricing::PriceColumns,
+    /// A dispatched step's record (its id, decisions, event), for its row.
+    record: Option<&'a crate::services::action_gate::StepRecord>,
     state: &'a crate::services::SharedState,
     auth_ctx: &'a crate::models::auth::AuthContext,
     headers: &'a HeaderMap,
@@ -7330,6 +7909,10 @@ fn refusal_row(ctx: &McpRowCtx<'_>, status: u16, message: &str, subtype: Option<
         ctx.trace_continuity,
         ctx.trace_root_kind,
     );
+    crate::services::tool_pricing::apply_to_row(&mut log, ctx.price);
+    if let Some(record) = ctx.record {
+        record.apply_to_row(&mut log);
+    }
     ctx.state
         .background_writer
         .write_proxy_log(ctx.state.db.clone(), log);
@@ -7344,7 +7927,8 @@ fn refuse_mcp_limit(
     mcp_method: Option<&str>,
     tool: Option<&str>,
 ) -> Response {
-    proxy_metrics::record_request("mcp", ctx.method, 429, "n/a");
+    let status = crate::services::limits::refusal_status(Some(block.limit_type)).as_u16();
+    proxy_metrics::record_request("mcp", ctx.method, status, "n/a");
     let mut log = proxy_logger::build_proxy_log(
         "mcp",
         ctx.auth_ctx,
@@ -7352,7 +7936,7 @@ fn refuse_mcp_limit(
         "mcp-proxy",
         Some(ctx.target_url),
         Some(ctx.server_id),
-        429,
+        status,
         ctx.start.elapsed().as_secs_f64() * 1000.0,
         false,
         Some(&block.message),

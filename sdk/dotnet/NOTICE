@@ -1,0 +1,30 @@
+Brutor.AgentAuth, Brutor.AgentAuth.Spiffe and Brutor.AgentAuth.Aws (Brutor Agent Control)
+Copyright 2026 Brutor AI Ltd.
+
+Licensed under the Apache License, Version 2.0 (see the license of the package).
+
+"Brutor" and the Brutor logos are trademarks of Brutor AI Ltd. The Apache
+License does not grant permission to use them (Section 6).
+
+Brutor.AgentAuth depends on the .NET base class library only.
+
+Brutor.AgentAuth.Spiffe compiles its SPIFFE Workload API client from the
+SPIFFE Workload API definition, workload.proto, from github.com/spiffe/go-spiffe
+(tag v2.9.0, commit 77c6d2e0c1203e36804e26a02faa8f893d72e7e5), unchanged,
+Copyright the SPIFFE authors, Apache License, Version 2.0. Its dependencies,
+installed by NuGet and each under its own license:
+
+  Grpc.Net.Client 2.85.0 (with Grpc.Net.Common and Grpc.Core.Api)
+    https://github.com/grpc/grpc-dotnet
+    Apache License, Version 2.0.
+
+  Google.Protobuf 3.36.2
+    https://github.com/protocolbuffers/protobuf
+    BSD 3-Clause License.
+
+Brutor.AgentAuth.Aws depends on, installed by NuGet:
+
+  AWSSDK.Core 4.0.103
+    https://github.com/aws/aws-sdk-net
+    Apache License, Version 2.0.
+    Copyright Amazon.com, Inc. or its affiliates.

@@ -13,7 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 
 const gatewayClient = {
     fetchGroupHierarchyTree: vi.fn(),
@@ -54,6 +54,9 @@ const SEVERITIES_BY_SURFACE = {
 } as const;
 import type { ArgumentPolicy } from '../../../lib/argumentPolicyTypes';
 
+/** The surfaces a new policy may be put on (`create_surfaces` of the list). */
+const CREATE_SURFACES = ['llm_output_tool_calls', 'mcp_input', 'skill_input'];
+
 const onClose = vi.fn();
 
 const EXISTING: ArgumentPolicy = {
@@ -62,13 +65,15 @@ const EXISTING: ArgumentPolicy = {
     name: 'pg-readonly',
     description: 'No writes',
     surface: 'mcp_input',
-    target: 'query_db',
+    // An mcp_input policy names its server.
+    target: 'srv-1/query_db',
     argument_key: 'sql',
     analyzer: 'sql',
     analyzer_config: { dialect: 'postgresql' },
     rules: [{ deny_if: 'writes', message: 'Read only' }],
     enabled: false,
     severity: 'warn',
+    revision: 4,
     group_ids: ['g-old'],
 };
 
@@ -109,7 +114,7 @@ describe('ArgumentPolicyForm', () => {
         gatewayClient.fetchServers.mockResolvedValue([]);
         gatewayClient.listAgentSkills.mockResolvedValue({ skills: {} });
         gateway.createArgumentPolicy.mockResolvedValue({ id: 'ap-new' });
-        gateway.updateArgumentPolicy.mockResolvedValue({ id: 'ap-1' });
+        gateway.updateArgumentPolicy.mockResolvedValue({ id: 'ap-1', revision: 5 });
         gateway.setArgumentPolicyGroups.mockResolvedValue({});
     });
 
@@ -120,7 +125,7 @@ describe('ArgumentPolicyForm', () => {
 
     describe('creating', () => {
         it('sends every field, trimmed, including the chosen groups', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('  orders-guard  ', ' sql ');
             fireEvent.change(screen.getByPlaceholderText(/Block writes/), { target: { value: '  desc  ' } });
             fireEvent.change(screen.getByPlaceholderText('postgres_query (or *)'), { target: { value: ' query_orders ' } });
@@ -171,7 +176,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends empties as null / wildcard rather than blank strings', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             fireEvent.change(screen.getByPlaceholderText('postgres_query (or *)'), { target: { value: '   ' } });
 
@@ -189,7 +194,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('drops blank lines from a rule\'s values', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Rules');
             fireEvent.change(control('Predicate'), { target: { value: 'touches_any' } });
@@ -204,7 +209,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends an "allow only if" rule under the other key', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Rules');
             fireEvent.change(control('Mode'), { target: { value: 'allow_only_if' } });
@@ -216,7 +221,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends each rule, and only the rules that were not removed', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Rules');
             expect(screen.getByTitle('A policy needs at least one rule')).toBeDisabled();
@@ -238,7 +243,7 @@ describe('ArgumentPolicyForm', () => {
 
     describe('editing', () => {
         it('loads the policy and saves the body and the groups separately', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
             expect(screen.getByText('Edit Argument Policy — pg-readonly')).toBeInTheDocument();
             expect(screen.getByRole('checkbox', { name: 'Enabled' })).not.toBeChecked();
 
@@ -247,14 +252,17 @@ describe('ArgumentPolicyForm', () => {
 
             submit('Save Changes');
 
-            await waitFor(() => expect(gateway.setArgumentPolicyGroups).toHaveBeenCalledWith('ap-1', ['g-old', 'g-new']));
+            // Each change states the revision it was made against: the policy's,
+            // then the one the update answered.
+            await waitFor(() => expect(gateway.setArgumentPolicyGroups).toHaveBeenCalledWith('ap-1', ['g-old', 'g-new'], 5));
             const [id, body] = gateway.updateArgumentPolicy.mock.calls[0] as [string, Record<string, unknown>];
             expect(id).toBe('ap-1');
+            expect(body.revision).toBe(4);
             expect(body).toMatchObject({
                 name: 'pg-readonly',
                 description: 'No writes',
                 surface: 'mcp_input',
-                target: 'query_db',
+                target: 'srv-1/query_db',
                 argument_key: 'sql',
                 analyzer_config: { dialect: 'postgresql' },
                 enabled: false,
@@ -266,7 +274,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('shows the severity the policy actually has', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
             expect(control<HTMLSelectElement>('Severity').value).toBe('warn');
         });
 
@@ -274,6 +282,7 @@ describe('ArgumentPolicyForm', () => {
             render(
                 <ArgumentPolicyForm
                     severitiesBySurface={{ ...SEVERITIES_BY_SURFACE, skill_input: ['deny', 'warn'] }}
+                    createSurfaces={CREATE_SURFACES}
                     policy={null}
                     onClose={onClose}
                 />,
@@ -285,7 +294,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('offers deny, approval required and warn as a policy\'s severity, and says what inherits it', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Surface', 'mcp_input');
             const options = Array.from(control<HTMLSelectElement>('Severity').options).map((o) => o.value);
             expect(options).toEqual(['deny', 'approval_required', 'warn']);
@@ -295,7 +304,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('shows a policy that holds calls for approval as it is stored, and saves it so', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={{ ...EXISTING, severity: 'approval_required' }} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={{ ...EXISTING, severity: 'approval_required' }} onClose={onClose} />);
             expect(control<HTMLSelectElement>('Severity').value).toBe('approval_required');
             submit('Save Changes');
             await waitFor(() => expect(gateway.updateArgumentPolicy).toHaveBeenCalled());
@@ -309,7 +318,7 @@ describe('ArgumentPolicyForm', () => {
                 severity: 'approval_required',
                 rules: [{ deny_if: 'writes', message: 'Read only', severity: 'approval_required' }],
             } as typeof EXISTING;
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={stored} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={stored} onClose={onClose} />);
 
             // As stored: not turned into a refusal on open.
             const severity = control<HTMLSelectElement>('Severity');
@@ -344,7 +353,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('saves approval required as the severity chosen for a policy', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
             type('Severity', 'approval_required');
             submit('Save Changes');
             await waitFor(() => expect(gateway.updateArgumentPolicy).toHaveBeenCalled());
@@ -353,7 +362,7 @@ describe('ArgumentPolicyForm', () => {
 
         it('reports a failed group assignment even though the policy saved', async () => {
             gateway.setArgumentPolicyGroups.mockRejectedValue(new Error('group is in another tenant'));
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
 
             submit('Save Changes');
 
@@ -362,7 +371,7 @@ describe('ArgumentPolicyForm', () => {
             expect(onClose).not.toHaveBeenCalled();
         });
 
-        it('pre-selects the server exposing the stored tool, and offers its argument keys', async () => {
+        it('pre-selects the server the stored target names, and offers its argument keys', async () => {
             gatewayClient.fetchServers.mockResolvedValue([
                 {
                     id: 'srv-1',
@@ -375,7 +384,7 @@ describe('ArgumentPolicyForm', () => {
                     },
                 },
             ]);
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
 
             await waitFor(() => expect(control<HTMLSelectElement>('MCP Server').value).toBe('srv-1'));
             const keySelect = await waitFor(() => {
@@ -396,7 +405,7 @@ describe('ArgumentPolicyForm', () => {
         };
 
         it('requires a name, and goes back to where it is entered', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             tab('Rules');
 
             submit();
@@ -406,7 +415,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires an argument key', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('p', '   ');
             tab('Rules');
 
@@ -417,7 +426,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires values for a predicate that takes them', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Rules');
             fireEvent.change(control('Predicate'), { target: { value: 'touches_any' } });
@@ -429,7 +438,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires a field path on a comparison', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_gt' } });
             // Seeding prepends the presence rule, so the comparison is rule 2.
@@ -439,7 +448,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires a number for a threshold', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_gt' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'amount' } });
@@ -450,7 +459,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires an operand for an equality comparison', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_eq' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'currency' } });
@@ -461,7 +470,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses a threshold a caller can bypass by omitting the field', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_gt' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'amount' } });
@@ -473,7 +482,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses a threshold whose guard does not deny: a warning lets the call through', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_gt' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'amount' } });
@@ -489,7 +498,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses a threshold whose guard inherits a policy severity that does not deny', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('transfer-band', '*');
             type('Surface', 'skill_input');
             type('Analyzer', 'json');
@@ -509,7 +518,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('states the rule about guards, and the limits of the analysis, beside the rules', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             const help = screen.getByTestId('argument-policy-rule-help');
             expect(help).toHaveTextContent('every compared field needs a guard that refuses a call without it');
@@ -524,7 +533,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses comparison rules unless the argument key is the whole object', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('p', 'amount');
             type('Analyzer', 'json');
             tab('Rules');
@@ -542,7 +551,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses analyzer config that is not valid JSON, and shows where', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Advanced');
             fireEvent.change(screen.getByPlaceholderText('{ "dialect": "postgresql" }'), {
@@ -557,7 +566,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses analyzer config that is JSON but not an object', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Advanced');
             fireEvent.change(screen.getByPlaceholderText('{ "dialect": "postgresql" }'), {
@@ -579,7 +588,7 @@ describe('ArgumentPolicyForm', () => {
         };
 
         it('offers the three limits with the defaults as placeholders and their ranges', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             expect(limit('max_leaves').placeholder).toBe('512');
             expect(limit('max_depth').placeholder).toBe('8');
@@ -594,14 +603,14 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('does not offer them for another analyzer', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             tab('Advanced');
             expect(screen.queryByTestId('analysis-limits')).toBeNull();
         });
 
         it('sends the limits that were set in the analyzer config, as numbers, and leaves the others out', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             fireEvent.change(limit('max_leaves'), { target: { value: '2000' } });
             fireEvent.change(limit('max_array_elements'), { target: { value: '200' } });
@@ -612,7 +621,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends no analyzer config when nothing is set', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             submit();
             await waitFor(() => expect(gateway.createArgumentPolicy).toHaveBeenCalled());
@@ -627,7 +636,7 @@ describe('ArgumentPolicyForm', () => {
                 analyzer_config: { strict_numbers: true, max_leaves: 1024, max_depth: 16 },
                 rules: [{ deny_if: 'schema_invalid', message: 'Bad shape' }],
             };
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={stored} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={stored} onClose={onClose} />);
             tab('Advanced');
             expect(limit('max_leaves').value).toBe('1024');
             expect(limit('max_depth').value).toBe('16');
@@ -647,7 +656,7 @@ describe('ArgumentPolicyForm', () => {
             ['max_depth', '0', /Most levels of nesting must be a whole number from 1 to 32/],
             ['max_array_elements', '1.5', /Most items of a list must be a whole number from 1 to 1024/],
         ])('refuses %s = %s and does not save', async (name, value, message) => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             fireEvent.change(limit(name), { target: { value } });
             submit();
@@ -656,7 +665,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('refuses a limit written in the JSON as well as in its field', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             fireEvent.change(limit('max_leaves'), { target: { value: '100' } });
             fireEvent.change(screen.getByPlaceholderText('{}'), { target: { value: '{"max_leaves":200}' } });
@@ -671,7 +680,7 @@ describe('ArgumentPolicyForm', () => {
             const { thrownByClient } = await import('../../../test/serverAnswers');
             const refusal = 'analyzer_config.max_depth must be an integer from 1 to 32';
             gateway.createArgumentPolicy.mockRejectedValue(await thrownByClient(422, { detail: refusal }));
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             openLimits();
             fireEvent.change(screen.getByPlaceholderText('{}'), { target: { value: '{"max_depth":"deep"}' } });
             submit();
@@ -693,7 +702,7 @@ describe('ArgumentPolicyForm', () => {
         }
 
         it('seeds a presence rule when the first comparison is chosen, once', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
 
             fireEvent.change(control('Predicate'), { target: { value: 'field_gt' } });
@@ -706,7 +715,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends the threshold as a number, with each rule\'s own outcome', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Surface', 'skill_input');
             fillBand('10000', '1000');
             fireEvent.change(screen.getByTestId('rule-severity-1'), { target: { value: 'deny' } });
@@ -741,7 +750,7 @@ describe('ArgumentPolicyForm', () => {
             };
 
             it('is sent as a boolean when the field is true or false', async () => {
-                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
                 fillEquality('field_eq', 'dry_run');
                 fireEvent.change(screen.getByTestId('rule-operand-kind-1'), { target: { value: 'boolean' } });
                 fireEvent.change(screen.getByTestId('rule-value-1'), { target: { value: 'false' } });
@@ -752,7 +761,7 @@ describe('ArgumentPolicyForm', () => {
             });
 
             it('is sent as a number when the field is a number, and as text by default', async () => {
-                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
                 fillEquality('field_ne', 'retries');
                 fireEvent.change(screen.getByTestId('rule-value-1'), { target: { value: '3' } });
                 expect(screen.getByTestId<HTMLSelectElement>('rule-operand-kind-1').value).toBe('text');
@@ -764,7 +773,7 @@ describe('ArgumentPolicyForm', () => {
             });
 
             it('a list of options is sent as booleans, and an option that is neither true nor false stops the save', async () => {
-                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
                 fillEquality('field_in', 'confirmed');
                 fireEvent.change(screen.getByTestId('rule-operand-kind-1'), { target: { value: 'boolean' } });
                 fireEvent.change(screen.getByTestId('rule-values-1'), { target: { value: 'true\nmaybe' } });
@@ -793,7 +802,7 @@ describe('ArgumentPolicyForm', () => {
                         { allow_only_if: 'field_in', field: 'confirmed', values: [true] },
                     ],
                 };
-                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={stored} onClose={onClose} />);
+                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={stored} onClose={onClose} />);
                 tab('Rules');
                 expect(screen.getByTestId<HTMLSelectElement>('rule-operand-kind-1').value).toBe('boolean');
                 expect(screen.getByTestId<HTMLSelectElement>('rule-value-1').value).toBe('false');
@@ -819,7 +828,7 @@ describe('ArgumentPolicyForm', () => {
                     ],
                 };
                 const open = () => {
-                    render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={stored} onClose={onClose} />);
+                    render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={stored} onClose={onClose} />);
                     tab('Rules');
                 };
                 const sentValues = async () => {
@@ -887,7 +896,7 @@ describe('ArgumentPolicyForm', () => {
                 });
 
                 it('is not offered for a list of one type', () => {
-                    render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={{ ...stored, rules: [stored.rules[0], { allow_only_if: 'field_in', field: 'currency', values: ['EUR', 'USD'] }] }} onClose={onClose} />);
+                    render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={{ ...stored, rules: [stored.rules[0], { allow_only_if: 'field_in', field: 'currency', values: ['EUR', 'USD'] }] }} onClose={onClose} />);
                     tab('Rules');
                     const kinds = [...screen.getByTestId<HTMLSelectElement>('rule-operand-kind-1').options].map((option) => option.value);
                     expect(kinds).toEqual(['text', 'number', 'boolean']);
@@ -895,7 +904,7 @@ describe('ArgumentPolicyForm', () => {
             });
 
             it('says how far into the arguments a field path is read', () => {
-                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+                render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
                 fillEquality('field_eq', 'items.70.sku');
                 expect(screen.getByTestId('rule-comparison-1')).toHaveTextContent(
                     "The gateway reads the first 64 items of a list and 8 levels of nesting, or this policy's own limits (Advanced). A path beyond them is never reached, and the call is refused.",
@@ -904,7 +913,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('reads the band back in plain language', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Surface', 'skill_input');
             fillBand('10000', '1000');
             fireEvent.change(screen.getByTestId('rule-severity-2'), { target: { value: 'approval_required' } });
@@ -914,22 +923,22 @@ describe('ArgumentPolicyForm', () => {
             expect(summary).toHaveTextContent('amount above 1000 → hold for a human');
         });
 
-        it('warns about a rule a looser one makes unreachable, as typed into the form', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+        it('warns about a rule that never decides, as typed into the form', () => {
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBand('1000', '10000');
 
-            expect(screen.getByTestId('rule-shadowed-2')).toHaveTextContent('Rule 3 can never run');
+            expect(screen.getByTestId('rule-shadowed-2')).toHaveTextContent('Rule 3 never decides');
         });
 
-        it('does not warn when the tightest threshold is first', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+        it('does not warn when each rule can decide', () => {
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBand('10000', '1000');
 
             expect(screen.queryByTestId('rule-shadowed-2')).not.toBeInTheDocument();
         });
 
         it('sends an explicit presence rule as satisfying the guard', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_gte' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'amount' } });
@@ -947,7 +956,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('sends an equality operand as text, not a number', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_eq' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'currency' } });
@@ -964,7 +973,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('lets a list comparison be expressed: field_in sends `values`', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_in' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'currency' } });
@@ -981,7 +990,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('requires the list for a list comparison', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             startJsonPolicy();
             fireEvent.change(control('Predicate'), { target: { value: 'field_not_in' } });
             fireEvent.change(screen.getByTestId('rule-field-1'), { target: { value: 'currency' } });
@@ -997,7 +1006,7 @@ describe('ArgumentPolicyForm', () => {
 
     describe('analyzer and discovery', () => {
         it('moves rules to a predicate the new analyzer accepts', async () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('p', 'url');
 
             type('Analyzer', 'url');
@@ -1009,7 +1018,7 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('offers only predicates valid for the analyzer', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Analyzer', 'shell');
             tab('Rules');
 
@@ -1021,7 +1030,7 @@ describe('ArgumentPolicyForm', () => {
             gatewayClient.listAgentSkills.mockResolvedValue({
                 skills: { a: { name: 'summarise' }, b: { name: 'translate' } },
             });
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
 
             type('Surface', 'skill_input');
@@ -1051,7 +1060,7 @@ describe('ArgumentPolicyForm', () => {
                     },
                 },
             ]);
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics('p', 'leftover');
             type('Surface', 'mcp_input');
             await screen.findByRole('option', { name: 'Files' });
@@ -1081,9 +1090,48 @@ describe('ArgumentPolicyForm', () => {
             ]);
         });
 
+        it('saves an MCP tool policy with its server: never a bare tool name', async () => {
+            gatewayClient.fetchServers.mockResolvedValue([
+                { id: 'srv-1', name: 'Files', capabilities: { tools: [{ name: 'read', inputSchema: { properties: { path: {} } } }] } },
+                { id: 'srv-2', name: 'Other files', capabilities: { tools: [{ name: 'read', inputSchema: { properties: { path: {} } } }] } },
+            ]);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
+            fillBasics('p', 'path');
+            type('Surface', 'mcp_input');
+            await screen.findByRole('option', { name: 'Files' });
+            // No server chosen: refused, nothing sent.
+            submit();
+            await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Validation', expect.stringMatching(/Choose the MCP server/)));
+            expect(gateway.createArgumentPolicy).not.toHaveBeenCalled();
+
+            type('MCP Server', 'srv-2');
+            await waitFor(() => expect(control<HTMLSelectElement>('Tool / Skill name').tagName).toBe('SELECT'));
+            fireEvent.change(control<HTMLSelectElement>('Tool / Skill name'), { target: { value: 'read' } });
+            expect(screen.getByTestId('policy-mcp-target')).toHaveTextContent('srv-2/read');
+            submit();
+            await waitFor(() => expect(gateway.createArgumentPolicy).toHaveBeenCalledTimes(1));
+            expect(created().target).toBe('srv-2/read');
+        });
+
+        it('saves a policy on every server\'s tool of a name only when "any server" is chosen', async () => {
+            gatewayClient.fetchServers.mockResolvedValue([{ id: 'srv-1', name: 'Bare', capabilities: {} }]);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
+            fillBasics('p', 'path');
+            type('Surface', 'mcp_input');
+            await screen.findByRole('option', { name: 'Bare' });
+            type('MCP Server', '*');
+            fireEvent.change(screen.getByPlaceholderText('postgres_query (or *)'), { target: { value: 'read_*' } });
+            submit();
+            await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Validation', expect.stringMatching(/name one tool or \*/)));
+            fireEvent.change(screen.getByPlaceholderText('postgres_query (or *)'), { target: { value: 'read' } });
+            submit();
+            await waitFor(() => expect(gateway.createArgumentPolicy).toHaveBeenCalledTimes(1));
+            expect(created().target).toBe('*/read');
+        });
+
         it('falls back to typing a tool name when the server has none', async () => {
             gatewayClient.fetchServers.mockResolvedValue([{ id: 'srv-1', name: 'Bare', capabilities: {} }]);
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Surface', 'mcp_input');
             await screen.findByRole('option', { name: 'Bare' });
             type('MCP Server', 'srv-1');
@@ -1094,7 +1142,7 @@ describe('ArgumentPolicyForm', () => {
 
         it('switches between the discovered list and manual entry', async () => {
             gatewayClient.listAgentSkills.mockResolvedValue({ skills: { a: { name: 'summarise' } } });
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             type('Surface', 'skill_input');
             await waitFor(() => expect(control('Tool / Skill name').tagName).toBe('SELECT'));
 
@@ -1109,7 +1157,7 @@ describe('ArgumentPolicyForm', () => {
             gatewayClient.fetchServers.mockRejectedValue(new Error('down'));
             gatewayClient.listAgentSkills.mockRejectedValue(new Error('down'));
             gatewayClient.fetchGroupHierarchyTree.mockRejectedValue(new Error('down'));
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
 
             tab('Access Control');
@@ -1127,20 +1175,20 @@ describe('ArgumentPolicyForm', () => {
         const values = (select: HTMLSelectElement) => Array.from(select.options).map((o) => o.value);
 
         it('offers deny and warn as the policy\'s severity, and says why no approval', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             expect(control<HTMLSelectElement>('Surface').value).toBe('llm_output_tool_calls');
             expect(values(control<HTMLSelectElement>('Severity'))).toEqual(['deny', 'warn']);
             expect(screen.getByTestId('no-approval-on-surface')).toHaveTextContent(NOTE);
         });
 
         it('offers deny and warn as a rule\'s outcome', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             tab('Rules');
             expect(values(screen.getByTestId<HTMLSelectElement>('rule-severity-0'))).toEqual(['', 'deny', 'warn']);
         });
 
         it('offers all three on the surfaces where a call can be held, with no note', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             for (const surface of ['mcp_input', 'skill_input']) {
                 type('Surface', surface);
                 expect(values(control<HTMLSelectElement>('Severity'))).toEqual(['deny', 'approval_required', 'warn']);
@@ -1153,7 +1201,7 @@ describe('ArgumentPolicyForm', () => {
         it('moving a policy to the surface turns every approval into a refusal, of the policy and of each rule', async () => {
             render(
                 <ArgumentPolicyForm
-                    severitiesBySurface={SEVERITIES_BY_SURFACE}
+                    severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES}
                     policy={{ ...EXISTING, severity: 'approval_required', rules: [{ deny_if: 'writes', severity: 'approval_required' }, { deny_if: 'ddl', severity: 'warn' }] }}
                     onClose={onClose}
                 />,
@@ -1173,7 +1221,7 @@ describe('ArgumentPolicyForm', () => {
             const said =
                 "rules[0].severity: Approvals are not available for model tool calls: the gateway holds nothing for a person on that surface. Use 'deny' or 'warn', or put the policy on the tool's own surface (mcp_input, skill_input), where a call can be held.";
             gateway.createArgumentPolicy.mockRejectedValue(await thrownByClient(400, { detail: said }));
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
             submit();
             expect(await screen.findByText(said)).toBeInTheDocument();
@@ -1191,7 +1239,7 @@ describe('ArgumentPolicyForm', () => {
                         "A comparison rule can be bypassed by omitting the field it compares. Add the path to analyzer_config.schema.required (with a schema_invalid rule) or an explicit field_present rule for: amount. The rule guarding amount does not deny: its effective severity (its own, else the policy's) must be 'deny', because the gateway lets a 'warn' through and holds an 'approval_required' instead of refusing it",
                 }),
             );
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={EXISTING} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={EXISTING} onClose={onClose} />);
             submit('Save Changes');
 
             const said =
@@ -1203,7 +1251,7 @@ describe('ArgumentPolicyForm', () => {
 
         it('shows a server refusal, keeps the form open, and lets it be dismissed', async () => {
             gateway.createArgumentPolicy.mockRejectedValue(new Error('name already exists'));
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fillBasics();
 
             submit();
@@ -1220,11 +1268,63 @@ describe('ArgumentPolicyForm', () => {
         });
 
         it('closes without saving on Cancel', () => {
-            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} policy={null} onClose={onClose} />);
+            render(<ArgumentPolicyForm severitiesBySurface={SEVERITIES_BY_SURFACE} createSurfaces={CREATE_SURFACES} policy={null} onClose={onClose} />);
             fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
             expect(onClose).toHaveBeenCalledWith(false);
             expect(gateway.createArgumentPolicy).not.toHaveBeenCalled();
         });
+    });
+});
+
+describe('ArgumentPolicyForm surfaces', () => {
+    it('offers the surfaces the Control Plane answers, in its order', () => {
+        render(
+            <ArgumentPolicyForm
+                severitiesBySurface={{ skill_input: ['deny', 'warn'], mcp_input: ['deny', 'warn'] }}
+                createSurfaces={['skill_input', 'mcp_input']}
+                policy={null}
+                onClose={onClose}
+            />,
+        );
+        const options = within(screen.getByTestId('argument-policy-surface')).getAllByRole('option');
+        expect(options.map((o) => o.textContent)).toEqual(['Skill execution input', 'MCP inbound tool/call']);
+    });
+
+    it('shows a surface the console does not configure by its name, and does not offer it', () => {
+        render(
+            <ArgumentPolicyForm
+                severitiesBySurface={{ ...SEVERITIES_BY_SURFACE, extension_surface: ['deny'] }}
+                createSurfaces={CREATE_SURFACES}
+                policy={null}
+                onClose={onClose}
+            />,
+        );
+        const option = within(screen.getByTestId('argument-policy-surface')).getByRole('option', { name: /extension_surface/ });
+        expect(option).toBeDisabled();
+        expect(option).toHaveTextContent('extension_surface (configured where it was added)');
+    });
+
+    it('shows the surface of the policy being edited even when the answer does not hold it', () => {
+        render(<ArgumentPolicyForm severitiesBySurface={{ llm_output_tool_calls: ['deny', 'warn'] }} createSurfaces={['llm_output_tool_calls']} policy={EXISTING} onClose={onClose} />);
+        const select = screen.getByTestId('argument-policy-surface');
+        expect((select as HTMLSelectElement).value).toBe('mcp_input');
+        expect(within(select).getAllByRole('option').map((o) => o.getAttribute('value'))).toEqual(['llm_output_tool_calls', 'mcp_input']);
+    });
+
+    it('does not offer a surface every policy may have but a new one may not be put on', () => {
+        render(
+            <ArgumentPolicyForm
+                severitiesBySurface={SEVERITIES_BY_SURFACE}
+                createSurfaces={['mcp_input', 'skill_input']}
+                policy={null}
+                onClose={onClose}
+            />,
+        );
+        const select = screen.getByTestId<HTMLSelectElement>('argument-policy-surface');
+        const model = within(select).getByRole('option', { name: /LLM tool_calls/ });
+        expect(model).toBeDisabled();
+        // A new policy starts on the first surface it may be put on.
+        expect(select.value).toBe('mcp_input');
     });
 });

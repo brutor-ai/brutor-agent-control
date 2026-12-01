@@ -196,10 +196,42 @@ fn the_embedded_swagger_ui_is_named_at_its_version() {
     let (crate_version, ui) = SWAGGER_UI;
     assert!(
         locked().contains(&format!("utoipa-swagger-ui {crate_version}")),
-        "utoipa-swagger-ui moved: look up the Swagger UI release its build.rs downloads \
-         (SWAGGER_UI_DOWNLOAD_URL_DEFAULT) and update about.hbs and this test"
+        "utoipa-swagger-ui moved: look up the Swagger UI release utoipa-swagger-ui-vendored \
+         carries (its src/lib.rs) and update about.hbs and this test"
     );
     assert!(read("about.hbs").contains(&format!("swagger-ui {ui} Apache-2.0")));
+}
+
+/// The Swagger UI is the `utoipa-swagger-ui-vendored` crate's zip, never a
+/// download at build time: without the `vendored` feature, the build script of
+/// utoipa-swagger-ui fetches the Swagger UI zip from GitHub, at a URL that can
+/// be served other bytes, with no hash. The vendored crate comes from
+/// crates.io like every other crate, at the sha256 `Cargo.lock` records.
+#[test]
+fn the_swagger_ui_is_the_vendored_crate_not_a_download() {
+    let manifest = read("Cargo.toml");
+    let dependency = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("utoipa-swagger-ui "))
+        .expect("the Core Gateway's manifest names utoipa-swagger-ui");
+    assert!(
+        dependency.contains("\"vendored\""),
+        "utoipa-swagger-ui without its `vendored` feature downloads Swagger UI at build time: {dependency}"
+    );
+    let lock = read("Cargo.lock");
+    let entry = lock
+        .split("[[package]]")
+        .find(|p| p.contains("\nname = \"utoipa-swagger-ui-vendored\"\n"))
+        .expect("Cargo.lock has utoipa-swagger-ui-vendored");
+    assert!(
+        entry.contains("source = \"registry+https://github.com/rust-lang/crates.io-index\"")
+            && entry.contains("\nchecksum = \""),
+        "the vendored Swagger UI comes from crates.io at a recorded sha256"
+    );
+    assert!(
+        read("about.hbs").contains("utoipa-swagger-ui-vendored"),
+        "about.hbs names the crate the Swagger UI comes from"
+    );
 }
 
 #[test]

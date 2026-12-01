@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import hashlib
@@ -229,7 +228,7 @@ class TestBuildBundle:
         self._fake(monkeypatch, result)
         r = harness.client.post(BUNDLES, json={"selector": {"root_task_id": "r"}}, headers=harness.headers())
         assert r.status_code == status, r.text
-        assert r.json()["detail"]["error"] == code
+        assert r.json()["detail"]["code"] == code
 
     def test_unauthenticated(self, harness):
         assert harness.client.post(BUNDLES, json={"selector": {"root_task_id": "r"}}).status_code in (401, 403)

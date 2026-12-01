@@ -48,13 +48,12 @@
 //!
 //! A link names the key and an expiry and carries
 //! `HMAC-SHA256(k, "brutor-media-link/v1\n" + tenant + "\n" + key + "\n" + expires)`,
-//! hex. `k` is derived from `JWT_SECRET`, which every gateway already has:
-//! `k = HMAC-SHA256(JWT_SECRET, "brutor/media-download-link/v1")`, so no
-//! new secret is needed and a link is useless to anyone without the
-//! gateway's secret. The tag is compared in constant time
+//! hex. `k` is the keyring's `media-link` key (signed under the encrypting
+//! version, checked under every version that still decrypts), so a link is
+//! useless to anyone without the installation's keyring. The tag is compared in constant time
 //! (`Mac::verify_slice`). Unknown, expired, tampered and malformed links all
-//! answer 404, so a guess learns nothing. Rotating `JWT_SECRET` invalidates
-//! the links handed out (they live `BRUTOR_MEDIA_SIGNED_URL_TTL_SECS`, 15
+//! answer 404, so a guess learns nothing. Retiring a keyring version invalidates
+//! the links signed under it (they live `BRUTOR_MEDIA_SIGNED_URL_TTL_SECS`, 15
 //! minutes by default); a client asks `GET /v1/proxy/files/{id}/url` again.
 
 use std::path::{Path, PathBuf};
@@ -95,11 +94,13 @@ pub struct FilesystemConfig {
     pub public_url: String,
 }
 
-/// Signs and checks download links. The key is derived from `JWT_SECRET`
-/// (module documentation).
+/// Signs and checks download links with the keyring's media-link key
+/// (module documentation): signed under the encrypting version, checked
+/// under every version that still decrypts, so a key rotation does not
+/// break a link handed out before it.
 #[derive(Clone)]
 pub struct LinkSigner {
-    key: [u8; 32],
+    encryption: crate::services::encryption::EncryptionService,
 }
 
 impl std::fmt::Debug for LinkSigner {
@@ -108,23 +109,22 @@ impl std::fmt::Debug for LinkSigner {
     }
 }
 
+/// The keyring purpose of the link key.
+const LINK_PURPOSE: brutor_keyring::Purpose = brutor_keyring::Purpose::MediaLink;
+
 impl LinkSigner {
-    /// The signer of a gateway whose `JWT_SECRET` is `jwt_secret`.
-    pub fn from_jwt_secret(jwt_secret: &str) -> Self {
-        let mut mac = HmacSha256::new_from_slice(jwt_secret.as_bytes())
-            .expect("HMAC takes a key of any length");
-        mac.update(KEY_LABEL);
-        Self {
-            key: mac.finalize().into_bytes().into(),
-        }
+    /// The signer of a gateway whose keyring `encryption` holds.
+    pub fn from_keyring(encryption: crate::services::encryption::EncryptionService) -> Self {
+        Self { encryption }
     }
 
-    fn mac(&self, key: &ObjectKey, expires: u64) -> HmacSha256 {
+    fn mac(link_key: &brutor_keyring::SecretKey, key: &ObjectKey, expires: u64) -> HmacSha256 {
         let mut mac =
-            HmacSha256::new_from_slice(&self.key).expect("HMAC takes a key of any length");
+            HmacSha256::new_from_slice(link_key.expose()).expect("HMAC takes a key of any length");
+        mac.update(KEY_LABEL);
         mac.update(
             format!(
-                "{MESSAGE_LABEL}\n{}\n{}\n{expires}",
+                "\n{MESSAGE_LABEL}\n{}\n{}\n{expires}",
                 key.tenant_prefix(),
                 key.as_str()
             )
@@ -134,13 +134,22 @@ impl LinkSigner {
     }
 
     /// The signature of a link to `key` that expires at `expires` (Unix
-    /// seconds), hex.
-    pub fn sign(&self, key: &ObjectKey, expires: u64) -> String {
-        hex::encode(self.mac(key, expires).finalize().into_bytes())
+    /// seconds), hex. `Err` when the keyring cannot give the link key.
+    pub fn sign(&self, key: &ObjectKey, expires: u64) -> Result<String, StorageError> {
+        let link_key = self
+            .encryption
+            .derive(LINK_PURPOSE, b"")
+            .map_err(|e| StorageError::Backend(format!("the media link key: {e}")))?;
+        Ok(hex::encode(
+            Self::mac(&link_key.key, key, expires)
+                .finalize()
+                .into_bytes(),
+        ))
     }
 
-    /// Whether `signature` is this signer's for `key` and `expires`, and
-    /// `expires` is not before `now` (Unix seconds).
+    /// Whether `signature` is this gateway's for `key` and `expires` under a
+    /// version of its keyring that still decrypts, and `expires` is not
+    /// before `now` (Unix seconds).
     pub fn verify(&self, key: &ObjectKey, expires: u64, signature: &str, now: u64) -> bool {
         if expires < now {
             return false;
@@ -148,8 +157,12 @@ impl LinkSigner {
         let Ok(tag) = hex::decode(signature) else {
             return false;
         };
+        let Ok(keys) = self.encryption.derive_all(LINK_PURPOSE, b"") else {
+            return false;
+        };
         // Constant time: `verify_slice` compares the whole tag.
-        self.mac(key, expires).verify_slice(&tag).is_ok()
+        keys.iter()
+            .any(|k| Self::mac(&k.key, key, expires).verify_slice(&tag).is_ok())
     }
 }
 
@@ -437,7 +450,7 @@ impl Storage for FilesystemStorage {
             .map_err(|err| StorageError::Backend(format!("clock: {err}")))?
             .as_secs()
             .saturating_add(ttl.as_secs());
-        let signature = self.signer.sign(&parsed, expires);
+        let signature = self.signer.sign(&parsed, expires)?;
         Ok(format!(
             "{}{DOWNLOAD_PREFIX}{}?expires={expires}&signature={signature}",
             self.public_url,
@@ -522,7 +535,12 @@ fn prepare(dir: &Path) -> Result<(PathBuf, u64), StorageError> {
 mod tests {
     use super::*;
 
-    const SECRET: &str = "test-jwt-secret-for-the-media-store-tests-0123456789";
+    const SECRET: &str = "test-keyring-master-for-the-media-store-tests-0123456789";
+
+    /// The signer of a gateway whose keyring is the bootstrap one of `master`.
+    fn signer(master: &str) -> LinkSigner {
+        LinkSigner::from_keyring(crate::services::encryption::EncryptionService::new(master))
+    }
     const KEY: &str = "tenant-acme/image/2026/11/file_01HX1234567890ABCDEF.png";
     const OTHER_TENANT_KEY: &str = "tenant-beta/image/2026/11/file_01HX1234567890ABCDEF.png";
 
@@ -553,12 +571,9 @@ mod tests {
     }
 
     async fn store(dir: &TempDir, max_bytes: u64) -> FilesystemStorage {
-        FilesystemStorage::open(
-            config(&dir.0, max_bytes),
-            LinkSigner::from_jwt_secret(SECRET),
-        )
-        .await
-        .expect("the store opens")
+        FilesystemStorage::open(config(&dir.0, max_bytes), signer(SECRET))
+            .await
+            .expect("the store opens")
     }
 
     fn now() -> u64 {
@@ -653,9 +668,9 @@ mod tests {
         assert_eq!(
             files_under(&dir.0),
             vec![
-                format!("{KEY}"),
+                KEY.to_string(),
                 format!("{KEY}{META_SUFFIX}"),
-                format!("{OTHER_TENANT_KEY}"),
+                OTHER_TENANT_KEY.to_string(),
                 format!("{OTHER_TENANT_KEY}{META_SUFFIX}"),
             ]
         );
@@ -764,12 +779,9 @@ mod tests {
         let dir = TempDir::new();
         let file = dir.0.join("a-file");
         std::fs::write(&file, b"x").unwrap();
-        let err = FilesystemStorage::open(
-            config(&file.join("media"), 100),
-            LinkSigner::from_jwt_secret(SECRET),
-        )
-        .await
-        .unwrap_err();
+        let err = FilesystemStorage::open(config(&file.join("media"), 100), signer(SECRET))
+            .await
+            .unwrap_err();
         assert!(matches!(err, StorageError::Backend(_)), "{err:?}");
     }
 
@@ -780,7 +792,7 @@ mod tests {
     async fn traversal_keys_are_refused_by_every_operation() {
         let dir = TempDir::new();
         let root = dir.0.join("media");
-        let s = FilesystemStorage::open(config(&root, 1_000), LinkSigner::from_jwt_secret(SECRET))
+        let s = FilesystemStorage::open(config(&root, 1_000), signer(SECRET))
             .await
             .unwrap();
         let outside = dir.0.join("outside.txt");
@@ -952,22 +964,30 @@ mod tests {
             );
         }
         // A signature of another gateway's secret.
-        let foreign = LinkSigner::from_jwt_secret("another-gateway-secret-0123456789abcdef");
+        let foreign = signer("another-gateway-master-0123456789abcdef");
         let parsed = ObjectKey::parse(&key).unwrap();
         let exp: u64 = expires.parse().unwrap();
-        assert!(!opens(key.clone(), expires.clone(), foreign.sign(&parsed, exp), at).await);
+        assert!(
+            !opens(
+                key.clone(),
+                expires.clone(),
+                foreign.sign(&parsed, exp).unwrap(),
+                at
+            )
+            .await
+        );
         // A valid signature for a file that is not there (deleted).
         s.delete(KEY).await.unwrap();
         assert!(!opens(key, expires, signature, at).await);
     }
 
     #[test]
-    fn the_signature_covers_tenant_key_and_expiry_and_depends_on_the_secret() {
-        let a = LinkSigner::from_jwt_secret(SECRET);
-        let b = LinkSigner::from_jwt_secret("another-gateway-secret-0123456789abcdef");
+    fn the_signature_covers_tenant_key_and_expiry_and_depends_on_the_keyring() {
+        let a = signer(SECRET);
+        let b = signer("another-gateway-master-0123456789abcdef");
         let key = ObjectKey::parse(KEY).unwrap();
         let other = ObjectKey::parse(OTHER_TENANT_KEY).unwrap();
-        let sig = a.sign(&key, 1_000);
+        let sig = a.sign(&key, 1_000).unwrap();
         assert_eq!(sig.len(), 64);
         assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(a.verify(&key, 1_000, &sig, 999));
@@ -975,10 +995,8 @@ mod tests {
         assert!(!a.verify(&key, 1_000, &sig, 1_001), "expired");
         assert!(!a.verify(&key, 1_001, &sig, 999), "another expiry");
         assert!(!a.verify(&other, 1_000, &sig, 999), "another tenant");
-        assert!(!b.verify(&key, 1_000, &sig, 999), "another secret");
-        assert_ne!(a.sign(&key, 1_000), b.sign(&key, 1_000));
-        assert_ne!(a.sign(&key, 1_000), a.sign(&other, 1_000));
-        // The derived key is not the secret itself.
-        assert_ne!(a.key.as_slice(), &SECRET.as_bytes()[..32]);
+        assert!(!b.verify(&key, 1_000, &sig, 999), "another keyring");
+        assert_ne!(a.sign(&key, 1_000).unwrap(), b.sign(&key, 1_000).unwrap());
+        assert_ne!(a.sign(&key, 1_000).unwrap(), a.sign(&other, 1_000).unwrap());
     }
 }

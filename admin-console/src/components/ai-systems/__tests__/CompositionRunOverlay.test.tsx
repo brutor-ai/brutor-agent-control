@@ -90,10 +90,19 @@ async function applyFromPicker(runId = 'run-overlay-1') {
 
 describe('the run picker', () => {
     it('lists recent runs newest first — time, subject, outcome, release, actions — and applies one', async () => {
+        // The list opens before the runs' request answers: hold it, so the
+        // loading state is asserted and the options are read only once loaded.
+        let answer: (v: unknown) => void = () => {};
+        mockFetchRuns.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
         await renderTab();
         expect(graph()).toHaveAttribute('data-run', '');
         fireEvent.click(screen.getByTestId('run-picker-toggle'));
         const list = await screen.findByTestId('run-picker-list');
+        expect(screen.getByTestId('run-picker-count')).toHaveTextContent('Loading…');
+        expect(within(list).queryAllByRole('option')).toHaveLength(0);
+        await waitFor(() => expect(mockFetchRuns).toHaveBeenCalledTimes(1));
+        answer({ runs: RUNS, total: 2, limit: 20, offset: 0 });
+        await waitFor(() => expect(screen.getByTestId('run-picker-count')).toHaveTextContent('2 of 2 runs'));
         const options = within(list).getAllByRole('option');
         expect(options.map((o) => o.getAttribute('data-testid'))).toEqual(['run-option-run-overlay-1', 'run-option-run-older']);
         expect(options[0]).toHaveTextContent('application APP-1001');
@@ -109,6 +118,25 @@ describe('the run picker', () => {
         expect(mockFetchRun).toHaveBeenCalledWith('run-overlay-1');
         expect(graph()).toHaveAttribute('data-run', 'run-overlay-1');
         expect(screen.queryByTestId('run-picker-popover')).toBeNull();
+    });
+
+    // As on the Runs list: a run made with a bound key is attributed by
+    // network and key, and the picker says so before the run is applied.
+    it('labels each run with what its weakest credential attributes it to', async () => {
+        mockFetchRuns.mockResolvedValue({
+            runs: [
+                summary('run-bound', '2026-09-29T08:41:30Z', { credential_assurance_min: 'bound_key', credential_attribution: 'network' }),
+                summary('run-workload', '2026-09-29T08:30:00Z', { credential_assurance_min: 'workload', credential_attribution: 'workload' }),
+                summary('run-none', '2026-09-29T08:20:00Z', { credential_assurance_min: null, credential_attribution: null }),
+            ],
+            total: 3, limit: 20, offset: 0,
+        });
+        await renderTab();
+        fireEvent.click(screen.getByTestId('run-picker-toggle'));
+        await screen.findByTestId('run-option-run-bound');
+        expect(screen.getByTestId('run-attribution-run-bound')).toHaveTextContent('Network-attributed');
+        expect(screen.getByTestId('run-attribution-run-workload')).toBeInTheDocument();
+        expect(screen.queryByTestId('run-attribution-run-none')).toBeNull();
     });
 
     it('searches the server and pages with Load more', async () => {

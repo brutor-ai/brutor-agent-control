@@ -12,10 +12,10 @@ gotcha).
 
 from typing import Any, List, Optional
 
-from pydantic import BaseModel
+from app.core.model_base import BrutorModel
 
 
-class LlmProviderCatalogEntryResponse(BaseModel):
+class LlmProviderCatalogEntryResponse(BrutorModel):
     """A single global provider-catalog entry. Field names mirror
     `LlmProviderCatalog.to_dict()`. This is what the admin UI provider
     dropdown reads when manually adding a model."""
@@ -41,6 +41,6 @@ class LlmProviderCatalogEntryResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class LlmProviderCatalogListResponse(BaseModel):
+class LlmProviderCatalogListResponse(BrutorModel):
     providers: List[LlmProviderCatalogEntryResponse]
     total: int

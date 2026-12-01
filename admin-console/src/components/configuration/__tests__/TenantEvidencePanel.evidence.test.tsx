@@ -168,7 +168,7 @@ describe('rotate key', () => {
     it('explains the 409 per_tenant_key_disabled instead of failing silently', async () => {
         rotateEvidenceKey.mockRejectedValue(
             new GatewayAPIError('HTTP 409: Conflict', 409, undefined, {
-                detail: { error: 'per_tenant_key_disabled', detail: 'Enable per_tenant_key' },
+                detail: { code: 'per_tenant_key_disabled', message: 'Enable per_tenant_key' },
             }),
         );
         render(<TenantEvidencePanel />);

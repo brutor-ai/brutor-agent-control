@@ -16,6 +16,7 @@ import {
     SystemKind,
     SYSTEM_KIND_LABELS,
     SYSTEM_KIND_DESCRIPTIONS,
+    wireValue,
 } from '../../lib/groupTypes';
 import { useGateway } from '../../hooks/useGateway';
 import { resolveGroupIcon } from '../../lib/lucideIconMap';
@@ -106,10 +107,10 @@ const CreateGroupModal: React.FC<Props> = ({ onClose, onSuccess }) => {
                 name: formData.name.trim(),
                 display_name: formData.display_name.trim() || undefined,
                 description: formData.description.trim() || undefined,
-                group_type: formData.group_type,
+                group_type: wireValue(formData.group_type),
                 // Sent only for AI Systems — the control plane rejects a kind
                 // on any other group type with a 422.
-                system_kind: isAiSystem ? formData.system_kind : undefined,
+                system_kind: isAiSystem && formData.system_kind ? wireValue(formData.system_kind) : undefined,
                 parent_group_id: formData.parent_group_id || undefined,
                 is_active: formData.is_active,
                 inherit_resources: formData.inherit_resources,

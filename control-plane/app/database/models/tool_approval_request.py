@@ -14,7 +14,7 @@ Lifecycle:
   pending → expired   (timeout elapsed without approval)
 """
 
-from sqlalchemy import Column, String, Integer, DateTime, Text, Index, JSON
+from sqlalchemy import CheckConstraint, Column, String, Integer, DateTime, Text, Index, JSON
 from sqlalchemy.sql import func
 from typing import Dict, Any, Optional
 
@@ -186,6 +186,31 @@ class ToolApprovalRequest(Base):
         comment="Root-kind label from the originating request"
     )
 
+    # ==================== Reminders ====================
+    # Stamped by the control plane's reminder sweep, once each, so a hold
+    # reminds and escalates at most once however often the sweep runs.
+    reminded_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the approvers were reminded of this pending hold",
+    )
+    escalated_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When this pending hold escalated to the system's owner and the approvers",
+    )
+
+    # The effective delegation depth the step that raised the hold acted at
+    # (a delegate's floor included), written by the gateway when it raises
+    # the hold. The decision row sits one below it. Every hold is raised by
+    # a step, and every step has a depth, so a row without one cannot exist.
+    originating_delegation_depth = Column(
+        Integer,
+        nullable=False,
+        comment="Effective delegation depth of the step that raised the hold; "
+                "the decision row sits one below it"
+    )
+
     # ==================== Timestamps ====================
     created_at = Column(
         DateTime(timezone=True),
@@ -215,6 +240,11 @@ class ToolApprovalRequest(Base):
         # (awaiting_human_ms) and by the gateway's live run clock.
         Index('ix_tar_trace_root',
               'tenant_id', 'originating_trace_root_id'),
+
+        CheckConstraint(
+            'originating_delegation_depth >= 0',
+            name='ck_tool_approval_requests_delegation_depth',
+        ),
 
         {
             'comment': 'MCP tool approval requests for human-in-the-loop governance'
@@ -260,6 +290,8 @@ class ToolApprovalRequest(Base):
             "originating_trace_root_id": self.originating_trace_root_id,
             "originating_parent_task_id": self.originating_parent_task_id,
             "originating_trace_root_kind": self.originating_trace_root_kind,
+            "reminded_at": self.reminded_at.isoformat() if self.reminded_at else None,
+            "escalated_at": self.escalated_at.isoformat() if self.escalated_at else None,
         }
 
     def to_summary(self) -> Dict[str, Any]:

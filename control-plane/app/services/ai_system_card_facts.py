@@ -22,7 +22,6 @@ Honesty rules, enforced here rather than left to the UI:
     policy, semantic policy or response policy enforces nothing.
   * Every per-run figure is None when there are no runs to compute it
     over — "no runs" and "zero" mean opposite things.
-  * Replays are simulations and never move a live KPI.
 """
 
 from __future__ import annotations
@@ -55,6 +54,7 @@ from app.database.models.ai_system_response_policy import AISystemResponsePolicy
 from app.database.models.ai_system_run import AISystemRun
 from app.database.models.ai_system_run_segment import AISystemRunSegment
 from app.database.models.proxy_log import ProxyLog
+from app.services.governed_calls import is_call
 from app.database.models.argument_policy import ArgumentPolicy, resource_group_argument_policies
 from app.database.models.guardrail_config import GuardrailConfig, resource_group_guardrails
 from app.database.models.llm_model import LLModel
@@ -264,7 +264,6 @@ def _served_call_kpis(
         AISystemRunSegment.tenant_id == tenant_id,
         AISystemRunSegment.segment_system_id.in_(ids),
         AISystemRunSegment.first_action_at >= since,
-        AISystemRun.is_replay.is_(False),
     ]
     base = db.query(AISystemRunSegment).join(
         AISystemRun,
@@ -357,6 +356,7 @@ def _served_call_kpis(
                 ProxyLog.tenant_id == tenant_id,
                 ProxyLog.root_task_id == served_runs.c.root_task_id,
                 ProxyLog.resource_group_id == served_runs.c.sid,
+                is_call(ProxyLog.proxy_type),
             ),
         )
         .group_by(served_runs.c.sid, served_runs.c.root_task_id)
@@ -464,7 +464,6 @@ def card_facts(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id.in_(ids),
-            AISystemRun.is_replay.is_(False),
             AISystemRun.agent_impl_name.isnot(None),
         )
         .subquery()
@@ -476,7 +475,7 @@ def card_facts(
     # A shared service roots no runs: the release that answered its latest
     # served call is the one on record (the core stamps the
     # release on each segment as on each run). Only for systems with no
-    # reported release on a run of their own; replays excluded as above.
+    # reported release on a run of their own.
     no_run_release = [sid for sid in ids if sid not in latest_impl]
     if no_run_release:
         seg_rn = func.row_number().over(
@@ -503,7 +502,6 @@ def card_facts(
                 AISystemRunSegment.tenant_id == tenant_id,
                 AISystemRunSegment.segment_system_id.in_(no_run_release),
                 AISystemRunSegment.agent_impl_name.isnot(None),
-                AISystemRun.is_replay.is_(False),
             )
             .subquery()
         )
@@ -528,7 +526,6 @@ def card_facts(
     run_conds = [
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id.in_(ids),
-        AISystemRun.is_replay.is_(False),
         AISystemRun.started_at >= since,
     ]
 

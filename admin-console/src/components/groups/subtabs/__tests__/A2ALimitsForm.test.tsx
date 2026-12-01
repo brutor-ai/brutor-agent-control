@@ -55,10 +55,13 @@ describe('A2ALimitsForm — the two sections', () => {
         expect(fieldFor('max_delegation_depth')).toHaveAttribute('max', String(ABSOLUTE_MAX_DEPTH));
     });
 
-    it('offers no warning percentages: nothing alerts before the cap in this release', () => {
-        renderForm();
-        expect(screen.queryByText('Daily warning (%)')).toBeNull();
-        expect(screen.queryByText('Monthly warning (%)')).toBeNull();
+    it('offers the warning percentages an alert is raised at before the cap', () => {
+        const onChange = vi.fn();
+        renderForm({ onChange });
+        expect(screen.getByText('Daily warning (%)')).toBeInTheDocument();
+        expect(screen.getByText('Monthly warning (%)')).toBeInTheDocument();
+        fireEvent.change(fieldFor('Daily warning (%)'), { target: { value: '0' } });
+        expect(onChange).toHaveBeenLastCalledWith({ invocations: { daily_warning_percent: 0 } });
     });
 });
 

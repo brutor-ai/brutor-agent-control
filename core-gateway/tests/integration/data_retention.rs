@@ -13,13 +13,30 @@ use sqlx::PgPool;
 use ulid::Ulid;
 
 use brutor_gateway_core::services::background_writer::BackgroundWriter;
+use brutor_gateway_core::services::encryption::EncryptionService;
 use brutor_gateway_core::services::proxy_logger;
 
 use super::background_writer_chain::test_auth;
 use super::common;
 
+/// The writer as the gateway builds it: with the keyring the tenants' PII
+/// placeholder keys are derived from.
 async fn write_one(pool: &PgPool, tenant: &str, req: &str, resp: &str) -> String {
-    let writer = BackgroundWriter::new();
+    let keys = EncryptionService::new("data-retention-test-master-key");
+    write_one_with(pool, tenant, req, resp, Some(keys)).await
+}
+
+async fn write_one_with(
+    pool: &PgPool,
+    tenant: &str,
+    req: &str,
+    resp: &str,
+    keys: Option<EncryptionService>,
+) -> String {
+    let writer = match keys {
+        Some(keys) => BackgroundWriter::new().with_placeholder_keys(keys),
+        None => BackgroundWriter::new(),
+    };
     let auth = test_auth(tenant);
     let corr = format!("corr-{}", Ulid::new());
     let mut log = proxy_logger::build_proxy_log(
@@ -122,8 +139,63 @@ async fn redacted_scrubs_pii_regardless_of_guardrails(pool: PgPool) {
         !req.contains("4111") && !req.contains("bob@example.com"),
         "{req}"
     );
-    assert!(req.contains("[REDACTED-"), "{req}");
-    assert!(!resp.unwrap().contains("bob@example.com"));
+    // Keyed placeholders: one address, one placeholder, in both bodies.
+    let resp = resp.unwrap();
+    assert!(!resp.contains("bob@example.com"));
+    let keys = EncryptionService::new("data-retention-test-master-key");
+    let key = keys
+        .derive(
+            brutor_gateway_core::services::encryption::Purpose::PiiPlaceholder,
+            t.as_bytes(),
+        )
+        .expect("the tenant's placeholder key");
+    let bob = brutor_gateway_core::services::guardrails::pii::placeholder(
+        &key,
+        "email",
+        "bob@example.com",
+    );
+    assert!(req.contains(&bob), "{req}");
+    assert_eq!(resp, format!("sent to {bob}"));
+    assert!(
+        req.contains(&format!("[REDACTED-CREDIT_CARD:{}:", key.kid)),
+        "{req}"
+    );
+    // The row cites the version its placeholders were made with.
+    assert_eq!(kids(&pool, &corr).await, Some(serde_json::json!([key.kid])));
+}
+
+async fn kids(pool: &PgPool, corr: &str) -> Option<serde_json::Value> {
+    sqlx::query_scalar("SELECT pii_placeholder_kids FROM proxy_logs WHERE correlation_id = $1")
+        .bind(corr)
+        .fetch_one(pool)
+        .await
+        .expect("row")
+}
+
+/// Without a keyring to derive the tenant's key from, a body that holds
+/// personal data is not stored: never with an unkeyed or constant tag, and
+/// never in clear. A body without any is stored as it is, and the row cites
+/// nothing.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn redacted_without_a_key_stores_no_body_that_holds_pii(pool: PgPool) {
+    let t = "t-ret-redact-nokey";
+    common::seed_tenant(&pool, t).await;
+    set_policy(&pool, t, "redacted").await;
+    let corr = write_one_with(&pool, t, "mail bob@example.com", "nothing personal", None).await;
+    let (req, resp, _) = stored(&pool, &corr).await;
+    assert_eq!(req, None);
+    assert_eq!(resp.as_deref(), Some("nothing personal"));
+    assert_eq!(kids(&pool, &corr).await, None);
+}
+
+/// A full store keeps the bodies as they are, and cites nothing when they
+/// hold no placeholder.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_full_body_without_placeholders_cites_no_version(pool: PgPool) {
+    let t = "t-ret-full-nocite";
+    common::seed_tenant(&pool, t).await;
+    let corr = write_one(&pool, t, "hello bob@example.com", "answer").await;
+    assert_eq!(kids(&pool, &corr).await, None);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]

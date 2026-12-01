@@ -72,6 +72,10 @@ interface AppSidebarProps {
      * System nav item is hidden from anyone without `system:read`.
      */
     hasPermission: (permission: string) => boolean;
+    /** The control plane's version, as it answered after sign-in; absent, none is shown. */
+    version?: string | null;
+    /** Why the version could not be read; shown in its place. */
+    versionFailure?: string | null;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -140,6 +144,8 @@ const DARK_HEADER_TO = '#1e293b';
 
 const AppSidebar: React.FC<AppSidebarProps> = ({
     sections = NAV_SECTIONS,
+    version,
+    versionFailure,
     activeTab,
     onTabChange,
     username,
@@ -994,7 +1000,12 @@ const AppSidebar: React.FC<AppSidebarProps> = ({
                     )}
                 </div>
                 <div className={`flex items-center border-t border-default px-3 py-1.5 ${collapsed ? 'justify-center' : 'justify-between'}`}>
-                    {!collapsed && <span className="text-[10px] text-muted">v{__APP_VERSION__}</span>}
+                    {!collapsed && version && <span className="text-[10px] text-muted">v{version}</span>}
+                    {!collapsed && !version && versionFailure && (
+                        <span className="text-[10px] text-muted" title={versionFailure} data-testid="version-failure">
+                            Version unavailable
+                        </span>
+                    )}
                     <div className="flex items-center gap-0.5">
                         <button
                             onClick={() => setCurrentTheme(currentTheme === 'dark' ? 'light' : 'dark')}

@@ -448,3 +448,20 @@ describe('CompositionTab — findings and pins', () => {
         expect(node('dep:dep-fraud')).toHaveTextContent('following active v2');
     });
 });
+
+describe('CompositionTab: the age of the delegate data a commit relied on', () => {
+    it('shows it on the shared-service edge that has a sample, and on no other', async () => {
+        mockFetchComposition.mockResolvedValue({
+            ...COMPOSITION_PAYLOAD,
+            dependencies: COMPOSITION_PAYLOAD.dependencies.map((d) =>
+                d.id === 'dep-fraud'
+                    ? { ...d, outcome_basis: { window_hours: 168, outcomes: 12, by_conformance: {}, recorded_age_seconds: { count: 12, p50: 45, p95: 200 }, consumed_age_seconds: { count: 5, p50: 180, p95: 600 } } }
+                    : { ...d, outcome_basis: { window_hours: 168, outcomes: 0, by_conformance: {}, recorded_age_seconds: { count: 0, p50: null, p95: null }, consumed_age_seconds: { count: 0, p50: null, p95: null } } },
+            ),
+        });
+        await renderTab();
+        expect(node('dep:dep-fraud')).toHaveTextContent('Data age when relied on');
+        expect(node('dep:dep-fraud')).toHaveTextContent('median 3 min, 95th percentile 10 min (5 commits)');
+        expect(node('dep:dep-address')).not.toHaveTextContent('Data age');
+    });
+});

@@ -22,19 +22,19 @@ beforeEach(() => {
 });
 
 describe('the second factor at sign-in', () => {
-    it('sends the temporary token and the code, and answers with the session', async () => {
-        request.mockResolvedValue({ token: 'jwt' });
-        await expect(client.completeTwoFactorLogin('tmp', '123456')).resolves.toEqual({ token: 'jwt' });
+    it('sends the code alone (the second step\'s token is a cookie), and answers with the session', async () => {
+        request.mockResolvedValue({ csrf_token: 'csrf' });
+        await expect(client.completeTwoFactorLogin('123456')).resolves.toEqual({ csrf_token: 'csrf' });
         expect(request).toHaveBeenCalledWith('/v1/admin/users/login/2fa', {
             method: 'POST',
-            body: JSON.stringify({ temp_token: 'tmp', code: '123456' }),
+            body: JSON.stringify({ code: '123456' }),
         });
     });
 
     it('a refusal is thrown as the client got it, for the form to read the lock from', async () => {
         const refusal = Object.assign(new Error('Locked.'), { status: 423 });
         request.mockRejectedValue(refusal);
-        await expect(client.completeTwoFactorLogin('tmp', '123456')).rejects.toBe(refusal);
+        await expect(client.completeTwoFactorLogin('123456')).rejects.toBe(refusal);
     });
 });
 

@@ -1,0 +1,9 @@
+# yara-python 4.5.4 (Apache-2.0, https://github.com/VirusTotal/yara-python;
+# the bundled libyara is BSD-3-Clause): SkillSpector's YARA engine. PyPI
+# publishes no wheel of it for Python 3.14, so the image's build stage
+# `scanner-wheels` (skill-runner/Dockerfile) builds one from this source
+# distribution, verified by its hash (sdist.hashes.txt: python3
+# scripts/hash_pins.py write skill-runner/scanners/skillspector/sdist.txt),
+# with --no-deps --no-binary=:all: --no-build-isolation and the build backend
+# of build.txt.
+yara-python==4.5.4

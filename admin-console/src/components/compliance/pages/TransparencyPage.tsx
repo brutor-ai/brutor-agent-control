@@ -30,6 +30,7 @@ import StatementList from '../StatementList';
 import { ErrorNote, Loading, Section, WindowPicker } from '../ComplianceUi';
 import { formatDay, INPUT_CLASS, windowFor, type WindowPreset } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 interface PageData {
     configs: NoticeConfig[];
@@ -46,7 +47,7 @@ export default function TransparencyPage({ openObligation }: CompliancePageProps
     const [preset, setPreset] = useState<WindowPreset>('30d');
     const [openRecord, setOpenRecord] = useState<string | null>(null);
 
-    const systemsLoader = useCallback(() => fetchAISystems({ limit: 200 }), [fetchAISystems]);
+    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
     const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
 
     // Fixed until the preset changes. Recomputing it on every render would move

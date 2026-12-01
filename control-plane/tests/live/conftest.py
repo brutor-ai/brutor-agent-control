@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import pytest
 
+from tests.private_file import write_private
+
 
 # ─────────────────────────────────────────────────────────────────────
 # Configuration
@@ -1019,8 +1021,7 @@ def _ensure_e2e_api_key(
     assert key, "API-key create response carried no cleartext key"
     try:
         _E2E_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _E2E_KEY_FILE.write_text(f"E2E_API_KEY={key}\n")
-        _E2E_KEY_FILE.chmod(0o600)
+        write_private(_E2E_KEY_FILE, f"E2E_API_KEY={key}\n")
     except OSError:
         pass
     return key

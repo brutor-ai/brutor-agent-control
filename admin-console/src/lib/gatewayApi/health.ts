@@ -18,7 +18,7 @@ import {
     HealthStatusResponse,
 } from '../healthTypes';
 import { GatewayApiBase } from './base';
-import type { ApiBodyExactly } from '../api/controlPlaneTypes';
+import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
 
 export class HealthApi extends GatewayApiBase {
 
@@ -43,6 +43,15 @@ export class HealthApi extends GatewayApiBase {
     }
 
     /**
+     * The control plane's version, edition and features (`GET /version`):
+     * for a signed-in administrator only. The answer is not trusted for its
+     * shape: read it with `narrow`.
+     */
+    async fetchServiceVersion(): Promise<unknown> {
+        return await this.request<unknown>('/version');
+    }
+
+    /**
      * Get gateway statistics without triggering health checks
      */
     async fetchStats(): Promise<GatewayStats> {
@@ -56,8 +65,7 @@ export class HealthApi extends GatewayApiBase {
                 virtual_servers: healthResponse.statistics?.virtual_servers || 0,
                 active_connections: 0, // Gateway health doesn't include active connections
                 total_requests: healthResponse.statistics?.total_requests || 0,
-                error_rate: 0, // Gateway health doesn't calculate error rates
-                uptime: healthResponse.uptime_seconds || 0
+                error_rate: 0 // Gateway health doesn't calculate error rates
             };
         } catch (error) {
             this.errorReporter(error, {
@@ -104,7 +112,8 @@ export class HealthApi extends GatewayApiBase {
                 timeout: timeout.toString()
             });
 
-            const body = serverIds ? { server_ids: serverIds } : undefined;
+            // The body is the list of ids itself, as the contract takes it.
+            const body = serverIds ? (serverIds satisfies ApiRequestBody<'/v1/admin/mcp-servers/health/bulk', 'post'>) : undefined;
 
             return await this.request(
                 `/v1/admin/mcp-servers/health/bulk?${params}`,

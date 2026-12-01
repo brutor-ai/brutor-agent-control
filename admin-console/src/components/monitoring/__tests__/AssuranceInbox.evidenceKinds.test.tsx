@@ -21,6 +21,7 @@ const mockList = vi.fn();
 const mockCounts = vi.fn();
 const mockGet = vi.fn();
 const gatewayClient = { listAssuranceInbox: mockList, getAssuranceInboxCounts: mockCounts, getAssuranceInboxItem: mockGet };
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => false }) }));
 vi.mock('../../../hooks/useGateway', () => ({ useGateway: () => ({ gatewayClient }) }));
 
 import AssuranceInbox from '../AssuranceInbox';

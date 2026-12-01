@@ -58,17 +58,17 @@ describe('a tenant signing key the gateway cannot read', () => {
         "this tenant's own evidence signing key cannot be used; nothing is sealed until it is rotated (POST /v1/evidence/keys/{tenant}/rotate) or ENCRYPTION_KEY is restored";
 
     it('is recognised by its code', async () => {
-        expect(isTenantKeyUnavailable(await thrownByClient(503, { detail: { error: 'tenant_key_unavailable', detail: DETAIL } }))).toBe(true);
+        expect(isTenantKeyUnavailable(await thrownByClient(503, { detail: { code: 'tenant_key_unavailable', message: DETAIL } }))).toBe(true);
     });
 
     it('is recognised by its code only: the same sentence under another code is another failure', async () => {
-        const thrown = await thrownByClient(503, { detail: { error: 'evidence_disabled', detail: DETAIL } });
+        const thrown = await thrownByClient(503, { detail: { code: 'evidence_disabled', message: DETAIL } });
         expect(isTenantKeyUnavailable(thrown)).toBe(false);
         expect((thrown as Error).message).toBe(DETAIL);
     });
 
     it('is not read into another failure', async () => {
-        expect(isTenantKeyUnavailable(await thrownByClient(503, { detail: { error: 'evidence_disabled', detail: 'evidence is disabled' } }))).toBe(false);
+        expect(isTenantKeyUnavailable(await thrownByClient(503, { detail: { code: 'evidence_disabled', message: 'evidence is disabled' } }))).toBe(false);
         expect(isTenantKeyUnavailable(new Error('down'))).toBe(false);
     });
 
@@ -79,7 +79,7 @@ describe('a tenant signing key the gateway cannot read', () => {
     });
 
     it('is what the API client throws, whichever page asked', async () => {
-        const thrown = await thrownByClient(503, { detail: { error: 'tenant_key_unavailable', detail: DETAIL } });
+        const thrown = await thrownByClient(503, { detail: { code: 'tenant_key_unavailable', message: DETAIL } });
         expect((thrown as Error).message).toBe(TENANT_KEY_UNAVAILABLE_TEXT);
     });
 });
@@ -87,7 +87,7 @@ describe('a tenant signing key the gateway cannot read', () => {
 describe('an answer the Control Plane hands on from the gateway', () => {
     it('shows the gateway\'s sentence, not the status line', async () => {
         // `{detail: {error, detail}}`: the code and the gateway's own words.
-        const thrown = await thrownByClient(502, { detail: { error: 'core_error', detail: 'the log has no head yet' } });
+        const thrown = await thrownByClient(502, { detail: { code: 'core_error', message: 'the log has no head yet' } });
         expect((thrown as Error).message).toBe('the log has no head yet');
     });
 });

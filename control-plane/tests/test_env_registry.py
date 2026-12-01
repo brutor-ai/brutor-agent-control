@@ -48,15 +48,28 @@ from tests.env_reads import offences, python_files
 REPO = Path(__file__).resolve().parents[1]
 COMMUNITY = REGISTRY.view(enterprise=False)
 
+AMBIENT_PROXY = (
+    "the environment's proxy variable, every HTTP library's: never used to route anything, read only to "
+    "refuse a start whose environment disagrees with BRUTOR_OUTBOUND_PROXY / BRUTOR_OUTBOUND_NO_PROXY"
+)
 # Names that are not the product's own and are kept as their owner spells
 # them, with whose they are.
 KEPT_NAMES = {
     "DATABASE_URL": "the database's, shared by every component of an installation",
     "REDIS_URL": "Redis's, shared with the Core Gateway",
-    "JWT_SECRET": "one of the two secrets every component shares",
-    "JWT_ALGORITHM": "beside JWT_SECRET, shared with the Core Gateway",
-    "ENCRYPTION_KEY": "one of the two secrets every component shares",
+    "ENCRYPTION_KEY": "the secret every component shares",
     "GUNICORN_WORKERS": "Gunicorn's number of workers, read by gunicorn.conf.py",
+    "HTTP_PROXY": AMBIENT_PROXY,
+    "http_proxy": AMBIENT_PROXY,
+    "HTTPS_PROXY": AMBIENT_PROXY,
+    "https_proxy": AMBIENT_PROXY,
+    "ALL_PROXY": AMBIENT_PROXY,
+    "all_proxy": AMBIENT_PROXY,
+    "NO_PROXY": AMBIENT_PROXY,
+    "no_proxy": AMBIENT_PROXY,
+    "IDENTITY_ENDPOINT": "Azure App Service's and Container Apps' managed identity endpoint, which the keyring's "
+                         "Key Vault backend signs in through",
+    "IDENTITY_HEADER": "beside IDENTITY_ENDPOINT, set by the same platforms",
 }
 
 
@@ -65,13 +78,17 @@ KEPT_NAMES = {
 
 def test_the_table_is_sound():
     assert COMMUNITY.defects() == []
-    assert len(COMMUNITY.vars) == 33
+    assert len(COMMUNITY.vars) == 89
     assert all(var.edition == BOTH for var in COMMUNITY.vars)
     # Registered once, under the name of its constant.
     for var in COMMUNITY.vars:
         assert getattr(env_vars, var.name) is var and REGISTRY.find(var.name) is var
-    assert tuple(COMMUNITY.vars[:3]) == (env_vars.DATABASE_URL, env_vars.JWT_SECRET, env_vars.ENCRYPTION_KEY)
-    assert sorted(var.name for var in COMMUNITY.vars if var.required) == ["DATABASE_URL", "ENCRYPTION_KEY", "JWT_SECRET"]
+    assert tuple(COMMUNITY.vars[:2]) == (env_vars.DATABASE_URL, env_vars.ENCRYPTION_KEY)
+    assert sorted(var.name for var in COMMUNITY.vars if var.required) == [
+        "BRUTOR_CORS_ORIGINS", "DATABASE_URL", "ENCRYPTION_KEY",
+    ]
+    # Sessions are signed with the issuers' keys: no shared token secret.
+    assert REGISTRY.find("JWT_SECRET") is None and REGISTRY.find("JWT_ALGORITHM") is None
 
 
 def test_every_name_is_the_products_own_or_a_kept_one():
@@ -88,18 +105,46 @@ def test_every_name_is_the_products_own_or_a_kept_one():
         if var.kind == env_registry.BOOLEAN:
             assert var.name.endswith("_ENABLED"), var.name
         assert not var.name.endswith(("_SECONDS", "_TIMEOUT", "_RECYCLE")), var.name
-        assert "SYSADMIN" not in var.name and "PROXY" not in var.name and "DEPLOYMENT_DRIVER" not in var.name
+        # PROXY names the egress proxy only (the gateway is never "the proxy").
+        egress = var.name in ("BRUTOR_OUTBOUND_PROXY", "BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE", "BRUTOR_OUTBOUND_NO_PROXY")
+        assert "SYSADMIN" not in var.name and (egress or "PROXY" not in var.name) and "DEPLOYMENT_DRIVER" not in var.name
 
 
 def test_a_secret_has_no_default_and_a_placeholder_for_an_example():
     secrets = [var for var in COMMUNITY.vars if var.secret]
-    assert {"JWT_SECRET", "ENCRYPTION_KEY", "DATABASE_URL", "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD",
+    assert {"ENCRYPTION_KEY", "DATABASE_URL", "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD",
             "BRUTOR_GATEWAY_SERVICE_API_KEY"} <= {var.name for var in secrets}
     for var in secrets:
         assert var.default is None and "<" in var.example and ">" in var.example, var.name
-    for var in COMMUNITY.vars:
-        if re.search(r"PASSWORD|SECRET|TOKEN|API_KEY", var.name) and not var.name.endswith(("_KEY_ID",)):
-            assert var.secret, f"{var.name} looks like a secret and is not marked as one"
+    assert unmarked_secrets(COMMUNITY.vars) == []
+
+
+def unmarked_secrets(variables) -> list:
+    """The variables whose name looks like a secret's and that are not
+    marked secret. A variable the registry declares a file path (kind
+    `path`, named `*_FILE`: a token or a secret id the platform writes
+    there) names where the secret is, not the secret, and is not one; a
+    `*_FILE` of any other kind is held to the rule like every name."""
+    return [
+        var.name for var in variables
+        if re.search(r"PASSWORD|SECRET|TOKEN|API_KEY", var.name)
+        and not var.name.endswith("_KEY_ID")
+        and not (var.kind == env_registry.PATH and var.name.endswith("_FILE"))
+        and not var.secret
+    ]
+
+
+def test_only_a_declared_file_path_is_exempt_from_the_secret_name_rule():
+    """Proven against plants: an undeclared secret-looking *_FILE (a string
+    that would hold the secret itself) is refused; the same name declared a
+    path is not; a declared path not named *_FILE is not exempt either."""
+    def plant(name, kind):
+        return EnvVar(name=name, kind=kind, description="a plant", example="x", accepted="x")
+
+    assert unmarked_secrets([plant("BRUTOR_PLANT_SECRET_FILE", env_registry.STRING)]) == ["BRUTOR_PLANT_SECRET_FILE"]
+    assert unmarked_secrets([plant("BRUTOR_PLANT_KEY_TOKEN_FILE", env_registry.STRING)]) == ["BRUTOR_PLANT_KEY_TOKEN_FILE"]
+    assert unmarked_secrets([plant("BRUTOR_PLANT_SECRET_FILE", env_registry.PATH)]) == []
+    assert unmarked_secrets([plant("BRUTOR_PLANT_SECRET_DIR", env_registry.PATH)]) == ["BRUTOR_PLANT_SECRET_DIR"]
 
 
 def test_the_pool_has_one_default_and_it_is_the_engines(monkeypatch):
@@ -217,8 +262,8 @@ def test_a_variable_changes_what_its_reader_does(monkeypatch):
     config = ConfigManager(validate=False)
     monkeypatch.setenv("BRUTOR_GATEWAY_INTERNAL_URL", "http://core.internal:8100/")
     assert proxy_internal_url() == "http://core.internal:8100"
-    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "brk_service")
-    assert gateway_service_api_key() == "brk_service"
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_" + "s" * 48)
+    assert gateway_service_api_key() == "sk_brutor_api_" + "s" * 48
     monkeypatch.setenv("BRUTOR_CORS_ORIGINS", "https://a.example, https://b.example")
     assert config.get_cors_origins() == ["https://a.example", "https://b.example"]
     monkeypatch.setenv("BRUTOR_VERSION", "9.9.9")
@@ -268,7 +313,7 @@ def test_any_other_boolean_is_refused_and_never_the_default(monkeypatch, raw):
     ("BRUTOR_CONTROL_PLANE_DB_POOL_SIZE", "0"), ("BRUTOR_CONTROL_PLANE_DB_POOL_SIZE", "many"),
     ("BRUTOR_CONTROL_PLANE_DB_POOL_SIZE", ""), ("BRUTOR_DB_COMMAND_TIMEOUT_SECS", "1m"),
     ("GUNICORN_WORKERS", "0"), ("GUNICORN_WORKERS", "two"), ("GUNICORN_WORKERS", "-1"), ("GUNICORN_WORKERS", "2.0"),
-    ("BRUTOR_LOG_LEVEL", "LOUD"), ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "http://x.example"), ("JWT_ALGORITHM", "RS256"),
+    ("BRUTOR_LOG_LEVEL", "LOUD"), ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "http://x.example"),
     ("BRUTOR_LOG_JSON_ENABLED", "sure"),
     ("BRUTOR_GATEWAY_INTERNAL_URL", "core:8100"), ("BRUTOR_GATEWAY_INTERNAL_URL", "ftp://core"),
     ("BRUTOR_GATEWAY_INTERNAL_URL", ""), ("REDIS_URL", "localhost:6379"), ("DATABASE_URL", "ai_gateway"),
@@ -293,28 +338,24 @@ def test_a_malformed_value_is_refused_by_name_where_it_is_read_and_at_start(monk
 
 
 def test_unset_and_blank_are_the_default_where_the_type_allows_it(monkeypatch):
-    for name in ("BRUTOR_LOG_LEVEL", "BRUTOR_CORS_ORIGINS", "BRUTOR_LOCAL_WITNESS_URL", "BRUTOR_GITHUB_TOKEN",
+    for name in ("BRUTOR_LOG_LEVEL", "BRUTOR_LOCAL_WITNESS_URL", "BRUTOR_GITHUB_TOKEN",
                  "BRUTOR_CONTROL_PLANE_LISTEN_ADDR"):
         monkeypatch.delenv(name, raising=False)
     assert env_vars.BRUTOR_LOG_LEVEL.require() == "INFO"
     assert env_vars.BRUTOR_CONTROL_PLANE_LISTEN_ADDR.require() == "0.0.0.0:5050"
-    assert env_vars.BRUTOR_CORS_ORIGINS.items() == ["http://localhost:3001", "http://localhost:3002"]
     assert env_vars.BRUTOR_GITHUB_TOKEN.string() is None and not env_vars.BRUTOR_GITHUB_TOKEN.is_set()
     # A blank string or list is "unset"; so is the witness address, whose
     # empty value is how the witness is switched off.
-    for name in ("BRUTOR_LOG_LEVEL", "BRUTOR_CORS_ORIGINS", "BRUTOR_LOCAL_WITNESS_URL", "BRUTOR_GITHUB_TOKEN"):
+    for name in ("BRUTOR_LOG_LEVEL", "BRUTOR_LOCAL_WITNESS_URL", "BRUTOR_GITHUB_TOKEN"):
         monkeypatch.setenv(name, "  ")
     assert env_vars.BRUTOR_LOG_LEVEL.require() == "INFO"
-    assert env_vars.BRUTOR_CORS_ORIGINS.items() == ["http://localhost:3001", "http://localhost:3002"]
     assert env_vars.BRUTOR_LOCAL_WITNESS_URL.string() is None and env_vars.BRUTOR_GITHUB_TOKEN.string() is None
     assert COMMUNITY.problems(missing=False) == []
 
 
 def test_a_value_is_handed_out_in_its_stored_spelling_and_a_secret_exactly(monkeypatch):
     monkeypatch.setenv("BRUTOR_LOG_LEVEL", " debug ")
-    monkeypatch.setenv("JWT_ALGORITHM", "HS512")
     assert env_vars.BRUTOR_LOG_LEVEL.require() == "DEBUG"
-    assert env_vars.JWT_ALGORITHM.string() == "HS512"
     monkeypatch.setenv("BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD", " a password with spaces ")
     assert env_vars.BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD.exact() == " a password with spaces "
 
@@ -425,18 +466,21 @@ MALFORMED_ENVIRONMENT = {
     "BRUTOR_LOG_JSON_ENABLED": "perhaps",
     "BRUTOR_GATEWAY_DB_POOL_SIZE": "many",
     "LOG_LEVEL": "DEBUG",  # a name the service does not read: not refused
-    "JWT_SECRET": f"{SECRET}-jwt-0123456789abcdef",
+    "ENCRYPTION_KEY": f"{SECRET}-key-0123456789abcdef",
     "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD": f"{SECRET}-password",
 }
 REFUSAL = [
     "BRUTOR_GATEWAY_DB_POOL_SIZE is not valid: it must be a whole number written in digits only",
+    # Not a Brutor API key; the refusal never prints the value.
+    "BRUTOR_GATEWAY_SERVICE_API_KEY is not valid: it must be sk_brutor_api_ followed by at least 32 "
+    "letters, digits, - or _",
     "BRUTOR_LOG_JSON_ENABLED is not valid: it must be one of true, false, 1, 0, yes, no, on, off",
 ]
 COMMUNITY_ENTRY_POINTS = [
     ("script", "main.py", []),
     ("script", "main.py", ["init"]),
     ("script", "main.py", ["edition-reset"]),
-    ("script", "main.py", ["admin-unlock", "admin"]),
+    ("script", "main.py", ["admin-2fa-reset", "admin", "--reason", "lost phone, checked", "--witness", "Jane"]),
     ("script", "main.py", ["--show-config"]),
     ("alembic", "", ["-c", "alembic.ini", "current"]),
     ("gunicorn-config", "gunicorn.conf.py", ["app.app:create_app", "--config", "gunicorn.conf.py"]),
@@ -468,7 +512,8 @@ def test_an_entry_point_that_runs_or_installs_refuses_a_missing_or_malformed_var
         "[::]:5050), port 1 to 65535"
     )
     missing = "ENCRYPTION_KEY is required and is not set"
-    secret = {"JWT_SECRET": f"{SECRET}-jwt-0123456789"}
+    # A well-formed key (sk_brutor_api_ and 32+ characters): only the two variables named below are wrong.
+    secret = {"BRUTOR_GATEWAY_SERVICE_API_KEY": f"sk_brutor_api_{SECRET}"}
     done = entry_points.run(kind, target, arguments, {"ENCRYPTION_KEY": "", "BRUTOR_CONTROL_PLANE_LISTEN_ADDR": "fifty", **secret})
     assert done.status == 1, done.output
     # Gunicorn's configuration says everything at once. The command line
@@ -482,11 +527,11 @@ def test_an_entry_point_that_runs_or_installs_refuses_a_missing_or_malformed_var
 
 
 def test_the_commands_that_serve_nothing_need_only_what_they_read():
-    """`edition-reset` and `admin-unlock` work on the database: a missing
+    """`edition-reset` and `admin-2fa-reset` work on the database: a missing
     secret of the application does not stop them (the database, which is
     not there, does)."""
-    for arguments in (["edition-reset"], ["admin-unlock", "admin"]):
-        done = entry_points.run("script", "main.py", arguments, {"ENCRYPTION_KEY": "", "JWT_SECRET": ""})
+    for arguments in (["edition-reset"], ["admin-2fa-reset", "admin", "--reason", "lost phone, checked", "--witness", "Jane"]):
+        done = entry_points.run("script", "main.py", arguments, {"ENCRYPTION_KEY": ""})
         assert done.refusal_lines() == [], done.output
         assert "the environment is refused" not in done.output
 
@@ -530,7 +575,7 @@ def test_the_generated_files_are_what_the_registry_generates():
     for var in COMMUNITY.vars:
         assert re.search(rf"^(# )?{var.name}=", example, re.M), var.name
     # Required variables are written out, a secret with nothing after the `=`.
-    assert "\nDATABASE_URL=\n" in example and "\nJWT_SECRET=\n" in example
+    assert "\nDATABASE_URL=\n" in example and "\nENCRYPTION_KEY=\n" in example and "JWT_SECRET" not in example
     assert "\n# BRUTOR_CONTROL_PLANE_LISTEN_ADDR=127.0.0.1:5050\n" in example
     readme = generated["README.md"]
     assert readme.count("| `") >= len(COMMUNITY.vars)
@@ -538,7 +583,8 @@ def test_the_generated_files_are_what_the_registry_generates():
     guide = generated["docs/getting-started-guide.md"]
     table = guide.split(generator.BEGIN, 1)[1].split(generator.END, 1)[0]
     assert re.findall(r"^\| `([A-Z_]+)`", table, re.M) == [
-        "DATABASE_URL", "JWT_SECRET", "ENCRYPTION_KEY", "REDIS_URL", "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD",
+        "DATABASE_URL", "ENCRYPTION_KEY", "REDIS_URL", "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD",
+        "BRUTOR_CORS_ORIGINS",
     ]
 
 
@@ -590,7 +636,7 @@ def _token(name: str):
 def test_the_community_package_names_no_variable_of_the_enterprise_edition():
     names = _enterprise_names()
     if not names:
-        pytest.skip("this tree has no Enterprise package: there is no list of its variables to look for")
+        siblings.absent("this tree has no Enterprise package: there is no list of its variables to look for")
     assert len(names) > 25 and "BRUTOR_LICENSE_KEY" in names
     files = python_files("app", "main.py", "gunicorn.conf.py", "alembic/env.py") + [REPO / "app" / "env_registry.py"]
     generated = [REPO / ".env.example", REPO / "README.md", REPO / "docs" / "getting-started-guide.md", REPO / "Dockerfile"]
@@ -652,43 +698,42 @@ def test_a_service_link_is_told_from_a_setting():
 
 # variable of this table -> the components of this edition that read the
 # same variable, under the same name: (the component, file at its HEAD). The
-# core is where `BRUTOR_CORE_REPO` says (`tests/core_repo.py`), and `CORE`
-# stands for it; the Admin Console is beside this repository
-# (`tests/siblings.py`: its repository, or `admin-console/` in the public
-# one). The Enterprise Edition's workers read some of these too; those pairs
+# core is `core-gateway/` or where `BRUTOR_CORE_REPO` says
+# (`tests/core_repo.py`), and `CORE` stands for it; the Admin Console is
+# `admin-console/` beside this directory (`tests/siblings.py`). The
+# Enterprise Edition's workers read some of these too; those pairs
 # are held by `enterprise/tests/test_env_registry.py`.
-CORE = "the core (BRUTOR_CORE_REPO)"
+CORE = "the core (core-gateway)"
 GATEWAY = (CORE, ".env.example")
 ADMIN_CONSOLE = ("admin-console", "src/envRegistry.json")
 SHARED = {
     "DATABASE_URL": [GATEWAY],
     "REDIS_URL": [GATEWAY],
-    "JWT_SECRET": [GATEWAY],
-    "JWT_ALGORITHM": [GATEWAY],
     "ENCRYPTION_KEY": [GATEWAY],
     "BRUTOR_CORS_ORIGINS": [GATEWAY],
     "BRUTOR_GATEWAY_DB_POOL_SIZE": [GATEWAY],
     "BRUTOR_OUTBOUND_ALLOW_HOSTS": [GATEWAY],
+    "BRUTOR_OUTBOUND_PROXY": [GATEWAY],
+    "BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE": [GATEWAY],
+    "BRUTOR_OUTBOUND_NO_PROXY": [GATEWAY],
     "BRUTOR_CONTROL_PLANE_PUBLIC_URL": [ADMIN_CONSOLE],
     "BRUTOR_EMBEDDING_MODEL": [GATEWAY],
+    "BRUTOR_TOOL_PRICE_CEILING_USD": [GATEWAY],
 }
 
 
 def sibling_names(component: str, path: str):
     """The variable names `path` of the component defines at its committed
     HEAD; None where the component, or the file at its HEAD, is not there.
-    `CORE` is the core, where `BRUTOR_CORE_REPO` says (None when it is not
-    set); a name of `tests/siblings.py` is that sibling, in either layout;
-    any other name is a repository beside this one. HEAD is the commit of
-    the repository the component is in: its own, or the public one."""
+    `CORE` is the core (`tests/core_repo.py`); any other name is a sibling
+    of `tests/siblings.py`. HEAD is the commit of the repository the
+    component is in."""
     if component == CORE:
         from tests.core_repo import core_checkout_or_none
 
         checkout = core_checkout_or_none()
-    elif component in siblings.SIBLINGS:
-        checkout = siblings.sibling(component)
     else:
-        checkout = REPO.parent / component
+        checkout = siblings.sibling(component)
     if checkout is None or not checkout.is_dir() or siblings.git_root(checkout) is None:
         return None
     done = subprocess.run(
@@ -715,8 +760,8 @@ def test_a_shared_variable_has_the_name_the_other_component_reads():
                 wrong.append(f"{name} is not a variable of {repository} ({path} at its HEAD)")
     assert wrong == []
     if absent:
-        pytest.skip(
-            f"{checked} pairs hold; not checked, because the repository is not beside this one or does not "
+        siblings.absent(
+            f"{checked} pairs hold; not checked, because the component is not beside this one or does not "
             f"have the file at its HEAD: {', '.join(sorted(absent))}"
         )
     assert checked == sum(len(readers) for readers in SHARED.values())

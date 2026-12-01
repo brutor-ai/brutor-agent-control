@@ -24,6 +24,7 @@ import pytest
 
 from app.services import secret_preflight
 from app.services.secret_preflight import run_secret_consistency_preflight
+from tests.encryption_stub import RowBoundSurface
 
 
 class _FakeQuery:
@@ -69,7 +70,7 @@ class _FakeLogger:
         pass
 
 
-class _Enc:
+class _Enc(RowBoundSurface):
     def __init__(self, ok: bool):
         self._ok = ok
 
@@ -81,7 +82,7 @@ class _Enc:
 
 def test_encryption_key_mismatch_logs_error(monkeypatch):
     monkeypatch.delenv("BRUTOR_GATEWAY_SERVICE_API_KEY", raising=False)
-    db = _FakeDB([("llm-1", "ciphertext-from-old-key")])  # one model row
+    db = _FakeDB([("llm-1", "default", "ciphertext-from-old-key")])  # one model row
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=False), log)
     assert any("ENCRYPTION_KEY does not match" in m for m in log.errors)
@@ -89,7 +90,7 @@ def test_encryption_key_mismatch_logs_error(monkeypatch):
 
 def test_encryption_key_match_logs_info_no_error(monkeypatch):
     monkeypatch.delenv("BRUTOR_GATEWAY_SERVICE_API_KEY", raising=False)
-    db = _FakeDB([("llm-1", "good-ciphertext")])
+    db = _FakeDB([("llm-1", "default", "good-ciphertext")])
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=True), log)
     assert not log.errors
@@ -105,7 +106,7 @@ def test_no_stored_keys_is_silent(monkeypatch):
 
 
 def test_health_check_key_missing_row_logs_error(monkeypatch):
-    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_realkey123")
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_realkey123realkey123realkey123realkey")
     # 1st query (model) → None (skip enc check); 2nd query (api_keys) → None.
     db = _FakeDB([None, None])
     log = _FakeLogger()
@@ -114,7 +115,7 @@ def test_health_check_key_missing_row_logs_error(monkeypatch):
 
 
 def test_health_check_key_present_row_logs_info(monkeypatch):
-    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_realkey123")
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_realkey123realkey123realkey123realkey")
     db = _FakeDB([None, ("apikey-1",)])  # model None, api_keys row found
     log = _FakeLogger()
     run_secret_consistency_preflight(db, _Enc(ok=True), log)

@@ -25,7 +25,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -86,7 +85,6 @@ def add_run(
     tool_error_types: Optional[dict] = None,
     chain: str = CHAIN_INTACT,
     finalized_by: str = "idle",
-    is_replay: bool = False,
     reopened: int = 0,
     system_id: Optional[str] = SYSTEM,
     hours_ago: int = 1,
@@ -122,7 +120,6 @@ def add_run(
         total_tokens=tokens,
         total_cost_usd=cost,
         chain_integrity=chain,
-        is_replay=is_replay,
         reopened_count=reopened,
         outcome_id=outcome,
         outcome_conformance=conformance,
@@ -199,12 +196,6 @@ class TestCostSignal:
         cost = stats(session).cost
         assert cost.median_cost_per_processed_outcome == pytest.approx(3.0)
         assert cost.p95_cost_per_processed_outcome == pytest.approx(100.0)
-
-    def test_replays_never_move_an_operational_number(self, session):
-        add_run(session, state=TERMINAL_COMPLETED, cost=1.0)
-        add_run(session, state=TERMINAL_COMPLETED, cost=999.0, is_replay=True)
-        assert stats(session).cost.total_cost_usd == pytest.approx(1.0)
-
 
 # ---------------------------------------------------------------------------
 # Signal 2 — steps + exhaustion
@@ -398,15 +389,12 @@ class TestRunModel:
                 finalized_by="telepathy",
             )
 
-    def test_baseline_eligibility_excludes_fragments_and_replays(self, session):
+    def test_baseline_eligibility_excludes_fragments(self, session):
         ok = add_run(session, chain=CHAIN_INTACT)
         assert ok.is_baseline_eligible
 
         broken = add_run(session, chain=CHAIN_BROKEN)
         assert not broken.is_baseline_eligible
-
-        replay = add_run(session, is_replay=True)
-        assert not replay.is_baseline_eligible
 
         fragmented = add_run(session, reopened=9)
         assert not fragmented.is_baseline_eligible
@@ -489,13 +477,6 @@ class TestTimeseries:
         (point,) = timeseries(session, period_hours=24).points
         assert point.tool_error_rate is None
 
-    def test_replays_never_move_the_chart(self, session):
-        add_run(session, hours_ago=1)
-        add_run(session, is_replay=True, cost=99.0, hours_ago=1)
-        (point,) = timeseries(session, period_hours=24).points
-        assert point.runs == 1
-        assert point.cost_usd == pytest.approx(0.0)
-
     def test_a_quiet_system_returns_no_points_not_zero_rows(self, session):
         body = timeseries(session, period_hours=24)
         assert body.points == []
@@ -544,11 +525,9 @@ class TestStepErrorsByKind:
         tool = stats(session).step_errors.by_kind[0]
         assert tool.kind == "tool" and tool.calls == 1 and tool.errors == 0
 
-    def test_steps_of_runs_outside_the_window_or_replays_are_ignored(self, session):
+    def test_steps_of_runs_outside_the_window_are_ignored(self, session):
         old = add_run(session, hours_ago=48)
         add_step(session, old, "llm", status=502)
-        replay = add_run(session, is_replay=True)
-        add_step(session, replay, "llm", status=502)
         assert stats(session, period_hours=24).step_errors.total_calls == 0
 
     def test_no_calls_is_no_rate(self, session):
@@ -617,9 +596,8 @@ class TestContextSignal:
         assert c.p95_utilization == 0.75
         assert c.max_utilization == 0.75
 
-    def test_failed_runs_and_replays_are_not_the_work(self, session):
+    def test_failed_runs_are_not_the_work(self, session):
         self._sized(session, 100)
         self._sized(session, 99_999, state=TERMINAL_ERRORED)
-        self._sized(session, 88_888, is_replay=True)
         c = self._context(session)
         assert (c.runs, c.measured_runs, c.max_peak_tokens) == (1, 1, 100)

@@ -33,13 +33,16 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
+import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.constants.risk_tier import is_high_risk_tier
 from app.database.models.ai_system_contract import (
     AISystemContract,
     canonical_json,
@@ -69,9 +72,12 @@ from app.database.models.ai_system_replay import AISystemReplayRun, AISystemRepl
 from app.database.models.ai_system_run import AISystemRun
 from app.database.models.resource_group import ResourceGroup
 from app import standards
+from app.composition import hooks as composition_hooks
 from app.services import ai_system_conformance as conformance_service
 from app.services import ai_system_contract_service as contracts
 from app.services import ai_system_envelope as envelope_service
+from app.services import ai_system_tool_spend as tool_spend_service
+from app.services.run_policy_report import run_policies_section
 from app.services import ai_system_oversight as oversight_service
 from app.services import ai_system_composite_compliance as composite_compliance
 from app.services import ai_system_dependency_health as dependency_health_service
@@ -112,6 +118,11 @@ SYSTEM_ACTOR_TCLASS = "system:tokenomics"
 
 
 
+
+def _run_policies_block(db, system, *, since, period_hours):
+    section = run_policies_section(db, system, since=since, period_hours=period_hours)
+    return {"run_policies": section} if section is not None else {}
+
 def _period_start(period_hours: int) -> datetime:
     if period_hours <= 0:
         return datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -132,7 +143,6 @@ def _run_facts(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= since,
             ~judged_run(AISystemRun, purpose=PURPOSE_RATE),
         )
@@ -153,7 +163,6 @@ def _run_facts(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= since,
             judged_run(AISystemRun, purpose=PURPOSE_RATE),
         )
@@ -274,7 +283,6 @@ def _recent_runs(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= since,
             rate_cond(AISystemRun),
             judged_run(AISystemRun, purpose=PURPOSE_RATE),
@@ -379,7 +387,6 @@ def _exception_sums(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= since,
             judged_run(AISystemRun, purpose=PURPOSE_RATE),
         )
@@ -566,6 +573,18 @@ def _assurance_dimensions(
             "partial",
             f"{envelope_eval['breached']} signed envelope term(s) breached.",
         )
+    elif envelope_eval and envelope_eval.get("withheld"):
+        contract = (
+            "partial",
+            "A cost claim is withheld: calls ran without a declared price while a "
+            "price requirement was in force.",
+        )
+    elif envelope_eval and envelope_eval.get("partial"):
+        contract = (
+            "partial",
+            f"{envelope_eval['partial']} cost term(s) are met on measured spend only: "
+            "some calls had no declared price.",
+        )
     elif contract_compliance.get("config_drifted"):
         contract = (
             "partial",
@@ -705,10 +724,21 @@ def _next_step(
     }
 
 
-def _assurance_level(dimensions: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
+def _assurance_level(
+    dimensions: Dict[str, Dict[str, str]],
+    caps: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
     """The maturity ladder — cumulative, so a level is only reached when
     every rung below it holds. "How assured is my AI system?" deserves a
-    one-word answer with the criteria printed beside it."""
+    one-word answer with the criteria printed beside it.
+
+    `caps` are the level caps report sections returned (spec 1.13), each
+    `{section, title, rule, max_level, reason}`. The level is the lower of
+    the level the dimensions earn and every cap's `max_level`: a cap only
+    ever lowers it. Every rung above a cap is not held and names the lowest
+    cap above which it lies (`blocked_by`), and `next` names that cap's
+    reason when the cap blocks it. This module knows no rule: what a cap
+    means is the section's."""
     ok = {k: v["status"] for k, v in dimensions.items()}
     rungs = [
         ok["operational_evidence"] != "missing",                    # L0
@@ -717,17 +747,68 @@ def _assurance_level(dimensions: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
         ok["execution_evidence"] == "ok",                           # L3
         ok["independent_evidence"] == "ok",                         # L4
     ]
-    level = -1
+    earned = -1
     for i, held in enumerate(rungs):
         if not held:
             break
-        level = i
+        earned = i
+
+    # The binding cap: the lowest, the first by section key among equals.
+    ordered_caps = sorted(caps, key=lambda c: (c["max_level"], c["section"]))
+    binding = ordered_caps[0] if ordered_caps else None
+    level = min([earned] + [c["max_level"] for c in caps])
+
+    def blocked_by(rung: int) -> Optional[Dict[str, Any]]:
+        for c in ordered_caps:
+            if rung > c["max_level"]:
+                return {"section": c["section"], "rule": c["rule"], "reason": c["reason"]}
+        return None
 
     entry = ASSURANCE_LEVELS[level] if level >= 0 else None
     next_entry = (
         ASSURANCE_LEVELS[level + 1] if level + 1 < len(ASSURANCE_LEVELS) else None
     )
-    return {
+    next_step: Optional[Dict[str, Any]] = None
+    if next_entry:
+        next_step = {
+            "level": next_entry["level"],
+            "label": next_entry["label"],
+            "means": next_entry["means"],
+            # The actionable half: what this rung requires, what is
+            # currently blocking it, and the one thing to do about it.
+            **(_next_step(level + 1, dimensions) or {}),
+        }
+        cap_block = blocked_by(level + 1)
+        if cap_block is not None:
+            # A capped rung is blocked by the section's finding, whatever
+            # its dimension says: that finding is the thing to fix.
+            title = next(c["title"] for c in ordered_caps if c["section"] == cap_block["section"])
+            next_step.update({
+                "blocker": cap_block["reason"],
+                "status": "capped",
+                "action": f"Resolve what {title} reports: the level stays capped until it does.",
+                "blocked_by": cap_block,
+            })
+
+    rung_rows = []
+    for i, held in enumerate(rungs):
+        block = blocked_by(i)
+        row = {
+            "level": i,
+            "label": ASSURANCE_LEVELS[i]["label"],
+            # A rung above a cap is not held, whatever its dimension says.
+            "held": bool(held) and block is None,
+            "requires": LADDER_STEPS[i]["requires"],
+            "dimension": LADDER_STEPS[i]["dimension"],
+            "status": (dimensions.get(LADDER_STEPS[i]["dimension"]) or {}).get(
+                "status"
+            ),
+        }
+        if block is not None:
+            row["blocked_by"] = block
+        rung_rows.append(row)
+
+    out: Dict[str, Any] = {
         "level": level,  # -1 = not even observable in this period
         # Presentation name (spec 1.3). The number measures how much
         # EVIDENCE exists, not how trustworthy the system is — "Level 0"
@@ -737,37 +818,38 @@ def _assurance_level(dimensions: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
         "label": entry["label"] if entry else "Not observable",
         "means": entry["means"] if entry else
             "No traffic was observed in the period.",
-        "next": (
-            {
-                "level": next_entry["level"],
-                "label": next_entry["label"],
-                "means": next_entry["means"],
-                # The actionable half: what this rung requires, what is
-                # currently blocking it, and the one thing to do about it.
-                **(_next_step(level + 1, dimensions) or {}),
-            }
-            if next_entry
-            else None
-        ),
+        "next": next_step,
         "ladder": ASSURANCE_LEVELS,
         # Every rung with its requirement and whether it is held, so the UI
         # can render the ladder as a checklist rather than a single number.
         # `held` is computed from the same `rungs` list the level came from,
         # so the checklist and the headline can never disagree.
-        "rungs": [
-            {
-                "level": i,
-                "label": ASSURANCE_LEVELS[i]["label"],
-                "held": bool(held),
-                "requires": LADDER_STEPS[i]["requires"],
-                "dimension": LADDER_STEPS[i]["dimension"],
-                "status": (dimensions.get(LADDER_STEPS[i]["dimension"]) or {}).get(
-                    "status"
-                ),
-            }
-            for i, held in enumerate(rungs)
-        ],
+        "rungs": rung_rows,
     }
+    if caps:
+        # Spec 1.13: the level the dimensions earned, and every cap with
+        # whether it lowered it, so the cap is never silent.
+        out["uncapped_level"] = earned
+        out["caps"] = [
+            {
+                "section": c["section"],
+                "title": c["title"],
+                "rule": c["rule"],
+                "max_level": c["max_level"],
+                "reason": c["reason"],
+                "applied": c["max_level"] < earned,
+            }
+            for c in sorted(caps, key=lambda c: c["section"])
+        ]
+        if level < earned and binding is not None:
+            out["capped_by"] = {
+                "section": binding["section"],
+                "title": binding["title"],
+                "rule": binding["rule"],
+                "max_level": binding["max_level"],
+                "reason": binding["reason"],
+            }
+    return out
 
 
 #: The plain-language assurance status (spec 1.3) — the word a CIO reads
@@ -837,6 +919,13 @@ def _assurance_conclusion(
     status = verdict["status"]
     unexplained = sum(1 for d in open_drift if not d.is_explained)
     signed = runs.get("chain_integrity_pct")
+    cost = {
+        "partial": verdict.get("cost_terms_partial", 0),
+        "withheld": verdict.get("cost_terms_withheld", 0),
+        "partial_calls": verdict.get("unpriced_calls_on_cost_terms", 0),
+        "withheld_calls": verdict.get("unpriced_calls_on_cost_terms", 0),
+        "requirements": verdict.get("cost_requirements") or [],
+    }
 
     if status == "insufficient_evidence":
         opening = (
@@ -851,7 +940,7 @@ def _assurance_conclusion(
     elif under_signature:
         opening = (
             f"{system_name} operated within its approved operating "
-            "envelope during the reporting period."
+            f"envelope{cost_claim_clause(cost)} during the reporting period."
         )
     else:
         opening = (
@@ -872,6 +961,13 @@ def _assurance_conclusion(
         )
     if not under_signature:
         caveats.append("the operating contract is not approved")
+    elif cost["withheld"]:
+        caveats.append(
+            f"the cost claim is withheld: {cost['withheld_calls']} calls ran without a "
+            "declared price under a price requirement"
+        )
+    elif cost["partial"]:
+        caveats.append(f"cost terms rest on {cost['partial_calls']} unpriced calls")
     if (
         signed is not None
         and signed < CHAIN_SIGNED_FLOOR
@@ -964,8 +1060,20 @@ def _assurance_conclusion(
         "why_it_matters": why,
         # The assembled paragraph — kept for 1.2 consumers and for
         # anywhere a single sentence beats three labelled rows.
-        "conclusion": opening + middle + " " + action,
+        "conclusion": opening + middle + " " + action + _capped_sentence(level),
     }
+
+
+def _capped_sentence(level: Dict[str, Any]) -> str:
+    """` Level capped at <label> by <title>: <reason>.` when a section's cap
+    lowered the level (spec 1.13); empty otherwise."""
+    capped = level.get("capped_by")
+    if not capped:
+        return ""
+    reason = capped["reason"].rstrip()
+    if not reason.endswith((".", "!", "?")):
+        reason += "."
+    return f" Level capped at {level['label']} by {capped['title']}: {reason}"
 
 
 _REC_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -974,6 +1082,7 @@ _REC_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 def _recommended_controls(
     system: ResourceGroup,
     *,
+    frameworks: Optional[Dict[str, Any]],
     runs: Dict[str, Any],
     contract_compliance: Dict[str, Any],
     open_drift: List[AISystemDriftEvent],
@@ -1003,7 +1112,7 @@ def _recommended_controls(
             }
         )
 
-    high_risk = getattr(system, "eu_ai_act_risk_tier", None) == "high"
+    high_risk = is_high_risk_tier(getattr(system, "eu_ai_act_risk_tier", None), frameworks)
 
     unexplained = [d for d in open_drift if not d.is_explained]
     if unexplained:
@@ -1220,6 +1329,325 @@ def _obligation_evidence_or_unavailable(
         return {"available": False, "reports": []}
 
 
+#: The report's statement of what a network-bound key proves.
+NETWORK_ATTRIBUTION_SENTENCE = (
+    "Traffic at bound_key is attributed by network and key, not by workload: any process inside "
+    "the allowed ranges holding a copy of the key is counted as this AI System."
+)
+
+
+def identity_assurance_section(db: Session, system: ResourceGroup, *, since: datetime) -> Dict[str, Any]:
+    """Report spec 1.11, "identity assurance": the effective identity policy
+    and where each value comes from, the period's calls by credential level
+    with the share attributed by network, the gate exceptions in force
+    during the period, the tenant's "network-bound keys accepted in
+    production" setting with every change made to it during the period, the
+    system's network findings (raised, open, resolved by disposition, and the
+    open items), and whether the guardrail that keeps them on applied.
+    Spec 1.13: the findings are the five identity findings; the networks the
+    period's calls came from (by class, distinct, the top cloud labels, the
+    runs' distinct networks, and what the core classified with); and the
+    findings partners posted, per source."""
+    from app.database.models.admin import TenantAdminAuditLog
+    from app.database.models.ai_system_gate_exception import AISystemGateException
+    from app.services import identity_policy as ip
+
+    try:
+        resolution = ip.resolve_group(db, system)
+        window, params = ip.since_datetime_clause(db, "pl.timestamp", since)
+        by_level, outcomes = ip.credential_call_counts(
+            db, window, {"tenant_id": system.tenant_id, "ai_system_id": system.id, **params}
+        )
+        chain_ids = [g.id for g in ip.group_chain(system)]
+        now = datetime.now(timezone.utc)
+        exceptions = []
+        for row in (
+            db.query(AISystemGateException)
+            .filter(
+                AISystemGateException.tenant_id == system.tenant_id,
+                AISystemGateException.ai_system_id.in_(chain_ids),
+            )
+            .order_by(AISystemGateException.granted_at)
+            .all()
+        ):
+            ended = min(_aware(row.expires_at), _aware(row.revoked_at) if row.revoked_at else _aware(row.expires_at))
+            if _aware(row.granted_at) <= now and ended > since:
+                exceptions.append(ip.gate_exception_view(row, now))
+        changes = [
+            {
+                "at": _aware(r.timestamp).isoformat() if r.timestamp else None,
+                "before": (r.details or {}).get("before"),
+                "after": (r.details or {}).get("after"),
+            }
+            for r in db.query(TenantAdminAuditLog)
+            .filter(
+                TenantAdminAuditLog.tenant_id == system.tenant_id,
+                TenantAdminAuditLog.action == ip.NETWORK_BOUND_AUDIT_ACTION,
+                TenantAdminAuditLog.timestamp >= since,
+            )
+            .order_by(TenantAdminAuditLog.timestamp)
+            .all()
+        ]
+        from app.constants.identity import PRODUCTION_STAGES
+        from app.services.identity_detection import views as network_views
+
+        lowered = ip.lowered_by(resolution)
+        # A lowered floor was in force during the period: it is now, or the
+        # system is in production and an exception or the setting was in
+        # force at some point of the period.
+        guardrail_applies = bool(lowered) or (
+            system.lifecycle_stage in PRODUCTION_STAGES
+            and (
+                bool(exceptions)
+                or resolution.get("network_bound_keys_in_production") is not None
+                or any(c["after"] is not None for c in changes)
+            )
+        )
+        return {
+            "available": True,
+            "effective": resolution["effective"],
+            "sources": resolution["sources"],
+            "lowered_by": lowered,
+            "calls_by_level": by_level,
+            "outcomes": outcomes,
+            "network_attributed_share": ip.network_attributed_share(by_level),
+            "exceptions": exceptions,
+            "network_bound_keys_in_production": resolution.get("network_bound_keys_in_production"),
+            "network_bound_keys_in_production_changes": changes,
+            "statement": NETWORK_ATTRIBUTION_SENTENCE,
+            "findings": network_views.report_findings(db, system, since=since),
+            "network_findings_guardrail": {
+                "applies": guardrail_applies,
+                "statement": network_views.GUARDRAIL_STATEMENT,
+            },
+            "networks": network_views.report_networks(db, system, since=since),
+            "external_findings": network_views.report_external_findings(db, system, since=since),
+        }
+    except Exception:  # noqa: BLE001 — a section that cannot be read is said so
+        log.exception("identity assurance section unavailable for %s", system.id)
+        return {"available": False, "statement": NETWORK_ATTRIBUTION_SENTENCE}
+
+
+#: The title and the statement of the report's `consumptions` section.
+CONSUMPTIONS_TITLE = "Commits that relied on a delegate's verdict"
+CONSUMPTIONS_STATEMENT = (
+    "Brutor checks the record, version, ruleset and age the delegate reported; the system of record "
+    "keeps its own version check."
+)
+
+
+def consumptions_section(db: Session, system: ResourceGroup, *, since: datetime) -> Dict[str, Any]:
+    """Report spec 1.16, "commits that relied on a delegate's verdict": per
+    `consumes` run policy of the system, the period's consumed commits,
+    refusals and holds by reason, audit-mode would-be refusals, and the age
+    of the delegate's data when a commit relied on it. `{}` for a system
+    without such a policy, so the member is present only where it says
+    something."""
+    entries = service_signals.consumption_figures(db, system.tenant_id, system.id, since)["consumptions"]
+    return {"consumptions": entries} if entries else {}
+
+
+# ---------------------------------------------------------------------------
+# Extension sections (spec 1.13)
+# ---------------------------------------------------------------------------
+#
+# A section an extension adds through `assurance_report.sections`. The
+# report checks every section by the rules of the schema's
+# `extension_sections` item before it enters the report, so that what is
+# sealed is always a valid document. A section that fails them, or a hook
+# that raises, becomes a section saying it could not be produced, with a
+# `not_covered` line; it never carries a level cap, so a broken extension
+# can neither raise a level nor lower one.
+
+_SECTION_MEMBERS = frozenset(
+    {"key", "title", "feature", "summary", "facts", "not_covered", "body", "body_schema", "level_cap"}
+)
+_SECTION_REQUIRED = frozenset({"key", "title", "feature", "summary", "body"})
+_FACT_MEMBERS = frozenset({"label", "value", "unit"})
+_LEVEL_CAP_MEMBERS = frozenset({"max_level", "rule", "reason"})
+_LEVEL_CAP_RULE = re.compile(r"[a-z][a-z_]{1,63}/[0-9]+")
+_SECTION_SUMMARY_MAX = 500
+_SECTION_FACTS_MAX = 24
+_LEVEL_CAP_REASON_MAX = 300
+#: The lowest and highest level a cap may name: "Not observable" to
+#: "Evidence-backed" (a cap of the top rung would cap nothing).
+_LEVEL_CAP_RANGE = (-1, 3)
+#: What a section that could not be produced says, and why.
+_UNAVAILABLE_INVALID = "invalid section"
+
+
+def _json_problem(value: Any, path: str) -> Optional[str]:
+    """Why `value` is not plain JSON (string keys, finite numbers), or None."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return None
+    if isinstance(value, float):
+        return None if math.isfinite(value) else f"{path}: a number that is not finite"
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            problem = _json_problem(item, f"{path}/{i}")
+            if problem:
+                return problem
+        return None
+    if isinstance(value, dict):
+        for k, item in value.items():
+            if not isinstance(k, str):
+                return f"{path}: a member name that is not a string"
+            problem = _json_problem(item, f"{path}/{k}")
+            if problem:
+                return problem
+        return None
+    return f"{path}: a {type(value).__name__} is not JSON"
+
+
+def _is_integer(value: Any) -> bool:
+    # JSON Schema's integer: a number with no fraction, never a boolean.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and value.is_integer())
+
+
+def section_problem(section: Any, *, key: str, feature: str) -> Optional[str]:
+    """Why `section` cannot enter the report as the section `key` of
+    `feature`, or None. The rules of the schema's `extension_sections` item,
+    plus: plain JSON, and the key and feature its hook declared."""
+    if not isinstance(section, dict):
+        return "a section is an object"
+    problem = _json_problem(section, "")
+    if problem:
+        return problem
+    unknown = sorted(set(section) - _SECTION_MEMBERS)
+    if unknown:
+        return f"unknown members {unknown}"
+    missing = sorted(_SECTION_REQUIRED - set(section))
+    if missing:
+        return f"missing members {missing}"
+    for name in ("key", "feature"):
+        value = section[name]
+        if not isinstance(value, str) or not composition_hooks.REPORT_SECTION_NAME.fullmatch(value):
+            return f"/{name}: not 2 to 64 lower-case letters and _"
+    if section["key"] != key:
+        return f"/key: {section['key']!r} is not the declared key {key!r}"
+    if section["feature"] != feature:
+        return f"/feature: {section['feature']!r} is not the declared feature {feature!r}"
+    if not isinstance(section["title"], str) or len(section["title"]) > composition_hooks.REPORT_SECTION_TITLE_MAX:
+        return f"/title: a string of at most {composition_hooks.REPORT_SECTION_TITLE_MAX} characters"
+    if not isinstance(section["summary"], str) or len(section["summary"]) > _SECTION_SUMMARY_MAX:
+        return f"/summary: a string of at most {_SECTION_SUMMARY_MAX} characters"
+    if not isinstance(section["body"], dict):
+        return "/body: an object"
+    if "body_schema" in section and not isinstance(section["body_schema"], str):
+        return "/body_schema: a string"
+    if "not_covered" in section:
+        lines = section["not_covered"]
+        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+            return "/not_covered: a list of strings"
+    if "facts" in section:
+        facts = section["facts"]
+        if not isinstance(facts, list) or len(facts) > _SECTION_FACTS_MAX:
+            return f"/facts: a list of at most {_SECTION_FACTS_MAX} facts"
+        for i, fact in enumerate(facts):
+            if (
+                not isinstance(fact, dict)
+                or set(fact) - _FACT_MEMBERS
+                or not {"label", "value"} <= set(fact)
+                or not isinstance(fact["label"], str)
+                or ("unit" in fact and not isinstance(fact["unit"], str))
+            ):
+                return f"/facts/{i}: a fact is {{label, value, unit?}}, label and unit strings"
+    if "level_cap" in section:
+        cap = section["level_cap"]
+        low, high = _LEVEL_CAP_RANGE
+        if not isinstance(cap, dict) or set(cap) != _LEVEL_CAP_MEMBERS:
+            return "/level_cap: exactly max_level, rule and reason"
+        if not _is_integer(cap["max_level"]) or not low <= cap["max_level"] <= high:
+            return f"/level_cap/max_level: an integer from {low} to {high}"
+        if not isinstance(cap["rule"], str) or not _LEVEL_CAP_RULE.fullmatch(cap["rule"]):
+            return "/level_cap/rule: <name>/<version>"
+        if not isinstance(cap["reason"], str) or len(cap["reason"]) > _LEVEL_CAP_REASON_MAX:
+            return f"/level_cap/reason: a string of at most {_LEVEL_CAP_REASON_MAX} characters"
+    return None
+
+
+def _copy_json(value: Any) -> Any:
+    """A deep copy of plain JSON: the report holds the section as it was
+    when it was built, whatever the extension does with its objects later."""
+    if isinstance(value, dict):
+        return {k: _copy_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_json(v) for v in value]
+    return value
+
+
+def _unavailable_section(section: "composition_hooks.ReportSection", why: str) -> Tuple[Dict[str, Any], str]:
+    """The section that says it could not be produced, and its line."""
+    return (
+        {
+            "key": section.key,
+            "title": section.title,
+            "feature": section.feature,
+            "summary": f"This section could not be produced: {why}",
+            "body": {"available": False},
+        },
+        f"{section.title}: this section could not be produced ({why}), so what it measures is not "
+        "evidenced in this report",
+    )
+
+
+def extension_sections(
+    db: Session, system: ResourceGroup, *, start: datetime, end: datetime, period_hours: int
+) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    """The report's extension sections, sorted by key; the `not_covered`
+    lines they add, in the same order; and the level caps of the valid ones.
+    All three empty with no section hook registered."""
+    period = {"start": start, "end": end, "hours": period_hours}
+    produced: List[Tuple[Dict[str, Any], List[str], Optional[Dict[str, Any]]]] = []
+    for outcome in composition_hooks.assurance_report_sections(
+        db=db, tenant_id=system.tenant_id, system=system, period=period
+    ):
+        declared = outcome.section
+        if outcome.error is not None:
+            log.warning(
+                "assurance report section %s of %s raised %s; reported as not produced",
+                declared.key, system.id, type(outcome.error).__name__,
+            )
+            item, line = _unavailable_section(declared, type(outcome.error).__name__)
+            produced.append((item, [line], None))
+            continue
+        problem = section_problem(outcome.returned, key=declared.key, feature=declared.feature)
+        if problem is not None:
+            # The problem names a member path, never a value of the body.
+            log.warning(
+                "assurance report section %s of %s is invalid (%s); reported as not produced",
+                declared.key, system.id, problem,
+            )
+            item, line = _unavailable_section(declared, _UNAVAILABLE_INVALID)
+            produced.append((item, [line], None))
+            continue
+        item = _copy_json(outcome.returned)
+        cap = item.get("level_cap")
+        produced.append((
+            item,
+            list(item.get("not_covered") or []),
+            (
+                {
+                    "section": item["key"],
+                    "title": item["title"],
+                    "rule": cap["rule"],
+                    "max_level": int(cap["max_level"]),
+                    "reason": cap["reason"],
+                }
+                if cap is not None
+                else None
+            ),
+        ))
+    produced.sort(key=lambda entry: entry[0]["key"])
+    return (
+        [item for item, _, _ in produced],
+        [line for _, lines, _ in produced for line in lines],
+        [cap for _, _, cap in produced if cap is not None],
+    )
+
+
 def build_report(
     db: Session,
     system: ResourceGroup,
@@ -1227,8 +1655,12 @@ def build_report(
     period_hours: int = DEFAULT_PERIOD_HOURS,
 ) -> Dict[str, Any]:
     """Assemble the report. Pure read — captures nothing."""
+    from app.services.compliance.profile import system_frameworks
+
     tenant_id = system.tenant_id
     since = _period_start(period_hours)
+    # Read with the EU tier wherever the report decides "high risk".
+    frameworks = system_frameworks(db, system)
 
     runs = _run_facts(db, tenant_id, system.id, since)
 
@@ -1397,9 +1829,14 @@ def build_report(
         last_replay=last_replay,
         evidence_rows=evidence_rows,
     )
-    level = _assurance_level(dimensions)
+    # Spec 1.13: the sections extensions add, and the level caps they set.
+    until = since + timedelta(hours=period_hours) if period_hours > 0 else datetime.now(timezone.utc)
+    sections, section_lines, level_caps = extension_sections(
+        db, system, start=since, end=until, period_hours=period_hours
+    )
+    level = _assurance_level(dimensions, level_caps)
 
-    return {
+    document = {
         "spec": standards.REPORT_SPEC,
         "spec_version": standards.REPORT_SPEC_VERSION,
         "schema_version": 1,
@@ -1423,6 +1860,22 @@ def build_report(
         "contract_compliance": contract_compliance,
         "exceptions": exceptions,
         "changes": changes,
+        # Report spec 1.12, additive: model and declared tool spend, priced
+        # and unpriced calls, and what the per-run cost ceiling claim rests on.
+        "tool_spend": tool_spend_service.tool_spend_section(
+            db, system, since=since, period_hours=period_hours,
+            contract_envelope=(
+                (active_contract.resolved_closure or {}).get("operating_envelope")
+                if active_contract else None
+            ),
+            envelope_eval=envelope_eval,
+        ),
+        # Report spec 1.15, additive: what the run policies decided and the
+        # runs against the history limits; only for a system with policies.
+        **_run_policies_block(db, system, since=since, period_hours=period_hours),
+        # Report spec 1.16, additive: the commits that relied on a delegate's
+        # verdict; only for a system with a `consumes` policy.
+        **consumptions_section(db, system, since=since),
         # --- identity ----------------------------------------------------
         "identity": {
             "ai_system_id": system.id,
@@ -1436,6 +1889,10 @@ def build_report(
             "lifecycle_stage": system.lifecycle_stage,
             "autonomy_level": system.autonomy_level,
         },
+        # Report spec 1.11, additive: what the system's callers proved about
+        # who they are, and what the identity floor accepted instead of
+        # workload identity (gate exceptions, the tenant setting).
+        "identity_assurance": identity_assurance_section(db, system, since=since),
         "health": health,
         # What the system served as a shared service
         # (null unless its signals are on the segment basis), and the health
@@ -1443,6 +1900,10 @@ def build_report(
         # for external agents. The same entries the health endpoint shows.
         "signal_basis": health.get("signal_basis"),
         "service": service_facts,
+        # Report spec 1.14, additive: the outcomes this system returned as a
+        # delegate, judged against the basis its contract asks for (null
+        # without a judged served outcome in the period).
+        "delegate_outcome_basis": delegate_outcome_basis_section(db, system, since=since, health=health),
         "dependency_health": health.get("dependency_health") or [],
         # Report spec 1.6, additive — "Composition and
         # dependencies": each edge with its role, current status (the SAME
@@ -1607,6 +2068,7 @@ def build_report(
         # --- findings turned into named next controls ------------------------
         "recommended_controls": _recommended_controls(
             system,
+            frameworks=frameworks,
             runs=runs,
             contract_compliance=contract_compliance,
             open_drift=open_drift,
@@ -1631,8 +2093,17 @@ def build_report(
             service=service_facts,
             dependencies=health.get("dependency_health") or [],
             exclusions=exclusions,
+            frameworks=frameworks,
         ),
     }
+    if sections:
+        # Spec 1.13, additive: absent when no extension adds a section, so a
+        # Community report is what it was. Inside the frozen report, so the
+        # digest and signature cover it like every other section. The lines
+        # of what the sections did not cover follow the report's own.
+        document["extension_sections"] = sections
+        document["not_covered"] = document["not_covered"] + section_lines
+    return document
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1643,6 +2114,44 @@ def _aware(dt: Optional[datetime]) -> datetime:
     if dt is None:
         return _EPOCH
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def cost_claim_exceptions(envelope_eval: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """How many cost terms rest on unpriced calls (partial) or are withheld
+    under a price requirement, how many calls each rests on (the most of any
+    term), the requirements in force and the audit rows linked."""
+    from app.services.ai_system_envelope import REASON_UNPRICED_UNDER_REQUIREMENT, STATUS_MET_PARTIAL
+
+    terms = (envelope_eval or {}).get("terms") or []
+    partial = [t for t in terms if t.get("status") == STATUS_MET_PARTIAL]
+    withheld = [t for t in terms if t.get("reason") == REASON_UNPRICED_UNDER_REQUIREMENT]
+    row_ids: List[str] = []
+    for t in withheld:
+        for rid in t.get("unpriced_row_ids") or []:
+            if rid not in row_ids:
+                row_ids.append(rid)
+    return {
+        "partial": len(partial),
+        "partial_calls": max((int(t.get("unpriced_calls") or 0) for t in partial), default=0),
+        "withheld": len(withheld),
+        "withheld_calls": max((int(t.get("unpriced_under_requirement") or 0) for t in withheld), default=0),
+        "requirements": sorted({r for t in withheld for r in t.get("requirements") or []}),
+        "row_ids": row_ids[:20],
+    }
+
+
+def cost_claim_clause(cost: Dict[str, Any]) -> str:
+    """What a sentence saying the system operated within its approved
+    envelope must add when its cost terms rest on unpriced calls."""
+    if cost["withheld"]:
+        requirements = " and ".join(cost["requirements"] or ["a price requirement"])
+        return (
+            f", except that its cost claim is withheld: {cost['withheld_calls']} calls ran "
+            f"unpriced under {requirements}"
+        )
+    if cost["partial"]:
+        return f", except that its cost terms rest on {cost['partial_calls']} unpriced calls"
+    return ""
 
 
 def _verdict(
@@ -1676,6 +2185,7 @@ def _verdict(
     breached = envelope_eval["breached"] if envelope_eval else 0
     insufficient_terms = envelope_eval["insufficient"] if envelope_eval else 0
     exception_total = exceptions.get("total", 0)
+    cost = cost_claim_exceptions(envelope_eval)
 
     if breached:
         status = "violations"
@@ -1702,10 +2212,19 @@ def _verdict(
         )
     elif (
         exception_total > 0 or open_drift > 0 or insufficient_terms > 0
-        or failing_dependencies
+        or failing_dependencies or cost["partial"] or cost["withheld"]
     ):
         status = "assured_with_exceptions"
         parts = []
+        # A cost term met on measured spend that misses unpriced calls is
+        # not met: the verdict says what the claim rests on.
+        if cost["withheld"]:
+            parts.append(
+                f"cost claim withheld: {cost['withheld_calls']} calls ran unpriced under "
+                + " and ".join(cost["requirements"] or ["a price requirement"])
+            )
+        if cost["partial"]:
+            parts.append(f"cost terms rest on {cost['partial_calls']} unpriced calls")
         if failing_dependencies:
             parts.append(
                 "critical dependency not healthy: " + ", ".join(failing_dependencies)
@@ -1717,7 +2236,7 @@ def _verdict(
         if insufficient_terms:
             parts.append(f"{insufficient_terms} envelope term(s) unevaluable")
         subject = (
-            "its approved operating envelope"
+            "its approved operating envelope" + cost_claim_clause(cost)
             if under_signature
             else "its observed historical behaviour"
         )
@@ -1772,6 +2291,13 @@ def _verdict(
         "envelope_terms_breached": breached,
         "envelope_terms_insufficient": insufficient_terms,
         "exceptions_total": exception_total,
+        # Cost terms that rest on unpriced calls (met on measured spend
+        # only) and cost claims withheld under a price requirement.
+        "cost_terms_partial": cost["partial"],
+        "cost_terms_withheld": cost["withheld"],
+        "unpriced_calls_on_cost_terms": max(cost["partial_calls"], cost["withheld_calls"]),
+        "cost_requirements": cost["requirements"],
+        "withheld_unpriced_row_ids": cost["row_ids"],
         "open_drift_findings": open_drift,
         "failing_dependencies": failing_dependencies,
     }
@@ -1785,7 +2311,6 @@ def _last_run_dt(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
         )
         .scalar()
     )
@@ -1833,9 +2358,10 @@ def excluded_period(exclusions: Dict[str, Any]) -> Dict[str, Any]:
 
 def _not_covered(
     runs, suite, conf, system=None, evidence_rows=None, coverage=None, retention=None,
-    service=None, dependencies=None, exclusions=None,
+    service=None, dependencies=None, exclusions=None, *, frameworks: Optional[Dict[str, Any]],
 ) -> List[str]:
-    """What this report does **not** evidence.
+    """What this report does **not** evidence. `frameworks`: the system's
+    profile framework blocks, read with its EU tier.
 
     Written from the actual state rather than boilerplate, so it shrinks as
     coverage improves and an operator can watch it shrink.
@@ -1951,7 +2477,7 @@ def _not_covered(
         ]
         if (
             system is not None
-            and getattr(system, "eu_ai_act_risk_tier", None) == "high"
+            and is_high_risk_tier(getattr(system, "eu_ai_act_risk_tier", None), frameworks)
             and not live_ia
         ):
             gaps.append(
@@ -1960,6 +2486,86 @@ def _not_covered(
             )
 
     return gaps
+
+
+def delegate_basis_signal(enabled: bool, facts: Optional[Dict[str, Any]],
+                          score: Optional[float]) -> Dict[str, Any]:
+    """The delegate_basis signal as health and the report show it: whether
+    the system opted in, and when it did the measured outcomes, the
+    deviation share and the score (all None when off; the share None under
+    the minimum too)."""
+    if not enabled or facts is None:
+        return {"enabled": bool(enabled), "measured_segments": None, "deviations": None,
+                "deviation_share": None, "score": None}
+    measured, deviations = facts["measured_segments"], facts["measured_deviations"]
+    return {
+        "enabled": True,
+        "measured_segments": measured,
+        "deviations": deviations,
+        "deviation_share": (deviations / measured) if score is not None and measured else None,
+        "score": score,
+    }
+
+
+#: The section text of `delegate_outcome_basis`.
+DELEGATE_BASIS_TITLE = "Delegate outcomes missing a required basis"
+DELEGATE_BASIS_SCOPE = (
+    "Brutor records and judges what the delegate asserts; it does not check the system of record."
+)
+DELEGATE_BASIS_IN_HEALTH = "These deviations count in this system's health."
+
+
+def delegate_outcome_basis_section(
+    db: Session, system: ResourceGroup, *, since: datetime, health: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """What this system's outcomes rested on, as a delegate, in the period:
+    the served outcomes judged, how their basis was judged, the deviations
+    (a gateway key fault counted, and disclosed apart), per outcome, the
+    opt-in health dimension and the Inbox findings raised on them. None
+    without a judged served outcome. Counts only: no record id, clear or
+    hashed."""
+    from app.database.models.assurance_inbox import INBOX_STATE_RESOLVED, AssuranceInboxItem
+    from app.services.delegate_basis_findings import INBOX_CATEGORY
+
+    facts = service_signals.delegate_basis_facts(db, system.tenant_id, system.id, since)
+    if not facts["segments_judged"]:
+        return None
+    enabled = bool(getattr(system, "delegate_basis_health", False))
+    signal = health.get("delegate_basis") or delegate_basis_signal(enabled, None, None)
+    findings = db.query(AssuranceInboxItem.state, AssuranceInboxItem.first_seen_at).filter(
+        AssuranceInboxItem.tenant_id == system.tenant_id,
+        AssuranceInboxItem.ai_system_id == system.id,
+        AssuranceInboxItem.category == INBOX_CATEGORY,
+    ).all()
+    deviations = facts["deviations"]
+    statement = [
+        f"{DELEGATE_BASIS_TITLE}: {deviations} of {facts['requiring_basis']} served outcomes "
+        f"whose contract asks for a basis.",
+        DELEGATE_BASIS_SCOPE,
+    ]
+    if enabled:
+        statement.append(DELEGATE_BASIS_IN_HEALTH)
+    return {
+        "title": DELEGATE_BASIS_TITLE,
+        "statement": " ".join(statement),
+        "segments_judged": facts["segments_judged"],
+        "requiring_basis": facts["requiring_basis"],
+        "by_conformance": facts["by_conformance"],
+        "deviations": deviations,
+        "key_unavailable": facts["key_unavailable"],
+        "by_outcome": [o for o in facts["by_outcome"]
+                       if any(o[k] for k in o if k != "outcome_id")],
+        "health_dimension": {
+            "enabled": enabled,
+            "measured_segments": signal.get("measured_segments") if enabled else None,
+            "deviation_share": signal.get("deviation_share") if enabled else None,
+            "score": signal.get("score") if enabled else None,
+        },
+        "inbox_findings": {
+            "open": sum(1 for state, _ in findings if state != INBOX_STATE_RESOLVED),
+            "raised_in_period": sum(1 for _, first in findings if first is not None and _aware(first) >= since),
+        },
+    }
 
 
 def compute_health(
@@ -1997,9 +2603,23 @@ def compute_health(
     )
     ready_baselines = service_signals.ready_baselines(db, tenant_id, system.id, ctx.basis)
 
+    # The opt-in delegate_basis signal: this system's outcomes as a delegate
+    # without a valid basis. Read only when the system opted in; off, the
+    # signal is n/a and nothing here reads the basis.
+    basis_on = bool(getattr(system, "delegate_basis_health", False))
+    basis_facts = (
+        service_signals.delegate_basis_facts(db, tenant_id, system.id, since) if basis_on else None
+    )
+    basis_component = (
+        service_signals.delegate_basis_score(
+            basis_facts["measured_segments"], basis_facts["measured_deviations"])
+        if basis_facts is not None else None
+    )
+
     if service_facts is not None:
         total = service_facts["served_calls"]
-        success_rate = service_signals.segment_reliability(service_facts)
+        success_rate = service_signals.segment_reliability(
+            service_facts, delegate_basis_health=basis_on)
         base_cost = service_signals.segment_cost_score(db, tenant_id, system.id)
     else:
         total = runs.get("total_runs", 0)
@@ -2114,12 +2734,16 @@ def compute_health(
             # Review debt from the assurance inbox. `None` until
             # the system has ever had an inbox item.
             "review": review_component,
+            # Opt-in; `None` when off or under the measured minimum.
+            "delegate_basis": basis_component,
         },
+        delegate_basis_health=basis_on,
     )
     # The signal levels this system is scored under NOW — the kind's
     # profile, with oversight not applicable for a service that raised no
     # hold (never "0 %"). The health endpoint reads the same function.
-    levels = service_signals.signal_profile(getattr(system, "system_kind", None), ctx)
+    levels = service_signals.signal_profile(
+        getattr(system, "system_kind", None), ctx, delegate_basis_health=basis_on)
     if levels.get("oversight") == NOT_APPLICABLE:
         profiled["enforced"].pop("oversight", None)
         profiled["display"]["oversight"] = {"score": None, "level": NOT_APPLICABLE}
@@ -2140,6 +2764,12 @@ def compute_health(
         conformance=enforced.get("conformance"),
         oversight=enforced.get("oversight"),
         review=enforced.get("review"),
+        delegate_basis=enforced.get("delegate_basis"),
+        delegate_basis_reason=(
+            service_signals.delegate_basis_reason(
+                basis_facts["measured_segments"], basis_facts["measured_deviations"])
+            if basis_facts is not None and basis_component is not None else None
+        ),
         # The scorer's integrity floor is an EVIDENCE-SUFFICIENCY gate ("did
         # we see enough to judge?"), so it takes coverage — intact plus
         # client-asserted — not the signed-only share. Feeding it the signed
@@ -2177,6 +2807,7 @@ def compute_health(
     result["dependency_cap"] = dep_cap
     result["recent_runs"] = recent
     result["open_drift_events"] = open_drift
+    result["delegate_basis"] = delegate_basis_signal(basis_on, basis_facts, basis_component)
     # The profile travels with the score: the UI needs the per-signal level
     # to render an advisory signal differently from an enforced one, and
     # `not_applicable` as "n/a" rather than as a zero or a green tick.
@@ -2457,6 +3088,7 @@ def upsert_health(db: Session, system: ResourceGroup) -> AISystemHealth:
     row.conformance_score = scored.get("conformance_score")
     row.oversight_score = scored.get("oversight_score")
     row.review_score = scored.get("review_score")
+    row.delegate_basis_score = scored.get("delegate_basis_score")
     row.chain_integrity_pct = scored.get("chain_integrity_pct")
     row.baseline_state = scored.get("baseline_state")
     row.runs_24h = scored.get("runs_24h", 0)

@@ -16,13 +16,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Dict, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.governance_documents import _DescribedBy
 from app.services import mcp_exec_limits as rules
 
 
-class McpExecutionLimitsDocument(BaseModel):
+class McpExecutionLimitsDocument(BrutorModel):
     """How long a call may take and how many may be in flight at once."""
 
     model_config = ConfigDict(extra="forbid")
@@ -32,7 +33,7 @@ class McpExecutionLimitsDocument(BaseModel):
     max_concurrency_per_group: Optional[int] = Field(None, ge=1, description=rules.PER_GROUP_DESCRIPTION)
 
 
-class McpDataLimitsDocument(BaseModel):
+class McpDataLimitsDocument(BrutorModel):
     """How much a call may carry."""
 
     model_config = ConfigDict(extra="forbid")
@@ -40,7 +41,7 @@ class McpDataLimitsDocument(BaseModel):
     max_payload_size_mb: Optional[float] = Field(None, gt=0, description=rules.PAYLOAD_DESCRIPTION)
 
 
-class McpLimitsDocument(BaseModel):
+class McpLimitsDocument(BrutorModel):
     __doc__ = rules.DOCUMENT_DESCRIPTION
 
     model_config = ConfigDict(extra="forbid")

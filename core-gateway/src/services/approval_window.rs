@@ -22,6 +22,18 @@
 //!    (`skill_global_governance.approval_timeout_seconds`, or the skill
 //!    assignment's) when it is what holds the execution. The more specific statement wins in BOTH directions — an
 //!    operator who sets one tool's window means that tool.
+//!
+//!    For an MCP capability, the server's tenant-wide window
+//!    (`mcp_servers.tenant_governance.approval_timeout_seconds`, the
+//!    console's Policies tab) is a **ceiling** on that statement, min-wins
+//!    with the filter rows' and the group-wide default's windows: it
+//!    shortens a longer one and never lengthens a shorter one, and when
+//!    neither states a window it is the policy's window. It caps every hold
+//!    of the server's capabilities (tools, resources, prompts, resource
+//!    templates), the window a band or agent-grant hold borrows from an
+//!    `enabled` row included — the window counterpart of the server's
+//!    `default_*_access` ceiling (`usage::CapabilityRules::decide`, read
+//!    with that ceiling in one query).
 //! 2. **The Resource Group's default window**
 //!    (`resource_groups.approval_window_seconds`), for the group the hold is
 //!    routed to (the same group `tool_approval_requests.requester_group_id`
@@ -34,7 +46,10 @@
 //!    plane refuses a child window longer than the one it inherits, so the
 //!    console never shows a value the runtime discards.
 //! 3. **The tenant's default** (`tenants.default_approval_window_seconds`).
-//! 4. **The platform default**, [`PLATFORM_DEFAULT_SECONDS`].
+//! 4. **The platform default**, [`PLATFORM_DEFAULT_SECONDS`]: a day, a
+//!    human response time (a person asked in the evening answers in the
+//!    morning). A system that needs a shorter or longer wait says so per
+//!    action (`approval_timeout_seconds`) or for its group.
 //!
 //! Every value is clamped to `1 ..= MAX_SECONDS` (7 days): a typo must not
 //! park a run for years.
@@ -52,8 +67,8 @@ use sqlx::PgPool;
 use crate::models::auth::AuthContext;
 use crate::models::db::ResourceGroup;
 
-/// The window when neither a policy, a group nor the tenant states one.
-pub const PLATFORM_DEFAULT_SECONDS: i32 = 300;
+/// The window when neither a policy, a group nor the tenant states one: 24 h.
+pub const PLATFORM_DEFAULT_SECONDS: i32 = 24 * 3600;
 
 /// Ceiling on any resolved window (7 days). The control plane accepts
 /// 60 s ..= this for the group and tenant defaults (database CHECKs).
@@ -222,7 +237,7 @@ mod tests {
                 source: WindowSource::Platform
             }
         );
-        assert_eq!(PLATFORM_DEFAULT_SECONDS, 300);
+        assert_eq!(PLATFORM_DEFAULT_SECONDS, 86_400);
     }
 
     #[test]

@@ -72,6 +72,7 @@ describe('MCPCatalogEntryDetail', () => {
                         port: 8080,
                         path: '/mcp',
                         args: ['--verbose', '--json'],
+                        writable_paths: ['/home/app/.cache', '/data'],
                     },
                 })}
                 onImport={vi.fn()}
@@ -80,6 +81,7 @@ describe('MCPCatalogEntryDetail', () => {
         expect(screen.getByText('Container Configuration')).toBeTruthy();
         expect(screen.getByText('ghcr.io/acme/mcp:1.2')).toBeTruthy();
         expect(screen.getByText('--verbose --json')).toBeTruthy();
+        expect(screen.getByText('/home/app/.cache /data')).toBeTruthy();
         expect(screen.queryByText('Remote Configuration')).toBeNull();
     });
 

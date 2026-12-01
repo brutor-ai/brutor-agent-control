@@ -170,9 +170,11 @@ describe('LivenessCard', () => {
     it('changes the mode and reloads', async () => {
         mockUpdate.mockResolvedValue(status().expectation);
         render(<LivenessCard aiSystemId="sys-1" />);
-        await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+        // The mode select renders only once the status loaded (until then: "Loading liveness…").
+        const modeSelect = await screen.findByLabelText('Liveness mode');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
 
-        fireEvent.change(screen.getByLabelText('Liveness mode'), {
+        fireEvent.change(modeSelect, {
             target: { value: 'scheduled' },
         });
         await waitFor(() => {

@@ -21,7 +21,7 @@
 //! encodes is: **every SQL statement in the drift module gets executed
 //! against the real schema at least once.**
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use sqlx::PgPool;
 
 use brutor_gateway_core::services::drift::{
@@ -53,13 +53,12 @@ async fn seed_system(pool: &PgPool, tenant: &str, id: &str, kind: &str) {
 }
 
 /// One completed run with a given step count and cost.
-#[allow(clippy::too_many_arguments)]
 async fn seed_run(
     pool: &PgPool,
     tenant: &str,
     id: &str,
     system_id: &str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     action_count: i32,
     cost: f64,
 ) {
@@ -68,10 +67,10 @@ async fn seed_run(
          (id, tenant_id, root_task_id, ai_system_id, started_at, ended_at, duration_ms, \
           terminal_state, finalized_by, action_count, tool_call_count, max_delegation_depth, \
           total_cost_usd, tool_error_count, input_bytes, first_prompt_tokens, \
-          tool_set_signature, client_label, chain_integrity, reopened_count, is_replay, \
+          tool_set_signature, client_label, chain_integrity, reopened_count, \
           outcome_id, outcome_conformance, outcome_counts_toward_baseline) \
          VALUES ($1, $2, $1, $3, $4, $4, 1000, 'completed', 'idle', $5, $5, 1, \
-                 $6, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0, false, \
+                 $6, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0, \
                  'task_completed', 'declared', true)",
     )
     .bind(id)
@@ -91,7 +90,7 @@ async fn seed_history(
     pool: &PgPool,
     tenant: &str,
     system_id: &str,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     total: usize,
     step_multiplier: Option<f64>,
 ) {
@@ -115,7 +114,8 @@ async fn seed_history(
             tenant,
             &format!("run-{system_id}-{i}"),
             system_id,
-            now - Duration::minutes((age_hours * 60.0) as i64) - Duration::minutes(5),
+            now - SignedDuration::from_mins((age_hours * 60.0) as i64)
+                - SignedDuration::from_mins(5),
             steps as i32,
             0.004 * mult,
         )
@@ -131,7 +131,9 @@ fn candidate(tenant: &str, id: &str) -> DriftCandidate {
         system_kind: Some("agent".into()),
         autonomy_level: None,
         risk_tier: None,
+        frameworks: None,
         eligible_runs: 0,
+        delegate_basis_health: false,
     }
 }
 
@@ -218,19 +220,18 @@ async fn ordinary_resource_groups_are_not_ai_systems(pool: PgPool) {
 // ---------------------------------------------------------------------------
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn samples_exclude_replays_broken_chains_and_reopened_runs(pool: PgPool) {
+async fn samples_exclude_broken_chains_and_reopened_runs(pool: PgPool) {
     let t = "t-df-samples";
     let now = crate::common::db_now();
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys", "agent").await;
 
-    seed_run(&pool, t, "good", "sys", now - Duration::hours(2), 6, 0.004).await;
     seed_run(
         &pool,
         t,
-        "replay",
+        "good",
         "sys",
-        now - Duration::hours(2),
+        now - SignedDuration::from_hours(2),
         6,
         0.004,
     )
@@ -240,7 +241,7 @@ async fn samples_exclude_replays_broken_chains_and_reopened_runs(pool: PgPool) {
         t,
         "broken",
         "sys",
-        now - Duration::hours(2),
+        now - SignedDuration::from_hours(2),
         6,
         0.004,
     )
@@ -250,15 +251,11 @@ async fn samples_exclude_replays_broken_chains_and_reopened_runs(pool: PgPool) {
         t,
         "churned",
         "sys",
-        now - Duration::hours(2),
+        now - SignedDuration::from_hours(2),
         6,
         0.004,
     )
     .await;
-    sqlx::query("UPDATE ai_system_runs SET is_replay = true WHERE id = 'replay'")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("UPDATE ai_system_runs SET chain_integrity = 'fragmented' WHERE id = 'broken'")
         .execute(&pool)
         .await
@@ -275,7 +272,7 @@ async fn samples_exclude_replays_broken_chains_and_reopened_runs(pool: PgPool) {
         samples.len(),
         1,
         "a baseline is a claim about what this system normally does — a \
-         simulation, a run whose chain could not be trusted, and a run \
+         run whose chain could not be trusted and a run \
          stitched back together three times are none of them evidence of that"
     );
 }
@@ -440,12 +437,12 @@ async fn runs_being_judged_are_not_part_of_their_own_baseline(pool: PgPool) {
     // 60 older runs, all the normal shape; 100 in the last 24h, 40% a new shape.
     for i in 0..60 {
         let id = format!("old-{i}");
-        let at = now - Duration::days(3) - Duration::minutes(i * 30);
+        let at = now - brutor_time::days(3) - SignedDuration::from_mins(i * 30);
         seed_run(&pool, t, &id, "sys", at, 6, 0.01).await;
     }
     for i in 0..100 {
         let id = format!("new-{i}");
-        let at = now - Duration::minutes(i * 10 + 5);
+        let at = now - SignedDuration::from_mins(i * 10 + 5);
         seed_run(&pool, t, &id, "sys", at, 6, 0.01).await;
         if i < 40 {
             sqlx::query(
@@ -503,7 +500,7 @@ async fn a_system_with_only_todays_runs_is_still_learning(pool: PgPool) {
             t,
             &id,
             "sys",
-            now - Duration::minutes(i * 5 + 1),
+            now - SignedDuration::from_mins(i * 5 + 1),
             6,
             0.01,
         )
@@ -541,7 +538,7 @@ async fn one_run_with_a_never_seen_tool_is_recorded_and_names_it(pool: PgPool) {
             t,
             &id,
             "sys",
-            now - Duration::days(3) - Duration::minutes(i),
+            now - brutor_time::days(3) - SignedDuration::from_mins(i),
             6,
             0.01,
         )
@@ -555,14 +552,23 @@ async fn one_run_with_a_never_seen_tool_is_recorded_and_names_it(pool: PgPool) {
             t,
             &id,
             "sys",
-            now - Duration::minutes(i + 10),
+            now - SignedDuration::from_mins(i + 10),
             6,
             0.01,
         )
         .await;
         set_tools(&pool, &id, &["crm_get", "crm_note"]).await;
     }
-    seed_run(&pool, t, "bad", "sys", now - Duration::minutes(5), 6, 0.01).await;
+    seed_run(
+        &pool,
+        t,
+        "bad",
+        "sys",
+        now - SignedDuration::from_mins(5),
+        6,
+        0.01,
+    )
+    .await;
     set_tools(&pool, "bad", &["crm_get", "http_post_external"]).await;
 
     let mut outcome = sweeper::SweepOutcome::default();
@@ -611,7 +617,7 @@ async fn one_run_with_a_never_seen_tool_is_recorded_and_names_it(pool: PgPool) {
         t,
         "bad-2",
         "sys",
-        now - Duration::minutes(1),
+        now - SignedDuration::from_mins(1),
         6,
         0.01,
     )
@@ -660,7 +666,7 @@ async fn runs_from_before_tool_names_were_recorded_make_nothing_look_new(pool: P
             t,
             &id,
             "sys",
-            now - Duration::days(3) - Duration::minutes(i),
+            now - brutor_time::days(3) - SignedDuration::from_mins(i),
             6,
             0.01,
         )
@@ -671,7 +677,7 @@ async fn runs_from_before_tool_names_were_recorded_make_nothing_look_new(pool: P
         t,
         "after",
         "sys",
-        now - Duration::minutes(5),
+        now - SignedDuration::from_mins(5),
         6,
         0.01,
     )
@@ -926,7 +932,7 @@ async fn seed_judged_run(
     tenant: &str,
     id: &str,
     system_id: &str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     actions: i32,
     (terminal, outcome, conformance, counts): Judgement<'_>,
 ) {
@@ -935,10 +941,10 @@ async fn seed_judged_run(
          (id, tenant_id, root_task_id, ai_system_id, started_at, ended_at, duration_ms, \
           terminal_state, finalized_by, action_count, tool_call_count, max_delegation_depth, \
           total_cost_usd, tool_error_count, input_bytes, first_prompt_tokens, \
-          tool_set_signature, client_label, chain_integrity, reopened_count, is_replay, \
+          tool_set_signature, client_label, chain_integrity, reopened_count, \
           outcome_id, outcome_conformance, outcome_counts_toward_baseline) \
          VALUES ($1, $2, $1, $3, $4, $4, 1000, $6, 'idle', $5, $5, 1, \
-                 0.004, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0, false, $7, $8, $9)",
+                 0.004, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0, $7, $8, $9)",
     )
     .bind(id)
     .bind(tenant)
@@ -964,7 +970,7 @@ async fn outcome_buckets_are_persisted_with_their_full_id(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys", "agent").await;
     for i in 0..60 {
-        let at = now - Duration::hours(200 - i);
+        let at = now - SignedDuration::from_hours(200 - i);
         seed_judged_run(
             &pool,
             t,
@@ -1059,7 +1065,7 @@ async fn readiness_counts_success_runs_only(pool: PgPool) {
             t,
             &format!("u{i}"),
             "sys",
-            now - Duration::minutes((120 - i) * 120),
+            now - SignedDuration::from_mins((120 - i) * 120),
             steps,
             ("completed", None, "unreported", None),
         )
@@ -1085,7 +1091,9 @@ async fn a_mix_shift_with_unchanged_variant_shapes_raises_only_outcome_mix(pool:
         let recent = i >= total - 40;
         let approve = if recent { i % 10 == 0 } else { i % 10 != 0 };
         let age_hours = (13 * 24) as f64 * (1.0 - i as f64 / total as f64);
-        let at = now - Duration::minutes((age_hours * 60.0) as i64) - Duration::minutes(5);
+        let at = now
+            - SignedDuration::from_mins((age_hours * 60.0) as i64)
+            - SignedDuration::from_mins(5);
         let (oid, steps) = if approve {
             ("app.loan_approved", 10)
         } else {

@@ -26,19 +26,29 @@ MODE_DISABLED = core_client.ERROR_EVIDENCE_DISABLED
 MODE_UNREACHABLE = core_client.ERROR_CORE_UNREACHABLE
 
 
+MODE_INVALID = core_client.ERROR_INVALID_RECORD
+MODE_CORE_ERROR = core_client.ERROR_CORE
+
+
 class FakeCore:
     def __init__(self) -> None:
         self.mode = MODE_OK
+        # Modes consumed one per seal call before `mode` applies again
+        # ("fails twice, then answers").
+        self.script: List[str] = []
         self.seal_calls: List[Dict[str, Any]] = []
         self.bundle_calls: List[Dict[str, Any]] = []
+        # What the in-call retry would have waited, in seconds; nothing waits.
+        self.sleeps: List[float] = []
         self._n = 0
 
     # -- core_client.seal ------------------------------------------------
     def seal(self, tenant_id: str, records, **_kw) -> Dict[str, Any]:
         records = list(records)
         self.seal_calls.append({"tenant_id": tenant_id, "records": records})
-        if self.mode != MODE_OK:
-            return {"error": self.mode, "detail": f"fake core: {self.mode}"}
+        mode = self.script.pop(0) if self.script else self.mode
+        if mode != MODE_OK:
+            return {"error": mode, "detail": f"fake core: {mode}"}
         sealed = []
         for r in records:
             # Mirror the core's contract checks the CP relies on.
@@ -71,15 +81,25 @@ class FakeCore:
 
     def reset(self) -> None:
         self.mode = MODE_OK
+        self.script.clear()
         self.seal_calls.clear()
         self.bundle_calls.clear()
+        self.sleeps.clear()
 
 
 def install(monkeypatch) -> FakeCore:
+    from app.services.compliance import sealing
+
     fake = FakeCore()
     monkeypatch.setattr(core_client, "seal", fake.seal)
     monkeypatch.setattr(core_client, "build_bundle", fake.build_bundle)
+    # The in-call retry's pauses are recorded, never waited; every test
+    # starts with no tenant's breaker open.
+    monkeypatch.setattr(sealing, "_sleep", fake.sleeps.append)
+    sealing.reset_breakers()
     return fake
 
 
-__all__ = ["FakeCore", "MODE_DISABLED", "MODE_OK", "MODE_UNREACHABLE", "install"]
+__all__ = [
+    "FakeCore", "MODE_CORE_ERROR", "MODE_DISABLED", "MODE_INVALID", "MODE_OK", "MODE_UNREACHABLE", "install",
+]

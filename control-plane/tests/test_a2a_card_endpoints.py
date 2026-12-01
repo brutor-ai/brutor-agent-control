@@ -25,8 +25,6 @@ from Postgres so they run in CI without a DB.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -40,6 +38,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
@@ -63,6 +62,7 @@ from app.database.models.agent_card import (
     TRUST_TIER_UNSIGNED,
 )
 from app.database.models.agent_card_capability import AgentCardCapability
+from app.database.models.agent_identity import AgentIdentity
 from app.database.models.end_user import EndUser
 from app.database.models.end_user_group import (
     EndUserGroup,
@@ -74,11 +74,12 @@ from app.database.models.llm_catalog import LlmCatalog
 from app.database.models.llm_model import LLModel
 from app.database.models.resource_group import ResourceGroup, resource_group_agent_cards
 from app.database.models.tenant import Tenant
-from app.database.models.tenant_a2a_key import TenantA2AKey
+from app.database.models.a2a_card_signing_key import A2ACardSigningKey, TenantA2ASettings
+from app.database.models.agent_skill import AgentSkill
+from app.database.models.mcp_catalog_entry import MCPCatalogEntry
 from tests.app_factory import harness_extras
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 REQUIRED_TABLES = [
@@ -100,8 +101,12 @@ REQUIRED_TABLES = [
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
     AgentCard.__table__,
+    AgentIdentity.__table__,  # agent_cards.serving_agent_id FKs here
     AgentCardCapability.__table__,
-    TenantA2AKey.__table__,
+    A2ACardSigningKey.__table__,
+    TenantA2ASettings.__table__,
+    AgentSkill.__table__,
+    MCPCatalogEntry.__table__,
     # AgentCard.to_dict() eagerly loads resource_groups
     # for the `group_ids` / `groups` fields, so the test DB needs the join
     # table (and its parent ResourceGroup table) even if no test binds a
@@ -117,15 +122,34 @@ REQUIRED_TABLES = [
 ]
 
 
-VALID_CARD_BODY: Dict[str, Any] = {
-    "name": "billing-agent",
-    "description": "Handles refunds + invoice reads",
-    "version": "1.0.0",
-    "capabilities": [
-        {"name": "billing.refund", "description": "Issue refunds"},
-        {"name": "billing.invoice.read", "description": "Read invoices"},
-    ],
-}
+def _iface(url: str = "https://agents.example/billing") -> list:
+    return [{"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}]
+
+
+def strict_card(name: str = "billing-agent", skills: Optional[list] = None, **extra: Any) -> Dict[str, Any]:
+    """A strict A2A v1.0 AgentCard body."""
+    return {
+        "name": name,
+        "description": "Handles refunds + invoice reads",
+        "version": "1.0.0",
+        "supportedInterfaces": _iface(),
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [] if skills is None else skills,
+        **extra,
+    }
+
+
+def skill(sid: str, description: str = "d") -> Dict[str, Any]:
+    return {"id": sid, "name": sid, "description": description, "tags": ["t"]}
+
+
+VALID_CARD_BODY: Dict[str, Any] = strict_card(skills=[
+    {"id": "billing.refund", "name": "billing.refund", "description": "Issue refunds", "tags": ["billing"]},
+    {"id": "billing.invoice.read", "name": "billing.invoice.read", "description": "Read invoices",
+     "tags": ["billing"]},
+])
 
 
 # =============================================================================
@@ -153,6 +177,8 @@ def harness():
         cursor.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -178,7 +204,7 @@ def harness():
     client = TestClient(app)
 
     # Seed: sysadmin + t1 (a2a on) + t2 (a2a on) + t3 (a2a off) + admin roles
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         harness_extras().seed_principals(auth, s, 'Secret123!')
@@ -325,7 +351,7 @@ class TestCreateList:
             json={"name": "broken", "card_json": {"only_name": "x"}},
         )
         assert r.status_code == 400
-        assert "missing" in r.text
+        assert "A2A v1.0" in r.text
 
     def test_detail_view_includes_capabilities(self, harness):
         h = harness.login("t1")
@@ -463,8 +489,9 @@ class TestSignEndpoint:
         assert r.status_code == 200, r.text
         signed = r.json()
         assert signed["trust_tier"] == TRUST_TIER_TENANT_SIGNED
-        assert signed["signature"]
-        assert signed["signature_algorithm"] == "ed25519"
+        doc = signed["signed_card_json"]
+        assert doc["signatures"] and doc["supportedInterfaces"][0]["url"] == VALID_CARD_BODY["supportedInterfaces"][0]["url"]
+        assert signed["signature_kid"]
         assert signed["signed_by"] == "admin_t1"
         assert signed["is_trusted"] is True
         assert signed["signature_valid"] is True
@@ -481,8 +508,7 @@ class TestSignEndpoint:
         )
 
         # Mutate capabilities — body change flips trust tier back to unsigned.
-        updated_body = {**VALID_CARD_BODY,
-                        "capabilities": [{"name": "billing.refund"}]}
+        updated_body = {**VALID_CARD_BODY, "skills": VALID_CARD_BODY["skills"][:1]}
         r = harness.client.patch(
             f"/v1/admin/agent-cards/{created['id']}",
             headers=h, json={"card_json": updated_body},
@@ -591,37 +617,217 @@ class TestRevoke:
 # =============================================================================
 
 
-class TestTenantKey:
-    def test_public_key_lazy_creates_on_first_read(self, harness):
+class TestTenantKeys:
+    def test_the_first_read_makes_the_tenants_key(self, harness):
         h = harness.login("t1")
-        # Sanity — no key row before the call.
         s = harness.Factory()
         try:
-            assert s.query(TenantA2AKey).filter_by(tenant_id="t1").first() is None
+            assert s.query(A2ACardSigningKey).filter_by(tenant_id="t1").count() == 0
         finally:
             s.close()
-
-        r = harness.client.get("/v1/admin/agent-cards/tenant-key", headers=h)
+        r = harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h)
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["tenant_id"] == "t1"
-        assert body["key_algorithm"] == "ed25519"
-        assert body["public_key"]
-        # Key now persisted.
+        assert body["jwks_path"] == "/.well-known/a2a-jwks/t1"
+        [key] = body["keys"]
+        assert key["status"] == "active" and key["algorithm"] == "ES256"
+        assert [k["kid"] for k in body["jwks"]["keys"]] == [key["kid"]]
+        assert "private" not in r.text and '"d"' not in r.text
+
+    def test_rotate_stages_resigns_audits_and_tells_the_core(self, harness, monkeypatch):
+        import app.api.v1.endpoints.admin.agent_cards as ep
+
+        told = []
+
+        async def _tell(request, kind, tenant, rid, action):
+            told.append((kind, tenant, rid, action))
+
+        monkeypatch.setattr(ep, "invalidate_proxy_cache", _tell)
+        h = harness.login("t1")
+        card = harness.client.post("/v1/admin/agent-cards", headers=h,
+                                   json={"name": "billing", "card_json": VALID_CARD_BODY}).json()
+        harness.client.post(f"/v1/admin/agent-cards/{card['id']}/sign", headers=h, json={})
+        r = harness.client.post("/v1/admin/agent-cards/tenant-keys/rotate", headers=h,
+                                json={"activation_delay_secs": 300, "overlap_secs": 86400})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["resigned_cards"] == 1 and body["previous_kid"]
+        assert ("agent_card", "t1", card["id"], "update") in told
+        detail = harness.client.get(f"/v1/admin/agent-cards/{card['id']}", headers=h).json()
+        assert len(detail["signed_card_json"]["signatures"]) == 2
+        assert detail["signature_valid"] is True
+        keys = harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h).json()
+        assert sorted(k["status"] for k in keys["keys"]) == ["active", "staged"]
+        assert len(keys["jwks"]["keys"]) == 2
         s = harness.Factory()
         try:
-            row = s.query(TenantA2AKey).filter_by(tenant_id="t1").first()
-            assert row is not None
-            assert row.public_key == body["public_key"]
+            rows = s.query(TenantAdminAuditLog).filter_by(action="a2a.card_key.rotate").all()
+            assert len(rows) == 1
         finally:
             s.close()
+        # A second rotation while one is staged is refused.
+        again = harness.client.post("/v1/admin/agent-cards/tenant-keys/rotate", headers=h, json={})
+        assert again.status_code == 409
 
-    def test_public_key_never_includes_private(self, harness):
+    @pytest.mark.parametrize("body", [{"activation_delay_secs": 10}, {"overlap_secs": -1},
+                                      {"overlap_secs": 90 * 24 * 3600 + 1}, {"unknown": 1}])
+    def test_a_rotation_out_of_bounds_is_refused(self, harness, body):
         h = harness.login("t1")
-        r = harness.client.get("/v1/admin/agent-cards/tenant-key", headers=h)
-        body = r.json()
-        assert "private_key" not in body
-        assert "private_key_encrypted" not in body
+        r = harness.client.post("/v1/admin/agent-cards/tenant-keys/rotate", headers=h, json=body)
+        assert r.status_code == 422
+
+    def test_retire_refuses_the_only_signing_key_and_an_unknown_one(self, harness):
+        h = harness.login("t1")
+        keys = harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h).json()
+        kid = keys["keys"][0]["kid"]
+        assert harness.client.post(f"/v1/admin/agent-cards/tenant-keys/{kid}/retire", headers=h).status_code == 409
+        assert harness.client.post("/v1/admin/agent-cards/tenant-keys/nope/retire", headers=h).status_code == 404
+
+    def test_a_staged_key_is_withdrawn_by_retiring_it(self, harness):
+        h = harness.login("t1")
+        harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h)
+        staged = harness.client.post("/v1/admin/agent-cards/tenant-keys/rotate", headers=h, json={}).json()
+        r = harness.client.post(f"/v1/admin/agent-cards/tenant-keys/{staged['staged_kid']}/retire", headers=h)
+        assert r.status_code == 200, r.text
+        keys = harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h).json()
+        assert staged["staged_kid"] not in [k["kid"] for k in keys["jwks"]["keys"]]
+
+    def test_a_tenant_without_a2a_sees_no_keys(self, harness):
+        h = harness.login("t3")
+        assert harness.client.get("/v1/admin/agent-cards/tenant-keys", headers=h).status_code == 404
+
+
+class TestTrustSettings:
+    def test_require_signed_cards_defaults_off_and_is_audited_when_changed(self, harness):
+        h = harness.login("t1")
+        r = harness.client.get("/v1/admin/agent-cards/settings", headers=h)
+        assert r.status_code == 200 and r.json()["require_signed_cards"] is False
+        r = harness.client.put("/v1/admin/agent-cards/settings", headers=h, json={"require_signed_cards": True})
+        assert r.status_code == 200, r.text
+        assert r.json()["require_signed_cards"] is True and r.json()["updated_by"]
+        assert harness.client.get("/v1/admin/agent-cards/settings", headers=h).json()["require_signed_cards"]
+        s = harness.Factory()
+        try:
+            [row] = s.query(TenantAdminAuditLog).filter_by(action="a2a.settings.update").all()
+        finally:
+            s.close()
+        assert harness.client.put("/v1/admin/agent-cards/settings", headers=h,
+                                  json={"require_signed_cards": True, "x": 1}).status_code == 422
+
+    def test_a_cards_own_rule_is_set_and_cleared(self, harness):
+        h = harness.login("t1")
+        card = harness.client.post("/v1/admin/agent-cards", headers=h, json={
+            "name": "billing", "card_json": VALID_CARD_BODY, "require_signed_cards": True}).json()
+        assert card["require_signed_cards"] is True
+        r = harness.client.patch(f"/v1/admin/agent-cards/{card['id']}", headers=h,
+                                 json={"clear_require_signed_cards": True})
+        assert r.json()["require_signed_cards"] is None
+        r = harness.client.patch(f"/v1/admin/agent-cards/{card['id']}", headers=h,
+                                 json={"require_signed_cards": False})
+        assert r.json()["require_signed_cards"] is False
+
+
+class TestHandlerBindings:
+    @pytest.mark.parametrize("settings,problem", [
+        ({"billing.refund": {"handler_type": "skill", "handler_ref": "missing"}}, "unknown_handler_skill"),
+        ({"no.such.skill": {"enabled": False}}, "unknown_skill"),
+    ])
+    def test_a_skill_setting_the_gateway_cannot_carry_out_is_refused(self, harness, settings, problem):
+        h = harness.login("t1")
+        r = harness.client.post("/v1/admin/agent-cards", headers=h, json={
+            "name": "billing", "card_json": VALID_CARD_BODY, "skill_settings": settings})
+        assert r.status_code == 422, r.text
+        assert r.json()["detail"]["code"] == "skill_settings_invalid"
+        assert r.json()["detail"]["problem"] == problem
+
+    @pytest.mark.parametrize("settings", [
+        {"billing.refund": {"handler_type": "noop", "handler_ref": "x"}},
+        {"billing.refund": {"handler_type": "skill"}},
+    ])
+    def test_a_malformed_setting_is_refused(self, harness, settings):
+        h = harness.login("t1")
+        r = harness.client.post("/v1/admin/agent-cards", headers=h, json={
+            "name": "billing", "card_json": VALID_CARD_BODY, "skill_settings": settings})
+        assert r.status_code == 422, r.text
+
+    def test_a_handler_in_the_card_body_is_refused(self, harness):
+        h = harness.login("t1")
+        body = {**VALID_CARD_BODY, "skills": [{**skill("a"), "handler_type": "noop"}]}
+        r = harness.client.post("/v1/admin/agent-cards", headers=h, json={"name": "billing", "card_json": body})
+        assert r.status_code == 400 and "not an A2A v1.0 AgentCard" in r.json()["detail"], r.text
+
+
+class TestDiscoverySkips:
+    def test_every_skipped_entry_is_reported_with_its_reason(self):
+        from app.api.v1.endpoints.admin.agent_cards import _extract_discovered_capabilities
+
+        caps, skipped = _extract_discovered_capabilities({"skills": [
+            {"name": "ok"}, "text", {"description": "no name"}, {"name": "ok"},
+        ]})
+        assert [c.name for c in caps] == ["ok"]
+        assert [(s.index, s.reason) for s in skipped] == [
+            (1, "the entry is a str, not an object"),
+            (2, "the entry has no name, so it cannot be called"),
+            (3, "a second entry named 'ok'; the first one is kept"),
+        ]
+
+
+class TestPartnerImport:
+    def _signed_card(self, jku):
+        import base64
+        import json as _json
+
+        import jwt as _jwt
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        from app.services.audit_chain_canonical import jcs_canonicalize
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        card = {**VALID_CARD_BODY, "name": "partner"}
+        b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+        protected = b64(_json.dumps({"alg": "ES256", "kid": "p1", "typ": "JOSE", "jku": jku}).encode())
+        payload = jcs_canonicalize(card).encode()
+        sig = _jwt.algorithms.ECAlgorithm(_jwt.algorithms.ECAlgorithm.SHA256).sign(
+            f"{protected}.{b64(payload)}".encode(), key)
+        card["signatures"] = [{"protected": protected, "signature": b64(sig)}]
+        jwk = _json.loads(_jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
+        jwk["kid"] = "p1"
+        return card, {"keys": [jwk]}
+
+    def _import(self, harness, monkeypatch, card, jwks, source="https://partner.example/.well-known/agent-card.json"):
+        import json as _json
+
+        import app.api.v1.endpoints.admin.agent_cards as ep
+
+        async def _fetch(url, timeout):
+            return card, source, _json.dumps(card).encode()
+
+        async def _jwks(url, timeout):
+            assert url == "https://partner.example/jwks.json"
+            return jwks
+
+        monkeypatch.setattr(ep, "_fetch_well_known_card", _fetch)
+        monkeypatch.setattr(ep, "_fetch_partner_jwks", _jwks)
+        h = harness.login("t1")
+        return harness.client.post("/v1/admin/agent-cards/import", headers=h,
+                                   json={"source_url": "https://partner.example"})
+
+    def test_a_partner_card_signed_on_its_own_origin_is_partner_signed(self, harness, monkeypatch):
+        card, jwks = self._signed_card("https://partner.example/jwks.json")
+        r = self._import(harness, monkeypatch, card, jwks)
+        assert r.status_code == 201, r.text
+        assert r.json()["trust_tier"] == "partner_signed" and r.json()["signature_kid"] == "p1"
+
+    def test_a_tampered_partner_card_is_imported_unsigned(self, harness, monkeypatch):
+        card, jwks = self._signed_card("https://partner.example/jwks.json")
+        card["description"] = "tampered"
+        r = self._import(harness, monkeypatch, card, jwks)
+        assert r.status_code == 201 and r.json()["trust_tier"] == "unsigned"
+
+    def test_a_partner_card_fetched_over_http_is_imported_unsigned(self, harness, monkeypatch):
+        card, jwks = self._signed_card("https://partner.example/jwks.json")
+        r = self._import(harness, monkeypatch, card, jwks, source="http://partner.example/card.json")
+        assert r.status_code == 201 and r.json()["trust_tier"] == "unsigned"
 
 
 # =============================================================================
@@ -739,11 +945,17 @@ class TestNormaliseCatalogEntry:
 
 class _FakeResponse:
     """Drop-in replacement for httpx.Response covering only the bits the
-    import endpoint reads (status_code + .json())."""
+    import endpoint reads (status_code, .json(), .content)."""
 
     def __init__(self, status_code: int, payload: Any = None):
         self.status_code = status_code
         self._payload = payload
+
+    @property
+    def content(self) -> bytes:
+        import json as _json
+
+        return _json.dumps(self._payload).encode()
 
     def json(self):
         if self._payload is None:
@@ -801,13 +1013,8 @@ class TestImportCard:
         h = harness.login("t1")
         fake = _FakeClient(default=_FakeResponse(
             200,
-            {
-                "name": "imported-1",
-                "version": "0.1.0",
-                "description": "imported test agent",
-                "iconUrl": "https://cdn.test/icon.png",
-                "capabilities": [{"name": "x.y"}],
-            },
+            strict_card("imported-1", [skill("x.y")], version="0.1.0", description="imported test agent",
+                        iconUrl="https://cdn.test/icon.png"),
         ))
         _install_fake_client(monkeypatch, fake)
 
@@ -829,12 +1036,8 @@ class TestImportCard:
         legacy_path = "https://imp.test/.well-known/agent.json"
         fake = _FakeClient(responses_by_url={
             new_path: _FakeResponse(404),
-            legacy_path: _FakeResponse(200, {
-                "name": "legacy-only",
-                "description": "from legacy path",
-                "version": "0.2.0",
-                "capabilities": [{"name": "noop"}],
-            }),
+            legacy_path: _FakeResponse(200, strict_card(
+                "legacy-only", [skill("noop")], description="from legacy path", version="0.2.0")),
         })
         _install_fake_client(monkeypatch, fake)
 
@@ -881,12 +1084,8 @@ class TestImportCard:
             json={"name": "dup-name", "card_json": VALID_CARD_BODY},
         )
         # Import a card whose body name collides.
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "dup-name",
-            "description": "duplicate target",
-            "version": "1.0.0",
-            "capabilities": [{"name": "x"}],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "dup-name", [skill("x")], description="duplicate target")))
         _install_fake_client(monkeypatch, fake)
         r = harness.client.post(
             "/v1/admin/agent-cards/import", headers=h,
@@ -909,22 +1108,13 @@ class TestBulkImport:
         # Row 1: succeeds, Row 2: invalid card body (400), Row 3: succeeds.
         # Round-robin response by URL host so each row gets a different body.
         responses_by_url: Dict[str, _FakeResponse] = {
-            "https://a.test/.well-known/agent-card.json": _FakeResponse(200, {
-                "name": "alpha", "description": "row a", "version": "1.0.0",
-                "capabilities": [{"name": "x"}],
-            }),
+            "https://a.test/.well-known/agent-card.json": _FakeResponse(200, strict_card("alpha", [skill("x")], description="row a")),
             "https://b.test/.well-known/agent-card.json": _FakeResponse(200, {
                 # Missing name → 400 from validate_card_json.
-                "description": "row b", "version": "1.0.0",
-                "capabilities": [],
+                **{k: v for k, v in strict_card(description="row b").items() if k != "name"},
             }),
-            "https://c.test/.well-known/agent-card.json": _FakeResponse(200, {
-                "name": "gamma",
-                "description": "row c",
-                "version": "1.0.0",
-                "iconUrl": "https://cdn.test/g.png",
-                "capabilities": [{"name": "y"}],
-            }),
+            "https://c.test/.well-known/agent-card.json": _FakeResponse(200, strict_card(
+                "gamma", [skill("y")], description="row c", iconUrl="https://cdn.test/g.png")),
         }
         fake = _FakeClient(responses_by_url=responses_by_url)
         _install_fake_client(monkeypatch, fake)
@@ -963,14 +1153,8 @@ class TestBulkImport:
             json={"name": "duplicate", "card_json": VALID_CARD_BODY},
         )
         fake = _FakeClient(responses_by_url={
-            "https://a.test/.well-known/agent-card.json": _FakeResponse(200, {
-                "name": "row-a", "description": "first", "version": "1.0.0",
-                "capabilities": [{"name": "x"}],
-            }),
-            "https://b.test/.well-known/agent-card.json": _FakeResponse(200, {
-                "name": "duplicate", "description": "collides", "version": "1.0.0",
-                "capabilities": [{"name": "x"}],
-            }),
+            "https://a.test/.well-known/agent-card.json": _FakeResponse(200, strict_card("row-a", [skill("x")], description="first")),
+            "https://b.test/.well-known/agent-card.json": _FakeResponse(200, strict_card("duplicate", [skill("x")], description="collides")),
         })
         _install_fake_client(monkeypatch, fake)
 
@@ -1008,18 +1192,11 @@ class TestDiscover:
 
     def test_discover_returns_preview_without_persisting(self, harness, monkeypatch):
         h = harness.login("t1")
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "preview-agent",
-            "description": "an agent that helps",
-            "version": "1.0.0",
-            "iconUrl": "https://cdn.test/p.png",
-            "protocolVersion": "0.3.0",
-            "provider": {"organization": "Acme"},
-            "capabilities": [
-                {"name": "skill.a", "description": "first"},
-                {"name": "skill.b", "description": "second"},
-            ],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "preview-agent", [skill("skill.a", "first"), skill("skill.b", "second")],
+            description="an agent that helps", iconUrl="https://cdn.test/p.png",
+            provider={"organization": "Acme", "url": "https://acme.test"},
+        )))
         _install_fake_client(monkeypatch, fake)
 
         r = harness.client.post(
@@ -1046,12 +1223,8 @@ class TestDiscover:
         legacy_path = "https://preview.test/.well-known/agent.json"
         fake = _FakeClient(responses_by_url={
             new_path: _FakeResponse(404),
-            legacy_path: _FakeResponse(200, {
-                "name": "legacy-preview",
-                "description": "old spec",
-                "version": "0.2.0",
-                "capabilities": [{"name": "x"}],
-            }),
+            legacy_path: _FakeResponse(200, strict_card(
+                "legacy-preview", [skill("x")], description="old spec", version="0.2.0")),
         })
         _install_fake_client(monkeypatch, fake)
 
@@ -1093,12 +1266,8 @@ class TestDiscover:
             json={"name": "taken", "card_json": VALID_CARD_BODY},
         )
         # Discover one with the same name → name_conflict = True.
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "taken",
-            "description": "another",
-            "version": "1.0.0",
-            "capabilities": [{"name": "x"}],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "taken", [skill("x")], description="another")))
         _install_fake_client(monkeypatch, fake)
         r = harness.client.post(
             "/v1/admin/agent-cards/discover", headers=h,
@@ -1107,12 +1276,8 @@ class TestDiscover:
         assert r.status_code == 200
         assert r.json()["name_conflict"] is True
         # Counter-test: a unique name returns False.
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "unique-name",
-            "description": "fresh",
-            "version": "1.0.0",
-            "capabilities": [{"name": "x"}],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "unique-name", [skill("x")], description="fresh")))
         _install_fake_client(monkeypatch, fake)
         r = harness.client.post(
             "/v1/admin/agent-cards/discover", headers=h,
@@ -1122,26 +1287,15 @@ class TestDiscover:
 
     def test_discover_extracts_skills_array_when_present(self, harness, monkeypatch):
         # A2A 1.0 cards put their dispatchable units under `skills`.
-        # Older 0.3 cards used `capabilities`. Discover should prefer
-        # the modern key, fall back when only legacy is set.
         h = harness.login("t1")
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "v1",
-            "description": "v1.0 card",
-            "version": "1.0.0",
-            "skills": [
-                {"id": "s1", "name": "search", "description": "do a search",
-                 "tags": ["search", "web"]},
-            ],
-            "capabilities": [{"name": "should-be-ignored"}],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "v1", [{"id": "s1", "name": "search", "description": "do a search", "tags": ["search", "web"]}],
+            description="v1.0 card")))
         _install_fake_client(monkeypatch, fake)
         r = harness.client.post(
             "/v1/admin/agent-cards/discover", headers=h,
             json={"source_url": "https://v1.test"},
         )
-        # The validator still requires `capabilities` to be present, so
-        # this card body validates; preview chooses skills[] over it.
         assert r.status_code == 200
         body = r.json()
         assert body["capability_count"] == 1
@@ -1167,22 +1321,17 @@ class TestImportV1WireShapes:
     discover and import paths handle the v1.0 shape — that's what
     every well-known card on a2aregistry.org looks like today."""
 
-    V1_CARD = {
-        "name": "v1-agent",
-        "description": "an agent that speaks A2A v1.0",
-        "version": "1.0.0",
-        "protocolVersion": "1.0",
-        "capabilities": {
+    V1_CARD = strict_card(
+        "v1-agent",
+        [{"id": "s1", "name": "search", "description": "do a search", "tags": ["search", "web"]},
+         {"id": "s2", "name": "summarise", "description": "summarise", "tags": ["text"]}],
+        description="an agent that speaks A2A v1.0",
+        capabilities={
             "streaming": True,
             "pushNotifications": False,
-            "extensions": ["urn:example:ext"],
+            "extensions": [{"uri": "urn:example:ext"}],
         },
-        "skills": [
-            {"id": "s1", "name": "search", "description": "do a search",
-             "tags": ["search", "web"]},
-            {"id": "s2", "name": "summarise"},
-        ],
-    }
+    )
 
     def test_v1_card_imports(self, harness, monkeypatch):
         h = harness.login("t1")
@@ -1213,12 +1362,12 @@ class TestImportV1WireShapes:
         assert ids == ["s1", "s2"]
 
     def test_v1_card_no_skills_still_valid(self, harness, monkeypatch):
-        # A routing-only v1.0 card with the capabilities object but no
+        # A routing-only v1.0 card with the capabilities object and an empty
         # skills[] is structurally valid and should import (zero
         # denormalised rows).
         h = harness.login("t1")
         body = dict(self.V1_CARD)
-        body.pop("skills")
+        body["skills"] = []
         body["name"] = "router-only"
         fake = _FakeClient(default=_FakeResponse(200, body))
         _install_fake_client(monkeypatch, fake)
@@ -1251,12 +1400,8 @@ class TestImportWithDescriptionOverride:
 
     def test_description_override_wins_over_card_body(self, harness, monkeypatch):
         h = harness.login("t1")
-        fake = _FakeClient(default=_FakeResponse(200, {
-            "name": "imported-2",
-            "description": "from-body",
-            "version": "1.0.0",
-            "capabilities": [{"name": "x"}],
-        }))
+        fake = _FakeClient(default=_FakeResponse(200, strict_card(
+            "imported-2", [skill("x")], description="from-body")))
         _install_fake_client(monkeypatch, fake)
         r = harness.client.post(
             "/v1/admin/agent-cards/import", headers=h,
@@ -1444,7 +1589,7 @@ class TestACardIsCreatedEnabledOrNot:
     def test_import(self, harness, monkeypatch, sent, stored):
         h = harness.login("t1")
         _install_fake_client(monkeypatch, _FakeClient(default=_FakeResponse(
-            200, {"name": "imported-e", "version": "0.1.0", "description": "d", "capabilities": [{"name": "x.y"}]},
+            200, strict_card("imported-e", [skill("x.y")], version="0.1.0", description="d"),
         )))
         r = harness.client.post(
             "/v1/admin/agent-cards/import", headers=h, json={"source_url": "https://imp.test", **sent}
@@ -1456,7 +1601,7 @@ class TestACardIsCreatedEnabledOrNot:
     def test_bulk_import(self, harness, monkeypatch):
         h = harness.login("t1")
         _install_fake_client(monkeypatch, _FakeClient(default=_FakeResponse(
-            200, {"name": "ignored", "version": "0.1.0", "description": "d", "capabilities": [{"name": "x.y"}]},
+            200, strict_card("ignored", [skill("x.y")], version="0.1.0", description="d"),
         )))
         r = harness.client.post(
             "/v1/admin/agent-cards/import-bulk", headers=h,
@@ -1468,3 +1613,55 @@ class TestACardIsCreatedEnabledOrNot:
         assert r.status_code in (200, 201, 207), r.text
         listed = {c["name"]: c["enabled"] for c in harness.client.get("/v1/admin/agent-cards", headers=h).json()["cards"]}
         assert (listed["bulk-on"], listed["bulk-off"]) == (True, False)
+
+
+class TestRiskClassEndpoints:
+    def test_a_malformed_class_is_refused(self, harness):
+        h = harness.login("t1")
+        r = harness.client.post("/v1/admin/agent-cards", headers=h, json={
+            "name": "b", "card_json": VALID_CARD_BODY,
+            "skill_settings": {"billing.refund": {"risk_classes": ["dangerous"]}}})
+        assert r.status_code == 422, r.text
+
+    def test_a_risk_class_in_the_card_body_is_refused(self, harness):
+        h = harness.login("t1")
+        body = {**VALID_CARD_BODY, "skills": [{**skill("billing.refund"), "risk_classes": ["destructive"]}]}
+        r = harness.client.post("/v1/admin/agent-cards", headers=h, json={"name": "b", "card_json": body})
+        assert r.status_code == 400 and "not an A2A v1.0 AgentCard" in r.json()["detail"], r.text
+
+    def test_classes_are_set_shown_and_audited_without_unsigning_the_card(self, harness):
+        h = harness.login("t1")
+        card = harness.client.post("/v1/admin/agent-cards", headers=h, json={
+            "name": "b", "card_json": VALID_CARD_BODY,
+            "skill_settings": {"billing.refund": {"risk_classes": ["destructive"]}}}).json()
+        caps = {c["capability_name"]: c for c in card["capabilities"]}
+        assert caps["billing.refund"]["risk_classes"] == ["destructive"]
+        assert caps["billing.invoice.read"]["risk_classes"] is None
+        harness.client.post(f"/v1/admin/agent-cards/{card['id']}/sign", headers=h, json={})
+        r = harness.client.patch(f"/v1/admin/agent-cards/{card['id']}", headers=h, json={"skill_settings": {
+            "billing.refund": {"risk_classes": ["destructive"]},
+            "billing.invoice.read": {"risk_classes": ["read_only"]}}})
+        assert r.status_code == 200, r.text
+        caps = {c["capability_name"]: c for c in r.json()["capabilities"]}
+        assert caps["billing.invoice.read"]["risk_classes"] == ["read_only"]
+        assert r.json()["trust_tier"] == TRUST_TIER_TENANT_SIGNED  # not the card's body
+        s = harness.Factory()
+        try:
+            rows = s.query(TenantAdminAuditLog).filter_by(action="a2a.card.update").all()
+            assert any("skill_settings" in (r.details or {}).get("changes", {}) for r in rows)
+        finally:
+            s.close()
+
+
+class TestSignatureSurvivesAnUnchangedBody:
+    def test_saving_the_same_body_keeps_the_signature_and_a_change_removes_it(self, harness):
+        h = harness.login("t1")
+        card = harness.client.post("/v1/admin/agent-cards", headers=h,
+                                   json={"name": "b", "card_json": VALID_CARD_BODY}).json()
+        harness.client.post(f"/v1/admin/agent-cards/{card['id']}/sign", headers=h, json={})
+        same = harness.client.patch(f"/v1/admin/agent-cards/{card['id']}", headers=h,
+                                    json={"card_json": VALID_CARD_BODY, "enabled": True})
+        assert same.json()["trust_tier"] == TRUST_TIER_TENANT_SIGNED and same.json()["signed_card_json"]
+        changed = harness.client.patch(f"/v1/admin/agent-cards/{card['id']}", headers=h,
+                                       json={"card_json": {**VALID_CARD_BODY, "description": "new"}})
+        assert changed.json()["trust_tier"] == TRUST_TIER_UNSIGNED and changed.json()["signed_card_json"] is None

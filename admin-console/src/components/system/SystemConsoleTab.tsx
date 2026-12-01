@@ -19,6 +19,7 @@ import SystemTasksPane from './SystemTasksPane';
 import SystemSessionsPane from './SystemSessionsPane';
 import SystemLogsPane from './SystemLogsPane';
 import SystemMaintenancePane from './SystemMaintenancePane';
+import SystemUsageDeadLettersPane from './SystemUsageDeadLettersPane';
 import { PERM_READ } from './systemPermissions';
 import { SUB_SECTIONS, SUB_SECTION_BY_ROUTE, type SystemSubSection } from './systemConsoleSections';
 
@@ -85,7 +86,7 @@ const TenantSystemConsole: React.FC<SystemConsoleTabProps> = ({
                 </div>
                 <p className="text-secondary">
                     Operator console for runtime health, throttling, caches, and incident response.
-                    Every action here is audited and takes effect on every gateway replica.
+                    Every action here is audited and takes effect on every gateway instance.
                 </p>
                 {currentUser && (
                     <div className="flex items-center mt-3">
@@ -192,6 +193,7 @@ const PANES: Record<SystemSubSection, (onTabChange: (tab: string) => void) => Re
     tasks: () => <SystemTasksPane />,
     sessions: () => <SystemSessionsPane />,
     logs: () => <SystemLogsPane />,
+    'usage-dead-letters': () => <SystemUsageDeadLettersPane />,
     maintenance: () => <SystemMaintenancePane />,
 };
 

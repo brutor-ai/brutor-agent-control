@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+use brutor_time::UtcDateTime;
 use std::net::SocketAddr;
 
 use axum::Router;
@@ -25,6 +26,51 @@ use brutor_gateway_core::routes;
 use brutor_gateway_core::services::telemetry::TelemetryState;
 use brutor_gateway_core::services::{AppState, SharedState};
 use tower_http::cors::CorsLayer;
+
+// --- The suite's Redis ------------------------------------------------------
+
+/// The Redis the tests use: `TEST_REDIS_URL`, else the conventional local
+/// one. Every test takes it from here: none names a database index of its own
+/// (`tests/redis_isolation_guard.rs`), so a run is wherever its environment
+/// points it, and two worktrees given two databases never meet.
+pub fn test_redis_url() -> String {
+    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| DEFAULT_TEST_REDIS_URL.to_string())
+}
+
+/// A connection to the suite's Redis, or a panic within seconds that names
+/// the URL and `TEST_REDIS_URL`. `ConnectionManager::new` alone retries a
+/// refused connection for as long as it is allowed to, so a test run with no
+/// Redis would hang instead of failing: every test that needs the suite's
+/// Redis connects through here.
+pub async fn test_redis_manager() -> redis::aio::ConnectionManager {
+    let url = test_redis_url();
+    let client = redis::Client::open(url.as_str())
+        .unwrap_or_else(|e| panic!("TEST_REDIS_URL {url} is not a Redis URL: {e}"));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        redis::aio::ConnectionManager::new(client),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => panic!(
+            "cannot connect to the test Redis at {url} (start one or set TEST_REDIS_URL): {e}"
+        ),
+        Err(_) => {
+            panic!("the test Redis at {url} did not answer in 5s (start one or set TEST_REDIS_URL)")
+        }
+    }
+}
+
+/// Where the suite looks for Redis when `TEST_REDIS_URL` is unset.
+pub const DEFAULT_TEST_REDIS_URL: &str = "redis://127.0.0.1:6379/15";
+
+/// A namespace of this run's own for keys every writer shares (the spool
+/// lists): the one every writer of this test process spools under by
+/// default (`usage_spool::test_namespace`).
+pub fn test_redis_namespace() -> String {
+    brutor_gateway_core::services::usage_spool::test_namespace().to_string()
+}
 
 // ---------------------------------------------------------------------------
 // Test app construction
@@ -90,6 +136,13 @@ pub fn community_root() -> &'static std::path::Path {
     ROOT.get_or_init(|| roots::tree("community").expect("the Community root"))
 }
 
+/// The Control Plane's tree, for the tests that hold the gateway to what
+/// the Control Plane reads (`tests/support/roots.rs`: a failure when it is
+/// not found, unless `BRUTOR_TEST_SIBLINGS=optional`).
+pub fn control_plane_root() -> Option<std::path::PathBuf> {
+    roots::tree("control-plane")
+}
+
 /// The root of the Enterprise workspace, where this run has one
 /// (`tests/support/roots.rs`): `None` in a Community tree alone.
 pub fn enterprise_root() -> Option<&'static std::path::Path> {
@@ -97,24 +150,115 @@ pub fn enterprise_root() -> Option<&'static std::path::Path> {
     ROOT.get_or_init(|| roots::tree("enterprise")).as_deref()
 }
 
+/// The caller of a request a test authenticates directly, from the address
+/// `ip`: no connection (`Caller::detached`), so the plain listener and no
+/// client certificate.
+pub fn caller(ip: Option<String>) -> routes::request::Caller {
+    routes::request::Caller::detached(
+        ip,
+        axum::http::Method::POST,
+        "/",
+        std::sync::Arc::new(brutor_gateway_core::services::dpop::PopServices::new(
+            "http://localhost:8100",
+        )),
+    )
+}
+
 /// A state as `AppState::new` leaves it. No Redis, no real upstream HTTP:
 /// purely in-process.
+///
+/// The suite's A2A agents answer with the built-in demonstration handler
+/// (`multi_turn_demo`), so demonstration handlers are enabled here; the test
+/// of the default (`a2a_v1_handlers`) turns them off.
 pub fn new_state(pool: PgPool) -> AppState {
-    AppState::new(
-        AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
+    let mut config = AppConfig::for_test("postgresql://placeholder/replaced".to_string());
+    config.a2a_demo_handlers_enabled = true;
+    let state = AppState::new(
+        config,
         pool,
         None,
         reqwest::Client::new(),
         TelemetryState {
             prometheus_handle: None,
         },
+    );
+    // The test session issuer keys: the sessions `session_keys::mint` signs
+    // verify on this state, as the issuer keys of the database do in a
+    // running gateway.
+    session_keys::install(state.credential_verifiers.session_keys());
+    state
+}
+
+#[path = "../support/session_keys.rs"]
+pub mod session_keys;
+
+/// The master secret of the test states' bootstrap keyring
+/// (`AppConfig::for_test`): what keys the gateway's own tokens there.
+pub const TEST_KEYRING_MASTER: &str = "test-encryption-key-32-chars-ok!";
+
+/// A token of the gateway's own (an MCP session token) with `claims`,
+/// signed as a gateway whose keyring is the bootstrap one of `master` signs
+/// it, keyed by the tenant the claims name.
+pub fn keyed_token(
+    master: &str,
+    purpose: brutor_gateway_core::services::encryption::Purpose,
+    claims: &serde_json::Value,
+) -> String {
+    let encryption = brutor_gateway_core::services::encryption::EncryptionService::new(master);
+    let tenant = claims["tenant_id"].as_str().unwrap_or_default().to_string();
+    brutor_gateway_core::services::oauth_token_manager::keyed_jws::sign(
+        &encryption,
+        purpose,
+        tenant.as_bytes(),
+        claims,
     )
+    .expect("a keyed test token")
 }
 
 /// The composition of the edition running this suite over `pool`: state and
 /// application.
 pub fn edition_gateway(pool: PgPool) -> Gateway {
     compose(new_state(pool), crate::composition::extensions())
+}
+
+/// [`build_test_state`] with the shared store at `TEST_REDIS_URL`: what a
+/// test of a replica-shared feature (the run history) runs against.
+pub async fn build_test_state_with_redis(pool: PgPool) -> SharedState {
+    build_test_state_with_redis_at(pool, &test_redis_url()).await
+}
+
+/// [`build_test_state_with_redis`] with the shared store at `url` (a proxy
+/// in front of the test Redis, to fail it on cue).
+pub async fn build_test_state_with_redis_at(pool: PgPool, url: &str) -> SharedState {
+    compose(
+        new_state_with_redis_at(pool, url).await,
+        crate::composition::extensions(),
+    )
+    .state
+}
+
+/// [`new_state`] with the shared store at `TEST_REDIS_URL`, not yet
+/// composed: for a test that installs a seam of its own before composing.
+pub async fn new_state_with_redis(pool: PgPool) -> AppState {
+    new_state_with_redis_at(pool, &test_redis_url()).await
+}
+
+/// [`new_state_with_redis`] with the shared store at `url`.
+pub async fn new_state_with_redis_at(pool: PgPool, url: &str) -> AppState {
+    let url = url.to_owned();
+    let client = redis::Client::open(url.as_str()).expect("redis url");
+    let redis = redis::aio::ConnectionManager::new(client)
+        .await
+        .unwrap_or_else(|e| panic!("connect to the test Redis at {url} (set TEST_REDIS_URL): {e}"));
+    AppState::new(
+        AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
+        pool,
+        Some(redis),
+        reqwest::Client::new(),
+        TelemetryState {
+            prometheus_handle: None,
+        },
+    )
 }
 
 /// The application of the edition running this suite: what its binary
@@ -156,6 +300,13 @@ pub fn community_app(pool: PgPool) -> Router {
 /// sign in with an API key.
 pub fn build_test_state(pool: PgPool) -> SharedState {
     edition_gateway(pool).state
+}
+
+/// [`build_test_state`] with its configuration changed by `configure` first.
+pub fn build_test_state_with(pool: PgPool, configure: impl FnOnce(&mut AppConfig)) -> SharedState {
+    let mut state = new_state(pool);
+    configure(&mut state.config);
+    compose(state, crate::composition::extensions()).state
 }
 
 /// A state as a Community assembly holds it: `AppState::new` and nothing
@@ -204,14 +355,15 @@ pub fn build_get_request(path: &str, jwt: Option<&str>, tenant_id: Option<&str>)
     req
 }
 
-/// JWT secret shared across integration HTTP tests. Matches the value
-/// `AppConfig::for_test` uses, so a token minted here passes the
-/// production JWT decode path in the tenant layer / extractor.
-pub const TEST_JWT_SECRET: &str = "test-jwt-secret-for-integration-tests-min32chars!!";
-
-/// Mint a portal user JWT signed with `TEST_JWT_SECRET`.
+/// Mint a portal user's session (signed with the test Portal issuer key,
+/// [`session_keys`]).
 pub fn make_portal_jwt(user_id: i32, username: &str, tenant_id: &str) -> String {
-    make_portal_jwt_issued_at(user_id, username, tenant_id, chrono::Utc::now().timestamp())
+    make_portal_jwt_issued_at(
+        user_id,
+        username,
+        tenant_id,
+        UtcDateTime::now().unix_seconds(),
+    )
 }
 
 pub fn make_portal_jwt_issued_at(
@@ -220,27 +372,19 @@ pub fn make_portal_jwt_issued_at(
     tenant_id: &str,
     issued_at: i64,
 ) -> String {
-    use jsonwebtoken::{EncodingKey, Header, encode};
-    // The shape every issuer mints (core password and 2FA login, the control
-    // plane's end-user login): `typ` and a `jti`. Portal auth refuses a
-    // portal token without a jti, so a fixture without one would
-    // test a token production never issues.
-    let claims = serde_json::json!({
+    // The shape every issuer mints: `typ` and a `jti`. Portal auth refuses a
+    // portal token without a jti, so a fixture without one would test a
+    // token production never issues.
+    session_keys::mint(serde_json::json!({
         "typ": "portal",
         "jti": uuid::Uuid::new_v4().to_string(),
         "user_id": user_id.to_string(),
         "tenant_id": tenant_id,
         "username": username,
         "user_type": "end_user",
-        "exp": (chrono::Utc::now().timestamp() + 3600) as u64,
-        "iat": issued_at as u64,
-    });
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
-    )
-    .expect("encode portal jwt")
+        "exp": UtcDateTime::now().unix_seconds() + 3600,
+        "iat": issued_at,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +447,39 @@ pub async fn seed_end_user(pool: &PgPool, id: i32, tenant_id: &str) {
     .execute(pool)
     .await
     .expect("seed_end_user");
+}
+
+/// Link `subject` of identity provider `idp` to end user `user` of `tenant_id`
+/// (a federation link the person made), as the Portal's connect writes it.
+/// Answers the link's id.
+pub async fn seed_idp_link(
+    pool: &PgPool,
+    tenant_id: &str,
+    user: i32,
+    idp: &str,
+    subject: &str,
+) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO end_user_idp_links \
+         (id, tenant_id, end_user_id, idp_server_id, idp_subject, linked_by) \
+         VALUES (gen_random_uuid()::text, $1, $2, $3, $4, 'person') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(user)
+    .bind(idp)
+    .bind(subject)
+    .fetch_one(pool)
+    .await
+    .expect("seed_idp_link")
+}
+
+/// Remove every federation link of end user `user`.
+pub async fn remove_idp_links(pool: &PgPool, user: i32) {
+    sqlx::query("DELETE FROM end_user_idp_links WHERE end_user_id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("remove_idp_links");
 }
 
 pub async fn seed_end_user_group(pool: &PgPool, id: &str, tenant_id: &str, name: &str) {
@@ -577,7 +754,7 @@ pub async fn insert_usage_log(
     resource_id: &str,
     total_tokens: i32,
     estimated_cost: f64,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: UtcDateTime,
 ) {
     sqlx::query(
         "INSERT INTO usage_logs \
@@ -734,6 +911,102 @@ pub async fn seed_routing_group(
     .expect("seed_routing_group virtual llm_model");
 }
 
+/// Install a keyring whose active version has a generated key id (`kr-` and
+/// 12 hex digits): what an installation runs on once its keyring was
+/// initialised or rotated. A test state's bootstrap keyring has no active
+/// version, so it issues no run handle.
+pub async fn install_issuing_keyring(state: &SharedState) -> String {
+    use brutor_gateway_core::services::encryption::keyring::{
+        self, Backends, Keyring, LocalBackend, MemorySink, rotation,
+    };
+    let local = LocalBackend::new(state.config.encryption_key.as_bytes()).unwrap();
+    let sink = MemorySink::new();
+    let now = keyring::now();
+    let doc = rotation::init(&local, local.key_ref(), now, &sink)
+        .await
+        .unwrap();
+    let kid = doc.versions[0].kid.clone();
+    let backends = Backends::new().with(std::sync::Arc::new(local));
+    let ring = Keyring::load(&doc, &backends, "test", &sink).await.unwrap();
+    state.encryption.keyring().replace_initial(ring, now);
+    kid
+}
+
+/// The principal the gateway keys the runs and sessions of the holder of
+/// `bearer` (an API key, a session or a token, sent as `Authorization:
+/// Bearer`) by: what its authentication makes of it, through the gateway's
+/// own authentication and principal.
+pub async fn bearer_principal(
+    state: &brutor_gateway_core::services::SharedState,
+    tenant_id: &str,
+    bearer: &str,
+) -> String {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {bearer}").parse().expect("a header value"),
+    );
+    let caller = brutor_gateway_core::routes::request::Caller::detached(
+        Some("127.0.0.1".into()),
+        axum::http::Method::POST,
+        "/v1/proxy/llm/chat/completions",
+        state.pop.clone(),
+    );
+    let auth = brutor_gateway_core::services::auth::authenticate_request(
+        &headers,
+        tenant_id,
+        &state.db,
+        &state.credential_verifiers,
+        &caller,
+        true,
+    )
+    .await
+    .expect("the bearer authenticates");
+    brutor_gateway_core::services::run_identity::principal_ref(&auth)
+        .expect("the bearer's holder has a principal")
+}
+
+/// The `root_task_id` the gateway derives for the run the holder of
+/// `bearer` asserts as `run` ([`process_run`] of it, as the tests send it).
+pub async fn bearer_run_root(
+    state: &brutor_gateway_core::services::SharedState,
+    tenant_id: &str,
+    bearer: &str,
+    run: &str,
+) -> String {
+    let principal = bearer_principal(state, tenant_id, bearer).await;
+    asserted_run_root(state, tenant_id, &principal, &process_run(run))
+}
+
+/// `run` made unique to this test process. The run counters live in the
+/// shared Redis for a day, and a principal's asserted run is the same run in
+/// every process that asserts it: an agent identity a test seeds under a
+/// fixed id would otherwise find the runs an earlier execution left.
+pub fn process_run(run: &str) -> String {
+    static PROCESS: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| ulid::Ulid::new().to_string());
+    format!("{run}-{}", *PROCESS)
+}
+
+/// The `root_task_id` the gateway derives for the run `principal` asserts
+/// as `run` (`X-Brutor-Run-Id`) in `tenant_id`.
+pub fn asserted_run_root(
+    state: &brutor_gateway_core::services::SharedState,
+    tenant_id: &str,
+    principal: &str,
+    run: &str,
+) -> String {
+    brutor_gateway_core::services::a2a_delegation::derive_asserted_root(
+        brutor_gateway_core::services::run_identity::asserted_id_key(state, tenant_id)
+            .expect("the keyring gives the asserted-id key")
+            .key
+            .expose(),
+        principal,
+        run,
+    )
+    .to_string()
+}
+
 /// Insert a group-scoped API key. Returns the raw key the caller sends in
 /// the `Authorization: Bearer …` header. The DB stores the SHA-256 hash
 /// of the raw key, matching the production hashing scheme in
@@ -768,6 +1041,48 @@ pub async fn seed_api_key(
     .await
     .expect("seed_api_key");
     raw
+}
+
+/// The principal the gateway names the API key `raw` by
+/// (`run_identity::principal_ref`): `agent:<id>` for a key bound to an
+/// agent, else `api_key:<id>`. What a delegation chain is issued for when
+/// the gateway hands it to this key's caller.
+pub async fn principal_of_key(pool: &PgPool, raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let (id, agent): (String, Option<String>) =
+        sqlx::query_as("SELECT id, agent_id FROM api_keys WHERE key_hash = $1")
+            .bind(&hash)
+            .fetch_one(pool)
+            .await
+            .expect("the key is seeded");
+    match agent.filter(|a| !a.is_empty()) {
+        Some(agent) => format!("agent:{agent}"),
+        None => format!("api_key:{id}"),
+    }
+}
+
+/// The principal of a key [`seed_api_key`] made and no agent was bound to
+/// (`api_key:<id>`; the id is the key's own suffix). [`principal_of_key`]
+/// reads any key's.
+pub fn seeded_key_principal(raw: &str) -> String {
+    let suffix = raw
+        .strip_prefix("sk_brutor_api_test_")
+        .expect("a key seed_api_key made");
+    format!("api_key:key-{suffix}")
+}
+
+/// A delegation chain's headers, signed with `tenant_key` as the gateway
+/// issues it now for `principal` (the caller that presents it).
+pub fn chain_headers_for(
+    chain: &brutor_gateway_core::services::call_chain::CallChain,
+    tenant_key: &brutor_gateway_core::services::encryption::keyring::DerivedKey,
+    principal: &str,
+) -> Vec<(&'static str, String)> {
+    chain.to_header_pairs(
+        tenant_key,
+        &brutor_gateway_core::services::call_chain::Issue::now(Some(principal)),
+    )
 }
 
 /// Seed a **shared** API key as the control plane actually emits it:
@@ -837,6 +1152,40 @@ pub async fn seed_key(
     .await
     .expect("seed_key");
     raw
+}
+
+/// `GET {path}` (`/health` or `/healthz`) of `app` as the platform: the
+/// detail (`criticals`, `components`, `trust_bundles`, `stats`), which a
+/// probe without a credential is not answered. Seeds a tenant and its
+/// platform service key in `state`'s database.
+pub async fn health_detail(
+    state: &SharedState,
+    app: &Router,
+    path: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let tenant = format!("tenant-health-{}", uuid::Uuid::new_v4().simple());
+    seed_tenant(&state.db, &tenant).await;
+    let key = seed_key(&state.db, &tenant, None, true, "health-detail").await;
+    let mut request = Request::get(path)
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .expect("request");
+    let peer: SocketAddr = "127.0.0.1:55555".parse().expect("peer");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let response = app.clone().oneshot(request).await.expect("router");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 /// The tenant's Unbound system group, as the control plane seeds it.
@@ -995,6 +1344,73 @@ pub async fn set_llm_model_costs(pool: &PgPool, model_id: &str, input: f64, outp
     .expect("set model costs");
 }
 
+/// The operating envelope `llm_hot_path_latency` declares on its group, for
+/// `runs` measured and warm-up requests.
+///
+/// Every measured model call is a run of its own, and the principal ceilings
+/// are always on (`max_open_runs_per_principal`, 50 by default;
+/// `max_new_runs_per_window`, 200 an hour), so the measurement declares
+/// both at `runs`: no request is refused, and the path measured is the one a
+/// group with an envelope takes. `BRUTOR_BENCH_ENVELOPE` (a JSON object)
+/// adds terms or overrides these. A measurement of more runs than a group
+/// may hold open (`MAX_OPEN_RUNS_PER_PRINCIPAL`) refuses to start rather
+/// than be refused part-way.
+pub fn bench_envelope(runs: usize) -> serde_json::Value {
+    use brutor_gateway_core::services::run_budget::{
+        MAX_OPEN_RUNS_PER_PRINCIPAL, TERM_MAX_NEW_RUNS_PER_WINDOW, TERM_MAX_OPEN_RUNS_PER_PRINCIPAL,
+    };
+    assert!(
+        runs as i64 <= MAX_OPEN_RUNS_PER_PRINCIPAL,
+        "{runs} runs: a group holds at most {MAX_OPEN_RUNS_PER_PRINCIPAL} open; \
+         lower BRUTOR_BENCH_WARMUP / BRUTOR_BENCH_REQUESTS"
+    );
+    let mut envelope = serde_json::json!({
+        TERM_MAX_OPEN_RUNS_PER_PRINCIPAL: runs,
+        TERM_MAX_NEW_RUNS_PER_WINDOW: runs,
+    });
+    if let Ok(declared) = std::env::var("BRUTOR_BENCH_ENVELOPE") {
+        let declared: serde_json::Value =
+            serde_json::from_str(&declared).expect("BRUTOR_BENCH_ENVELOPE is JSON");
+        let serde_json::Value::Object(terms) = declared else {
+            panic!("BRUTOR_BENCH_ENVELOPE is a JSON object");
+        };
+        for (term, value) in terms {
+            envelope[term] = value;
+        }
+    }
+    envelope
+}
+
+/// The protocol of `benches/README.md` ("Hot-path latency measurement") runs
+/// as written: 200 warm-up and 2,000 measured model calls, each a run of its
+/// own, with no variable set. The
+/// principal ceilings are always on (50 open runs, 200 new runs an hour by
+/// default), so the measurement declares ceilings that admit every one of
+/// its runs, and refuses to start when it would need more than a group may
+/// declare.
+#[test]
+fn hot_path_benches_admit_every_measured_run() {
+    use brutor_gateway_core::services::run_budget::{MAX_OPEN_RUNS_PER_PRINCIPAL, RunCaps};
+    for runs in [2_200, 20_000] {
+        let caps = RunCaps::from_envelope(Some(&bench_envelope(runs)));
+        assert!(
+            caps.principal.max_open_runs >= runs as i64,
+            "{runs} runs held open, ceiling {}",
+            caps.principal.max_open_runs
+        );
+        assert!(
+            caps.principal.new_runs.max >= runs as i64,
+            "{runs} runs started in the window, ceiling {}",
+            caps.principal.new_runs.max
+        );
+    }
+    let too_many = MAX_OPEN_RUNS_PER_PRINCIPAL as usize + 1;
+    assert!(
+        std::panic::catch_unwind(|| bench_envelope(too_many)).is_err(),
+        "a measurement of more runs than a group may hold open refuses to start"
+    );
+}
+
 /// Declare an AI System's operating envelope — the per-RUN ceilings
 /// (`max_calls_per_run`, `max_cost_per_run`, ...) `run_budget` reads.
 pub async fn set_rg_operating_envelope(pool: &PgPool, rg_id: &str, envelope: serde_json::Value) {
@@ -1071,8 +1487,23 @@ pub async fn set_rg_mcp_governance(pool: &PgPool, rg_id: &str, governance: serde
         .expect("set_rg_mcp_governance");
 }
 
+/// Set an MCP server's tenant-wide `tenant_governance` (the console's
+/// Policies tab: `default_*_access`, `approval_timeout_seconds`); `None`
+/// clears it to NULL.
+pub async fn set_mcp_server_tenant_governance(
+    pool: &PgPool,
+    server_id: &str,
+    governance: Option<serde_json::Value>,
+) {
+    sqlx::query("UPDATE mcp_servers SET tenant_governance = $1::json WHERE id = $2")
+        .bind(governance.map(|g| g.to_string()))
+        .bind(server_id)
+        .execute(pool)
+        .await
+        .expect("set_mcp_server_tenant_governance");
+}
+
 /// Add a per-capability access filter row for a (group, server config).
-#[allow(clippy::too_many_arguments)]
 pub async fn set_mcp_capability_filter(
     pool: &PgPool,
     tenant_id: &str,
@@ -1429,6 +1860,11 @@ pub fn build_anthropic_app(state: SharedState) -> Router {
     Router::new()
         .nest("/v1", routes::anthropic::router())
         .layer(middleware::tenant::TenantLayer::new(state.clone()))
+        // The request-scoped task-locals, as production installs them
+        // (`app.rs`): the model step and the response's headers.
+        .layer(middleware::run_end::RunEndLayer::new(
+            state.mcp_sessions.clone(),
+        ))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state)
 }
@@ -1482,9 +1918,13 @@ pub async fn set_model_mode(pool: &PgPool, model_id: &str, mode: &str) {
         .expect("set_model_mode");
 }
 
-/// Seed a published agent_skill. `md_content` + `description` become the
-/// skill's "output" scanned by the skill_output guardrail on the REST
-/// `/v1/proxy/skills/execute` path (no sandbox runs on that path).
+/// Seed a published agent_skill without files. `md_content` + `description`
+/// become the skill's "output" scanned by the skill_output guardrail on the
+/// REST `/v1/proxy/skills/execute` path (no sandbox runs on that path).
+///
+/// A published version's content is fixed by the database (it refuses a file
+/// written to it), so a skill with scripts, resources or assets is seeded with
+/// [`seed_agent_skill_draft`], given its files, then [`publish_seeded_skill`].
 pub async fn seed_agent_skill(
     pool: &PgPool,
     id: &str,
@@ -1493,12 +1933,35 @@ pub async fn seed_agent_skill(
     md_content: &str,
     description: &str,
 ) {
-    seed_agent_skill_export(pool, id, tenant_id, name, md_content, description, false).await;
+    seed_agent_skill_draft(pool, id, tenant_id, name, md_content, description).await;
+    publish_seeded_skill(pool, id).await;
 }
 
-/// Like `seed_agent_skill` but lets the caller flip `allow_local_export`
-///  — used by the portal skills-export tests.
-#[allow(clippy::too_many_arguments)]
+/// Seed a draft agent_skill: the caller adds its files and then publishes it
+/// with [`publish_seeded_skill`].
+pub async fn seed_agent_skill_draft(
+    pool: &PgPool,
+    id: &str,
+    tenant_id: &str,
+    name: &str,
+    md_content: &str,
+    description: &str,
+) {
+    seed_agent_skill_export_draft(pool, id, tenant_id, name, md_content, description, false).await;
+}
+
+/// Publish a seeded draft: the database records its content manifest and
+/// content hash and fixes its content and files from then on.
+pub async fn publish_seeded_skill(pool: &PgPool, id: &str) {
+    sqlx::query("UPDATE agent_skills SET status = 'PUBLISHED'::skillstatus WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("publish_seeded_skill");
+}
+
+/// Like `seed_agent_skill` (published, no files) but lets the caller flip
+/// `distribution_enabled` (standard distribution).
 pub async fn seed_agent_skill_export(
     pool: &PgPool,
     id: &str,
@@ -1506,15 +1969,80 @@ pub async fn seed_agent_skill_export(
     name: &str,
     md_content: &str,
     description: &str,
-    allow_local_export: bool,
+    distribution_enabled: bool,
 ) {
+    seed_agent_skill_export_draft(
+        pool,
+        id,
+        tenant_id,
+        name,
+        md_content,
+        description,
+        distribution_enabled,
+    )
+    .await;
+    publish_seeded_skill(pool, id).await;
+}
+
+/// The `brutor.skill.yaml` the control plane renders for a version's settings
+/// (`agent_skill_format/sidecar.py`, `render_sidecar`), for the settings a
+/// seeded version has: its version, its disclosure mode (`progressive`,
+/// `execute` or `both`), no risk classes, no egress, and at most the gateway's
+/// `approval_required`. The database refuses a servable version without it
+/// (`ck_agent_skills_sidecar_when_servable`), and it is in the content identity.
+pub fn seeded_skill_sidecar(version: &str, disclosure: &str, approval_required: bool) -> String {
+    let mut sidecar =
+        format!("format: brutor.skill/1\nversion: \"{version}\"\ndisclosure_mode: {disclosure}\n");
+    if approval_required {
+        sidecar.push_str("gateway:\n  approval_required: true\n");
+    }
+    sidecar
+}
+
+/// Ask for approval before a seeded draft runs: the gateway's setting
+/// `approval_required` (`gateway_config`, and the version's `brutor.skill.yaml`
+/// with it). The author's `metadata` is the specification's string map and
+/// never carries a gateway setting (`ck_agent_skills_metadata`).
+pub async fn require_approval_of_seeded_skill(pool: &PgPool, id: &str) {
+    sqlx::query(
+        "UPDATE agent_skills SET gateway_config = $2, skill_sidecar = $3 \
+         WHERE id = $1 AND status = 'DRAFT'::skillstatus",
+    )
+    .bind(id)
+    .bind(serde_json::json!({"approval_required": true}))
+    .bind(seeded_skill_sidecar("1.0.0", "both", true))
+    .execute(pool)
+    .await
+    .map(|done| assert_eq!(done.rows_affected(), 1, "{id} is not a seeded draft"))
+    .expect("require_approval_of_seeded_skill");
+}
+
+/// Like `seed_agent_skill_draft` but lets the caller flip
+/// `distribution_enabled` (standard distribution) — used by the
+/// distribution tests (the Portal's local install, the MCP Skills
+/// extension), which add the files, call [`publish_seeded_skill`] and then
+/// [`clear_skill_for_distribution`].
+pub async fn seed_agent_skill_export_draft(
+    pool: &PgPool,
+    id: &str,
+    tenant_id: &str,
+    name: &str,
+    md_content: &str,
+    description: &str,
+    distribution_enabled: bool,
+) {
+    // The canonical SKILL.md the control plane renders on every write
+    // (`agent_skill_format/skill_md.py`); a seeded name and description
+    // here need no escape.
+    let skill_md =
+        format!("---\nname: \"{name}\"\ndescription: \"{description}\"\n---\n{md_content}");
     sqlx::query(
         "INSERT INTO agent_skills \
-         (id, tenant_id, name, description, skill_md_content, skill_md_hash, \
-          version, status, disclosure_mode, enabled, allow_local_export, \
+         (id, tenant_id, name, description, skill_md_content, skill_md, skill_sidecar, \
+          skill_md_hash, version, status, disclosure_mode, enabled, distribution_enabled, \
           execution_count, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, 'deadbeef', '1.0.0', \
-                 'PUBLISHED'::skillstatus, 'BOTH'::skilldisclosuremode, \
+         VALUES ($1, $2, $3, $4, $5, $7, $8, 'deadbeef', '1.0.0', \
+                 'DRAFT'::skillstatus, 'BOTH'::skilldisclosuremode, \
                  true, $6, 0, now(), now())",
     )
     .bind(id)
@@ -1522,10 +2050,12 @@ pub async fn seed_agent_skill_export(
     .bind(name)
     .bind(description)
     .bind(md_content)
-    .bind(allow_local_export)
+    .bind(distribution_enabled)
+    .bind(skill_md)
+    .bind(seeded_skill_sidecar("1.0.0", "both", false))
     .execute(pool)
     .await
-    .expect("seed_agent_skill_export");
+    .expect("seed_agent_skill_export_draft");
 }
 
 /// Bind an agent_skill to a resource group (so `check_skill_group_access` passes).
@@ -1567,8 +2097,7 @@ pub async fn seed_banned_words_guardrail_surfaces(
               video_gen_input_enabled, video_gen_output_enabled,
               batch_input_enabled, batch_output_enabled,
               moderation_input_enabled,
-              mcp_input_enabled, mcp_output_enabled, mcp_registration_enabled,
-              skill_input_enabled, skill_output_enabled,
+              mcp_input_enabled, mcp_output_enabled, skill_input_enabled, skill_output_enabled,
               a2a_inbound_enabled, a2a_outbound_enabled,
               pii_detection_enabled, prompt_injection_enabled,
               jailbreak_detection_enabled, toxic_content_enabled,
@@ -1578,7 +2107,7 @@ pub async fn seed_banned_words_guardrail_surfaces(
            ) VALUES (
               $1, $2, $3, true, false, 100,
               $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-              $18, $19, false, $20, $21, $22, $23,
+              $18, $19, $20, $21, $22, $23,
               false, false, false, false,
               $24::json, 'substring', $25::jsonb,
               false, true,
@@ -1643,7 +2172,6 @@ pub async fn seed_llm_banned_words_guardrail(
               batch_input_enabled, batch_output_enabled,
               moderation_input_enabled,
               mcp_input_enabled, mcp_output_enabled,
-              mcp_registration_enabled,
               skill_input_enabled, skill_output_enabled,
               a2a_inbound_enabled, a2a_outbound_enabled,
               pii_detection_enabled, prompt_injection_enabled,
@@ -1662,7 +2190,6 @@ pub async fn seed_llm_banned_words_guardrail(
               false, false,
               false,
               false, false,
-              false,
               false, false,
               false, false,
               false, false,
@@ -1705,7 +2232,6 @@ pub async fn seed_llm_pii_guardrail(
               batch_input_enabled, batch_output_enabled,
               moderation_input_enabled,
               mcp_input_enabled, mcp_output_enabled,
-              mcp_registration_enabled,
               skill_input_enabled, skill_output_enabled,
               a2a_inbound_enabled, a2a_outbound_enabled,
               pii_detection_enabled, pii_action, pii_provider,
@@ -1723,7 +2249,6 @@ pub async fn seed_llm_pii_guardrail(
               false, false,
               false,
               false, false,
-              false,
               false, false,
               false, false,
               true, $6, 'built_in',
@@ -1788,6 +2313,19 @@ pub async fn assert_single_audit_row(pool: &PgPool, tenant_id: &str) {
     );
 }
 
+/// The row a model's `api_key` is sealed for.
+pub fn model_key_row<'a>(
+    model_id: &'a str,
+    tenant: &'a str,
+) -> brutor_gateway_core::services::encryption::Row<'a> {
+    brutor_gateway_core::services::encryption::Row::new(
+        "llm_model",
+        "api_key",
+        model_id,
+        Some(tenant),
+    )
+}
+
 /// Encrypt + store an `api_key` on a model. Providers that REQUIRE a key
 /// (e.g. Gemini's `resolve_gemini_endpoint`) 500 without one. Encrypts with
 /// the same master key `AppConfig::for_test` uses, so `decrypt_model_api_key`
@@ -1795,7 +2333,14 @@ pub async fn assert_single_audit_row(pool: &PgPool, tenant_id: &str) {
 pub async fn set_model_api_key(pool: &PgPool, model_id: &str, plaintext: &str) {
     use brutor_gateway_core::services::encryption::EncryptionService;
     let enc = EncryptionService::new("test-encryption-key-32-chars-ok!");
-    let ciphertext = enc.encrypt(plaintext).expect("encrypt api_key");
+    let tenant: String = sqlx::query_scalar("SELECT tenant_id FROM llm_model WHERE id = $1")
+        .bind(model_id)
+        .fetch_one(pool)
+        .await
+        .expect("the model's tenant");
+    let ciphertext = enc
+        .encrypt_row(model_key_row(model_id, &tenant), plaintext)
+        .expect("encrypt api_key");
     sqlx::query("UPDATE llm_model SET api_key = $1 WHERE id = $2")
         .bind(ciphertext)
         .bind(model_id)
@@ -1841,10 +2386,29 @@ pub async fn bind_llm_model_to_rg_hidden(pool: &PgPool, model_id: &str, rg_id: &
 pub fn connectable_config(pool: &PgPool) -> AppConfig {
     use sqlx::ConnectOptions;
     let mut config = AppConfig::for_test(pool.connect_options().to_url_lossy().to_string());
-    config.redis_url = Some(
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string()),
-    );
+    config.redis_url = Some(test_redis_url());
+    // A spill directory of its own: under fail_closed (the default) the
+    // gateway does not start without one.
+    config.audit_wal_dir =
+        Some(std::env::temp_dir().join(format!("brutor-test-spill-{}", ulid::Ulid::new())));
     config
+}
+
+/// The writer of a hot-path measurement: with a spill and intent log under
+/// `BRUTOR_BENCH_AUDIT_WAL` when that is set (a directory of this run's own
+/// is made inside it), unchanged otherwise.
+pub fn bench_audit_wal(
+    writer: brutor_gateway_core::services::background_writer::BackgroundWriter,
+) -> brutor_gateway_core::services::background_writer::BackgroundWriter {
+    let Ok(root) = std::env::var("BRUTOR_BENCH_AUDIT_WAL") else {
+        return writer;
+    };
+    let wal = brutor_gateway_core::services::audit_wal::AuditWal::open(
+        std::path::Path::new(&root),
+        u64::MAX,
+    )
+    .expect("the bench spill directory");
+    writer.with_wal(Some(std::sync::Arc::new(wal)))
 }
 
 /// An instance lease of a test's own: a key no other test
@@ -1859,19 +2423,17 @@ pub fn test_lease() -> brutor_gateway_core::services::instance_lease::LeaseSetti
     }
 }
 
-/// `Utc::now()` at Postgres precision (microseconds). Every integration test
-/// takes the current time from here, never from `Utc::now()` directly.
+/// `UtcDateTime::now()` at Postgres precision (microseconds). Every integration test
+/// takes the current time from here, never from `UtcDateTime::now()` directly.
 ///
 /// Linux clocks carry nanoseconds; Postgres keeps microseconds. A time a test
 /// writes and then compares with what it reads back differs in the last three
 /// digits on a Linux CI runner and matches on macOS (whose clock is already
 /// microsecond), so suites pass locally and fail in CI.
 /// `integration_tests_take_time_from_db_now` guards it.
-pub fn db_now() -> chrono::DateTime<chrono::Utc> {
-    use chrono::Timelike;
-    let now = chrono::Utc::now();
-    now.with_nanosecond(now.nanosecond() / 1_000 * 1_000)
-        .unwrap_or(now)
+pub fn db_now() -> UtcDateTime {
+    let now = UtcDateTime::now();
+    now - brutor_time::SignedDuration::from_nanos(i64::from(now.subsec_nanos() % 1_000))
 }
 
 #[test]
@@ -1885,12 +2447,243 @@ fn integration_tests_take_time_from_db_now() {
             continue;
         }
         let source = std::fs::read_to_string(&path).expect("read");
-        if source.contains("Utc::now()") {
+        if source.contains("UtcDateTime::now()") {
             offenders.push(name.to_string());
         }
     }
     assert!(
         offenders.is_empty(),
-        "use crate::common::db_now() (Postgres precision), not Utc::now(): {offenders:?}"
+        "use crate::common::db_now() (Postgres precision), not UtcDateTime::now(): {offenders:?}"
     );
+}
+
+/// A step through the run controls as the action gate takes it: the
+/// read-only check, then (at dispatch) the one admission.
+pub async fn check_and_admit(
+    state: &SharedState,
+    step: brutor_gateway_core::services::run_controls::Step<'_>,
+) -> Result<
+    brutor_gateway_core::services::run_controls::StepAdmitted,
+    Box<brutor_gateway_core::services::run_controls::RunRefusal>,
+> {
+    use brutor_gateway_core::services::run_controls;
+    let checked = run_controls::check(state, step).await.map_err(Box::new)?;
+    match run_controls::admit_step(state, &checked, &step, None)
+        .await
+        .map_err(Box::new)?
+    {
+        run_controls::StepAdmission::Admitted(step) => Ok(step.admitted),
+        // No judgement was asked for: no history dimension to refuse.
+        run_controls::StepAdmission::Rejudge | run_controls::StepAdmission::PolicyRefused(_) => {
+            unreachable!("an admission without a judgement has no history to refuse")
+        }
+    }
+}
+
+/// The process's skill runner: it runs every skill successfully. One for
+/// the whole test process, started once, and named in the environment once
+/// (`BRUTOR_SKILL_RUNNER_URL`), so tests sharing a process (`cargo test`)
+/// all see the same value and cannot collide.
+pub async fn ok_skill_runner() -> &'static wiremock::MockServer {
+    static RUNNER: tokio::sync::OnceCell<wiremock::MockServer> = tokio::sync::OnceCell::const_new();
+    RUNNER
+        .get_or_init(|| async {
+            use wiremock::matchers::{method, path};
+            let runner = wiremock::MockServer::start().await;
+            wiremock::Mock::given(method("POST"))
+                .and(path("/v1/runner/execute"))
+                // The runner's answer echoes the content hash it verified,
+                // as the real runner does (`runner_answer`).
+                .respond_with(runner_answer(serde_json::json!({
+                    "success": true,
+                    "output": "the skill ran",
+                    "error": null,
+                    "script_results": {},
+                    "loaded_assets": {},
+                    "loaded_resources": {},
+                    "unresolved_refs": [],
+                    "duration_ms": 1.0
+                })))
+                .mount(&runner)
+                .await;
+            // Set once per process, before any state of a test reads it.
+            unsafe {
+                std::env::set_var("BRUTOR_SKILL_RUNNER_URL", runner.uri());
+                std::env::set_var("BRUTOR_SKILL_RUNNER_JWT_SECRET", "ok-skill-runner-secret");
+            }
+            brutor_gateway_core::env_vars::reload_for_tests();
+            runner
+        })
+        .await
+}
+
+/// Bind the capability `capability_id` of a card to a published skill of
+/// `tenant_id` bound to `rg_id`: what the legacy inbound route runs (it runs
+/// a skill, and refuses a capability no handler runs).
+pub async fn bind_capability_to_skill(
+    pool: &PgPool,
+    tenant_id: &str,
+    rg_id: &str,
+    capability_id: &str,
+) {
+    let skill_id = format!("skill-{capability_id}");
+    let name = format!("answer-{capability_id}");
+    seed_agent_skill(
+        pool,
+        &skill_id,
+        tenant_id,
+        &name,
+        "# Answer\nAnswer.",
+        "Answers",
+    )
+    .await;
+    bind_skill_to_rg(pool, &skill_id, rg_id).await;
+    sqlx::query(
+        "UPDATE agent_card_capabilities SET handler_type = 'skill', handler_ref = $2 WHERE id = $1",
+    )
+    .bind(capability_id)
+    .bind(&name)
+    .execute(pool)
+    .await
+    .expect("bind_capability_to_skill");
+}
+
+/// The legacy inbound route answers a skill it ran with `202` and the
+/// skill's result; a held call is `202` too, with the approval envelope.
+/// Whether `(status, body)` is a call the route served.
+pub fn legacy_inbound_served(status: axum::http::StatusCode, body: &serde_json::Value) -> bool {
+    status == axum::http::StatusCode::ACCEPTED
+        && body.get("approval_request_id").is_none()
+        && body["handler"] == "skill"
+        && body["execution_status"] == "COMPLETED"
+}
+
+/// A stand-in skill runner's answer: `body` with the content hash the runner
+/// verified, which the real runner returns and the gateway checks against the
+/// hash it signed into the call's token (`sha`). It echoes that claim, as a
+/// runner that verified the content does, and adds an empty egress report
+/// when `body` has none.
+pub fn runner_answer(body: serde_json::Value) -> RunnerAnswer {
+    RunnerAnswer(body)
+}
+
+pub struct RunnerAnswer(serde_json::Value);
+
+impl wiremock::Respond for RunnerAnswer {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use base64::Engine as _;
+        let sha = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|token| token.split('.').nth(1))
+            .and_then(|claims| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(claims)
+                    .ok()
+            })
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|claims| claims["sha"].as_str().map(str::to_string))
+            .expect("the runner call carries a token with the content hash (sha)");
+        let mut body = self.0.clone();
+        body["content_hash"] = serde_json::Value::String(sha);
+        if body.get("egress").is_none() {
+            body["egress"] = serde_json::json!({"allowed": [], "denied": []});
+        }
+        wiremock::ResponseTemplate::new(200).set_body_json(body)
+    }
+}
+
+/// A TCP proxy in front of the test Redis that can be cut: every connection
+/// through it is dropped, and new ones are refused, while it is cut.
+pub struct RedisProxy {
+    pub url: String,
+    pub cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub cutting: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl RedisProxy {
+    pub async fn start() -> Self {
+        // `redis://host:port[/db]`: the proxy keeps the database.
+        let target = test_redis_url();
+        let rest = target.strip_prefix("redis://").expect("a redis:// URL");
+        let (upstream, path) = match rest.find('/') {
+            Some(i) => (rest[..i].to_owned(), rest[i..].to_owned()),
+            None => (rest.to_owned(), String::new()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cut = Arc::new(AtomicBool::new(false));
+        let cutting = Arc::new(tokio::sync::Notify::new());
+        let (c, n) = (cut.clone(), cutting.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
+                if c.load(Ordering::SeqCst) {
+                    drop(inbound);
+                    continue;
+                }
+                let (c, n, upstream) = (c.clone(), n.clone(), upstream.clone());
+                tokio::spawn(async move {
+                    let Ok(mut out) = tokio::net::TcpStream::connect(&upstream).await else {
+                        return;
+                    };
+                    let cut_now = n.notified();
+                    tokio::pin!(cut_now);
+                    if c.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => {}
+                        _ = &mut cut_now => {}
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("redis://{addr}{path}"),
+            cut,
+            cutting,
+        }
+    }
+
+    pub fn set_cut(&self, on: bool) {
+        self.cut.store(on, std::sync::atomic::Ordering::SeqCst);
+        if on {
+            self.cutting.notify_waiters();
+        }
+    }
+}
+
+/// Admission's distribution clearance for the published version `skill_id`,
+/// as the control plane stores it (`app/services/agent_skill_distribution.py`):
+/// admitted, for its content hash, under the default policy (version 0),
+/// with no time bound.
+pub async fn clear_skill_for_distribution(pool: &PgPool, skill_id: &str) {
+    let done = sqlx::query(
+        "INSERT INTO agent_skill_distribution_clearances \
+         (skill_id, tenant_id, content_hash, admitted, policy_version, scanner_versions) \
+         SELECT id, tenant_id, content_hash, true, 0, '{}' FROM agent_skills \
+         WHERE id = $1 AND content_hash IS NOT NULL",
+    )
+    .bind(skill_id)
+    .execute(pool)
+    .await
+    .expect("clear_skill_for_distribution");
+    assert_eq!(done.rows_affected(), 1, "{skill_id} has a content hash");
+}
+
+/// Switch the tenant's MCP Skills extension (Beta) on or off.
+pub async fn set_skills_mcp_extension(pool: &PgPool, tenant_id: &str, on: bool) {
+    sqlx::query("UPDATE tenants SET skills_mcp_extension = $2 WHERE id = $1")
+        .bind(tenant_id)
+        .bind(on)
+        .execute(pool)
+        .await
+        .expect("set_skills_mcp_extension");
 }

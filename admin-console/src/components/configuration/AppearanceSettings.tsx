@@ -5,7 +5,7 @@
 
 import React from 'react';
 
-import { ThemeSelector } from '../../ui-style/react/index';
+import { ThemeSelector } from '@brutor/ui-style';
 
 /**
  * Appearance settings. The picker itself is the shared `ThemeSelector`, so

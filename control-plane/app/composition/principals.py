@@ -17,7 +17,9 @@ class, how its token is verified, which tenant a request of its acts on,
 where its session is, whether it is platform-wide, and the Enterprise Edition
 feature it belongs to (or none, for the Community Edition).
 
-`PRINCIPALS` starts with the one this package defines: `tenant`. The
+`PRINCIPALS` starts with the three this package defines: `tenant`,
+`service_account` (automation, with tokens instead of sessions), and
+`integration` (a partner posting findings; it authenticates only there). The
 Enterprise Edition's extension registers `system` (feature `multi_tenant`,
 `Extension.principals`); `tests/test_principal_registry.py` holds what a
 composition without it answers.
@@ -46,10 +48,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.composition.features import ENTERPRISE_FEATURES
-from app.core.admin_user import tenant_principal
+from app.core.admin_user import service_account_principal, tenant_principal
+from app.services.integrations import principal as integration_principal
 
 # Credential classes: what kind of credential stands behind a
-# principal. Every principal today is a person with a session.
+# principal: a person with a session, or automation with a token.
 HUMAN_SESSION = "human_session"
 AUTOMATION = "automation"
 RUNTIME = "runtime"
@@ -70,6 +73,7 @@ OPTIONAL_PARTS = (
     "complete_sign_in",
     "active_sessions",
     "audit_log_model",
+    "verify_bearer",
 )
 
 
@@ -117,6 +121,12 @@ class PrincipalSpec:
     `audit_log_model()`: the model class of my own audit trail, for a
     principal whose trail is not a tenant's (the system administrator's):
     the audit export reads it for a caller that names no tenant.
+
+    `bearer_prefix` and `verify_bearer(db, token, ip_address)`: for a
+    principal whose credential is an opaque token rather than a session JWT
+    (the service account's `bsa_...`): a bearer token that starts with the
+    prefix is verified by this principal alone and never decoded as a JWT.
+    `verify_bearer` returns `(admin, session)` or None.
     """
 
     name: str
@@ -132,6 +142,8 @@ class PrincipalSpec:
     complete_sign_in: Optional[Callable[..., Dict[str, Any]]] = None
     active_sessions: Optional[Callable[[Any, Any], List[Any]]] = None
     audit_log_model: Optional[Callable[[], Any]] = None
+    bearer_prefix: Optional[str] = None
+    verify_bearer: Optional[Callable[..., Any]] = None
 
 
 class PrincipalRegistry:
@@ -167,6 +179,14 @@ class PrincipalRegistry:
             for part in OPTIONAL_PARTS:
                 if getattr(spec, part) is not None and not callable(getattr(spec, part)):
                     raise ValueError(f"principal {spec.name}: {part} is not callable")
+            if (spec.bearer_prefix is None) != (spec.verify_bearer is None):
+                raise ValueError(f"principal {spec.name}: a bearer prefix and its verifier come together")
+            if spec.bearer_prefix is not None and any(
+                other.bearer_prefix and (other.bearer_prefix.startswith(spec.bearer_prefix)
+                                         or spec.bearer_prefix.startswith(other.bearer_prefix))
+                for other in list(self._specs.values()) + [s for s in specs if s is not spec]
+            ):
+                raise ValueError(f"principal {spec.name}: its bearer prefix overlaps another principal's")
             seen.add(spec.name)
         for spec in specs:
             self._specs[spec.name] = spec
@@ -188,6 +208,16 @@ class PrincipalRegistry:
         if not isinstance(name, str):
             return None
         return self._specs.get(name)
+
+    def for_bearer(self, token: Any) -> Optional[PrincipalSpec]:
+        """The principal whose opaque tokens start like `token`, or None (a
+        session JWT, or nothing anyone issued)."""
+        if not isinstance(token, str):
+            return None
+        for spec in self._specs.values():
+            if spec.bearer_prefix and token.startswith(spec.bearer_prefix):
+                return spec
+        return None
 
     def owner_of(self, admin: Any) -> Optional[PrincipalSpec]:
         """The registered principal whose administrator `admin` is, or None.
@@ -251,7 +281,36 @@ TENANT_ADMIN = PrincipalSpec(
     active_sessions=tenant_principal.active_sessions,
 )
 
-BUILTIN_PRINCIPALS: Tuple[PrincipalSpec, ...] = (TENANT_ADMIN,)
+SERVICE_ACCOUNT = PrincipalSpec(
+    name=service_account_principal.NAME,
+    credential_class=AUTOMATION,
+    verify=service_account_principal.verify,
+    resolve_tenant=service_account_principal.resolve_tenant,
+    find_session=service_account_principal.find_session,
+    owns=service_account_principal.owns,
+    audit_entry=service_account_principal.audit_entry,
+    bearer_prefix="bsa_",
+    verify_bearer=service_account_principal.verify_bearer,
+)
+
+# A partner posting findings with an integration credential. It acts on the
+# tenant of its credential and authenticates only at the findings ingest
+# (`app/services/integrations/principal.py`): no session JWT stands for it,
+# and an admin route refuses its secrets (the `brutor_int_` prefix is held
+# here so that no other principal can claim it).
+INTEGRATION = PrincipalSpec(
+    name=integration_principal.NAME,
+    credential_class=AUTOMATION,
+    verify=integration_principal.verify,
+    resolve_tenant=integration_principal.resolve_tenant,
+    find_session=integration_principal.find_session,
+    owns=integration_principal.owns,
+    audit_entry=integration_principal.audit_entry,
+    bearer_prefix=integration_principal.SECRET_PREFIX,
+    verify_bearer=integration_principal.verify_bearer,
+)
+
+BUILTIN_PRINCIPALS: Tuple[PrincipalSpec, ...] = (TENANT_ADMIN, SERVICE_ACCOUNT, INTEGRATION)
 
 # The registry the application reads. Extensions add to it before the
 # application serves.

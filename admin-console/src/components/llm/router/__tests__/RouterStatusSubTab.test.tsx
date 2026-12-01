@@ -281,7 +281,7 @@ describe('RouterStatusSubTab', () => {
             expect(client.getRouterTestHistory).not.toHaveBeenCalled();
 
             fireEvent.click(screen.getByText('Pool One'));
-            expect(client.getRouterTestHistory).toHaveBeenCalledWith({ routing_group_id: 'g1', limit: 10 });
+            expect(client.getRouterTestHistory).toHaveBeenCalledWith({ routing_group_id: 'g1', limit: 50 });
             expect(screen.getByText('Loading…')).toBeTruthy();
 
             resolve({

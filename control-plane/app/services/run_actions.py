@@ -53,6 +53,14 @@ the lines use. The primary target is the skill for a skill run (the Agent
 Skills server is gateway plumbing), else the model / MCP server / agent
 card; knowledge bases a model call retrieved from are listed beside it.
 
+## The opening of a run
+
+A run opened before its first step (`POST /v1/runs`, or an extension that
+opened it) starts with its opening row (`proxy_type = 'run'`). It is in the
+timeline, first, with who opened it (`opened_by`: `api` for the run API, else
+the extension's name), and it is not an action: it has no number, no target
+and no turn, and it does not count against `ACTION_CAP`.
+
 ## Which system took it
 
 THE own-rows rule (`ai_system_conformance.own_rows`): an action belongs to
@@ -81,10 +89,12 @@ from app.services.ai_system_connection_status import (
     error_expr,
     held_expr,
 )
+from app.constants.proxy import NOT_A_CALL_PROXY_TYPES
 from app.services.trajectory_search import OPENS_TURN_SQL
 
-#: The most actions one run detail carries. `action_count` on the run is
-#: authoritative for totals; the console says when the list is capped.
+#: The most actions one run detail carries; the detail says how many the run
+#: has (`run_action_total`, answered as `actions_total`) and the console says
+#: when the timeline is the first ACTION_CAP of more.
 ACTION_CAP = 500
 
 OUTCOME_ANSWERED = "answered"
@@ -222,8 +232,79 @@ def _catalog_script(named: Optional[str], registered: Set[str]) -> Optional[str]
     return None
 
 
-def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str, Any]]:
-    """The run's actions, in the gateway's order, as `RunAction` dicts."""
+def _exact(value) -> Optional[str]:
+    """An exact decimal as its shortest text, never a float."""
+    if value is None:
+        return None
+    from decimal import Decimal
+
+    return format(Decimal(value).normalize(), "f")
+
+
+#: The proxy type and subtype of the call a caller delegated through: the
+#: only row a delegate's reported basis is stored on.
+A2A_PROXY_TYPE = "a2a"
+A2A_OUTBOUND_SUBTYPE = "outbound"
+
+
+def is_outbound_a2a(proxy_type: Optional[str], proxy_subtype: Optional[str]) -> bool:
+    return proxy_type == A2A_PROXY_TYPE and proxy_subtype == A2A_OUTBOUND_SUBTYPE
+
+
+def _opening(r: Any) -> Dict[str, Any]:
+    """The opening row of a run, as the timeline shows it: who opened it,
+    when, and whether the opening was refused. No number, no target."""
+    return {
+        "id": r.id,
+        "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+        "proxy_type": r.proxy_type,
+        "proxy_subtype": r.proxy_subtype,
+        "opened_by": opened_by(r.source),
+        "status_code": r.http_status_code,
+        "success": r.success,
+        "trace_continuity": r.trace_continuity,
+        "delegation_depth": r.delegation_depth,
+        "error_message": (r.error_message or None) and r.error_message[:200],
+        "correlation_id": r.correlation_id,
+        "current_task_id": r.current_task_id,
+        "number": None,
+        "entered_by": None,
+        "nesting": 0,
+        "outcome": OUTCOME_ANSWERED if r.success else OUTCOME_BLOCKED,
+        "kb_ids": [],
+        "own": True,
+    }
+
+
+def opened_by(source: Optional[str]) -> str:
+    """Who opened a run, from its opening row's `source`: the gateway's own
+    run API (`api`), else the extension that opened it (its source)."""
+    from app.database.models.ai_system_run import RUN_SOURCE_GATEWAY
+
+    return "api" if (source or RUN_SOURCE_GATEWAY) == RUN_SOURCE_GATEWAY else source
+
+
+def run_action_total(db: Session, tenant_id: str, run: Any) -> int:
+    """How many actions the run's timeline has uncapped: one per row of the
+    run, its governed calls and its opening rows alike (`project_run_actions`
+    reads the same rows, the calls up to ACTION_CAP)."""
+    from app.database.models.proxy_log import ProxyLog
+
+    return int(
+        db.query(func.count(ProxyLog.id))
+        .filter(ProxyLog.tenant_id == tenant_id, ProxyLog.root_task_id == run.root_task_id)
+        .scalar()
+        or 0
+    )
+
+
+def project_run_actions(db: Session, tenant_id: str, run: Any, *, may_read_bodies: bool = False
+                        ) -> List[Dict[str, Any]]:
+    """The run's actions, in the gateway's order, as `RunAction` dicts.
+
+    An outbound A2A action carries the delegate's reported outcome and its
+    basis (sealed form; the clear record ids only for a reader who may see
+    stored bodies, `may_read_bodies`)."""
     from app.database.models.agent_card import AgentCard
     from app.database.models.agent_skill import AgentSkill
     from app.database.models.agent_skill_script import AgentSkillScript
@@ -233,6 +314,7 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
     from app.database.models.proxy_log import ProxyLog
     from app.database.models.resource_group import ResourceGroup
     from app.services.ai_system_composition import nearest_ai_system_map
+    from app.services.outcome_basis_read import delegate_report_view
 
     blocked = blocked_expr()
     order = (ProxyLog.timestamp.asc(), ProxyLog.id.asc())
@@ -248,6 +330,13 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
             ProxyLog.success,
             ProxyLog.duration_ms,
             ProxyLog.llm_estimated_cost_usd,
+            ProxyLog.tool_cost_usd,
+            ProxyLog.tool_unpriced,
+            ProxyLog.tool_charge_waived,
+            ProxyLog.priced_kind,
+            ProxyLog.tool_list_currency,
+            ProxyLog.tool_list_price,
+            ProxyLog.tool_fx_rate,
             ProxyLog.llm_total_tokens,
             ProxyLog.trace_continuity,
             ProxyLog.delegation_depth,
@@ -265,6 +354,12 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
             ProxyLog.current_task_id,
             ProxyLog.parent_task_id,
             ProxyLog.a2a_task_state,
+            ProxyLog.outcome_id,
+            ProxyLog.outcome_basis,
+            ProxyLog.outcome_basis_clear,
+            ProxyLog.outcome_basis_conformance,
+            ProxyLog.erased_at,
+            ProxyLog.source,
             case((held_expr(), True), else_=False).label("is_held"),
             case((blocked, True), else_=False).label("is_blocked"),
             case((error_expr(blocked), True), else_=False).label("is_error"),
@@ -272,12 +367,23 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
             # before the cap applies).
             func.sum(literal_column(OPENS_TURN_SQL)).over(order_by=order).label("inferred_turn"),
         )
-        .filter(ProxyLog.tenant_id == tenant_id, ProxyLog.root_task_id == run.root_task_id)
+        .filter(ProxyLog.tenant_id == tenant_id, ProxyLog.root_task_id == run.root_task_id,
+                ProxyLog.proxy_type.notin_(NOT_A_CALL_PROXY_TYPES))
         .order_by(*order)
         .limit(ACTION_CAP)
         .all()
     )
-    if not rows:
+    openings = (
+        db.query(ProxyLog.id, ProxyLog.timestamp, ProxyLog.proxy_type, ProxyLog.proxy_subtype,
+                 ProxyLog.http_status_code, ProxyLog.success, ProxyLog.trace_continuity,
+                 ProxyLog.delegation_depth, ProxyLog.error_message, ProxyLog.correlation_id,
+                 ProxyLog.current_task_id, ProxyLog.source)
+        .filter(ProxyLog.tenant_id == tenant_id, ProxyLog.root_task_id == run.root_task_id,
+                ProxyLog.proxy_type.in_(NOT_A_CALL_PROXY_TYPES))
+        .order_by(*order)
+        .all()
+    )
+    if not rows and not openings:
         return []
 
     system_of = nearest_ai_system_map(db, tenant_id)
@@ -302,6 +408,14 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
             "success": r.success,
             "duration_ms": r.duration_ms,
             "cost_usd": r.llm_estimated_cost_usd,
+            "tool_cost_usd": float(r.tool_cost_usd) if r.tool_cost_usd is not None else None,
+            "tool_unpriced": r.tool_unpriced,
+            "tool_charge_waived": r.tool_charge_waived,
+            "priced_kind": r.priced_kind,
+            # The declared price behind the charge, exactly.
+            "tool_list_currency": r.tool_list_currency,
+            "tool_list_price": _exact(r.tool_list_price),
+            "tool_fx_rate": _exact(r.tool_fx_rate),
             "total_tokens": r.llm_total_tokens,
             "trace_continuity": r.trace_continuity,
             "delegation_depth": r.delegation_depth,
@@ -328,6 +442,12 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
             "current_task_id": r.current_task_id,
             "parent_task_id": r.parent_task_id,
             "a2a_task_state": r.a2a_task_state,
+            # The delegate's report, on the call that delegated (null elsewhere).
+            **(delegate_report_view(
+                outcome_id=r.outcome_id, sealed=r.outcome_basis, clear=r.outcome_basis_clear,
+                conformance=r.outcome_basis_conformance, row_erased=r.erased_at is not None,
+                may_read_bodies=may_read_bodies,
+            ) if is_outbound_a2a(r.proxy_type, r.proxy_subtype) else {}),
         })
 
     number_actions(out)
@@ -424,7 +544,8 @@ def project_run_actions(db: Session, tenant_id: str, run: Any) -> List[Dict[str,
         # Task ids are the nesting's input, not something the console shows.
         a.pop("current_task_id", None)
         a.pop("parent_task_id", None)
-    return out
+    # The opening first: it is the run's start, not one of its actions.
+    return [_opening(o) for o in openings] + out
 
 
 __all__ = [
@@ -439,5 +560,6 @@ __all__ = [
     "number_actions",
     "primary_target",
     "project_run_actions",
+    "run_action_total",
     "sub_number",
 ]

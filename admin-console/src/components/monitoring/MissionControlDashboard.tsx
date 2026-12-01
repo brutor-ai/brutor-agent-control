@@ -66,6 +66,7 @@ import type {
 import type { SystemAlert, UsageAlertInfo } from '../../lib/groupTypes';
 import MissionControlAlertsDrawer from './MissionControlAlertsDrawer';
 import WorkloadGuidePage from './WorkloadGuidePage';
+import { Pagination } from '../ui/Pagination';
 import HowBrutorLearnsPage from './HowBrutorLearnsPage';
 import { useTimespanPreference } from '../../hooks/useTimespanPreference';
 import { asyncHandler } from '../../lib/asyncSafe';
@@ -148,6 +149,9 @@ const Sparkline: React.FC<{
         </svg>
     );
 };
+
+/** Cards per page of the Mission Control grid (the route answers at most 200). */
+export const CARDS_PAGE_SIZE = 60;
 
 /** Which optional metrics the operator shows on cards. Persisted —
  *  a dashboard you tuned once should stay tuned. */
@@ -676,6 +680,13 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
         };
     }, [searchInput]);
 
+    // The cards are a server-paged list: one page of CARDS_PAGE_SIZE at a
+    // time with the shared pager. A change of level, window, search, type or
+    // sort starts again at the first page (the offset belongs to its filters).
+    const filterKey = JSON.stringify([query ? null : parentId, cardWindow, query, typeFilter, sort]);
+    const [cardPage, setCardPage] = useState<{ key: string; offset: number }>({ key: filterKey, offset: 0 });
+    const cardOffset = cardPage.key === filterKey ? cardPage.offset : 0;
+
     const load = useCallback(async () => {
         try {
             setLoading(true);
@@ -686,6 +697,8 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
                 q: query || undefined,
                 group_type: typeFilter || undefined,
                 sort,
+                limit: CARDS_PAGE_SIZE,
+                offset: cardOffset,
             });
             setData(response);
         } catch (err: unknown) {
@@ -695,7 +708,7 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
         } finally {
             setLoading(false);
         }
-    }, [fetchMissionControlCards, parentId, cardWindow, query, typeFilter, sort]);
+    }, [fetchMissionControlCards, parentId, cardWindow, query, typeFilter, sort, cardOffset]);
 
     useEffect(() => {
         void load();
@@ -734,9 +747,11 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
     const loadAlerts = useCallback(async () => {
         const [sys, usage, drift, inbox] = await Promise.allSettled([
             // Active AND acknowledged — acknowledged rows show ownership.
-            fetchSystemAlerts({ limit: 100 }),
+            // Every alert of each feed (the clients read every page): the bell
+            // counts them all and the drawer lists them all.
+            fetchSystemAlerts(),
             fetchAllUsageAlerts({ status: 'active' }),
-            fetchTenantDriftFeed({ status: 'active', limit: 50 }),
+            fetchTenantDriftFeed({ status: 'active' }),
             fetchAssuranceInboxCounts(),
         ]);
         if (sys.status === 'fulfilled') {
@@ -1156,10 +1171,15 @@ export const MissionControlDashboard: React.FC<MissionControlDashboardProps> = (
                 </div>
             )}
 
-            {data && data.total > cards.length && (
-                <p className="text-xs text-muted">
-                    Showing {cards.length} of {data.total} groups — refine with search or filters.
-                </p>
+            {data && data.total > CARDS_PAGE_SIZE && (
+                <Pagination
+                    offset={cardOffset}
+                    pageSize={CARDS_PAGE_SIZE}
+                    total={data.total}
+                    onChange={(offset) => setCardPage({ key: filterKey, offset })}
+                    testIdPrefix="mc-cards"
+                    noun="groups"
+                />
             )}
 
             {/* Alerts slide-over — THE alerts surface; there is no Alerts tab */}

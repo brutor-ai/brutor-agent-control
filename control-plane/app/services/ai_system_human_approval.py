@@ -10,13 +10,13 @@ had not fired yet looked fully autonomous. This derives the declared gates
 from the closure, the same contract text an approver signed; the Oversight
 signal (`ai_system_oversight`) scores whether the holds that DID happen worked.
 
-A gate here is something the core actually holds a call for. Three look like
-gates and are not, and must never be drawn as a person in the loop:
+A gate here is something the core actually holds a call for. An
+`approval_required` grant on `llm_call` is one: a model call it matches is held
+through approvals like any action, so it is drawn on the LLM lane. Two things
+look like gates and are not, and must never be drawn as a person in the loop:
 
-  * an `llm_call` grant with effect `approval_required`: approval is for
-    actions, and the inference surface refuses the call instead;
-  * an argument policy band on `llm_output_tool_calls`: fails safe to a deny,
-    for the same reason;
+  * an argument policy band on `llm_output_tool_calls`: a model answer has no
+    approval affordance, so the band fails safe to a deny;
   * a grant past its `expires_at`: the closure lists it as a contract term,
     but it is no longer in force.
 
@@ -35,18 +35,25 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
+from app.services import mcp_targets
+
 SCOPE_ALWAYS = "always"
 SCOPE_CONDITIONAL = "conditional"
 
+LANE_LLM = "llm"
 LANE_MCP = "mcp"
 LANE_A2A = "a2a"
 LANE_SKILLS = "skills"
 
 SEVERITY_APPROVAL = "approval_required"
 
-#: Grant action type → lane. `llm_call` is absent on purpose (see the module
-#: docstring).
-_GRANT_LANES = {"mcp_tool": LANE_MCP, "a2a_call": LANE_A2A, "skill_exec": LANE_SKILLS}
+#: Grant action type → lane.
+_GRANT_LANES = {
+    "llm_call": LANE_LLM,
+    "mcp_tool": LANE_MCP,
+    "a2a_call": LANE_A2A,
+    "skill_exec": LANE_SKILLS,
+}
 #: Argument policy surface → lane. `llm_output_tool_calls` absent on purpose.
 _POLICY_LANES = {"mcp_input": LANE_MCP, "skill_input": LANE_SKILLS}
 
@@ -122,15 +129,23 @@ def declared_human_approval(
     from app.database.models.argument_policy import ArgumentPolicy
 
     now = now or datetime.now(timezone.utc)
+    models = resources.get("models") or []
     mcp = resources.get("mcp_servers") or []
     skills = resources.get("skills") or []
     tools = _server_tools(db, tenant_id, mcp)
     cards = sorted({d["agent_card_id"] for d in dependencies if d.get("agent_card_id")})
 
-    def mcp_matches(pattern: str) -> List[str]:
+    def mcp_matches(pattern: str, covers) -> List[str]:
+        # The server first: a target names the server whose tool it governs
+        # (`<server id>/<tool>`), so it is placed on that server's resource
+        # only, never on another server offering a tool of the same name.
+        # A tool part that covers any tool places it on the server whatever
+        # tools the server reports.
         return [
             r["id"] for r in mcp
-            if pattern == "*" or any(fnmatchcase(t, pattern) for t in tools.get(r["id"], []))
+            if r.get("mcp_server_id")
+            and (covers(pattern, r["mcp_server_id"], "")
+                 or any(covers(pattern, r["mcp_server_id"], t) for t in tools.get(r["id"], [])))
         ]
 
     def skill_matches(pattern: str) -> List[str]:
@@ -140,9 +155,21 @@ def declared_human_approval(
             or fnmatchcase(str(r.get("name") or ""), pattern)
         ]
 
-    def placed(lane: str, pattern: str) -> List[str]:
+    def model_matches(pattern: str) -> List[str]:
+        return [
+            r["id"] for r in models
+            if pattern == "*" or fnmatchcase(str(r["id"]), pattern)
+            or fnmatchcase(str(r.get("name") or ""), pattern)
+        ]
+
+    def placed(lane: str, pattern: str, source: str = "agent_grant") -> List[str]:
+        if lane == LANE_LLM:
+            return model_matches(pattern)
         if lane == LANE_MCP:
-            return mcp_matches(pattern)
+            return mcp_matches(
+                pattern,
+                mcp_targets.policy_covers if source == "argument_policy" else mcp_targets.grant_covers,
+            )
         if lane == LANE_SKILLS:
             return skill_matches(pattern)
         return [c for c in cards if pattern == "*" or fnmatchcase(c, pattern)]
@@ -153,6 +180,10 @@ def declared_human_approval(
         if lane is None or grant.get("effect") != SEVERITY_APPROVAL or not _in_force(grant, now):
             continue
         target = grant.get("target") or "*"
+        # A stored `mcp_tool` grant that names no server is no hold: the
+        # gateway reads it as a denial (`mcp_targets.unreadable_reading`).
+        if lane == LANE_MCP and mcp_targets.grant_target_problem(grant.get("action_type"), target):
+            continue
         who = grant.get("agent_name") or grant.get("agent_id")
         gates.append(_gate(
             "agent_grant", SCOPE_ALWAYS, lane, target, placed(lane, target),
@@ -182,9 +213,13 @@ def declared_human_approval(
             lane = _POLICY_LANES.get(policy.surface)
             if lane is None or not policy.enabled or not _has_approval_band(policy):
                 continue
+            # A stored `mcp_input` policy that names no server holds nothing:
+            # the gateway refuses every call of the tool with it.
+            if mcp_targets.policy_target_problem(policy.surface, policy.target):
+                continue
             gates.append(_gate(
                 "argument_policy", SCOPE_CONDITIONAL, lane, policy.target,
-                placed(lane, policy.target),
+                placed(lane, policy.target, "argument_policy"),
                 f"{policy.name}: needs approval when the arguments match",
             ))
 

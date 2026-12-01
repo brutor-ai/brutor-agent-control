@@ -1,0 +1,33 @@
+# The context of the Community image (docker build -f admin-console/Dockerfile .)
+# is the repository root. BuildKit reads this file for that Dockerfile.
+# Nothing is sent but the npm workspace root's manifests, the ui-style
+# package and this console; then what the image does not need of those is
+# left out again. The Enterprise image has its own list:
+# enterprise/Dockerfile.dockerignore.
+*
+!package.json
+!package-lock.json
+!ui-style/package.json
+!ui-style/src
+!admin-console
+**/node_modules
+**/.DS_Store
+**/*.log
+admin-console/.git
+admin-console/.github
+admin-console/*.md
+admin-console/docs
+admin-console/.env
+admin-console/.env.*
+admin-console/dist
+admin-console/coverage
+admin-console/.vscode
+admin-console/.idea
+admin-console/src/test
+admin-console/src/**/*.test.ts
+admin-console/src/**/*.test.tsx
+admin-console/src/**/*.spec.ts
+admin-console/src/**/*.spec.tsx
+admin-console/src/**/__tests__
+admin-console/enterprise
+admin-console/vitest.config.ts

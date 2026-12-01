@@ -6,7 +6,8 @@ API Key Database Model
 Manages API keys for accessing LLM and MCP proxy endpoints 
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, DateTime, Text, ForeignKey, Index, JSON, text
+from sqlalchemy import CheckConstraint, Column, String, Boolean, Integer, DateTime, Text, ForeignKey, Index, JSON, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
@@ -185,6 +186,40 @@ class APIKey(Base):
         comment="Last time this key was used"
     )
 
+    last_used_ip = Column(
+        String(45),
+        nullable=True,
+        comment="The client IP of the key's last authenticated call"
+    )
+
+    last_used_network = Column(
+        String(64),
+        nullable=True,
+        comment="The /24 (IPv4) or /48 (IPv6) network of the key's last authenticated call"
+    )
+
+    # Network binding: the key authenticates only from these networks.
+    allowed_cidrs = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment="The networks (1-20 CIDRs) the key may be used from; NULL = not network-bound"
+    )
+
+    # Rotation: the successor names its predecessor; the predecessor keeps
+    # working until the end of the overlap.
+    rotated_from_id = Column(
+        String(255),
+        ForeignKey("api_keys.id", ondelete="SET NULL", name="fk_api_keys_rotated_from_id"),
+        nullable=True,
+        comment="The key this one succeeded by rotation"
+    )
+
+    rotation_overlap_until = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Set on a rotated key: the end of the overlap with its successor"
+    )
+
     last_used_by_user_id = Column(
         Integer,
         nullable=True,
@@ -245,6 +280,23 @@ class APIKey(Base):
 
         # Usage tracking
         Index('ix_api_keys_last_used', 'last_used_at'),
+
+        # Network binding and rotation
+        CheckConstraint(
+            "allowed_cidrs IS NULL OR (jsonb_typeof(allowed_cidrs) = 'array' "
+            "AND jsonb_array_length(allowed_cidrs) BETWEEN 1 AND 20)",
+            name='ck_api_keys_allowed_cidrs',
+        ).ddl_if(dialect='postgresql'),
+        CheckConstraint(
+            "rotated_from_id IS NULL OR rotated_from_id <> id",
+            name='ck_api_keys_not_own_successor',
+        ),
+        Index(
+            'uq_api_keys_rotated_from',
+            'rotated_from_id',
+            unique=True,
+            postgresql_where=text("rotated_from_id IS NOT NULL"),
+        ),
         {
             'comment': 'API keys for LLM and MCP proxy access'
         }
@@ -261,18 +313,18 @@ class APIKey(Base):
         """Check if key is currently valid"""
         if not self.enabled or self.revoked:
             return False
-
-        if self.expires_at and self.expires_at < datetime.now(timezone.utc):
-            return False
-
-        return True
+        return not self.is_expired
 
     @property
     def is_expired(self) -> bool:
-        """Check if key has expired"""
+        """Check if key has expired. A naive `expires_at` (SQLite hands the
+        column back without its zone) is UTC, as stored."""
         if not self.expires_at:
             return False
-        return self.expires_at < datetime.now(timezone.utc)
+        expires_at = self.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at < datetime.now(timezone.utc)
 
     @property
     def is_global(self) -> bool:

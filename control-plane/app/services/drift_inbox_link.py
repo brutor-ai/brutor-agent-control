@@ -45,6 +45,7 @@ from app.database.models.ai_system_drift import (
     DRIFT_ACTIVE,
     DRIFT_AGENT,
     DRIFT_CONTRACT,
+    DRIFT_IDENTITY,
     AISystemDriftEvent,
 )
 from app.database.models.assurance_inbox import (
@@ -60,7 +61,7 @@ INBOX_CATEGORY_DRIFT = "drift"
 #: Drift classes whose emitter raises its own inbox item (with a finer
 #: fingerprint than the drift event's), so the closed loop must not raise one
 #: and a resolution has no item of its own to disposition.
-SELF_RAISED_DRIFT_CLASSES = frozenset({DRIFT_CONTRACT, DRIFT_AGENT})
+SELF_RAISED_DRIFT_CLASSES = frozenset({DRIFT_CONTRACT, DRIFT_AGENT, DRIFT_IDENTITY})
 
 #: What a human close says about the finding, in the Inbox's vocabulary.
 DISPOSITION_FOR_KIND = {

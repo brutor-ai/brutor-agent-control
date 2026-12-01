@@ -33,7 +33,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::call_chain::{CallChain, derive_tenant_key};
+use brutor_gateway_core::services::call_chain::CallChain;
 use brutor_gateway_core::services::limits;
 
 use super::run_actions::{actions_key, redis_conn, replica, shape, upstream, world};
@@ -51,8 +51,12 @@ enum Run {
     /// No run id: the gateway mints a root for the request.
     None,
     /// A delegation chain of the run `root`, signed with `key` (the tenant's
-    /// key verifies; any other does not).
-    Chain { root: ulid::Ulid, key: Vec<u8> },
+    /// key verifies; any other does not), issued for `principal`.
+    Chain {
+        root: ulid::Ulid,
+        key: brutor_gateway_core::services::encryption::keyring::DerivedKey,
+        principal: String,
+    },
 }
 
 fn asserted(run: &str) -> Run {
@@ -65,14 +69,21 @@ fn request(surface: Surface, key: &str, run: &Run) -> Request<Body> {
     h.remove("x-brutor-run-id");
     match run {
         Run::Asserted(id) => {
-            h.insert("x-brutor-run-id", id.parse().expect("run header"));
+            h.insert(
+                "x-brutor-run-id",
+                common::process_run(id).parse().expect("run header"),
+            );
         }
         Run::None => {}
-        Run::Chain { root, key } => {
+        Run::Chain {
+            root,
+            key,
+            principal,
+        } => {
             let chain = CallChain::root(*root)
                 .fork_child(ulid::Ulid::new())
                 .expect("child");
-            for (name, value) in chain.to_header_pairs(key) {
+            for (name, value) in common::chain_headers_for(&chain, key, principal) {
                 h.insert(name, value.parse().expect("chain header"));
             }
         }
@@ -102,7 +113,7 @@ fn refused_as_new(status: StatusCode, body: &Value) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS && body.to_string().contains(TERM)
 }
 
-/// The principal an API key's runs are counted for.
+/// The principal an API key's runs are counted for (`api_key:<id>`).
 async fn key_principal(pool: &PgPool, name: &str) -> String {
     let id: String =
         sqlx::query_scalar("SELECT id FROM api_keys WHERE tenant_id = $1 AND name = $2")
@@ -111,7 +122,7 @@ async fn key_principal(pool: &PgPool, name: &str) -> String {
             .fetch_one(pool)
             .await
             .expect("the key");
-    format!("key:{id}")
+    format!("api_key:{id}")
 }
 
 /// How many runs `principal` has started in the current window.
@@ -122,16 +133,6 @@ async fn runs_started(principal: &str, window_secs: u64) -> i64 {
         .query_async(&mut c)
         .await
         .expect("SCARD")
-}
-
-/// Every set of started runs of the tenant's principals named like `like`.
-async fn run_sets(like: &str) -> Vec<String> {
-    let mut c = redis_conn().await;
-    redis::cmd("KEYS")
-        .arg(format!("brutor:runs:{T}:{like}:*"))
-        .query_async(&mut c)
-        .await
-        .expect("KEYS")
 }
 
 /// The refusal rows of a new run: (root, error message).
@@ -173,9 +174,10 @@ async fn arm_the_sibling_rate_limit(pool: &PgPool, rg: &str, surface: Surface) -
         // The skill route has no rate limit of its own.
         _ => return false,
     };
-    sqlx::query(&format!(
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE resource_groups SET {column} = $2::json WHERE id = $1"
-    ))
+    )))
     .bind(rg)
     .bind(limit.to_string())
     .execute(pool)
@@ -205,7 +207,8 @@ async fn refuses_the_run_that_is_one_too_many(pool: PgPool, surface: Surface) {
             "{surface:?}: after run {run} ({status}: {body})"
         );
     }
-    assert!(refusal_rows(&pool, 0).await.is_empty());
+    let refused = refusal_rows(&pool, 0).await;
+    assert!(refused.is_empty(), "{refused:?}");
 
     // The third run is one too many.
     let sent_before = up.received_requests().await.map_or(0, |r| r.len());
@@ -220,7 +223,7 @@ async fn refuses_the_run_that_is_one_too_many(pool: PgPool, surface: Surface) {
         sent_before,
         "{surface:?}: a refused run reached the upstream"
     );
-    let root = rc::run_root_of(&state, &key, "c");
+    let root = rc::run_root_of(&state, &key, "c").await;
     let rows = refusal_rows(&pool, 1).await;
     assert_eq!(rows.len(), 1, "{surface:?}: {rows:?}");
     assert_eq!(
@@ -365,7 +368,8 @@ async fn a_step_on_a_verified_chain_starts_no_run(pool: PgPool) {
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(&pool, rg, json!({"max_new_runs_per_window": 1})).await;
     let principal = key_principal(&pool, "rcpar-key").await;
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), T);
+    let tenant_key = brutor_gateway_core::services::run_identity::chain_signing_key(&state, T)
+        .expect("a call-chain key");
 
     // The credential's one run.
     let (status, _, body) = send(&state, Surface::Mcp, &key, &asserted("mine")).await;
@@ -378,6 +382,7 @@ async fn a_step_on_a_verified_chain_starts_no_run(pool: PgPool) {
             let run = Run::Chain {
                 root: ulid::Ulid::new(),
                 key: tenant_key.clone(),
+                principal: principal.clone(),
             };
             let (status, _, body) = send(&state, surface, &key, &run).await;
             assert!(
@@ -387,14 +392,22 @@ async fn a_step_on_a_verified_chain_starts_no_run(pool: PgPool) {
         }
     }
     assert_eq!(runs_started(&principal, 3600).await, 1);
-    assert!(refusal_rows(&pool, 0).await.is_empty());
+    let refused = refusal_rows(&pool, 0).await;
+    assert!(refused.is_empty(), "{refused:?}");
 
     // A chain signed with another key does not verify: a minted root, the
     // credential's second run.
     for surface in [Surface::Mcp, Surface::LlmChat, Surface::A2aOutbound] {
         let run = Run::Chain {
             root: ulid::Ulid::new(),
-            key: b"not the tenant's key".to_vec(),
+            // The version the tenant's key names, other key bytes.
+            key: brutor_gateway_core::services::encryption::keyring::DerivedKey {
+                kid: tenant_key.kid.clone(),
+                key: brutor_gateway_core::services::encryption::keyring::SecretKey::from_bytes(
+                    [0x42; 32],
+                ),
+            },
+            principal: principal.clone(),
         };
         let (status, _, body) = send(&state, surface, &key, &run).await;
         assert!(
@@ -544,7 +557,8 @@ async fn one_new_run_arriving_many_times_at_once_is_one_run(pool: PgPool) {
         assert!(!refused_as_new(status, &body), "{status} {body}");
     }
     assert_eq!(runs_started(&principal, 3600).await, 1);
-    assert!(refusal_rows(&pool, 0).await.is_empty());
+    let refused = refusal_rows(&pool, 0).await;
+    assert!(refused.is_empty(), "{refused:?}");
     assert!(!up.received_requests().await.unwrap().is_empty());
 }
 
@@ -563,7 +577,7 @@ async fn the_window_rolls_over(pool: PgPool) {
     common::set_rg_operating_envelope(
         &pool,
         rg,
-        json!({"max_new_runs_per_window": 1, "new_runs_window_seconds": 3}),
+        json!({"max_new_runs_per_window": 1, "new_runs_window_seconds": 10}),
     )
     .await;
     let now = || {
@@ -572,16 +586,22 @@ async fn the_window_rolls_over(pool: PgPool) {
             .unwrap()
             .as_millis() as u64
     };
-    // Start early in a window, so that both requests fall in it.
-    while now() % 3_000 > 1_000 {
+    // Start early in a window, so that both requests fall in it. The window
+    // is 10s, so the two requests have 8s on a loaded machine (a 3s window
+    // left 2s, which a suite running 32 tests at once overran).
+    while now() % 10_000 > 2_000 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let window = now() / 3_000;
+    let window = now() / 10_000;
 
     let (status, _, body) = send(&state, Surface::Mcp, &key, &asserted("a")).await;
     assert!(!refused_as_new(status, &body), "{status} {body}");
     let (status, headers, body) = send(&state, Surface::Mcp, &key, &asserted("b")).await;
-    assert_eq!(now() / 3_000, window, "the test ran slower than its window");
+    assert_eq!(
+        now() / 10_000,
+        window,
+        "the test ran slower than its window"
+    );
     assert!(refused_as_new(status, &body), "{status} {body}");
     let retry: u64 = headers
         .get("retry-after")
@@ -589,11 +609,11 @@ async fn the_window_rolls_over(pool: PgPool) {
         .and_then(|v| v.parse().ok())
         .expect("Retry-After");
     assert!(
-        (1..=3).contains(&retry),
-        "retry after {retry}s of a 3s window"
+        (1..=10).contains(&retry),
+        "retry after {retry}s of a 10s window"
     );
 
-    while now() / 3_000 == window {
+    while now() / 10_000 == window {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let (status, _, body) = send(&state, Surface::Mcp, &key, &asserted("b")).await;
@@ -603,11 +623,12 @@ async fn the_window_rolls_over(pool: PgPool) {
     );
 }
 
-/// Without the term nothing is counted: no set is written, so the default
-/// costs no round trip. A malformed maximum is no limit, like every other
-/// envelope term; a malformed window is the default one.
+/// Without the term the default holds (200 new runs an hour): every new run
+/// is counted, and nothing under the default is refused. A malformed
+/// maximum is undeclared, like every other envelope term, so the default
+/// applies; a malformed window is the default one.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_group_without_the_limit_counts_nothing(pool: PgPool) {
+async fn a_group_without_the_limit_is_held_to_the_default(pool: PgPool) {
     let up = upstream(0).await;
     let rg = "rg-runs-none";
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
@@ -620,7 +641,6 @@ async fn a_group_without_the_limit_counts_nothing(pool: PgPool) {
         Some(json!({"max_new_runs_per_window": 0})),
         Some(json!({"max_new_runs_per_window": -3})),
         Some(json!({"max_new_runs_per_window": "ten"})),
-        Some(json!({"max_new_runs_per_window": null, "new_runs_window_seconds": 60})),
     ] {
         if let Some(e) = &envelope {
             common::set_rg_operating_envelope(&pool, rg, e.clone()).await;
@@ -630,16 +650,24 @@ async fn a_group_without_the_limit_counts_nothing(pool: PgPool) {
                 let (status, _, body) = send(&state, surface, &key, &Run::None).await;
                 assert!(
                     status.is_success(),
-                    "{envelope:?} × {surface:?}: no limit refuses nothing: {status} {body}"
+                    "{envelope:?} × {surface:?}: under the default nothing is refused: \
+                     {status} {body}"
                 );
             }
         }
-        assert!(
-            run_sets(&principal).await.is_empty(),
-            "{envelope:?}: runs were counted without a limit"
-        );
     }
-    assert!(refusal_rows(&pool, 0).await.is_empty());
+    // Every call started a run of its own, each counted under the default.
+    assert_eq!(runs_started(&principal, 3600).await, 45);
+    let refused = refusal_rows(&pool, 0).await;
+    assert!(refused.is_empty(), "{refused:?}");
+
+    // The allowance of a new window.
+    let mut c = redis_conn().await;
+    let _: () = redis::cmd("DEL")
+        .arg(limits::new_runs_key(T, &principal, 3600))
+        .query_async(&mut c)
+        .await
+        .expect("DEL");
 
     // A malformed window is the default one (an hour): the maximum the
     // operator declared still applies.
@@ -683,9 +711,11 @@ async fn a_set_that_cannot_be_operated_refuses_the_step(pool: PgPool) {
         Surface::Skill,
     ] {
         let (status, _, body) = send(&state, surface, &key, &asserted("a")).await;
-        assert!(
-            status.is_client_error(),
-            "{surface:?}: a step whose limit cannot be checked went through: {status} {body}"
+        // Refused as unavailable: the limit cannot be checked, not reached.
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{surface:?}: a step whose limit cannot be checked: {body}"
         );
     }
     assert_eq!(up.received_requests().await.unwrap().len(), 0);
@@ -712,9 +742,11 @@ async fn a_new_run_and_its_action_are_admitted_together_or_not_at_all(pool: PgPo
     .await;
     let principal = key_principal(&pool, "rcpar-key").await;
     let actions = |run: &str| {
-        let root = rc::run_root_of(&state, &key, run);
         let state = state.clone();
+        let key = key.clone();
+        let run = run.to_owned();
         async move {
+            let root = rc::run_root_of(&state, &key, &run).await;
             state
                 .usage_state
                 .counter_value(&actions_key(&root))
@@ -749,7 +781,7 @@ async fn a_new_run_and_its_action_are_admitted_together_or_not_at_all(pool: PgPo
     assert_eq!(actions("c").await, 0, "a refused run took an action");
     let mut c = redis_conn().await;
     let exists: i64 = redis::cmd("EXISTS")
-        .arg(actions_key(&rc::run_root_of(&state, &key, "c")))
+        .arg(actions_key(&rc::run_root_of(&state, &key, "c").await))
         .query_async(&mut c)
         .await
         .unwrap();

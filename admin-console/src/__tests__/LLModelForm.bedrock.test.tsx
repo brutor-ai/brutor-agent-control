@@ -36,6 +36,8 @@ import LLModelForm from '../components/llm/config/LLModelForm';
 import { saveFailure } from '../lib/validationErrors';
 import { thrownByClient } from '../test/serverAnswers';
 
+vi.mock('../components/common/ConfirmationDialog', () => ({ useConfirm: () => vi.fn().mockResolvedValue(true) }));
+
 vi.mock('react-hot-toast', () => ({
     default: { success: vi.fn(), error: vi.fn() },
 }));
@@ -422,25 +424,52 @@ describe('LLModelForm: what the control plane refuses at save, in plain words', 
 });
 
 describe('LLModelForm: Azure', () => {
-    it('does not offer Azure AD: the gateway refuses client credentials', async () => {
-        renderForm();
+    const TENANT = '11111111-2222-3333-4444-555555555555';
+    const CLIENT = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+
+    it('offers Microsoft Entra ID and sends the sign-in, never an API key', async () => {
+        const onSave = renderForm();
+        nameTheModel();
         await chooseProvider('azure');
         openApiTab();
         const offered = Array.from(screen.getByLabelText('Authentication Type').querySelectorAll('option')).map((o) => o.value);
-        expect(offered).toEqual(['api_key', 'oauth', 'none']);
-        expect(screen.queryByText(/Azure AD Client/i)).toBeNull();
+        expect(offered).toEqual(['api_key', 'oauth', 'azure_ad', 'none']);
+        fireEvent.change(screen.getByLabelText('Authentication Type'), { target: { value: 'azure_ad' } });
+        fireEvent.change(screen.getByLabelText(/^Sign in with/), { target: { value: 'client_secret' } });
+        fireEvent.change(screen.getByLabelText(/^Tenant ID/), { target: { value: TENANT } });
+        fireEvent.change(screen.getByLabelText(/^Client ID/), { target: { value: CLIENT } });
+        fireEvent.change(screen.getByLabelText(/^Client secret/), { target: { value: 'unit-secret' } });
+        const sent = await save(onSave);
+        expect(sent.auth_type).toBe('azure_ad');
+        expect(sent.api_key).toBeUndefined();
+        expect(sent.provider_config).toEqual({
+            azure_auth_method: 'client_secret',
+            azure_tenant_id: TENANT,
+            azure_client_id: CLIENT,
+            azure_client_secret: 'unit-secret',
+        });
     });
 
-    it('a model stored with Azure AD is shown as it is, says what to do, and asks for no client credentials', async () => {
-        const onSave = renderForm({ ...storedModel, provider: 'azure', auth_type: 'azure_ad', has_provider_config: false, aws_region: null, provider_config_keys: {}, api_url: 'https://unit.openai.azure.com', api_url_auto_discovered: false });
+    const stored = () => ({
+        ...storedModel, provider: 'azure', auth_type: 'azure_ad', has_provider_config: true, aws_region: null,
+        api_url: 'https://unit.openai.azure.com', api_url_auto_discovered: false,
+        azure_auth_method: 'client_secret', azure_tenant_id: TENANT, azure_client_id: CLIENT,
+        provider_config_keys: { azure_client_secret: true },
+    });
+
+    it('a stored sign-in keeps its secret when the field is left empty', async () => {
+        const onSave = renderForm(stored());
         openApiTab();
-        expect(screen.getByLabelText('Authentication Type')).toHaveValue('azure_ad');
-        expect(
-            screen.getByText(/The gateway does not sign in to Azure with client credentials \(Azure AD\)\. Choose API Key and enter the API key of your Azure OpenAI resource\./),
-        ).toBeInTheDocument();
-        expect(screen.queryByText(/Azure AD Client/i)).toBeNull();
+        expect(screen.getByTestId('entra-stored-clientSecret')).toBeInTheDocument();
+        expect((await save(onSave)).provider_config).toBeUndefined();
+    });
+
+    it("moving to the gateway's identity removes the stored secret", async () => {
+        const onSave = renderForm(stored());
+        openApiTab();
+        fireEvent.change(screen.getByLabelText(/^Sign in with/), { target: { value: 'workload_identity' } });
         const sent = await save(onSave);
-        expect(sent.provider_config).toBeUndefined();
+        expect(sent.provider_config).toEqual({ azure_auth_method: 'workload_identity', azure_client_secret: null });
     });
 });
 

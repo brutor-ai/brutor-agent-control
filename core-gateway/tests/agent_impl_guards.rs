@@ -153,7 +153,47 @@ fn the_writer_persists_every_agent_impl_column() {
 
 /// Files with a loop copying the INBOUND request headers onto an outbound
 /// request. A new such loop fails here until it is classified.
-const HEADER_COPY_SITES: &[&str] = &["src/routes/mcp.rs", "src/routes/vmcp.rs"];
+/// The MCP proxy no longer copies the inbound headers: it forwards the
+/// allow-list of `services::proxy_headers` (checked below).
+const HEADER_COPY_SITES: &[&str] = &["src/routes/vmcp.rs"];
+
+/// Does this production code copy the inbound headers onto another header
+/// map? A copy loop iterates the inbound headers and puts the caller's own
+/// values into another map, with `insert` (one value per name) or `append`
+/// (every value of a repeated header). (Logging loops that render headers
+/// into JSON do not forward anything.)
+fn copies_inbound_headers(code: &str) -> bool {
+    code.match_indices("in headers.iter() {").any(|(i, _)| {
+        let window: String = code[i..].chars().take(6000).collect();
+        window.contains("insert(name, value.clone())")
+            || window.contains("append(name, value.clone())")
+    })
+}
+
+/// The files of `sources` (path, source) with an inbound-header copy loop in
+/// their production code, sorted.
+fn header_copy_sites(sources: &[(String, String)]) -> Vec<String> {
+    let mut found: Vec<String> = sources
+        .iter()
+        .filter(|(_, src)| copies_inbound_headers(&code_only(production_part(src))))
+        .map(|(name, _)| name.clone())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Is VMCP's `forward_headers` (in `vmcp`, comment-free code) an allow-list?
+fn forward_headers_is_allowlist(vmcp: &str) -> bool {
+    let fwd = &vmcp[vmcp.find("fn forward_headers(").expect("forward_headers")..];
+    let fwd = &fwd[..fwd.find("\n}\n").unwrap()];
+    fwd.contains("matches!(")
+}
+
+fn expected_header_copy_sites() -> Vec<String> {
+    let mut expected: Vec<String> = HEADER_COPY_SITES.iter().map(|s| s.to_string()).collect();
+    expected.sort();
+    expected
+}
 
 #[test]
 fn every_inbound_header_copy_drops_baggage() {
@@ -164,52 +204,127 @@ fn every_inbound_header_copy_drops_baggage() {
     if let Some(enterprise) = roots::tree("enterprise") {
         rust_files(&enterprise.join("src"), &mut files);
     }
-    let mut found = Vec::new();
-    for f in &files {
-        let name = f.to_string_lossy().to_string();
-        let src = fs::read_to_string(f).unwrap();
-        let code = code_only(production_part(&src));
-        // A copy loop iterates the inbound headers and inserts the caller's
-        // own values into another header map. (Logging loops that render
-        // headers into JSON do not forward anything.)
-        let copies = code.match_indices("in headers.iter() {").any(|(i, _)| {
-            let window: String = code[i..].chars().take(6000).collect();
-            window.contains("insert(name, value.clone())")
-        });
-        if copies {
-            found.push(name);
-        }
-    }
-    found.sort();
-    let mut expected: Vec<String> = HEADER_COPY_SITES.iter().map(|s| s.to_string()).collect();
-    expected.sort();
+    let sources: Vec<(String, String)> = files
+        .iter()
+        .map(|f| {
+            (
+                f.to_string_lossy().to_string(),
+                fs::read_to_string(f).unwrap(),
+            )
+        })
+        .collect();
     assert_eq!(
-        found, expected,
+        header_copy_sites(&sources),
+        expected_header_copy_sites(),
         "the set of inbound-header copy loops changed — classify the new one: it must drop \
          `baggage` via agent_impl::is_caller_only_header"
     );
 
-    // The MCP proxy copies everything but a denylist to a THIRD PARTY: it
-    // must consult the caller-only check.
+    // The MCP proxy forwards to a THIRD PARTY only the caller headers on the
+    // allow-list of `services::proxy_headers`, and no list there names a
+    // caller-only header (baggage).
     let mcp = code_only(&read("src/routes/mcp.rs"));
     assert!(
-        mcp.contains("crate::services::agent_impl::is_caller_only_header(&key_str)"),
-        "the MCP upstream header copy must drop caller-only headers (baggage)"
+        mcp.contains("proxy_headers::caller_headers_for_upstream("),
+        "the MCP upstream request must take the caller's headers from the allow-list"
+    );
+    let lists = code_only(production_part(&read("src/services/proxy_headers.rs")));
+    assert!(
+        !lists.to_ascii_lowercase().contains("\"baggage\""),
+        "no proxied surface's allow-list may name a caller-only header (baggage)"
     );
 
     // VMCP forwards an ALLOWLIST to the gateway's own MCP route (still inside
     // the gateway), which then applies the check above.
     let vmcp = code_only(&read("src/routes/vmcp.rs"));
-    let fwd = &vmcp[vmcp.find("fn forward_headers(").expect("forward_headers")..];
-    let fwd = &fwd[..fwd.find("\n}\n").unwrap()];
     assert!(
-        fwd.contains("matches!("),
+        forward_headers_is_allowlist(&vmcp),
         "VMCP forward_headers must stay an allowlist"
     );
     assert!(
         vmcp.contains("self_call::BASE_URL") || vmcp.contains("/v1/proxy/mcp"),
         "VMCP's forward target must be the gateway's own MCP route"
     );
+}
+
+/// The copy-loop scan still catches a loop that forwards the caller's
+/// headers, baggage included, in either form: a new file copying them with
+/// `append` or with `insert` (and no allow-list) fails the guard as an
+/// unclassified site. A loop that only renders headers, a copy in a comment
+/// and a copy in a test module are not copies.
+#[test]
+fn every_inbound_header_copy_drops_baggage_catches_a_planted_copy() {
+    let append = "fn fwd(headers: &HeaderMap) -> HeaderMap {\n\
+                  let mut out = HeaderMap::new();\n\
+                  for (name, value) in headers.iter() {\n\
+                  out.append(name, value.clone());\n\
+                  }\n\
+                  out\n\
+                  }\n";
+    let insert = append.replace("out.append(", "out.insert(");
+    let not_copies = [
+        "fn log(headers: &HeaderMap) {\n\
+         for (name, value) in headers.iter() {\n\
+         row.push(json!({ \"name\": name.as_str() }));\n\
+         }\n\
+         }\n"
+        .to_string(),
+        "fn fwd(headers: &HeaderMap) {\n\
+         for (name, value) in headers.iter() {\n\
+         // out.append(name, value.clone());\n\
+         }\n\
+         }\n"
+        .to_string(),
+        format!("fn ok() {{}}\n#[cfg(test)]\nmod tests {{\n{append}}}\n"),
+    ];
+    for (form, planted) in [("append", append.to_string()), ("insert", insert)] {
+        let mut sources: Vec<(String, String)> = HEADER_COPY_SITES
+            .iter()
+            .map(|s| (s.to_string(), append.to_string()))
+            .collect();
+        sources.push(("src/routes/planted.rs".to_string(), planted));
+        assert_ne!(
+            header_copy_sites(&sources),
+            expected_header_copy_sites(),
+            "a planted {form} copy loop that keeps baggage must fail the guard"
+        );
+        assert!(
+            header_copy_sites(&sources).contains(&"src/routes/planted.rs".to_string()),
+            "the planted {form} copy loop must be named"
+        );
+    }
+    // The classified site itself: VMCP's forward_headers copying every
+    // header (baggage included) in either form is no allow-list; with its
+    // `matches!` allow-list it is.
+    let vmcp_append = "fn forward_headers(headers: &HeaderMap) -> HeaderMap {\n\
+                       let mut out = HeaderMap::new();\n\
+                       for (name, value) in headers.iter() {\n\
+                       out.append(name, value.clone());\n\
+                       }\n\
+                       out\n\
+                       }\n";
+    let vmcp_insert = vmcp_append.replace("out.append(", "out.insert(");
+    for (form, planted) in [("append", vmcp_append.to_string()), ("insert", vmcp_insert)] {
+        assert!(
+            copies_inbound_headers(&planted),
+            "the planted {form} forward_headers is a copy loop"
+        );
+        assert!(
+            !forward_headers_is_allowlist(&planted),
+            "a planted {form} forward_headers that keeps baggage must fail the guard"
+        );
+    }
+    let allowlisted = vmcp_append.replace(
+        "out.append(name, value.clone());",
+        "if matches!(name.as_str(), \"authorization\") { out.append(name, value.clone()); }",
+    );
+    assert!(forward_headers_is_allowlist(&allowlisted));
+    for planted in not_copies {
+        assert!(
+            !copies_inbound_headers(&code_only(production_part(&planted))),
+            "not a copy loop: {planted}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

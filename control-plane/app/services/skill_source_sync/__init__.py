@@ -30,7 +30,9 @@ startup; spawns the async loop.
 exposed for tests that want to drive a single tick.
 
 Internal helpers live in `scheduler.py`; the GitHub walker is
-`github_walker.py`; the SKILL.md parser is `frontmatter.py`.
+`github_walker.py`. Nothing here parses a SKILL.md: the ingest reads what
+the walker downloaded with the format's one parser
+(`app/services/agent_skill_format`), as a zip import does.
 """
 
 from app.services.skill_source_sync.scheduler import (

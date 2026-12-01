@@ -12,6 +12,7 @@ from typing import Union, Optional
 from datetime import datetime, timezone
 from ulid import ULID
 
+from app.services.keyring.context import Row
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
@@ -40,6 +41,7 @@ from app.api.v1.models.admin.server_config import (
     AutoRegisterOAuthAppClientRequest
 )
 from app.api.v1.models.admin.in_use import IN_USE_RESPONSE, in_use
+from app.services.mcp.server import service_client
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
 
@@ -59,6 +61,34 @@ def _require_oauth_provider(idp: IdPServer) -> None:
             f"(protocol {idp.protocol!r}); an OAuth client cannot be attached to it"
         ),
     )
+
+
+def _refuse_unusable_service_client(db: Session, tenant_id: str, client: OAuthAppClient, updates) -> None:
+    """Refuse an update that would leave the client unable to obtain a
+    service token: 409 while an MCP server's token is obtained with it, 400
+    for a client of a type that cannot hold the grant."""
+    grants = updates.allowed_grant_types if updates.allowed_grant_types is not None else (client.allowed_grant_types or [])
+    has_secret = bool(updates.client_secret) if updates.client_secret is not None else client.has_secret()
+    servers = service_client.servers_using(db, tenant_id, client.id)
+    if servers:
+        broken = []
+        if updates.is_active is False:
+            broken.append("deactivate it")
+        if service_client.CLIENT_CREDENTIALS not in grants:
+            broken.append("remove client_credentials from its allowed grant types")
+        if not has_secret:
+            broken.append("remove its client secret")
+        if broken:
+            raise in_use(
+                f"Cannot {' or '.join(broken)}: the gateway obtains the service token of MCP server(s) "
+                f"{service_client.names(servers)} with OAuth client '{client.name}'. Give those servers "
+                "another client or auth type first.",
+                mcp_servers=servers,
+            )
+    if service_client.CLIENT_CREDENTIALS in grants:
+        problem = service_client.grant_problem(client.client_type, has_secret)
+        if problem:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=problem)
 
 
 def create_admin_oauth_app_clients_router(
@@ -416,13 +446,22 @@ def create_admin_oauth_app_clients_router(
                     detail="Public (pure PKCE) clients cannot have a client secret"
                 )
 
+            # The gateway authenticates as the client in the client
+            # credentials grant: only a confidential client with a secret.
+            if service_client.CLIENT_CREDENTIALS in client_data.allowed_grant_types:
+                problem = service_client.grant_problem(client_data.client_type, bool(client_data.client_secret))
+                if problem:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=problem)
+
             # Generate oauth app ID, Result: 'oauthapp-01ARZ3NDEKTSV4RRFFQ69G5FAV'
             new_client_id = f"oauthapp-{ULID()}"
 
             # Encrypt client secret if provided
             encrypted_secret = None
             if client_data.client_secret:
-                encrypted_secret = encryption_service.encrypt(client_data.client_secret)
+                encrypted_secret = encryption_service.seal_row(
+                    Row("oauth_app_clients", "encrypted_client_secret", new_client_id, tenant_id), client_data.client_secret
+                )
 
             # Create OAuth app client
             new_client = OAuthAppClient(
@@ -438,6 +477,7 @@ def create_admin_oauth_app_clients_router(
                 scopes=client_data.scopes,
                 supports_pkce=client_data.supports_pkce,
                 allowed_grant_types=client_data.allowed_grant_types,
+                token_audience=client_data.token_audience,
                 description=client_data.description,
                 is_active=True
             )
@@ -546,6 +586,8 @@ def create_admin_oauth_app_clients_router(
                 ServerConfig.oauth_client_id == client_id
             ).count()
 
+            _refuse_unusable_service_client(db, tenant_id, client, updates)
+
             # Update fields
             if updates.name is not None and updates.name != client.name:
                 changes['name'] = {'old': client.name, 'new': updates.name}
@@ -577,7 +619,10 @@ def create_admin_oauth_app_clients_router(
 
                 if is_confidential or is_public_with_secret:
                     changes['client_secret'] = {'old': '***', 'new': '***'}
-                    client.encrypted_client_secret = encryption_service.encrypt(updates.client_secret)
+                    client.encrypted_client_secret = encryption_service.seal_row(
+                        Row("oauth_app_clients", "encrypted_client_secret", client.id, client.tenant_id),
+                        updates.client_secret,
+                    )
                 else:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
@@ -599,6 +644,10 @@ def create_admin_oauth_app_clients_router(
             if updates.allowed_grant_types is not None and updates.allowed_grant_types != client.allowed_grant_types:
                 changes['allowed_grant_types'] = {'old': client.allowed_grant_types, 'new': updates.allowed_grant_types}
                 client.allowed_grant_types = updates.allowed_grant_types
+
+            if updates.token_audience is not None and (updates.token_audience or None) != client.token_audience:
+                changes['token_audience'] = {'old': client.token_audience, 'new': updates.token_audience or None}
+                client.token_audience = updates.token_audience or None
 
             if updates.description is not None and updates.description != client.description:
                 changes['description'] = {'old': client.description, 'new': updates.description}
@@ -677,12 +726,16 @@ def create_admin_oauth_app_clients_router(
         summary="Delete OAuth app client",
         description=(
             "Delete OAuth app client (tenant isolation enforced). Refused with 409 while a "
-            "server configuration uses it, unless `force=true`, which deletes those too."
+            "server configuration uses it, unless `force=true`, which deletes those too; always "
+            "refused with 409 while an MCP server's service token is obtained with it."
         ),
         responses={
             409: {
                 **IN_USE_RESPONSE,
-                "description": "A server configuration uses the client; `detail.used_by.server_configs` lists them.",
+                "description": (
+                    "A server configuration uses the client (`detail.used_by.server_configs`), or an MCP "
+                    "server's service token is obtained with it (`detail.used_by.mcp_servers`)."
+                ),
             }
         },
     )
@@ -726,6 +779,18 @@ def create_admin_oauth_app_clients_router(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"OAuth app client '{client_id}' not found"
+                )
+
+            # An MCP server's service token is obtained with it: never
+            # deleted under the server, whatever `force` says (force deletes
+            # server configurations, never servers).
+            servers = service_client.servers_using(db, tenant_id, client_id)
+            if servers:
+                raise in_use(
+                    f"Cannot delete OAuth client '{client.name}': the gateway obtains the service token of "
+                    f"MCP server(s) {service_client.names(servers)} with it. Give those servers another "
+                    "client or auth type first.",
+                    mcp_servers=servers,
                 )
 
             # Check usage in server configs (scoped to tenant)
@@ -883,16 +948,19 @@ def create_admin_oauth_app_clients_router(
                 scope=scope_str,
             ))
 
+            # Generate oauth app ID
+            new_client_id = f"oauthapp-{ULID()}"
+
             # Determine client type based on whether a secret was returned
             if dcr_result.client_secret:
                 client_type = ClientType.CONFIDENTIAL.value
-                encrypted_secret = encryption_service.encrypt(dcr_result.client_secret)
+                encrypted_secret = encryption_service.seal_row(
+                    Row("oauth_app_clients", "encrypted_client_secret", new_client_id, tenant_id),
+                    dcr_result.client_secret,
+                )
             else:
                 client_type = ClientType.PUBLIC.value
                 encrypted_secret = None
-
-            # Generate oauth app ID
-            new_client_id = f"oauthapp-{ULID()}"
 
             # Create OAuthAppClient record
             new_client = OAuthAppClient(

@@ -1,0 +1,53 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# derived-from: none
+#
+# The checks of a contribution, on every pull request, before a maintainer imports it
+# (CONTRIBUTING.md): every commit signed off by its author (the DCO), no merge commit, and every
+# changed path one the import takes (no new top-level path, no Enterprise directory, no symlink, no
+# file a tool writes). .github/scripts/contribution.py runs from the base branch, never from the
+# pull request: a pull request cannot change the check it is held to. The repository checks
+# (repository.yml: the edition boundary, the licence headers, the private-reference scan, the
+# secret scan) and each component's workflow run on the pull request too. Read-only; no secret.
+
+name: Contribution
+
+on:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  contribution:
+    timeout-minutes: 10
+    name: Contribution (DCO and the import's rules)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch (the check's own code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Check out the pull request's commits
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      # adapted: new; the base branch's tool over the pull request's commits
+      - name: Every commit signed off, every path one the import takes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 base/.github/scripts/contribution.py check --repo pr --base "$BASE" --head "$HEAD"

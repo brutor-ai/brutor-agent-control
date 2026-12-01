@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use redis::aio::ConnectionManager;
+use crate::services::cache::usage_state::store::StoreConn;
 
 /// The sorted set of the instances that use a filesystem media store:
 /// member the instance id, score the time of its last beat (ms).
@@ -55,7 +55,7 @@ impl Presence {
     /// there (this one included).
     pub async fn beat(
         &self,
-        redis: &mut ConnectionManager,
+        redis: &mut StoreConn,
         instance: &str,
         now_ms: u64,
     ) -> redis::RedisResult<usize> {

@@ -10,6 +10,7 @@ from ulid import ULID
 from typing import Union, Optional
 from fastapi import (
     APIRouter,
+    Body,
     HTTPException,
     Depends,
     Query,
@@ -36,8 +37,34 @@ from app.api.v1.models.admin.virtual_server import (
 )
 from app.services.mcp.server.virtual_server_manager import VirtualServerManager
 from app.services.mcp.server.vmcp_normalizer import VMCPNormalizationError
+from app.api.v1.models.admin.tool_metadata_review import MetadataReviewOverride
+from app.services.guardrails import metadata_review
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
+
+
+def _check_catalog(db, server, tenant_id, review, admin, admin_type, audit, request) -> list:
+    """The virtual server's catalog against the metadata baseline: the hits
+    when it may be stored (none, reviewed before, or reviewed now and
+    audited), else the refusal naming every finding."""
+    try:
+        outcome = metadata_review.enforce(
+            db,
+            tenant_id=tenant_id,
+            resource_type="virtual_server",
+            resource_id=server.id,
+            resource_name=server.name,
+            capabilities=server.capabilities or {},
+            review=metadata_review.review_from(review),
+            reviewer=getattr(admin, "id", None),
+        )
+    except metadata_review.ToolMetadataRefused as refused:
+        raise metadata_review.refusal(refused) from None
+    metadata_review.audit_acceptance(
+        audit, outcome=outcome, admin=admin, admin_type=admin_type, tenant_id=tenant_id,
+        resource_type="virtual_server", resource_id=server.id, request=request, db=db,
+    )
+    return outcome.hits
 
 
 def create_virtual_server_router(
@@ -203,47 +230,16 @@ def create_virtual_server_router(
                 tenant_id=tenant_id,
                 description=server_request.description,
                 capabilities=server_request.capabilities,
-                enabled=True,
+                enabled=server_request.enabled,
                 db=db
             )
 
-            # THREAT-01 — scan operator-supplied description_override
-            # + exposed_name on each tool entry against the prompt-
-            # injection detector. Defensive try/except so a scanner
-            # failure doesn't roll back the VMCP create — same
-            # convention as the upstream MCP-server path.
-            vmcp_poison_findings: list = []
-            try:
-                from app.services.mcp.tool_description_scanner import (
-                    scan_for_poisoned_vmcp_overrides,
-                )
-                vmcp_poison_findings = scan_for_poisoned_vmcp_overrides(
-                    db=db,
-                    vmcp_id=server.id,
-                    vmcp_name=server.name,
-                    tenant_id=tenant_id,
-                    capabilities=server.capabilities or {},
-                )
-                if vmcp_poison_findings:
-                    logger.warning(
-                        "VMCP tool override poisoning detected",
-                        context={
-                            "vmcp_id": server.id,
-                            "poisoned_field_count": len(vmcp_poison_findings),
-                            "poisoned_tools": [
-                                h.tool_name for h in vmcp_poison_findings
-                            ],
-                        },
-                    )
-            except Exception as scan_err:  # noqa: BLE001
-                logger.error(
-                    "VMCP tool override poison scan failed (continuing)",
-                    context={
-                        "vmcp_id": server.id,
-                        "error": str(scan_err),
-                    },
-                    exc_info=True,
-                )
+            # Every name and description the server offers a client is
+            # checked against the built-in metadata baseline, whatever the
+            # tenant has configured: a hit is refused unless reviewed.
+            vmcp_poison_findings = _check_catalog(
+                db, server, tenant_id, server_request.metadata_review, admin, admin_type, audit, request,
+            )
 
             # Audit successful creation
             audit.log(
@@ -277,28 +273,13 @@ def create_virtual_server_router(
                 "tenant_id": tenant_id
             })
 
-            # Same payload shape as the upstream MCP create
-            # response — admin UI's existing PoisonedToolFinding
-            # modal renders both. `field_kind` distinguishes
-            # overridden name vs overridden description.
-            poison_payload = [
-                {
-                    "tool_name": h.tool_name,
-                    "field_kind": h.field_kind,
-                    "description_excerpt": h.description[:500],
-                    "description_truncated": len(h.description) > 500,
-                    "confidence": round(h.confidence, 3),
-                    "patterns_matched": len(h.patterns_matched),
-                    "suspicious_indicator_count": h.suspicious_indicator_count,
-                }
-                for h in vmcp_poison_findings
-            ]
+            poison_payload = [h.to_finding() for h in vmcp_poison_findings]
             msg = "Virtual server created successfully"
             if poison_payload:
                 msg = (
-                    f"Virtual server created — {len(poison_payload)} operator-supplied "
-                    "override field(s) tripped the prompt-injection detector "
-                    f"(across {len({p['tool_name'] for p in poison_payload})} tool(s)). "
+                    f"Virtual server created — {len(poison_payload)} "
+                    "metadata field(s) break the tool-metadata injection baseline "
+                    f"(across {len({p['tool_name'] for p in poison_payload})} catalog entries). "
                     "See `poisoned_tools` for details and review in Mission Control alerts."
                 )
 
@@ -404,45 +385,14 @@ def create_virtual_server_router(
                     detail=f"Virtual server {server_id} not found"
                 )
 
-            # THREAT-01 — re-scan the operator-supplied overrides
-            # ONLY when capabilities changed in this PATCH. A
-            # name-only or description-only update leaves the
-            # catalog untouched, so the upstream scan results are
-            # still authoritative. Same defensive try/except as
-            # the create path.
+            # The catalog changes only with `capabilities`; then every
+            # entry is checked again (as on create).
             vmcp_poison_findings: list = []
             if "capabilities" in updates:
-                try:
-                    from app.services.mcp.tool_description_scanner import (
-                        scan_for_poisoned_vmcp_overrides,
-                    )
-                    vmcp_poison_findings = scan_for_poisoned_vmcp_overrides(
-                        db=db,
-                        vmcp_id=updated_server.id,
-                        vmcp_name=updated_server.name,
-                        tenant_id=tenant_id,
-                        capabilities=updated_server.capabilities or {},
-                    )
-                    if vmcp_poison_findings:
-                        logger.warning(
-                            "VMCP tool override poisoning detected on update",
-                            context={
-                                "vmcp_id": updated_server.id,
-                                "poisoned_field_count": len(vmcp_poison_findings),
-                                "poisoned_tools": [
-                                    h.tool_name for h in vmcp_poison_findings
-                                ],
-                            },
-                        )
-                except Exception as scan_err:  # noqa: BLE001
-                    logger.error(
-                        "VMCP tool override poison scan failed on update (continuing)",
-                        context={
-                            "vmcp_id": updated_server.id,
-                            "error": str(scan_err),
-                        },
-                        exc_info=True,
-                    )
+                vmcp_poison_findings = _check_catalog(
+                    db, updated_server, tenant_id, update_request.metadata_review,
+                    admin, admin_type, audit, request,
+                )
 
             # Audit successful update
             audit.log(
@@ -480,24 +430,13 @@ def create_virtual_server_router(
                 "updated_fields": list(updates.keys())
             })
 
-            poison_payload = [
-                {
-                    "tool_name": h.tool_name,
-                    "field_kind": h.field_kind,
-                    "description_excerpt": h.description[:500],
-                    "description_truncated": len(h.description) > 500,
-                    "confidence": round(h.confidence, 3),
-                    "patterns_matched": len(h.patterns_matched),
-                    "suspicious_indicator_count": h.suspicious_indicator_count,
-                }
-                for h in vmcp_poison_findings
-            ]
+            poison_payload = [h.to_finding() for h in vmcp_poison_findings]
             msg = "Virtual server updated successfully"
             if poison_payload:
                 msg = (
-                    f"Virtual server updated — {len(poison_payload)} operator-supplied "
-                    "override field(s) tripped the prompt-injection detector "
-                    f"(across {len({p['tool_name'] for p in poison_payload})} tool(s)). "
+                    f"Virtual server updated — {len(poison_payload)} "
+                    "metadata field(s) break the tool-metadata injection baseline "
+                    f"(across {len({p['tool_name'] for p in poison_payload})} catalog entries). "
                     "See `poisoned_tools` for details and review in Mission Control alerts."
                 )
 
@@ -647,6 +586,9 @@ def create_virtual_server_router(
         source_server_id: str = Query(..., description="Source MCP server ID"),
         tool_name: str = Query(..., description="Tool name"),
         request: Request = None,
+        review: Optional[MetadataReviewOverride] = Body(
+            None, description="An administrator's acceptance of the catalog's metadata that breaks the baseline"
+        ),
         db: Session = Depends(get_db),
         admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.VIRTUAL_SERVERS)),
         admin: AdminPrincipal = Depends(require_permission(Permission.VIRTUAL_SERVER_UPDATE)),
@@ -696,6 +638,13 @@ def create_virtual_server_router(
                     detail="Failed to add tool capability"
                 )
 
+            # The added tool is offered to clients: the catalog is checked
+            # against the metadata baseline, as on create.
+            poison_payload = [
+                h.to_finding()
+                for h in _check_catalog(db, server, tenant_id, review, admin, admin_type, audit, request)
+            ]
+
             # Audit successful addition
             audit.log(
                 action="virtual_server_capability_add",
@@ -720,6 +669,7 @@ def create_virtual_server_router(
 
             return {
                 "message": "Tool capability added successfully",
+                "poisoned_tools": poison_payload,
                 "server_id": server_id,
                 "source_server_id": source_server_id,
                 "tool_name": tool_name
@@ -751,6 +701,9 @@ def create_virtual_server_router(
         source_server_id: str = Query(..., description="Source MCP server ID"),
         resource_uri: str = Query(..., description="Resource URI"),
         request: Request = None,
+        review: Optional[MetadataReviewOverride] = Body(
+            None, description="An administrator's acceptance of the catalog's metadata that breaks the baseline"
+        ),
         db: Session = Depends(get_db),
         admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.VIRTUAL_SERVERS)),
         admin: AdminPrincipal = Depends(require_permission(Permission.VIRTUAL_SERVER_UPDATE)),
@@ -800,6 +753,13 @@ def create_virtual_server_router(
                     detail="Failed to add resource capability"
                 )
 
+            # The added resource is offered to clients: the catalog is checked
+            # against the metadata baseline, as on create.
+            poison_payload = [
+                h.to_finding()
+                for h in _check_catalog(db, server, tenant_id, review, admin, admin_type, audit, request)
+            ]
+
             # Audit successful addition
             audit.log(
                 action="virtual_server_capability_add",
@@ -824,6 +784,7 @@ def create_virtual_server_router(
 
             return {
                 "message": "Resource capability added successfully",
+                "poisoned_tools": poison_payload,
                 "server_id": server_id,
                 "source_server_id": source_server_id,
                 "resource_uri": resource_uri
@@ -855,6 +816,9 @@ def create_virtual_server_router(
         source_server_id: str = Query(..., description="Source MCP server ID"),
         prompt_name: str = Query(..., description="Prompt name"),
         request: Request = None,
+        review: Optional[MetadataReviewOverride] = Body(
+            None, description="An administrator's acceptance of the catalog's metadata that breaks the baseline"
+        ),
         db: Session = Depends(get_db),
         admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.VIRTUAL_SERVERS)),
         admin: AdminPrincipal = Depends(require_permission(Permission.VIRTUAL_SERVER_UPDATE)),
@@ -904,6 +868,13 @@ def create_virtual_server_router(
                     detail="Failed to add prompt capability"
                 )
 
+            # The added prompt is offered to clients: the catalog is checked
+            # against the metadata baseline, as on create.
+            poison_payload = [
+                h.to_finding()
+                for h in _check_catalog(db, server, tenant_id, review, admin, admin_type, audit, request)
+            ]
+
             # Audit successful addition
             audit.log(
                 action="virtual_server_capability_add",
@@ -928,6 +899,7 @@ def create_virtual_server_router(
 
             return {
                 "message": "Prompt capability added successfully",
+                "poisoned_tools": poison_payload,
                 "server_id": server_id,
                 "source_server_id": source_server_id,
                 "prompt_name": prompt_name

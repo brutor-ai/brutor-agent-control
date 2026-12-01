@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use brutor_gateway_core::mtls::TrustBundles;
 use brutor_gateway_core::services::workload_identity::resolve_agent_from_token;
 
 use crate::common;
@@ -158,9 +159,9 @@ async fn seed_idp_with_audiences(
          (id, tenant_id, name, issuer, type, jwks_uri, supports_pkce, supports_refresh_tokens, \
           supports_client_credentials, token_endpoint_auth_methods, scopes_supported, \
           response_types_supported, grant_types_supported, discovery_cache_ttl, enabled, verified, \
-          workload_audiences, created_at, updated_at, protocol) \
+          workload_audiences, created_at, updated_at, protocol, workload_kind) \
          VALUES ($1, $2, $3, $4, 'oidc', $5, false, false, false, '[]'::json, '[]'::json, \
-                 '[]'::json, '[]'::json, 3600, true, true, $6, now(), now(), 'oidc')",
+                 '[]'::json, '[]'::json, 3600, true, true, $6, now(), now(), 'oidc', 'generic_oidc')",
     )
     .bind(id)
     .bind(tenant)
@@ -218,10 +219,10 @@ async fn workload_token_resolves_to_agent(pool: PgPool) {
     )
     .await;
 
-    let exp = (crate::common::db_now().timestamp() + 3600) as usize;
+    let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, "spiffe://acme/agent/1", "kid-1", exp);
 
-    let resolved = resolve_agent_from_token(&pool, "tenant-wl", &token)
+    let resolved = resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl", &token)
         .await
         .expect("no db error")
         .expect("token must resolve to an agent");
@@ -258,9 +259,9 @@ async fn a_saml_identity_provider_verifies_no_workload_token(pool: PgPool) {
         .await
         .expect("make it SAML");
 
-    let exp = (crate::common::db_now().timestamp() + 3600) as usize;
+    let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, "spiffe://acme/agent/saml", "kid-saml", exp);
-    let resolved = resolve_agent_from_token(&pool, "tenant-wl", &token)
+    let resolved = resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl", &token)
         .await
         .expect("no db error");
     assert!(
@@ -291,11 +292,11 @@ async fn workload_token_unknown_subject_does_not_resolve(pool: PgPool) {
     )
     .await;
 
-    let exp = (crate::common::db_now().timestamp() + 3600) as usize;
+    let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     // Valid signature, but a subject no agent maps to.
     let token = mint_token(issuer, "spiffe://acme/agent/UNKNOWN", "kid-2", exp);
 
-    let resolved = resolve_agent_from_token(&pool, "tenant-wl", &token)
+    let resolved = resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl", &token)
         .await
         .expect("no db error");
     assert!(
@@ -326,7 +327,7 @@ async fn tampered_workload_token_is_rejected(pool: PgPool) {
     )
     .await;
 
-    let exp = (crate::common::db_now().timestamp() + 3600) as usize;
+    let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, "spiffe://acme/agent/3", "kid-3", exp);
     // Flip the last char of the signature segment to break verification.
     let mut parts: Vec<&str> = token.split('.').collect();
@@ -339,7 +340,7 @@ async fn tampered_workload_token_is_rejected(pool: PgPool) {
     parts[2] = &tampered_sig;
     let tampered = parts.join(".");
 
-    let resolved = resolve_agent_from_token(&pool, "tenant-wl", &tampered)
+    let resolved = resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl", &tampered)
         .await
         .expect("no db error");
     assert!(resolved.is_none(), "tampered signature must not verify");
@@ -385,7 +386,7 @@ async fn a_workload_agent_acts_in_its_own_group_not_the_header_group(pool: PgPoo
         .expect("membership");
     }
 
-    let exp = (crate::common::db_now().timestamp() + 3600) as usize;
+    let exp = (crate::common::db_now().unix_seconds() + 3600) as usize;
     let token = mint_token(issuer, "spiffe://acme/grp", "kid-grp", exp);
     let authenticate = |group: Option<&'static str>| {
         let mut headers = axum::http::HeaderMap::new();
@@ -398,12 +399,11 @@ async fn a_workload_agent_acts_in_its_own_group_not_the_header_group(pool: PgPoo
             brutor_gateway_core::services::auth::authenticate_request(
                 &headers,
                 t,
-                "unused-gateway-jwt-secret-0123456789abcdef",
                 &pool,
                 &brutor_gateway_core::services::credential_verifier::CredentialVerifiers::community(
                     brutor_gateway_core::services::credential_verifier::RefuseUnregistered,
-                ),
-                None,
+                ).with_session_keys(common::session_keys::session_keys()),
+                &crate::common::caller(None),
                 true,
             )
             .await
@@ -540,14 +540,14 @@ async fn resolves(
         "spiffe://acme/agent",
     )
     .await;
-    resolve_agent_from_token(pool, &t, &token(&issuer))
+    resolve_agent_from_token(pool, &TrustBundles::new(), &t, &token(&issuer))
         .await
         .expect("no db error")
         .is_some()
 }
 
 fn exp() -> usize {
-    (crate::common::db_now().timestamp() + 3600) as usize
+    (crate::common::db_now().unix_seconds() + 3600) as usize
 }
 
 /// A token the same IdP minted for another application. Accepted
@@ -735,7 +735,7 @@ async fn an_hs256_token_signed_with_the_public_rsa_key_is_rejected(pool: PgPool)
 /// The claims of a well-formed token for `issuer`, issued `age` seconds ago
 /// and living `lifetime` seconds, on the database clock.
 fn claims_at(issuer: &str, sub: &str, age: i64, lifetime: i64) -> serde_json::Value {
-    let now = crate::common::db_now().timestamp();
+    let now = crate::common::db_now().unix_seconds();
     let iat = now - age;
     serde_json::json!({
         "iss": issuer, "sub": sub, "aud": WL_AUDIENCE,
@@ -827,7 +827,7 @@ async fn iat_in_the_future_has_sixty_seconds_of_leeway(pool: PgPool) {
 /// `nbf` is honoured, with the same 60 s leeway.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn nbf_is_honoured_with_sixty_seconds_of_leeway(pool: PgPool) {
-    let now = crate::common::db_now().timestamp();
+    let now = crate::common::db_now().unix_seconds();
     let mut soon = claims_at("x", "spiffe://acme/agent", 0, 600);
     soon["nbf"] = serde_json::json!(now + 30);
     assert!(resolves_claims(&pool, "nbf30", soon).await);
@@ -889,7 +889,7 @@ async fn the_verified_token_lifetime_is_reported(pool: PgPool) {
     )
     .await;
     let token = mint_claims("kid-life", claims_at(issuer, "spiffe://acme/life", 0, 900));
-    let resolved = resolve_agent_from_token(&pool, "tenant-wl-life", &token)
+    let resolved = resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl-life", &token)
         .await
         .expect("no db error")
         .expect("resolves");
@@ -924,7 +924,7 @@ async fn unknown_key_ids_do_not_make_the_gateway_fetch_on_every_request(pool: Pg
     // The real key verifies (first fetch).
     let good = mint_claims("kid-real", claims_at(issuer, "spiffe://acme/kid", 0, 600));
     assert!(
-        resolve_agent_from_token(&pool, "tenant-wl-kid", &good)
+        resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl-kid", &good)
             .await
             .unwrap()
             .is_some()
@@ -939,7 +939,7 @@ async fn unknown_key_ids_do_not_make_the_gateway_fetch_on_every_request(pool: Pg
             claims_at(issuer, "spiffe://acme/kid", 0, 600),
         );
         assert!(
-            resolve_agent_from_token(&pool, "tenant-wl-kid", &forged)
+            resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl-kid", &forged)
                 .await
                 .unwrap()
                 .is_none()
@@ -952,7 +952,7 @@ async fn unknown_key_ids_do_not_make_the_gateway_fetch_on_every_request(pool: Pg
     );
     // The cached key set still verifies the real key meanwhile.
     assert!(
-        resolve_agent_from_token(&pool, "tenant-wl-kid", &good)
+        resolve_agent_from_token(&pool, &TrustBundles::new(), "tenant-wl-kid", &good)
             .await
             .unwrap()
             .is_some()
@@ -981,7 +981,7 @@ async fn an_issuer_two_idps_share_is_ambiguous_and_refused(pool: PgPool) {
     .await;
     let token = mint_claims("kid-dup", claims_at(issuer, "spiffe://acme/dup", 0, 600));
     assert!(
-        resolve_agent_from_token(&pool, t, &token)
+        resolve_agent_from_token(&pool, &TrustBundles::new(), t, &token)
             .await
             .unwrap()
             .is_some()
@@ -992,9 +992,10 @@ async fn an_issuer_two_idps_share_is_ambiguous_and_refused(pool: PgPool) {
          (id, tenant_id, name, issuer, type, jwks_uri, supports_pkce, supports_refresh_tokens, \
           supports_client_credentials, token_endpoint_auth_methods, scopes_supported, \
           response_types_supported, grant_types_supported, discovery_cache_ttl, enabled, verified, \
-          workload_audiences, created_at, updated_at, protocol) \
+          workload_audiences, created_at, updated_at, protocol, workload_kind) \
          VALUES ('idp-wl-dup-b', $1, 'b', $2, 'oidc', $3, false, false, false, '[]'::json, \
-                 '[]'::json, '[]'::json, '[]'::json, 3600, true, true, $4, now(), now(), 'oidc')",
+                 '[]'::json, '[]'::json, '[]'::json, 3600, true, true, $4, now(), now(), 'oidc', \
+                 'generic_oidc')",
     )
     .bind(t)
     .bind(issuer)
@@ -1008,7 +1009,7 @@ async fn an_issuer_two_idps_share_is_ambiguous_and_refused(pool: PgPool) {
     }
     for _ in 0..5 {
         assert!(
-            resolve_agent_from_token(&pool, t, &token)
+            resolve_agent_from_token(&pool, &TrustBundles::new(), t, &token)
                 .await
                 .unwrap()
                 .is_none(),

@@ -63,7 +63,7 @@ def test_a_skill_larger_than_the_limit_is_refused(h, monkeypatch):
     monkeypatch.setattr(constants, "SKILL_MAX_BYTES", 2048)
     upload = _zip("random", __import__("random").Random(0).randbytes(4096))  # does not compress
     result = _import(h, upload)
-    assert result["success"] is False and result["status"] == "refused" and result["reason"] == "too_large"
+    assert result["success"] is False and result["status"] == "refused" and result["reason"] == "archive_skill_too_large"
     assert "more than the per-skill limit (0.002048 MB)" in result["error"]
 
 

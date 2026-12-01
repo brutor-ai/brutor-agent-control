@@ -44,7 +44,7 @@ use crate::common;
 const TERM: &str = "max_actions_per_run";
 
 pub(crate) fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    common::test_redis_url()
 }
 
 pub(crate) async fn redis_conn() -> redis::aio::ConnectionManager {
@@ -57,9 +57,11 @@ pub(crate) async fn redis_conn() -> redis::aio::ConnectionManager {
 
 /// A gateway state whose limits live in the shared, REAL Redis.
 pub(crate) async fn replica(pool: &PgPool) -> SharedState {
-    let config = brutor_gateway_core::config::AppConfig::for_test(
+    let mut config = brutor_gateway_core::config::AppConfig::for_test(
         "postgresql://placeholder/replaced".to_string(),
     );
+    // The suite's A2A agents answer with the built-in demonstration handler.
+    config.a2a_demo_handlers_enabled = true;
     std::sync::Arc::new(brutor_gateway_core::services::AppState::new(
         config,
         pool.clone(),
@@ -100,6 +102,17 @@ pub(crate) async fn world(
     rg: &str,
 ) -> String {
     let key = rc::topology(pool, &upstream.uri(), caller, rg).await;
+    // Every surface these suites call is served, the legacy inbound route
+    // included (it refuses a capability no handler runs).
+    rc::serve(pool, Surface::A2aInbound).await;
+    // The server's concurrency allowance is one across every gateway state
+    // and every test of the tenant sharing the Redis (the default is ten):
+    // the bursts here measure the run's terms, not the server's allowance.
+    sqlx::query("UPDATE mcp_servers SET max_concurrent_requests = 1000 WHERE tenant_id = $1")
+        .bind(T)
+        .execute(pool)
+        .await
+        .expect("server allowance");
     sqlx::query("UPDATE agent_cards SET card_json = $2 WHERE id = $1")
         .bind(rc::CARD)
         .bind(json!({"name": "rcpar-agent", "url": upstream.uri(),
@@ -113,8 +126,10 @@ pub(crate) async fn world(
 /// `surface`'s request of the run the caller asserts as `run`.
 pub(crate) fn request(surface: Surface, key: &str, run: &str) -> Request<Body> {
     let mut req = rc::request(surface, key);
-    req.headers_mut()
-        .insert("x-brutor-run-id", run.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(run).parse().expect("run header"),
+    );
     req
 }
 
@@ -175,7 +190,7 @@ async fn take_actions(state: &SharedState, root: &str, limit: i64, n: i64) {
         ..Default::default()
     };
     for _ in 0..n {
-        let dim = run_budget::action_dim_for(&caps, T, root).expect("a capped run");
+        let dim = run_budget::action_dim_for(&caps, T, root);
         limits::admit(&state.usage_state, None, vec![dim], Shape::count())
             .await
             .expect("redis")
@@ -232,6 +247,28 @@ async fn is_refused_at_the_ceiling(pool: PgPool, surface: Surface, caller: Calle
     let up = upstream(0).await;
     let rg = rg_name("ceil", surface, caller);
     let key = world(&pool, &up, caller, &rg).await;
+    // The run's action unit is admitted at dispatch, after the grants: an
+    // agent the grants allow reaches it (a default-deny agent with no grant
+    // is refused by its grants first, and admits nothing).
+    if matches!(caller, Caller::Agent) {
+        for (id, action_type) in [
+            ("g-ceil-mcp", "mcp_tool"),
+            ("g-ceil-skill", "skill_exec"),
+            ("g-ceil-a2a", "a2a_call"),
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, target, effect, enabled) \
+                 VALUES ($1, $2, $4, $3, CASE WHEN $3 = 'mcp_tool' THEN '*/*' ELSE '*' END, 'allow', true)",
+            )
+            .bind(id)
+            .bind(T)
+            .bind(action_type)
+            .bind(crate::run_controls_parity::agent())
+            .execute(&pool)
+            .await
+            .expect("agent grant");
+        }
+    }
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(
         &pool,
@@ -242,7 +279,7 @@ async fn is_refused_at_the_ceiling(pool: PgPool, surface: Surface, caller: Calle
 
     // The sibling: a second run of the same caller, at its model-call
     // ceiling.
-    let sibling_root = rc::run_root_of(&state, &key, "run-at-its-model-call-ceiling");
+    let sibling_root = rc::run_root_of(&state, &key, "run-at-its-model-call-ceiling").await;
     state
         .usage_state
         .run_commit(T, &sibling_root, 10, 0.0)
@@ -255,7 +292,7 @@ async fn is_refused_at_the_ceiling(pool: PgPool, surface: Surface, caller: Calle
          here, got {sibling_status}"
     );
 
-    let root = rc::run_root_of(&state, &key, "run-at-its-action-ceiling");
+    let root = rc::run_root_of(&state, &key, "run-at-its-action-ceiling").await;
     take_actions(&state, &root, 3, 3).await;
     let (status, body) = send(&state, surface, &key, "run-at-its-action-ceiling").await;
 
@@ -356,13 +393,15 @@ async fn reading_a_resource_or_getting_a_prompt_is_an_action(pool: PgPool) {
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 2})).await;
-    let root = rc::run_root_of(&state, &key, "run-rp");
+    let root = rc::run_root_of(&state, &key, "run-rp").await;
 
     let call = |body: Value| {
         let mut req =
             common::build_post_request("/v1/proxy/mcp/ms-rcpar", body, Some(&key), Some(T));
-        req.headers_mut()
-            .insert("x-brutor-run-id", "run-rp".parse().unwrap());
+        req.headers_mut().insert(
+            "x-brutor-run-id",
+            common::process_run("run-rp").parse().unwrap(),
+        );
         req
     };
     let app = || common::build_mcp_proxy_app(state.clone());
@@ -403,7 +442,7 @@ async fn counts_each_dispatched_step_once(pool: PgPool, surface: Surface) {
     let key = world(&pool, &up, Caller::ApiKey, &rg).await;
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(&pool, &rg, json!({"max_actions_per_run": 2})).await;
-    let root = rc::run_root_of(&state, &key, "run-count");
+    let root = rc::run_root_of(&state, &key, "run-count").await;
 
     for n in 1..=2 {
         let (status, body) = send(&state, surface, &key, "run-count").await;
@@ -472,24 +511,14 @@ counted_once! {
 async fn a_skill_server_script_run_is_one_action(pool: PgPool) {
     let up = upstream(0).await;
     let rg = "rg-act-run-script";
+    // The topology's skill has the script the call runs (`run.py`).
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
-    sqlx::query(
-        "INSERT INTO agent_skill_scripts \
-         (id, tenant_id, skill_id, filename, script_content, script_hash, language, execution_mode) \
-         SELECT 'scr-act-run', $1, id, 'run.py', 'print(1)', 'h', 'PYTHON', \
-                'SANDBOX'::scriptexecutionmode \
-         FROM agent_skills WHERE tenant_id = $1 AND name = 'rcpar-skill'",
-    )
-    .bind(T)
-    .execute(&pool)
-    .await
-    .expect("the script the call runs");
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 10})).await;
     let surface = Surface::SkillServerRunScript;
 
     for n in 1..=2 {
-        let root = rc::run_root_of(&state, &key, "run-script");
+        let root = rc::run_root_of(&state, &key, "run-script").await;
         let (status, body) = send(&state, surface, &key, "run-script").await;
         assert!(
             !body.to_string().contains(TERM),
@@ -537,7 +566,7 @@ async fn an_a2a_task_that_runs_a_skill_is_one_action(pool: PgPool) {
         (Surface::A2aInbound, "run-inbound-skill"),
         (Surface::A2aV1, "run-v1-skill"),
     ] {
-        let root = rc::run_root_of(&state, &key, run);
+        let root = rc::run_root_of(&state, &key, run).await;
         let (status, body) = send(&state, surface, &key, run).await;
         assert!(
             !body.to_string().contains(TERM),
@@ -578,7 +607,7 @@ async fn a_step_refused_by_a_later_gate_is_not_counted(pool: PgPool) {
 
     for surface in [Surface::Mcp, Surface::A2aOutbound, Surface::Skill] {
         let run = format!("run-later-{surface:?}");
-        let root = rc::run_root_of(&state, &key, &run);
+        let root = rc::run_root_of(&state, &key, &run).await;
         // More attempts than the ceiling: were refused steps counted, the
         // later ones would be refused by the ceiling instead.
         for _ in 0..4 {
@@ -613,7 +642,7 @@ async fn a_burst_on_two_gateway_states_never_overshoots_the_ceiling(pool: PgPool
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
     let (a, b) = (replica(&pool).await, replica(&pool).await);
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 7})).await;
-    let root = rc::run_root_of(&a, &key, "run-burst");
+    let root = rc::run_root_of(&a, &key, "run-burst").await;
 
     let tasks: Vec<_> = (0..40)
         .map(|i| {
@@ -661,7 +690,7 @@ async fn a_mixed_burst_shares_one_ceiling(pool: PgPool) {
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
     let (a, b) = (replica(&pool).await, replica(&pool).await);
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 5})).await;
-    let root = rc::run_root_of(&a, &key, "run-mixed");
+    let root = rc::run_root_of(&a, &key, "run-mixed").await;
     let surfaces = [
         Surface::Mcp,
         Surface::A2aInbound,
@@ -706,7 +735,7 @@ async fn model_calls_and_actions_are_counted_apart(pool: PgPool) {
         json!({"max_actions_per_run": 1, "max_llm_calls_per_run": 3}),
     )
     .await;
-    let root = rc::run_root_of(&state, &key, "run-apart");
+    let root = rc::run_root_of(&state, &key, "run-apart").await;
     let calls_key = UsageState::run_counter_key(T, &root, "calls");
     let model_calls = || async { state.usage_state.counter_value(&calls_key).await.unwrap() };
 
@@ -748,13 +777,19 @@ async fn model_calls_and_actions_are_counted_apart(pool: PgPool) {
 
 /// Without the term a run's actions are not counted at all: no counter is
 /// written, so the default costs no round trip to the shared counters.
+/// A run whose envelope declares no action ceiling (or a malformed one) is
+/// refused nothing, and every action is still counted on it: in total, per
+/// surface and per action.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_run_without_the_ceiling_counts_nothing(pool: PgPool) {
+async fn a_run_without_the_ceiling_refuses_nothing_and_counts_every_action(pool: PgPool) {
     let up = upstream(0).await;
     let rg = "rg-act-none";
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
     let state = replica(&pool).await;
 
+    // The run counters live in the shared Redis: every run of this test is
+    // its own, so a parallel or repeated run never finds another's counts.
+    let tag = uuid::Uuid::new_v4().simple().to_string();
     for (run, envelope) in [
         ("run-no-envelope", None),
         (
@@ -769,7 +804,9 @@ async fn a_run_without_the_ceiling_counts_nothing(pool: PgPool) {
         if let Some(e) = envelope {
             common::set_rg_operating_envelope(&pool, rg, e).await;
         }
-        let root = rc::run_root_of(&state, &key, run);
+        let run = format!("{run}-{tag}");
+        let run = run.as_str();
+        let root = rc::run_root_of(&state, &key, run).await;
         for surface in [Surface::Mcp, Surface::A2aInbound, Surface::SkillServerList] {
             for _ in 0..3 {
                 let (status, body) = send(&state, surface, &key, run).await;
@@ -779,12 +816,22 @@ async fn a_run_without_the_ceiling_counts_nothing(pool: PgPool) {
                 );
             }
         }
-        assert!(
-            !actions_key_exists(&root).await,
-            "{run}: an uncapped run's actions were counted"
+        assert_eq!(
+            actions_settle_at(&state, &root, 9).await,
+            9,
+            "{run}: every action is counted"
         );
+        for field in ["actions.mcp", "actions.a2a", "actions.system"] {
+            let n = state
+                .usage_state
+                .counter_value(&UsageState::run_counter_key(T, &root, field))
+                .await
+                .expect("read");
+            assert_eq!(n, 3, "{run}: {field}");
+        }
     }
-    assert!(run_cap_rows(&pool, 0).await.is_empty());
+    let rows = run_cap_rows(&pool, 0).await;
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 /// A counter the admission cannot operate on refuses the step (fail closed):
@@ -796,7 +843,7 @@ async fn a_counter_that_cannot_be_operated_refuses_the_step(pool: PgPool) {
     let key = world(&pool, &up, Caller::ApiKey, rg).await;
     let state = replica(&pool).await;
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 100})).await;
-    let root = rc::run_root_of(&state, &key, "run-broken");
+    let root = rc::run_root_of(&state, &key, "run-broken").await;
     let mut c = redis_conn().await;
     let _: () = redis::cmd("LPUSH")
         .arg(actions_key(&root))
@@ -807,9 +854,10 @@ async fn a_counter_that_cannot_be_operated_refuses_the_step(pool: PgPool) {
 
     for surface in [Surface::Mcp, Surface::A2aInbound, Surface::Skill] {
         let (status, body) = send(&state, surface, &key, "run-broken").await;
-        assert!(
-            status.is_client_error(),
-            "{surface:?}: a step whose ceiling cannot be checked went through: {status} {body}"
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{surface:?}: a step whose ceiling cannot be checked: {body}"
         );
     }
     let rows = run_cap_rows(&pool, 3).await;
@@ -848,7 +896,7 @@ async fn the_action_ceiling_alone_reads_nothing_of_the_run(pool: PgPool) {
     };
 
     common::set_rg_operating_envelope(&pool, rg, json!({"max_actions_per_run": 5})).await;
-    let root = rc::run_root_of(&state, &key, "run-no-read");
+    let root = rc::run_root_of(&state, &key, "run-no-read").await;
     let (status, body) = send(&state, Surface::Mcp, &key, "run-no-read").await;
     assert!(status.is_success(), "{status} {body}");
     assert_eq!(actions_taken(&state, &root).await, 1);
@@ -864,7 +912,7 @@ async fn the_action_ceiling_alone_reads_nothing_of_the_run(pool: PgPool) {
         json!({"max_actions_per_run": 5, "max_duration_seconds_per_run": 600}),
     )
     .await;
-    let root = rc::run_root_of(&state, &key, "run-read");
+    let root = rc::run_root_of(&state, &key, "run-read").await;
     let (status, body) = send(&state, Surface::Mcp, &key, "run-read").await;
     assert!(status.is_success(), "{status} {body}");
     assert!(clock_exists(root).await);

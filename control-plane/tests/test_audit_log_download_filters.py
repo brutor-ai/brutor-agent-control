@@ -49,6 +49,11 @@ def h():
                 ))
 
     harness.seed(seed)
+    # This file downloads the trail many times to compare filters; the
+    # export's rate limit is `tests/test_export_rate_limit.py`'s.
+    from tests.principal_matrix import unlimited_limiter
+
+    harness.app.state.rate_limiter = unlimited_limiter()
     yield harness
     harness.close()
 

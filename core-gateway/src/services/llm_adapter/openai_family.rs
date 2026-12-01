@@ -131,7 +131,10 @@ pub fn chat_request_conflict(
 }
 
 /// Shape a Chat Completions body for an OpenAI-family model.
-pub(crate) fn apply(obj: &mut serde_json::Map<String, Value>, model: &LlmModel) {
+pub(crate) fn apply(
+    obj: &mut serde_json::Map<String, Value>,
+    model: &LlmModel,
+) -> Result<(), super::UnsupportedParameter> {
     let rules = chat_rules(model);
     let name = &model.model_name;
 
@@ -170,7 +173,7 @@ pub(crate) fn apply(obj: &mut serde_json::Map<String, Value>, model: &LlmModel) 
     // answer 400 "unsupported parameter".
     let thinking_flag = model.thinking_enabled.unwrap_or(false);
     if !(thinking_flag || rules.reasoning) {
-        return;
+        return Ok(());
     }
     // `reasoning_effort` only when the operator turned thinking on for this
     // model; a caller's own value always wins. A reasoning model with
@@ -179,17 +182,18 @@ pub(crate) fn apply(obj: &mut serde_json::Map<String, Value>, model: &LlmModel) 
         obj.entry("reasoning_effort".to_string())
             .or_insert_with(|| json!("medium"));
     }
-    // `debug!`: deterministic on every reasoning-mode request, not an
-    // on-call signal.
+    // The provider takes only the default (1) here: anything else the caller
+    // chose is refused, a default from the model's settings left out.
     for key in ["temperature", "top_p"] {
-        if obj.remove(key).is_some() {
-            debug!(
-                model = %name,
-                param = key,
-                "Adapter dropped a sampling parameter (thinking/reasoning enabled — provider rejects)"
-            );
-        }
+        super::drop_or_refuse(
+            obj,
+            key,
+            super::inert::is_one,
+            model,
+            "a reasoning model takes only the default sampling",
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -302,11 +306,11 @@ mod tests {
         model.thinking_enabled = Some(true);
         let mut obj = serde_json::Map::new();
         obj.insert("tools".into(), json!([{"type": "function"}]));
-        apply(&mut obj, &model);
+        apply(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("none")));
 
         let mut obj = serde_json::Map::new();
-        apply(&mut obj, &model);
+        apply(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("medium")));
     }
 
@@ -316,7 +320,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("tools".into(), json!([{"type": "function"}]));
         obj.insert("reasoning_effort".into(), json!("high"));
-        apply(&mut obj, &model);
+        apply(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
     }
 }

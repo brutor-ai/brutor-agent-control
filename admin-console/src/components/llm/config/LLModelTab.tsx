@@ -305,19 +305,14 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                 throw new Error('API URL is required when Auto-discover API URL is off. Nothing was created.');
             }
 
-            // Build create payload from all form data
-            const createPayload: LLModelCreateRequest = {
-                ...modelData as LLModelCreateRequest,
-                enabled: modelData.enabled ?? true,
-            };
-
-            // Remove fields that shouldn't go to create endpoint
-            delete (createPayload as any).id;
-            delete (createPayload as any).health_status;
-            delete (createPayload as any).performance_metrics;
-            delete (createPayload as any).created_at;
-            delete (createPayload as any).updated_at;
-            delete (createPayload as any).groups;
+            // The form's fields are a model's, and the create takes them all;
+            // the three fields of a catalog entry are not a model's (the
+            // create refuses them, as the update does).
+            const { recommended, deprecated, icon_url, ...fields } = modelData;
+            const createPayload = {
+                ...fields,
+                enabled: fields.enabled ?? true,
+            } as LLModelCreateRequest;
 
             const created = await gatewayClient.createLLM(createPayload);
             toast.success(`LLM Model "${modelData.name}" created successfully`);

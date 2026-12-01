@@ -19,6 +19,7 @@ import { Link2, Loader2, RefreshCw } from 'lucide-react';
 
 import { useGateway } from '../../../hooks/useGateway';
 import { useKeyedLoad } from '../../../hooks/useKeyedLoad';
+import { Pagination } from '../../ui/Pagination';
 import {
     chipFor,
     RECORD_KINDS,
@@ -38,8 +39,11 @@ import RecordDialog from '../RecordDialog';
 import VerifyPanel from '../VerifyPanel';
 import { formatWhen } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 const PAGE_LIMIT = 50;
+/** Disclosures per page (the route allows up to 200). */
+const DISCLOSURES_PAGE = 20;
 
 type FilterState = Required<Pick<EvidenceRecordFilters, 'ai_system_id' | 'verdict' | 'kind' | 'surface' | 'root_task_id' | 'since' | 'until'>>;
 
@@ -69,12 +73,18 @@ export default function EvidenceLedgerPage({ framework, frameworks }: Compliance
     const [chainRecord, setChainRecord] = useState<string | null>(null);
 
     // The system list only names rows; a failure leaves ids on screen.
-    const systemsLoader = useCallback(() => fetchAISystems({ limit: 200 }), [fetchAISystems]);
+    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
     const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
-    const disclosuresLoader = useCallback(() => gatewayClient.listEvidenceDisclosures({ limit: 20 }), [gatewayClient]);
-    const disclosuresLoad = useKeyedLoad('disclosures', disclosuresLoader);
+    const [disclosuresOffset, setDisclosuresOffset] = useState(0);
+    const disclosuresLoader = useCallback(
+        () => gatewayClient.listEvidenceDisclosures({ limit: DISCLOSURES_PAGE, offset: disclosuresOffset }),
+        [gatewayClient, disclosuresOffset],
+    );
+    const disclosuresLoad = useKeyedLoad(`disclosures:${disclosuresOffset}`, disclosuresLoader);
     const disclosures = disclosuresLoad.data?.items ?? (disclosuresLoad.loading ? null : []);
-    const reloadDisclosures = disclosuresLoad.reload;
+    const disclosuresTotal = disclosuresLoad.data?.total ?? 0;
+    // A new disclosure is the newest: show the first page, where it lands.
+    const reloadDisclosures = disclosuresOffset === 0 ? disclosuresLoad.reload : () => setDisclosuresOffset(0);
 
     const loader = useCallback(async (): Promise<LedgerData> => {
         const since = applied.since ? `${applied.since}T00:00:00Z` : undefined;
@@ -428,6 +438,17 @@ export default function EvidenceLedgerPage({ framework, frameworks }: Compliance
                             </li>
                         ))}
                     </ul>
+                )}
+                {disclosuresTotal > DISCLOSURES_PAGE && (
+                    <Pagination
+                        className="px-4 py-2 border-t border-default"
+                        offset={disclosuresOffset}
+                        pageSize={DISCLOSURES_PAGE}
+                        total={disclosuresTotal}
+                        onChange={setDisclosuresOffset}
+                        testIdPrefix="disclosures-pager"
+                        noun="disclosures"
+                    />
                 )}
             </section>
 

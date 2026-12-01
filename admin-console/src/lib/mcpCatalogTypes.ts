@@ -40,6 +40,8 @@ export interface CatalogContainerizedConfig {
     port: number;
     path: string;
     args?: string[];
+    /** Directories the image writes to besides /tmp (the root is read-only when deployed): at most five, absolute. */
+    writable_paths?: string[];
 }
 
 export interface CatalogMetadataExtra {

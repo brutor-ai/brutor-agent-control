@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 127a53a732554ab9455f261560b5f5ed91000510732cc0e982f6a9716776a9f4 # shrinks to e = RunEvent { seq: 0, action: "", ai_system_id: "", decision: Allowed, phase: Request, state: Pending, provenance: GatewayObserved, requested_at_ms: 0, completed_at_ms: None, inputs: {}, facts: {"": List([])}, facts_state: None, proxy_log_id: "", inputs_hmac_kid: None, facts_hmac_kid: None, final_reason: None }

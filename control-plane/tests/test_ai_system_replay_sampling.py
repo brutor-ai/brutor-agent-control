@@ -23,7 +23,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -41,7 +40,6 @@ from app.database.models.ai_system_replay import (
     VERDICT_MATCHED,
     VERDICT_OUTCOME_CHANGED,
     VERDICT_POLICY_CHANGED,
-    VERDICT_SHAPE_CHANGED,
     VERDICT_SKIPPED,
     summarize,
 )
@@ -226,13 +224,9 @@ class TestCoverageReporting:
 
 
 class TestSummarize:
-    def test_matched_and_shape_changed_both_pass(self):
-        # A system that reached the same outcome by a different route has
-        # not regressed. Failing it would make every prompt tweak look like
-        # a breakage and teach operators to ignore the gate.
-        assert PASSING_VERDICTS == {VERDICT_MATCHED, VERDICT_SHAPE_CHANGED}
-        s = summarize([VERDICT_MATCHED, VERDICT_SHAPE_CHANGED])
-        assert s["pass_rate"] == 1.0
+    def test_only_matched_passes(self):
+        assert PASSING_VERDICTS == {VERDICT_MATCHED}
+        assert summarize([VERDICT_MATCHED, VERDICT_MATCHED])["pass_rate"] == 1.0
 
     def test_outcome_and_policy_changes_fail(self):
         s = summarize([VERDICT_MATCHED, VERDICT_OUTCOME_CHANGED, VERDICT_POLICY_CHANGED])
@@ -266,8 +260,8 @@ class TestSummarize:
         assert s["critical_outcome_changed"] == 1
         assert s["outcome_changed"] == 2
 
-    def test_a_shape_change_on_a_critical_case_is_not_a_critical_failure(self):
-        s = summarize([VERDICT_SHAPE_CHANGED], [True])
+    def test_a_policy_change_on_a_critical_case_is_not_a_critical_failure(self):
+        s = summarize([VERDICT_POLICY_CHANGED], [True])
         assert s["critical_outcome_changed"] == 0
 
 
@@ -520,3 +514,33 @@ def pathlib_read():
 
     return _p.Path("app/services/ai_system_suite_builder.py").read_text()
 
+
+
+class TestCriticalCases:
+    """A case is critical when its recorded run had a step refused or held
+    for a person: a control or a human already decided something there, and
+    a contract that ends such a run differently overturns that decision. The
+    gate requires zero `outcome_changed` on these, whatever the pass rate."""
+
+    def test_a_run_with_a_refused_step_is_critical(self):
+        from app.database.models.ai_system_replay import CRITICALITY_CRITICAL
+        from app.services.ai_system_replay_service import case_criticality
+
+        run = RunRecord("r", "t", "completed", 4, "s", extra={"policy_denial_count": 1})
+        assert case_criticality(run) == CRITICALITY_CRITICAL
+
+    def test_a_run_with_a_step_held_for_approval_is_critical(self):
+        from app.database.models.ai_system_replay import CRITICALITY_CRITICAL
+        from app.services.ai_system_replay_service import case_criticality
+
+        run = RunRecord("r", "t", "completed", 4, "s", extra={"approval_request_count": 2})
+        assert case_criticality(run) == CRITICALITY_CRITICAL
+
+    def test_a_run_no_control_decided_is_normal(self):
+        from app.database.models.ai_system_replay import CRITICALITY_NORMAL
+        from app.services.ai_system_replay_service import case_criticality
+
+        for extra in ({}, {"policy_denial_count": 0, "approval_request_count": 0},
+                      {"policy_denial_count": None}):
+            run = RunRecord("r", "t", "completed", 4, "s", extra=extra)
+            assert case_criticality(run) == CRITICALITY_NORMAL, extra

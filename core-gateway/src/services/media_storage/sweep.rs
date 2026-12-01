@@ -41,7 +41,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::PgPool;
 
 use super::storage::{Storage, StorageError};
@@ -82,7 +82,7 @@ pub async fn run_once(db: &PgPool, storage: Arc<dyn Storage>) -> SweepReport {
     report.soft_deleted = soft;
 
     // ---- Pass 2: hard-delete the bytes + rows past the window ----
-    let cutoff: DateTime<Utc> = Utc::now() - chrono::Duration::days(HARD_DELETE_AGE_DAYS);
+    let cutoff: UtcDateTime = UtcDateTime::now() - brutor_time::days(HARD_DELETE_AGE_DAYS);
     let candidates: Vec<(String, String)> = match sqlx::query_as(
         r#"
         SELECT id, object_key
@@ -341,7 +341,7 @@ mod tests {
         assert!(report.hard_deleted >= 1, "row B should hard-delete");
 
         // Row A: now soft-deleted, bytes still present (waiting for window).
-        let a_alive: (Option<chrono::DateTime<Utc>>,) =
+        let a_alive: (Option<UtcDateTime>,) =
             sqlx::query_as("SELECT deleted_at FROM media_files WHERE id = $1")
                 .bind(&a_id)
                 .fetch_one(&db)
@@ -369,7 +369,7 @@ mod tests {
         );
 
         // Row C: untouched.
-        let c_alive: (Option<chrono::DateTime<Utc>>,) =
+        let c_alive: (Option<UtcDateTime>,) =
             sqlx::query_as("SELECT deleted_at FROM media_files WHERE id = $1")
                 .bind(&c_id)
                 .fetch_one(&db)

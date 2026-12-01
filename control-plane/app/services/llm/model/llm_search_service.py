@@ -8,7 +8,7 @@ Searches ALL models - no group-based access control
 
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, desc, asc, Integer
+from sqlalchemy import bindparam, or_, desc, asc, Integer, text
 
 from app.database.models.llm_model import LLModel
 from app.database.models.llm_provider import LlmProvider
@@ -21,6 +21,64 @@ from app.api.v1.models.admin.llm_model import (
     PerformanceMetricsResponse,
     LLMModelGroupInfo
 )
+
+
+# A model's `tags` (a JSON array of strings) as one row per string element,
+# per dialect: Postgres in production, SQLite in the test harness. A value
+# that is not an array contributes no row.
+_TAG_ROWS = {
+    "postgresql": (
+        "jsonb_array_elements("
+        "CASE WHEN jsonb_typeof(CAST({tags} AS jsonb)) = 'array' "
+        "THEN CAST({tags} AS jsonb) ELSE '[]'::jsonb END) AS tag_el",
+        "jsonb_typeof(tag_el.value) = 'string'",
+        "(tag_el.value #>> '{}')",
+    ),
+    "sqlite": (
+        "json_each(CASE WHEN json_type({tags}) = 'array' THEN {tags} ELSE '[]' END) AS tag_el",
+        "tag_el.type = 'text'",
+        "tag_el.value",
+    ),
+}
+
+
+def _tag_rows(dialect: str, tags_column: str):
+    try:
+        source, is_string, value = _TAG_ROWS[dialect]
+    except KeyError:
+        raise NotImplementedError(f"model tags are not readable on the {dialect} dialect") from None
+    return source.format(tags=tags_column), is_string, value
+
+
+def _has_any_tag(dialect: str, wanted: List[str]):
+    """A filter on `llm_model`: the row carries one of `wanted` (lower-case)."""
+    source, is_string, value = _tag_rows(dialect, "llm_model.tags")
+    return text(
+        f"EXISTS (SELECT 1 FROM {source} WHERE {is_string} AND lower({value}) IN :wanted_tags)"
+    ).bindparams(bindparam("wanted_tags", value=wanted, expanding=True))
+
+
+def _like_prefix(prefix: str) -> str:
+    """`prefix` as a LIKE pattern matching it literally (escape `\\`)."""
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped.lower()}%"
+
+
+def _distinct_tags(db: Session, tenant_id: str, prefix: Optional[str], limit: int) -> List[str]:
+    source, is_string, value = _tag_rows(db.get_bind().dialect.name, "m.tags")
+    where = ["m.tenant_id = :tenant_id", is_string]
+    params: Dict[str, Any] = {"tenant_id": tenant_id, "limit": limit}
+    if prefix:
+        where.append(f"lower({value}) LIKE :prefix ESCAPE '\\'")
+        params["prefix"] = _like_prefix(prefix)
+    rows = db.execute(
+        text(
+            f"SELECT tag FROM (SELECT DISTINCT {value} AS tag FROM llm_model AS m, {source} "
+            f"WHERE {' AND '.join(where)}) AS tags ORDER BY lower(tag), tag LIMIT :limit"
+        ),
+        params,
+    ).all()
+    return [row[0] for row in rows]
 
 
 class LLModelSearchService:
@@ -164,21 +222,11 @@ class LLModelSearchService:
                 LLModel.cost_per_output_token <= search_request.max_cost_per_output_token
             )
 
-        # Tag search (in capabilities JSON)
+        # Tags: a model carrying any of them, whole tag, any case.
         if search_request.tags:
-            # Search for tags in capabilities.tags array
-            # This assumes tags are stored as: {"tags": ["tag1", "tag2"]}
-            tag_filters = []
-            for tag in search_request.tags:
-                # JSON search for tag in capabilities.tags array
-                # PostgreSQL JSONB operator
-                tag_filters.append(
-                    LLModel.capabilities.op('->>')('tags').ilike(f'%{tag}%')
-                )
-
-            if tag_filters:
-                # OR logic: match any tag
-                query = query.filter(or_(*tag_filters))
+            wanted = sorted({tag.strip().lower() for tag in search_request.tags if tag and tag.strip()})
+            if wanted:
+                query = query.filter(_has_any_tag(db.get_bind().dialect.name, wanted))
 
         # Status filters
         if search_request.enabled_only:
@@ -393,7 +441,9 @@ class LLModelSearchService:
             limit: int = 20
     ) -> List[str]:
         """
-        Get autocomplete suggestions for a field
+        Get autocomplete suggestions for a field. For `tags`, the tenant's
+        distinct tags (strings only, any case-insensitive `prefix` taken
+        literally), in case-insensitive order.
 
         ADMIN-ONLY: Returns suggestions from ALL models
 
@@ -422,17 +472,7 @@ class LLModelSearchService:
             )
 
         if field == 'tags':
-            # Special handling for tags in JSON
-            # This requires extracting tags from capabilities JSON
-            # Implementation depends on your database (PostgreSQL has JSON functions)
-
-            # PostgreSQL example:
-            # query = db.query(
-            #     func.jsonb_array_elements_text(LLModel.capabilities['tags']).label('tag')
-            # ).filter(LLModel.tenant_id == tenant_id).distinct()
-
-            # For now, return empty list if tags not implemented
-            return []
+            return _distinct_tags(db, tenant_id, prefix, limit)
 
         if field == 'provider':
             # JOIN through the relationship to read distinct slugs from

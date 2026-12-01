@@ -116,7 +116,7 @@ describe('ServerForm: the token of a bearer server', () => {
     it('a token typed before the authentication was changed from bearer is not sent: the stored one is removed', async () => {
         renderForm(stored());
         fireEvent.change(tokenField(), { target: { value: 'typed-then-abandoned' } });
-        fireEvent.click(screen.getByRole('radio', { name: /oauth/i }));
+        fireEvent.click(screen.getByRole('radio', { name: /OAuth 2\.0 authentication/ }));
         expect(screen.queryByLabelText('Bearer Token')).toBeNull();
         save(/Update Server/);
         const payload = await saved();

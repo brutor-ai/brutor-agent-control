@@ -20,6 +20,7 @@ Emitters NEVER fail their caller: `raise_item` swallows and logs its own
 errors — a broken inbox must not break drift response or health capture.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any, Dict, Optional
@@ -29,9 +30,12 @@ from sqlalchemy.orm import Session
 
 from ulid import ULID
 
+from app.constants.integrations import ITEM_SOURCE_PATTERN
 from app.core.logging_system import BrutorLogger
+from app.composition.inbox import INBOX_CATEGORY_REGISTRY
 from app.database.models.assurance_inbox import (
     DEFAULT_REVIEW_SLA_DAYS,
+    DISPOSITION_EXPECTED,
     EVENT_ACKNOWLEDGED,
     EVENT_ASSIGNED,
     EVENT_CREATED,
@@ -44,11 +48,14 @@ from app.database.models.assurance_inbox import (
     INBOX_STATE_ACKNOWLEDGED,
     INBOX_STATE_OPEN,
     INBOX_STATE_RESOLVED,
+    SYSTEM_DISPOSITIONS,
     AssuranceInboxEvent,
     AssuranceInboxItem,
 )
 
 _SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
+
+_ITEM_SOURCE = re.compile(ITEM_SOURCE_PATTERN)
 
 # Re-occurrence events are throttled: the occurrence_count on the item is
 # the precise record; one trail event per hour per item is plenty for the
@@ -62,6 +69,18 @@ def _now() -> datetime:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{ULID()}"
+
+
+def _check_category(category: str, severity: str) -> None:
+    if category in INBOX_CATEGORIES:
+        return
+    spec = INBOX_CATEGORY_REGISTRY.get(category)
+    if spec is None:
+        raise ValueError(f"unknown inbox category {category!r}: an extension declares its categories at composition")
+    if severity not in spec.severities:
+        raise ValueError(
+            f"inbox category {category} is not raised with severity {severity!r}; allowed: {list(spec.severities)}"
+        )
 
 
 class AssuranceInboxService:
@@ -81,13 +100,27 @@ class AssuranceInboxService:
         title: str,
         ai_system_id: Optional[str] = None,
         evidence: Optional[Dict[str, Any]] = None,
+        source: Optional[str] = None,
+        health_exempt: bool = False,
     ) -> Optional[AssuranceInboxItem]:
-        """Dedup-upsert a finding. NEVER raises — emitters must not fail
-        their host loop over inbox trouble. Flushes but does not commit;
-        the caller's transaction owns the commit."""
+        """Dedup-upsert a finding. Flushes but does not commit; the caller's
+        transaction owns the commit.
+
+        A category that is neither built in nor registered by an extension
+        (`app/composition/inbox.py`), and a severity the registered category
+        does not allow, raise `ValueError`: a finding is never dropped
+        silently. Trouble with the store itself never raises — emitters must
+        not fail their host loop over it.
+
+        `source` is None for an item Brutor raises and `external:<source_name>`
+        for one a partner posted; `health_exempt` (a partner source whose
+        policy does not affect health) is refused for a native item. Both
+        are set when the item is created; a reoccurrence keeps them."""
+        _check_category(category, severity)
         try:
-            assert category in INBOX_CATEGORIES, f"unknown category {category}"
             assert severity in INBOX_SEVERITIES, f"unknown severity {severity}"
+            assert source is None or _ITEM_SOURCE.fullmatch(source), f"invalid item source {source!r}"
+            assert not health_exempt or source is not None, "only a partner item can be health-exempt"
 
             item = (
                 db.query(AssuranceInboxItem)
@@ -152,6 +185,8 @@ class AssuranceInboxService:
                 first_seen_at=now,
                 last_seen_at=now,
                 state=INBOX_STATE_OPEN,
+                source=source,
+                health_exempt=bool(health_exempt),
             )
             db.add(item)
             # Flush the item BEFORE its first event: the two mappers carry
@@ -205,11 +240,15 @@ class AssuranceInboxService:
         disposition: str,
         note: str,
         detail: Optional[Dict[str, Any]] = None,
+        by_system: bool = False,
     ) -> AssuranceInboxItem:
         """`detail` adds provenance to the resolved event (for example the
         drift resolution that made this disposition); it never replaces the
-        disposition recorded there."""
-        if disposition not in INBOX_DISPOSITIONS:
+        disposition recorded there. `by_system`: Brutor resolves the item
+        (`admin` is a `system:` actor) and may record a disposition only it
+        records (`SYSTEM_DISPOSITIONS`)."""
+        allowed = INBOX_DISPOSITIONS + (SYSTEM_DISPOSITIONS if by_system else ())
+        if disposition not in allowed:
             raise ValueError(f"Unknown disposition '{disposition}'")
         if not (note or "").strip():
             raise ValueError("A resolution note is required — dispositions are evidence")
@@ -224,6 +263,13 @@ class AssuranceInboxService:
             db, item, EVENT_RESOLVED, admin=admin,
             detail={**(detail or {}), "disposition": disposition},
         )
+        if disposition == DISPOSITION_EXPECTED:
+            # A first-seen network (or client) an administrator calls
+            # expected is marked so on its sightings: it does not raise again
+            # when it comes back after a long silence.
+            from app.services.identity_detection.detector import mark_expected
+
+            mark_expected(db, item, admin=admin)
         return item
 
     def reopen(
@@ -279,10 +325,14 @@ class AssuranceInboxService:
         NULL  → this system has never had an inbox item: unmeasured.
         1.0   → items exist (now or historically), no review debt.
         0.5   → an OPEN critical item is older than the SLA: degraded.
+
+        A `health_exempt` item (a partner source whose policy does not
+        affect health) counts for none of these.
         """
         base = db.query(func.count(AssuranceInboxItem.id)).filter(
             AssuranceInboxItem.tenant_id == tenant_id,
             AssuranceInboxItem.ai_system_id == ai_system_id,
+            AssuranceInboxItem.health_exempt.is_(False),
         )
         if (base.scalar() or 0) == 0:
             return None
@@ -295,6 +345,7 @@ class AssuranceInboxService:
                 AssuranceInboxItem.state != INBOX_STATE_RESOLVED,
                 AssuranceInboxItem.severity == "critical",
                 AssuranceInboxItem.first_seen_at < cutoff,
+                AssuranceInboxItem.health_exempt.is_(False),
             )
             .scalar()
             or 0
@@ -339,10 +390,12 @@ class AssuranceInboxService:
                 ttd_hours.append(delta.total_seconds() / 3600.0)
 
         cutoff = _now() - timedelta(days=sla_days)
+        # Review debt: a health-exempt item (a partner source whose policy
+        # does not affect health) is shown above and never owed.
         overdue_critical = sum(
             1
             for row in open_rows
-            if row.severity == "critical" and _aware(row.first_seen_at) < cutoff
+            if row.severity == "critical" and _aware(row.first_seen_at) < cutoff and not row.health_exempt
         )
 
         return {

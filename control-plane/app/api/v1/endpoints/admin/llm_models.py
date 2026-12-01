@@ -58,10 +58,11 @@ from app.services.llm.model.llm_access_service import DEFAULT_GROUP_SENTINEL, LL
 from app.services.llm.model.llm_search_service import LLModelSearchService
 from app.services.notifications import notify_group_members_about_resource_change
 from app.core.logging_system import BrutorLogger
+from app.services.keyring.context import Row
 from app.services.oauth.encryption_service import EncryptionService
 from app.services.cache_invalidation import invalidate_proxy_cache
 
-import httpx
+from app.services.first_party_http import first_party_async_client
 from app.middleware.trusted_proxies import client_ip
 
 
@@ -156,9 +157,11 @@ def _provider_key(db: Session, provider_id: Optional[str]) -> Optional[str]:
 
 
 def _stored_provider_config(
-    db: Session, encryption_service: Any, *, provider_id: Optional[str], config: Optional[dict]
+    db: Session, encryption_service: Any, *, provider_id: Optional[str], config: Optional[dict],
+    model_id: str, tenant_id: str,
 ) -> Optional[str]:
-    """`config` as it is stored: encrypted JSON, or None for no config.
+    """`config` as the row `model_id` stores it: encrypted JSON sealed for
+    the row, or None for no config.
 
     Refuses a config the gateway could not use for the row's provider (422;
     `app/services/llm/provider_config.py`), and any config where there is no
@@ -180,12 +183,13 @@ def _stored_provider_config(
                 "(ENCRYPTION_KEY), and a cloud credential is never stored in clear. Nothing was saved."
             ),
         )
-    return encryption_service.encrypt(json.dumps(config))
+    return encryption_service.seal_row(provider_config_rules.model_row(model_id, tenant_id), json.dumps(config))
 
 
-def _stored_api_key(encryption_service: Any, api_key: Any) -> Any:
-    """`api_key` as it is stored: encrypted. Empty stays as it is (no key).
-    Refused where there is nothing to encrypt it with (503)."""
+def _stored_api_key(encryption_service: Any, api_key: Any, model_id: str, tenant_id: str) -> Any:
+    """`api_key` as the row `model_id` stores it: encrypted for the row.
+    Empty stays as it is (no key). Refused where there is nothing to
+    encrypt it with (503)."""
     if not api_key:
         return api_key
     if encryption_service is None:
@@ -196,7 +200,7 @@ def _stored_api_key(encryption_service: Any, api_key: Any) -> Any:
                 "(ENCRYPTION_KEY), and a credential is never stored in clear. Nothing was saved."
             ),
         )
-    return encryption_service.encrypt(api_key)
+    return encryption_service.seal_row(Row("llm_model", "api_key", model_id, tenant_id), api_key)
 
 
 def _run_save_checks(provider: Optional[str], row: dict) -> None:
@@ -253,18 +257,27 @@ def _require_cloud_credential(
     config: Optional[dict],
     model_metadata: Any,
     enabled: bool,
+    auth_type: Optional[str] = None,
+    mode: Optional[str] = None,
+    check_auth_type: bool = True,
+    check_metadata: bool = True,
 ) -> None:
     """Refuse (422) a cloud row the gateway would refuse at dispatch for
     its credential: one carrying an `api_key`, which the gateway reads
     nowhere on such a row, and an enabled one without its own
-    credential, or on Vertex AI without a project.
-    `app/services/llm/provider_config.py`."""
+    credential, or on Vertex AI without a project; a Google row with a
+    service account that is no Speech-to-Text row; a staging bucket that is
+    no bucket name. `app/services/llm/provider_config.py`."""
     from app.services.llm import provider_config as provider_config_rules
 
     problem = provider_config_rules.api_key_problem(provider, api_key)
+    if not problem and check_auth_type:
+        problem = provider_config_rules.auth_type_problem(provider, auth_type, mode)
+    if not problem and check_metadata:
+        problem = provider_config_rules.metadata_problem(model_metadata)
     if not problem and enabled:
         problem = provider_config_rules.enabled_row_problem(
-            provider, model_name, api_url, config, model_metadata
+            provider, model_name, api_url, config, model_metadata, auth_type=auth_type, mode=mode
         )
     if problem:
         raise HTTPException(status_code=422, detail=problem)
@@ -299,7 +312,7 @@ async def _sync_invalidate_proxy_model_cache(model_id: str, tenant_id: str) -> N
         headers["X-API-Key"] = key
 
     url = f"{proxy_url}/v1/proxy/llm/admin/{model_id}/invalidate-cache"
-    async with httpx.AsyncClient(timeout=3.0) as client:
+    async with first_party_async_client("core-gateway", timeout=3.0) as client:
         resp = await client.post(url, headers=headers)
         resp.raise_for_status()
 
@@ -631,7 +644,7 @@ def create_llm_models_router(
         
         Group access:
         - group_ids: List of group IDs that can access this model
-        - Empty/null: Model is automatically assigned to the Default resource group (accessible to all users)
+        - Empty/null: Model is automatically assigned to the Default resource group (available to its members)
         """
     )
     def create_llm(
@@ -720,6 +733,8 @@ def create_llm_models_router(
                 config=model_fields.get("provider_config"),
                 model_metadata=model_fields.get("model_metadata"),
                 enabled=bool(model_fields.get("enabled", True)),
+                auth_type=model_fields.get("auth_type"),
+                mode=model_fields.get("mode"),
             )
 
             _run_save_checks(provider_key, {"supports_batch": model_fields.get("supports_batch")})
@@ -737,8 +752,16 @@ def create_llm_models_router(
                 retire_date=model_fields.get("retire_date"),
             )
 
+            # `llm-` prefix matches the seed + kserve-poller + catalog
+            # formats so operators and tooling can scan IDs without having
+            # to juggle multiple shapes. Chosen first: the row's secrets are
+            # sealed for it.
+            model_id = f"llm-{ULID()}"
+
             # Encrypt api_key at rest
-            model_fields['api_key'] = _stored_api_key(encryption_service, model_fields.get('api_key'))
+            model_fields['api_key'] = _stored_api_key(
+                encryption_service, model_fields.get('api_key'), model_id, tenant_id
+            )
 
             # `provider_config` at rest: validated for the row's provider,
             # then JSON, encrypted. Refused where it cannot be encrypted.
@@ -747,13 +770,12 @@ def create_llm_models_router(
                 encryption_service,
                 provider_id=resolved_provider_id,
                 config=model_fields.get('provider_config'),
+                model_id=model_id,
+                tenant_id=tenant_id,
             )
 
             model = LLModel(
-                # `llm-` prefix matches the seed + kserve-poller + catalog
-                # formats so operators and tooling can scan IDs without
-                # having to juggle multiple shapes.
-                id=f"llm-{ULID()}",
+                id=model_id,
                 tenant_id=tenant_id,
                 **model_fields,
                 created_at=datetime.now(timezone.utc),
@@ -863,7 +885,7 @@ def create_llm_models_router(
         
         Group access:
         - group_ids: Update group assignments (replaces existing)
-        - Include 'default' to make accessible to all users
+        - Include 'default' to make it available to the Default group's members
         - Empty list: Remove from all groups (model becomes inaccessible)
         - Null/omitted: No change to groups
         """
@@ -964,7 +986,10 @@ def create_llm_models_router(
             final_config = None
             config_known = True
             if "provider_config" not in update_data or update_data["provider_config"] is not None:
-                final_config = provider_config_rules.read(model.provider_config, encryption_service)
+                final_config = provider_config_rules.read(
+                    model.provider_config, encryption_service,
+                    provider_config_rules.model_row(model.id, model.tenant_id),
+                )
                 config_known = final_config is not None or not model.provider_config
 
             if update_data.get("provider_config") is not None:
@@ -972,7 +997,10 @@ def create_llm_models_router(
                     # Refused below: nothing can be stored without it.
                     stored_config = None
                 else:
-                    stored_config = provider_config_rules.read(model.provider_config, encryption_service)
+                    stored_config = provider_config_rules.read(
+                    model.provider_config, encryption_service,
+                    provider_config_rules.model_row(model.id, model.tenant_id),
+                )
                     if model.provider_config and stored_config is None:
                         raise HTTPException(
                             status_code=409,
@@ -989,13 +1017,17 @@ def create_llm_models_router(
                     del update_data["provider_config"]
                 else:
                     update_data["provider_config"] = _stored_provider_config(
-                        db, encryption_service, provider_id=resolved_provider_id, config=merged_config
+                        db, encryption_service, provider_id=resolved_provider_id, config=merged_config,
+                        model_id=model.id, tenant_id=model.tenant_id,
                     )
             elif resolved_provider_id != model.provider_id and model.provider_config:
                 # The row moves to another provider with the config it has.
                 problem = provider_config_rules.problem(
                     _provider_key(db, resolved_provider_id),
-                    provider_config_rules.read(model.provider_config, encryption_service),
+                    provider_config_rules.read(
+                    model.provider_config, encryption_service,
+                    provider_config_rules.model_row(model.id, model.tenant_id),
+                ),
                 )
                 if problem and "provider_config" not in update_data:
                     raise HTTPException(status_code=422, detail=problem)
@@ -1016,7 +1048,9 @@ def create_llm_models_router(
             moves = resolved_provider_id != model.provider_id
             touched = moves or any(
                 field in update_data
-                for field in ("provider_config", "enabled", "model_name", "api_url", "model_metadata")
+                for field in (
+                    "provider_config", "enabled", "model_name", "api_url", "model_metadata", "auth_type", "mode",
+                )
             )
             _require_cloud_credential(
                 final_provider,
@@ -1026,12 +1060,16 @@ def create_llm_models_router(
                 config=final_config,
                 model_metadata=final("model_metadata"),
                 enabled=bool(final("enabled")) and touched and config_known,
+                auth_type=final("auth_type"),
+                mode=final("mode"),
+                check_auth_type=moves or "auth_type" in update_data or "mode" in update_data,
+                check_metadata="model_metadata" in update_data,
             )
 
             if moves or "supports_batch" in update_data:
                 _run_save_checks(final_provider, {"supports_batch": final("supports_batch")})
 
-            stored_api_key = _stored_api_key(encryption_service, update_data.get("api_key"))
+            stored_api_key = _stored_api_key(encryption_service, update_data.get("api_key"), model.id, model.tenant_id)
 
             # Where the row will be forwarded to: asked when the update
             # changes what the row is or where it is put.
@@ -1489,8 +1527,39 @@ def create_llm_models_router(
                 continue
             copied_fields[col.name] = getattr(source, col.name)
 
+        # The copy's secrets are sealed for the copy: each opened for the
+        # source's row and sealed again (a sealed value opens for its own
+        # row only). One that does not open refuses the copy.
+        new_model_id = f"llm-{ULID()}"
+        for column in ("api_key", "provider_config"):
+            stored = copied_fields.get(column)
+            if not stored:
+                continue
+            if encryption_service is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"{column} cannot be copied: this control plane has no encryption service "
+                        "(ENCRYPTION_KEY). Nothing was saved."
+                    ),
+                )
+            try:
+                copied_fields[column] = encryption_service.reseal_row(
+                    Row("llm_model", column, source.id, source.tenant_id),
+                    Row("llm_model", column, new_model_id, copied_fields.get("tenant_id") or source.tenant_id),
+                    stored,
+                )
+            except ValueError:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{column}: the source model's stored value cannot be decrypted with this control "
+                        "plane's encryption key, so it cannot be copied. Save it again on the source first."
+                    ),
+                ) from None
+
         new_model = LLModel(
-            id=f"llm-{ULID()}",
+            id=new_model_id,
             name=new_name,
             **copied_fields,
             created_at=datetime.now(timezone.utc),
@@ -1897,7 +1966,7 @@ def create_llm_models_router(
         description="""
         Assign model to specific groups (replaces existing assignments).
         
-        Include 'default' in group_ids to make accessible to all users.
+        Include 'default' in group_ids to make it available to the Default group's members.
         Tenant isolation: Model must belong to user's tenant
         """
     )
@@ -2210,7 +2279,7 @@ def create_llm_models_router(
         
         Returns dictionary with:
         - '<group_id>': Models assigned to that group
-        - 'default': Models in the Default group (accessible to all users)
+        - 'default': Models in the Default group (available to its members)
         """
     )
     def get_models_by_group(
@@ -2277,7 +2346,7 @@ def create_llm_models_router(
         - Provider filtering: single or multiple providers
         - Capability filters: streaming, function calling, vision
         - Cost range filters: min/max for input/output tokens
-        - Tag search: search in capabilities.tags
+        - Tag search: models carrying any of the tags (whole tag, any case)
         - Status filters: enabled, healthy
         - Sorting: by name, cost, latency, requests, date
         - Pagination: offset/limit
@@ -2453,7 +2522,7 @@ def create_llm_models_router(
             streaming: Optional[bool] = Query(None, description="Streaming support"),
             vision: Optional[bool] = Query(None, description="Vision support"),
             functions: Optional[bool] = Query(None, description="Function calling support"),
-            max_cost: Optional[float] = Query(None, description="Max cost per 1M input tokens"),
+            max_cost: Optional[float] = Query(None, description="Max cost per 1M input tokens", allow_inf_nan=False),
             enabled_only: bool = Query(True, description="Only enabled models"),
             offset: int = Query(0, ge=0, description="Pagination offset"),
             limit: int = Query(50, ge=1, le=500, description="Results per page"),
@@ -2540,7 +2609,7 @@ def create_llm_models_router(
         - provider: List of providers
         - model_name: List of model names
         - name: List of display names
-        - tags: List of tags from capabilities
+        - tags: the distinct tags of the tenant's models (prefix: case-insensitive)
         """
         admin, admin_type = admin_and_type
         admin_id = admin.id

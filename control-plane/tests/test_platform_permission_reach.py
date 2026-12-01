@@ -149,13 +149,13 @@ def power_role(h):
 
 def _new_admin(h, username, role_id=None, tenant_id="t1"):
     from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
-    from tests.admin_endpoint_harness import JWT_SECRET, PASSWORD
+    from tests.admin_endpoint_harness import PASSWORD
 
     out = {}
 
     def make(s):
         role = role_id or s.query(TenantRole).filter_by(tenant_id=tenant_id, name="Tenant Admin").one().id
-        out["id"] = UnifiedAuthService(jwt_secret=JWT_SECRET).create_tenant_admin(
+        out["id"] = UnifiedAuthService().create_tenant_admin(
             username=username, email=f"{username}@{tenant_id}.example", password=PASSWORD,
             tenant_id=tenant_id, db=s, role_id=role,
         ).id

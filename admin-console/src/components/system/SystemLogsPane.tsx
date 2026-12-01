@@ -549,11 +549,18 @@ const LevelRow: React.FC<LevelRowProps> = ({
             <td className="px-3 py-2">
                 {entry.override_level ? (
                     <span
+                        data-testid={`system-logs-stored-${entry.module}`}
                         className={`text-xs ${drift ? 'text-amber-700' : 'text-secondary'}`}
-                        title={drift ? 'Persisted override differs from live level' : undefined}
+                        title={drift ? 'The stored level differs from the live level' : undefined}
                     >
                         {entry.override_level}
                         {drift && ' (drift)'}
+                        {(entry.override_by || entry.override_at) && (
+                            <span className="block text-tertiary">
+                                {entry.override_by && <>set by <code>{entry.override_by}</code></>}
+                                {entry.override_at && <> {entry.override_by ? 'at' : 'set at'} {new Date(entry.override_at).toLocaleString()}</>}
+                            </span>
+                        )}
                     </span>
                 ) : (
                     <span className="text-xs text-tertiary">—</span>

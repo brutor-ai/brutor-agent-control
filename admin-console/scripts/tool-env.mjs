@@ -17,8 +17,14 @@
 //                     (the `build_name`s), at run time what
 //                     docker-entrypoint.sh writes for the page from the
 //                     container's environment (the `name`s).
+//   the container     docker-entrypoint.sh: its own switches (`read_by`
+//                     `container`), read from the container's environment.
 //   the build tools   this module, and nothing else: `toolEnv` and `toolFlag`
 //                     for the variables whose `read_by` is `tool`.
+//   the container     docker-entrypoint.sh, for the variables whose `read_by`
+//                     is `container` (the security headers it renders); a
+//                     run from source (`vite preview`) reads them through
+//                     `containerFlag`.
 //
 // A name the registries do not define is not read anywhere. A build tool that
 // asks for one is refused (`toolEnv`), and a switch whose value is no spelling
@@ -33,7 +39,7 @@ import { fileURLToPath } from 'node:url';
  * @typedef {object} EnvVariable
  * @property {string} name The name in a container's environment, and a build tool's name.
  * @property {string | null} build_name The `VITE_` name Vite embeds from `.env`; null for none.
- * @property {'application' | 'tool'} read_by
+ * @property {'application' | 'container' | 'tool'} read_by The console in the browser, the container's start script (docker-entrypoint.sh), or a build tool.
  * @property {'url' | 'boolean' | 'path' | 'string'} type
  * @property {string | null} default
  * @property {'both' | 'community' | 'enterprise'} edition
@@ -144,6 +150,23 @@ export function toolEnv(name, environment = process.env) {
 export function toolFlag(name, environment = process.env) {
   const variable = toolVariable(name);
   const raw = toolEnv(name, environment) ?? variable.default ?? 'false';
+  const value = parseBoolean(raw);
+  if (value === undefined) throw new Error(`${name} is not valid: it must be one of ${BOOLEAN_SPELLINGS.join(', ')}`);
+  return value;
+}
+
+/**
+ * A switch the container reads (`read_by: container`), as a run from source
+ * reads it: the environment's value, else the registry's default. A value
+ * that is no spelling of a switch is refused, by name.
+ * @param {string} name
+ * @param {Environment} [environment]
+ * @returns {boolean}
+ */
+export function containerFlag(name, environment = process.env) {
+  const variable = variables().find((candidate) => candidate.name === name && candidate.read_by === 'container');
+  if (!variable) throw new Error(`${name} is not a variable the container reads`);
+  const raw = isSet(environment, name) ? environment[name] : variable.default ?? 'false';
   const value = parseBoolean(raw);
   if (value === undefined) throw new Error(`${name} is not valid: it must be one of ${BOOLEAN_SPELLINGS.join(', ')}`);
   return value;

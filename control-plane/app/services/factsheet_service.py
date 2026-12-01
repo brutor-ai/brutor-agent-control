@@ -84,6 +84,7 @@ from app.database.models.mcp_server import MCPServer
 from app.database.models.usage_log import UsageLog
 from app.constants.proxy import ProxyType
 from app.database.models.proxy_log import ProxyLog
+from app.services.governed_calls import is_call
 from app.database.models.resource_group import (
     ResourceGroup,
     resource_group_agent_cards,
@@ -450,18 +451,18 @@ class FactsheetService:
             ), members
 
         if kind == ASSET_KIND_SKILL:
-            return (ProxyLog.skill_id == ref_id), members
+            return and_(ProxyLog.skill_id == ref_id, is_call(ProxyLog.proxy_type)), members
 
         if kind == ASSET_KIND_AI_SYSTEM:
             # The AI System is a resource group; its evidence is every governed
             # call attributed to that group, across ALL surfaces (LLM, MCP,
             # A2A, skills) — the same combined picture as the RG Usage tab.
-            return (ProxyLog.resource_group_id == ref_id), members
+            return and_(ProxyLog.resource_group_id == ref_id, is_call(ProxyLog.proxy_type)), members
 
         if kind == ASSET_KIND_AGENT_IDENTITY:
             # The agent principal's evidence is every call it made, across
             # every surface, keyed by the actor agent id.
-            return (ProxyLog.actor_agent_id == ref_id), members
+            return and_(ProxyLog.actor_agent_id == ref_id, is_call(ProxyLog.proxy_type)), members
 
         if kind in (ASSET_KIND_LLM_PROVIDER, ASSET_KIND_ROUTING_GROUP):
             members = self._resolve_members(db, tenant_id, asset)

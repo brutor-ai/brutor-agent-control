@@ -62,6 +62,26 @@ pub const ABORTED_MESSAGE: &str =
 pub const ABORT_UNKNOWN_MESSAGE: &str =
     "Refused: whether this run was stopped by an operator cannot be determined right now";
 
+/// The NOTIFY channel the control plane fires when it holds a principal or
+/// restores one (payload `<tenant_id>\t<principal_ref>`).
+pub const HOLD_CHANNEL: &str = "brutor_principal_hold";
+
+/// Where the shared store keeps a tenant's hold epoch, `<prefix><tenant_id>`: an integer
+/// the control plane increments after every hold and restoration it commits
+/// (missing reads as 0). A cached answer is used only while the epoch it was
+/// read at is the current one.
+pub const HOLD_EPOCH_KEY_PREFIX: &str = "brutor:principal_hold:epoch:";
+
+/// How long a replica keeps an answer about a principal's hold.
+pub const HOLD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// The refusal of a side-effecting step of a held principal.
+pub const HELD_MESSAGE: &str = "An operator held this principal after aborting one of its runs; \
+                                side-effecting actions are refused until a person restores it";
+
+/// The `error_type` of that refusal's row.
+pub const HELD_ERROR_TYPE: &str = "principal_held";
+
 /// What this replica knows about an aborted run.
 #[derive(Debug, Clone)]
 pub struct AbortRecord {
@@ -109,6 +129,140 @@ impl RunAbortCache {
     }
 }
 
+/// This replica's answers about held principals, keyed by
+/// `(tenant_id, principal_ref)`: whether it is held, and the tenant's hold
+/// epoch the answer was read at. Dropped by the notification, ignored when
+/// the epoch moved, gone after [`HOLD_CACHE_TTL`], rebuilt by the sweeper.
+#[derive(Clone)]
+pub struct PrincipalHoldCache {
+    entries: moka::sync::Cache<(String, String), (bool, i64)>,
+}
+
+impl Default for PrincipalHoldCache {
+    fn default() -> Self {
+        Self {
+            entries: moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(HOLD_CACHE_TTL)
+                .build(),
+        }
+    }
+}
+
+impl PrincipalHoldCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, tenant_id: &str, principal_ref: &str) -> Option<(bool, i64)> {
+        self.entries
+            .get(&(tenant_id.to_owned(), principal_ref.to_owned()))
+    }
+
+    fn insert(&self, tenant_id: &str, principal_ref: &str, held: bool, epoch: i64) {
+        self.entries.insert(
+            (tenant_id.to_owned(), principal_ref.to_owned()),
+            (held, epoch),
+        );
+    }
+
+    /// Forget the answer about one principal (its hold changed).
+    pub fn invalidate(&self, tenant_id: &str, principal_ref: &str) {
+        self.entries
+            .invalidate(&(tenant_id.to_owned(), principal_ref.to_owned()));
+    }
+
+    /// Forget every answer (a reconnect, a payload that cannot be read).
+    pub fn invalidate_all(&self) {
+        self.entries.invalidate_all();
+    }
+}
+
+/// Whether `principal_ref` is held in `tenant_id`: an abort held it and no
+/// person has restored it, by any intervention.
+///
+/// The cached answer is used while the tenant's hold epoch is the one it was
+/// read at; otherwise (or with none cached) the record is read. An epoch
+/// that cannot be read sends the question to the record, which decides. The
+/// record unreadable is `Err`: the caller answers held (fail closed).
+pub async fn principal_held(
+    db: &PgPool,
+    usage: &crate::services::cache::usage_state::UsageState,
+    cache: &PrincipalHoldCache,
+    tenant_id: &str,
+    principal_ref: &str,
+) -> Result<bool, String> {
+    let epoch = match usage.principal_hold_epoch(tenant_id).await {
+        Ok(epoch) => Some(epoch),
+        Err(e) => {
+            tracing::warn!(tenant_id, error = %e, "the principal hold epoch cannot be read; reading the record");
+            None
+        }
+    };
+    if let (Some(epoch), Some((held, at))) = (epoch, cache.get(tenant_id, principal_ref))
+        && at == epoch
+    {
+        return Ok(held);
+    }
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM run_interventions \
+          WHERE tenant_id = $1 AND held_principal_ref = $2 \
+            AND hold_principal AND principal_restored_at IS NULL)",
+    )
+    .bind(tenant_id)
+    .bind(principal_ref)
+    .fetch_one(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    match epoch {
+        Some(epoch) => cache.insert(tenant_id, principal_ref, held, epoch),
+        // Without an epoch nothing tells this answer stale: not cached.
+        None => cache.invalidate(tenant_id, principal_ref),
+    }
+    Ok(held)
+}
+
+/// Rebuild the hold answers from the record (the sweeper's tick): every
+/// held principal is cached as held at the current epoch; every other
+/// cached answer is dropped, so it is read again.
+pub async fn reconcile_holds(
+    db: &PgPool,
+    usage: &crate::services::cache::usage_state::UsageState,
+    cache: &PrincipalHoldCache,
+) {
+    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT DISTINCT tenant_id, held_principal_ref FROM run_interventions \
+          WHERE hold_principal AND principal_restored_at IS NULL \
+            AND held_principal_ref IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await;
+    match rows {
+        Ok(rows) => {
+            cache.invalidate_all();
+            for (tenant_id, principal) in rows {
+                if let Ok(epoch) = usage.principal_hold_epoch(&tenant_id).await {
+                    cache.insert(&tenant_id, &principal, true, epoch);
+                }
+            }
+        }
+        Err(e) => {
+            // Nothing cached is trusted past its epoch and TTL anyway.
+            cache.invalidate_all();
+            tracing::error!(error = %e, "principal hold reconcile failed");
+        }
+    }
+}
+
+/// `<tenant_id>\t<principal_ref>`.
+pub fn parse_hold_payload(payload: &str) -> Option<(String, String)> {
+    let (tenant_id, principal_ref) = payload.split_once('\t')?;
+    if tenant_id.is_empty() || principal_ref.is_empty() {
+        return None;
+    }
+    Some((tenant_id.to_owned(), principal_ref.to_owned()))
+}
+
 /// Is this run aborted?
 ///
 /// The local map first (a run already known to be aborted is refused without
@@ -124,10 +278,10 @@ pub async fn check(
     tenant_id: &str,
     root_task_id: &str,
 ) -> Option<Verdict> {
-    if let Some(cache) = cache {
-        if cache.get(tenant_id, root_task_id).is_some() {
-            return Some(Verdict::Deny(ABORTED_MESSAGE));
-        }
+    if let Some(cache) = cache
+        && cache.get(tenant_id, root_task_id).is_some()
+    {
+        return Some(Verdict::Deny(ABORTED_MESSAGE));
     }
 
     // The durable record: every run the local map does not know as aborted.
@@ -182,7 +336,7 @@ pub async fn record_block(db: &PgPool, tenant_id: &str, root_task_id: &str) {
     // `RETURNING` the pre-update value tells us whether this was the FIRST
     // refusal, which is the only time the approval sweep is worth running:
     // after it, there is nothing left pending to expire.
-    let result = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+    let result = sqlx::query_scalar::<_, Option<brutor_time::UtcDateTime>>(
         "UPDATE run_interventions \
          SET first_blocked_at = COALESCE(first_blocked_at, now()), \
              steps_blocked = steps_blocked + 1, \
@@ -311,6 +465,10 @@ pub struct RunAbortListener {
     pub database_url: String,
     pub cache: RunAbortCache,
     pub db: PgPool,
+    /// The principal holds, on [`HOLD_CHANNEL`] over the same connection.
+    pub holds: PrincipalHoldCache,
+    /// Where an aborted run's place in its opener's open runs is freed.
+    pub usage: Arc<crate::services::cache::usage_state::UsageState>,
 }
 
 async fn sleep_or_shutdown(secs: u64, shutdown: &CancellationToken) -> bool {
@@ -347,7 +505,7 @@ impl RunAbortListener {
                     }
                 };
 
-                if let Err(e) = listener.listen(ABORT_CHANNEL).await {
+                if let Err(e) = listener.listen_all([ABORT_CHANNEL, HOLD_CHANNEL]).await {
                     tracing::warn!(error = %e, backoff_secs, "run-abort listener: LISTEN failed — retrying");
                     if sleep_or_shutdown(backoff_secs, &shutdown).await {
                         return;
@@ -360,6 +518,8 @@ impl RunAbortListener {
                 // that was disconnected has, by definition, missed whatever
                 // was published while it was away.
                 reconcile(&self.db, &self.cache).await;
+                // A hold changed while away is read again.
+                self.holds.invalidate_all();
                 tracing::info!(channel = ABORT_CHANNEL, "run-abort NOTIFY listener active");
                 backoff_secs = 2;
 
@@ -371,6 +531,16 @@ impl RunAbortListener {
                         }
                         msg = listener.recv() => {
                             match msg {
+                                Ok(n) if n.channel() == HOLD_CHANNEL => {
+                                    match parse_hold_payload(n.payload()) {
+                                        Some((tenant_id, principal)) => {
+                                            self.holds.invalidate(&tenant_id, &principal);
+                                        }
+                                        // Never keep a stale answer because
+                                        // a payload was malformed.
+                                        None => self.holds.invalidate_all(),
+                                    }
+                                }
                                 Ok(n) => match parse_abort_payload(n.payload()) {
                                     Some((tenant_id, root_task_id, intervention_id)) => {
                                         self.cache.insert(
@@ -386,6 +556,13 @@ impl RunAbortListener {
                                             run = %root_task_id,
                                             "run abort received",
                                         );
+                                        crate::services::run_identity::release_open_run(
+                                            &self.db,
+                                            &self.usage,
+                                            &tenant_id,
+                                            &root_task_id,
+                                        )
+                                        .await;
                                     }
                                     None => {
                                         // Never drop an abort because a

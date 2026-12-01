@@ -77,6 +77,7 @@ def test_lock_key_is_stable_and_in_int32_range():
         "ai_system_assurance",
         "skill_source_sync",
         "llm_retirement_warner",
+        "issuer_key_lifecycle",
         "compliance_evidence",
     ]
     assert len({lock_key(n) for n in names}) == len(names)
@@ -171,7 +172,9 @@ SCHEDULER_MODULES = {
     "app/services/assurance_digest_scheduler.py": "assurance_digest",
     "app/services/skill_source_sync/scheduler.py": "SCHEDULER_SKILL_SOURCE_SYNC",
     "app/services/llm/retirement_warner.py": "llm_retirement_warner",
+    "app/services/issuer_keys.py": "issuer_key_lifecycle",
     "app/services/compliance/scheduler.py": "compliance_evidence",
+    "app/services/agent_skill_clearance_sweep.py": "skill_distribution_clearance",
 }
 
 

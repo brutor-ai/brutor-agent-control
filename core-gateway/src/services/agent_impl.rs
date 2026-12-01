@@ -65,12 +65,14 @@
 //! path (grants, accepted callers, auth, run controls, autonomy) reads these
 //! values.
 
+use crate::services::cache::usage_state::store::StoreConn;
+use crate::services::err_response::ErrResponse;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -469,8 +471,8 @@ pub struct Carriers {
     pub mcp_client_info: Option<Release>,
     pub baggage: Option<Release>,
     pub header: Option<Release>,
-    /// The raw `User-Agent`, for `proxy_logs.user_agent` and the
-    /// implementation fingerprint. Never a name source.
+    /// The raw `User-Agent`, for `proxy_logs.user_agent` (and so the
+    /// implementation fingerprints). Never a name source.
     pub user_agent: Option<String>,
     /// The normalised client label.
     pub client_label: Option<String>,
@@ -604,57 +606,195 @@ pub fn stamp(log: &mut ProxyLogInsert, carriers: &Carriers) {
 }
 
 // ---------------------------------------------------------------------------
-// Implementation fingerprint
+// Implementation fingerprints
 // ---------------------------------------------------------------------------
 
-/// Domain tag of the canonical fingerprint encoding. A change to the
-/// encoding is a new version, never an edit of this one.
-pub const FINGERPRINT_DOMAIN: &[u8] = b"brutor.implementation_fingerprint.v1";
+/// Domain tag of the canonical component encoding. A change to the
+/// encoding is a new version, never an edit of this one. (`v1` hashed one
+/// run's first User-Agent, `clientInfo` and instructions TOGETHER, so a run
+/// that made no MCP call hashed differently from one that did: the run's
+/// shape, not its software, decided the value.)
+pub const FINGERPRINT_DOMAIN: &[u8] = b"brutor.implementation_fingerprint.v2";
 
-/// `sha256:` + 64 lowercase hex over a canonical, unambiguous encoding of
-/// the run's first action's software surface:
+/// Most distinct values one run records per component. Past it the run
+/// keeps the first ones and adds the component's overflow marker — a
+/// fingerprint over ALL the run's values of that component — so a value
+/// behind a flood still moves something: flooding is never a hiding place.
+pub const MAX_VALUES_PER_COMPONENT: usize = 32;
+
+/// The components of an implementation's software surface. Each is
+/// compared only with itself: a component a run did not present says
+/// nothing about it.
+pub mod component {
+    /// The MCP SDK's own identity: `clientInfo` name + version, from rows
+    /// whose release came from `clientInfo`.
+    pub const MCP_CLIENT: &str = "mcp_client";
+    /// The instruction fingerprint (`proxy_logs.prompt_fingerprint`) of an
+    /// LLM call.
+    pub const INSTRUCTIONS: &str = "instructions";
+    /// `user_agent.<proxy_type>`: the full `User-Agent` of the calls of one
+    /// surface. Keyed by surface because an agent commonly uses one HTTP
+    /// client for its model and another (the MCP SDK's) for its tools.
+    pub const USER_AGENT_PREFIX: &str = "user_agent.";
+
+    pub fn user_agent(proxy_type: &str) -> String {
+        format!("{USER_AGENT_PREFIX}{proxy_type}")
+    }
+}
+
+fn hash_field(h: &mut Sha256, value: Option<&str>) {
+    match value {
+        None => h.update([0u8]),
+        Some(s) => {
+            h.update([1u8]);
+            h.update((s.len() as u32).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+    }
+}
+
+/// `sha256:` + 64 lowercase hex over one component value:
 ///
 /// ```text
-/// FINGERPRINT_DOMAIN
-/// || field(user_agent) || field(mcp_client_name) || field(mcp_client_version)
-/// || field(prompt_fingerprint)
+/// FINGERPRINT_DOMAIN || field(component) || u32_be(n) || field(v_1) .. field(v_n)
 ///
 /// field(None)    = 0x00
 /// field(Some(s)) = 0x01 || u32_be(len(utf8(s))) || utf8(s)
 /// ```
 ///
 /// Length-prefixing makes the encoding injective (no separator a value could
-/// contain). `None` when every input is absent — there is nothing to
-/// fingerprint, and a constant hash would read as "same software" for every
-/// silent agent.
-pub fn implementation_fingerprint(
-    user_agent: Option<&str>,
-    mcp_client_name: Option<&str>,
-    mcp_client_version: Option<&str>,
-    prompt_fingerprint: Option<&str>,
-) -> Option<String> {
-    let fields = [
-        user_agent,
-        mcp_client_name,
-        mcp_client_version,
-        prompt_fingerprint,
-    ];
-    if fields.iter().all(Option::is_none) {
-        return None;
-    }
+/// contain); the component name is hashed in, so equal text in two
+/// components never shares a fingerprint. Every real value has `n >= 1`;
+/// `n = 0` opens the overflow marker ([`overflow_fingerprint`]).
+pub fn component_fingerprint(component: &str, values: &[Option<&str>]) -> String {
     let mut h = Sha256::new();
     h.update(FINGERPRINT_DOMAIN);
-    for f in fields {
-        match f {
-            None => h.update([0u8]),
-            Some(s) => {
-                h.update([1u8]);
-                h.update((s.len() as u32).to_be_bytes());
-                h.update(s.as_bytes());
+    hash_field(&mut h, Some(component));
+    h.update((values.len() as u32).to_be_bytes());
+    for v in values {
+        hash_field(&mut h, *v);
+    }
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+/// The overflow marker of a component: `FINGERPRINT_DOMAIN ||
+/// field(component) || u32_be(0) || u32_be(k) || field(fp_1) .. field(fp_k)`
+/// over the sorted fingerprints of every value the run presented in it.
+pub fn overflow_fingerprint(component: &str, sorted_values: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(FINGERPRINT_DOMAIN);
+    hash_field(&mut h, Some(component));
+    h.update(0u32.to_be_bytes());
+    h.update((sorted_values.len() as u32).to_be_bytes());
+    for v in sorted_values {
+        hash_field(&mut h, Some(v));
+    }
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+/// What one run's software presented: per component, the fingerprints of
+/// the distinct values it presented (never the values). Stored as
+/// `ai_system_runs.implementation_fingerprints`, a JSON object
+/// `{component: [fingerprint, ...]}` with sorted arrays; NULL when the run
+/// presented nothing.
+///
+/// The value does not depend on the run's shape: an LLM call's components
+/// are the same whether or not the run also called a tool. Undeclared-change
+/// detection compares component by component, against runs of the same
+/// release that presented THAT component.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ImplementationFingerprints(
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+);
+
+impl ImplementationFingerprints {
+    /// Build from observations in first-seen order: `(component, values)`.
+    /// Past [`MAX_VALUES_PER_COMPONENT`] distinct values a component keeps
+    /// its first ones plus its overflow marker.
+    pub fn from_observations<'a, I>(observations: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, Vec<Option<&'a str>>)>,
+    {
+        use std::collections::{BTreeMap, BTreeSet};
+        // Per component: every distinct fingerprint, and the first-seen order.
+        let mut seen = BTreeMap::<&str, (BTreeSet<String>, Vec<String>)>::new();
+        for (component, values) in observations {
+            if values.is_empty() {
+                continue;
+            }
+            let fp = component_fingerprint(component, &values);
+            let (set, order) = seen.entry(component).or_default();
+            if set.insert(fp.clone()) {
+                order.push(fp);
             }
         }
+        let mut out = BTreeMap::<String, BTreeSet<String>>::new();
+        for (component, (all, order)) in seen {
+            let mut kept: BTreeSet<String> =
+                order.into_iter().take(MAX_VALUES_PER_COMPONENT).collect();
+            if all.len() > MAX_VALUES_PER_COMPONENT {
+                let every: Vec<String> = all.into_iter().collect();
+                kept.insert(overflow_fingerprint(component, &every));
+            }
+            out.insert(component.to_string(), kept);
+        }
+        ImplementationFingerprints(out)
     }
-    Some(format!("sha256:{}", hex::encode(h.finalize())))
+
+    /// Read the stored JSON form. Anything that is not an object of string
+    /// arrays reads as nothing presented.
+    pub fn from_json(value: Option<&Value>) -> Self {
+        let Some(Value::Object(map)) = value else {
+            return Self::default();
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in map {
+            let set: std::collections::BTreeSet<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect();
+            if !set.is_empty() {
+                out.insert(k.clone(), set);
+            }
+        }
+        ImplementationFingerprints(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The fingerprints of one component.
+    pub fn component(&self, component: &str) -> Option<&std::collections::BTreeSet<String>> {
+        self.0.get(component)
+    }
+
+    /// Every component fingerprint, sorted and distinct (the run fact, and
+    /// what a release row collects).
+    pub fn all(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> = self.0.values().flatten().collect();
+        set.into_iter().cloned().collect()
+    }
+
+    /// The stored JSON form; `None` when nothing was presented.
+    pub fn to_json(&self) -> Option<Value> {
+        (!self.is_empty()).then(|| {
+            Value::Object(
+                self.0
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            Value::Array(v.iter().cloned().map(Value::String).collect()),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -708,14 +848,14 @@ pub struct SessionStore {
 
 #[derive(Clone)]
 enum SessionBackend {
-    Shared(Box<redis::aio::ConnectionManager>),
+    Shared(Box<StoreConn>),
     SingleReplica(Arc<moka::sync::Cache<String, Release>>),
 }
 
 impl SessionStore {
     /// The shared store when Redis is configured, else the single-replica
     /// one.
-    pub fn new(redis: Option<redis::aio::ConnectionManager>) -> Self {
+    pub fn new(redis: Option<StoreConn>) -> Self {
         let backend = match redis {
             Some(r) => SessionBackend::Shared(Box::new(r)),
             None => SessionBackend::SingleReplica(Arc::new(
@@ -923,7 +1063,7 @@ fn is_mcp_path(path: &str) -> bool {
 pub async fn capture(
     req: Request<Body>,
     sessions: &SessionStore,
-) -> Result<(Request<Body>, Carriers, Option<PendingSession>), Response> {
+) -> Result<(Request<Body>, Carriers, Option<PendingSession>), ErrResponse> {
     let mut drops = Drops::default();
     let mut carriers = Carriers::from_headers(req.headers(), &mut drops);
     if !is_mcp_path(req.uri().path()) {
@@ -952,20 +1092,21 @@ pub async fn capture(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     axum::Json(serde_json::json!({ "error": e.to_string() })),
                 )
-                    .into_response());
+                    .into_response()
+                    .into());
             }
         };
         if let Ok(message) = serde_json::from_slice::<Value>(&bytes) {
             carriers.mcp_client_info = mcp_client_info(&message)
                 .and_then(|raw| raw.normalise(Carrier::McpClientInfo, &mut drops))
                 .filter(Release::is_present);
-            if is_initialize(&message) {
-                if let Some(release) = carriers.mcp_client_info.clone() {
-                    pending = Some(PendingSession {
-                        scope: scope.clone(),
-                        release,
-                    });
-                }
+            if is_initialize(&message)
+                && let Some(release) = carriers.mcp_client_info.clone()
+            {
+                pending = Some(PendingSession {
+                    scope: scope.clone(),
+                    release,
+                });
             }
         }
         req = Request::from_parts(parts, Body::from(bytes));

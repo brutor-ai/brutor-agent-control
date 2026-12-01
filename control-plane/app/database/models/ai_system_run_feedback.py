@@ -19,7 +19,7 @@ Two reasons, and the first one is fatal on its own.
 
 **Timing.** A run does not exist in `ai_system_runs` until it is *finalized*.
 Portal chats carry no `X-Brutor-Run-End` marker, so they are closed by the idle
-sweeper — `DEFAULT_RUN_IDLE_TIMEOUT_SECONDS`, 120 seconds after the last call.
+sweeper — `DEFAULT_RUN_IDLE_TIMEOUT_SECONDS` (24 hours by default) after the last call.
 A user clicks thumbs-up about two seconds after reading the answer. Writing
 straight to the column would therefore miss the row for essentially every real
 rating, and the endpoint would answer `404 Run not found` to a user who had

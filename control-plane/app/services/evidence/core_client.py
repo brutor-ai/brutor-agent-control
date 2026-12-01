@@ -34,10 +34,14 @@ worse than one that says the verifier was down).
 
 from __future__ import annotations
 
+import ssl
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 import httpx
+
+from app.services.first_party_http import first_party_request
+from app.core.logging_system import BrutorLogger
 
 from app.constants import approval_decision
 from app.constants.proxy import proxy_internal_url, gateway_service_api_key
@@ -50,6 +54,8 @@ SEAL_TIMEOUT_SECONDS = 15.0
 VERIFY_BUNDLE_TIMEOUT_SECONDS = 30.0
 BUNDLE_TIMEOUT_SECONDS = 120.0
 BACKFILL_TIMEOUT_SECONDS = 300.0
+
+_logger = BrutorLogger(__name__)
 
 #: The seal API takes at most this many records per call.
 MAX_SEAL_RECORDS = 100
@@ -68,6 +74,12 @@ ERROR_EVIDENCE_DISABLED = "evidence_disabled"
 ERROR_TENANT_KEY_UNAVAILABLE = "tenant_key_unavailable"
 ERROR_INVALID_RECORD = "invalid_record"
 ERROR_PAYLOADS_UNAVAILABLE = "payloads_unavailable"
+#: A tenant key rotation: the new key is a key this deployment uses already.
+ERROR_KEY_IN_USE = "evidence_key_in_use"
+#: A tenant key rotation the core cannot do as asked.
+ERROR_INVALID_REQUEST = "invalid_request"
+#: A tenant key rotation the key backend could not serve.
+ERROR_KEY_BACKEND = "key_backend_error"
 ERROR_CORE = "core_error"
 ERROR_CORE_UNREACHABLE = "core_unreachable"
 
@@ -140,7 +152,8 @@ def _call(
 ) -> Dict[str, Any]:
     """One request to the core. Returns the JSON object, or an error dict."""
     try:
-        resp = httpx.request(
+        resp = first_party_request(
+            "core-gateway",
             method,
             f"{proxy_internal_url()}{path}",
             json=body,
@@ -148,7 +161,18 @@ def _call(
             timeout=timeout,
         )
     except Exception as exc:  # noqa: BLE001 - never raise, by contract
-        return _error(ERROR_CORE_UNREACHABLE, str(exc) or exc.__class__.__name__)
+        # The class only: the exception's text can name the internal
+        # address, a proxy or a resolver's answer, and this detail reaches
+        # the admin client. The text goes to the log.
+        _logger.warning(
+            "The Core Gateway's evidence API could not be reached",
+            context={"path": path, "error": str(exc)},
+        )
+        return _error(
+            ERROR_CORE_UNREACHABLE,
+            f"the Core Gateway could not be reached ({_failure_class(exc)}); "
+            "the Control Plane log has the cause",
+        )
 
     if resp.status_code >= 400:
         return _error(_error_code(resp), _error_detail(resp))
@@ -159,6 +183,23 @@ def _call(
     if not isinstance(data, dict):
         return _error(ERROR_CORE, "core returned a non-object response")
     return data
+
+
+def _failure_class(exc: BaseException) -> str:
+    """The failure's class, and for a TLS failure OpenSSL's reason code
+    (`CERTIFICATE_VERIFY_FAILED`: the Core Gateway's certificate is not
+    trusted): a fixed vocabulary, never the exception's text."""
+    seen = set()
+    cause: Optional[BaseException] = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ssl.SSLError):
+            reason = getattr(cause, "reason", None)
+            if isinstance(reason, str) and reason.replace("_", "").isalnum():
+                return f"{exc.__class__.__name__}: TLS {reason}"
+            return f"{exc.__class__.__name__}: TLS"
+        cause = cause.__cause__ or cause.__context__
+    return exc.__class__.__name__
 
 
 def _post(path: str, body: Mapping[str, Any], timeout: float) -> Dict[str, Any]:
@@ -386,7 +427,8 @@ def decide_approval(
     The control plane never writes the request itself: the decision row the
     core writes is the evidence of the human verdict. Returns the core's
     answer — `{"outcome": …}` plus, for `approved`/`rejected`, `status`,
-    `resolved_by`, `resolved_at` and (approved) `approval_token` — or an error
+    `resolved_by`, `resolved_at` and (approved) `approval_token` and
+    `approver_is_agent_owner` — or an error
     dict. An answer that is not exactly what was asked for is an error: an
     unknown outcome, a decided outcome that is the other decision, or a
     decided outcome without its members. Nothing is assumed decided."""
@@ -415,6 +457,12 @@ def decide_approval(
             isinstance(data.get(k), str) and data.get(k) for k in ("resolved_by", "resolved_at")
         ):
             return _error(ERROR_CORE, "decide response is missing its decision members")
+        # An approval says whether the approver is the agent's owner (who may
+        # approve the agent's hold, audited as such): never assumed either way.
+        if outcome == approval_decision.APPROVED and not isinstance(
+            data.get("approver_is_agent_owner"), bool
+        ):
+            return _error(ERROR_CORE, "an approval does not say whether the approver owns the agent")
     return data
 
 
@@ -486,10 +534,22 @@ def backfill(
     )
 
 
-def rotate_key(tenant_id: str, *, timeout: float = SEAL_TIMEOUT_SECONDS) -> Dict[str, Any]:
-    """Create (first call) or rotate the tenant's own signing key. The
-    rotation record is signed by the old key and references the new kid."""
-    return _post(f"/v1/evidence/keys/{_seg(tenant_id)}/rotate", {}, timeout)
+def rotate_key(
+    tenant_id: str,
+    *,
+    key_ref: Optional[str] = None,
+    algorithm: Optional[str] = None,
+    timeout: float = SEAL_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Create (first call) or rotate the tenant's own signing key: a key of the
+    core's configured custody, or the backend key `key_ref` names; `algorithm`
+    EdDSA or ES256. The rotation record is signed by the old key and
+    references the new kid."""
+    return _post(
+        f"/v1/evidence/keys/{_seg(tenant_id)}/rotate",
+        _compact(key_ref=key_ref, algorithm=algorithm),
+        timeout,
+    )
 
 
 __all__ = [

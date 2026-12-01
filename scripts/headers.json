@@ -38,6 +38,7 @@
  ],
  "syntax_by_extension": {
   ".rs": "rust",
+  ".cs": "rust",
   ".py": "python",
   ".ts": "js",
   ".tsx": "js",
@@ -46,6 +47,9 @@
   ".mjs": "js",
   ".cjs": "js",
   ".sh": "shell",
+  ".awk": "shell",
+  ".allowed": "shell",
+  ".rego": "shell",
   ".ps1": "powershell",
   ".sql": "sql",
   ".css": "css",
@@ -194,6 +198,10 @@
   ".cfg",
   ".conf",
   ".lock",
+  ".csproj",
+  ".props",
+  ".slnx",
+  ".config",
   ".svg",
   ".png",
   ".jpg",
@@ -230,7 +238,9 @@
   "NOTICE",
   "LICENSE_HEADER.txt",
   "SHA256SUMS",
-  "MANIFEST.json",
+  "VERSION",
+  "requirements.in",
+  "build-requirements.in",
   ".gitignore",
   ".dockerignore",
   ".gitattributes",
@@ -248,6 +258,7 @@
   ".env",
   "editions.yaml",
   "Dockerfile.dockerignore",
-  "THIRD_PARTY_LICENSES"
+  "THIRD_PARTY_LICENSES",
+  "py.typed"
  ]
 }

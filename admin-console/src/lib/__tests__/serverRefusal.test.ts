@@ -4,9 +4,10 @@
  */
 
 /**
- * What the control plane said when it refused a request (`serverRefusal.ts`).
+ * What the control plane said when it refused a request (`serverRefusal.ts`),
+ * the one reader of its refusals.
  *
- * A refusal with a reason is `{detail: {error, message, ...}}`. It reaches a
+ * A coded refusal is `{detail: {code, message, ...context}}`. It reaches a
  * page as the API client's error (the body under `details`), and the helper
  * also reads the body itself and the bare detail, so a page shows the
  * server's sentence whichever of the three it was handed.
@@ -27,8 +28,8 @@ describe('serverRefusal', () => {
         expect(thrown).toBeInstanceOf(GatewayAPIError);
         expect(serverRefusal(thrown)).toEqual({
             code: 'enterprise_edition_feature',
-            feature: 'deployment',
             message: EDITION.message,
+            context: { feature: 'deployment' },
         });
         expect(refusalMessage(thrown, 'generic')).toBe(EDITION.message);
     });
@@ -37,8 +38,8 @@ describe('serverRefusal', () => {
         const thrown = await thrownByClient(IDP.status, IDP.body);
         expect(serverRefusal(thrown)).toEqual({
             code: 'identity_protocol_unavailable',
-            protocol: 'saml',
             message: IDP.body.detail.message,
+            context: { protocol: 'saml' },
         });
         expect(refusalMessage(thrown, 'generic')).toBe(
             "Identity Provider 'ADFS' uses the identity protocol 'saml', which is not available in this edition. It cannot be deleted here.",
@@ -52,8 +53,8 @@ describe('serverRefusal', () => {
     ])('reads a structured detail from %s', (_name, value) => {
         expect(serverRefusal(value)).toEqual({
             code: 'enterprise_edition_feature',
-            feature: 'deployment',
             message: EDITION.message,
+            context: { feature: 'deployment' },
         });
         expect(refusalMessage(value, 'generic')).toBe(EDITION.message);
     });
@@ -90,8 +91,8 @@ describe('serverRefusal', () => {
     });
 
     it('never shows the code in place of a missing message', () => {
-        const detail = { error: 'enterprise_edition_feature', feature: 'deployment' };
-        expect(serverRefusal({ detail })).toEqual({ code: 'enterprise_edition_feature', feature: 'deployment' });
+        const detail = { code: 'enterprise_edition_feature', feature: 'deployment' };
+        expect(serverRefusal({ detail })).toEqual({ code: 'enterprise_edition_feature', context: { feature: 'deployment' } });
         expect(refusalMessage({ detail }, 'generic')).toBe('generic');
         expect(refusalMessage(detail, 'generic')).toBe('generic');
         expect(refusalMessage({ detail: { ...detail, message: '' } }, 'generic')).toBe('generic');
@@ -101,16 +102,18 @@ describe('serverRefusal', () => {
         ).toBe('generic');
     });
 
-    it('reads a detail with a message and no code as a message only', () => {
+    it('reads no other shape as a coded refusal: an object without a code, or the code under another name', () => {
         expect(serverRefusal({ detail: { message: 'No.' } })).toBeNull();
-        expect(refusalMessage({ detail: { message: 'No.' } }, 'generic')).toBe('No.');
+        expect(serverRefusal({ detail: { error: 'enterprise_edition_feature', message: 'No.' } })).toBeNull();
+        expect(refusalMessage({ detail: { error: 'enterprise_edition_feature', message: 'No.' } }, 'generic')).toBe('generic');
     });
 
-    it('ignores fields of the wrong type', () => {
-        expect(serverRefusal({ detail: { error: 7, message: 'm' } })).toBeNull();
-        expect(serverRefusal({ detail: { error: 'code', feature: 3, protocol: null, message: 'm' } })).toEqual({
-            code: 'code',
+    it('keeps the context as it came, and a code that is not a string is no code', () => {
+        expect(serverRefusal({ detail: { code: 7, message: 'm' } })).toBeNull();
+        expect(serverRefusal({ detail: { code: 'in_use', feature: 3, protocol: null, message: 'm' } })).toEqual({
+            code: 'in_use',
             message: 'm',
+            context: { feature: 3, protocol: null },
         });
     });
 

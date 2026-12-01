@@ -14,8 +14,10 @@
 //!   it never refuses (the control plane writes the marker; the core never
 //!   does, in either edition);
 //! * a **Community** composition reads the edition marker and looks for
-//!   Enterprise data directly ([`direct_checks`]), and refuses to start if
-//!   anything is found.
+//!   Enterprise data directly ([`direct_checks`]): rows of the
+//!   Enterprise-only tables, a second tenant, an Enterprise feature flag
+//!   switched on, a row that holds a value only an Enterprise feature writes
+//!   ([`ENTERPRISE_VALUES`]). It refuses to start if anything is found.
 //!
 //! **It fails closed.** A marker that cannot be read, a table that is not
 //! there, a statement that fails or does not answer in time, an answer that
@@ -34,7 +36,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use sqlx::{PgPool, Row};
 
 use crate::services::AppState;
@@ -67,8 +69,10 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("kubernetes_clusters", "deployment"),
     ("llm_runner_machines", "deployment"),
     ("resource_group_deployment_machines", "deployment"),
+    ("usage_import_connectors", "traffic_import"),
     ("usage_import_checkpoints", "traffic_import"),
     ("usage_import_run_logs", "traffic_import"),
+    ("usage_import_supersessions", "traffic_import"),
     ("semantic_cache_configs", "response_cache"),
     ("resource_group_cache_configs", "response_cache"),
     ("semantic_cache_tool_rules", "response_cache"),
@@ -83,6 +87,12 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("resource_group_kb_collections", "knowledge_base"),
     ("resource_group_kb_connectors", "knowledge_base"),
     ("kb_connector_identity_mappings", "knowledge_base"),
+    ("kb_embedding_spaces", "knowledge_base"),
+    ("kb_reembed_items", "knowledge_base"),
+    ("kb_change_events", "knowledge_base"),
+    ("kb_acl_resync_requests", "knowledge_base"),
+    ("kb_oauth_states", "knowledge_base"),
+    ("kb_source_memberships", "knowledge_base"),
     ("policy_bundles", "policy_as_code"),
     ("policy_bundle_events", "policy_as_code"),
     ("policy_templates", "policy_as_code"),
@@ -97,6 +107,13 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("discovery_evidence", "discovery"),
     ("discovery_events", "discovery"),
     ("observed_agent_events", "discovery"),
+    ("portal_signup_tokens", "portal"),
+    ("portal_email_outbox", "portal"),
+    ("end_user_mfa_resets", "portal"),
+    ("ai_system_runtime_hooks", "runtime_hooks"),
+    ("hook_decisions", "runtime_hooks"),
+    ("hook_run_coverage", "runtime_hooks"),
+    ("acs_policy_attachments", "runtime_hooks"),
 ];
 
 /// The keys of `tenants.features` that switch an Enterprise feature on, in
@@ -107,6 +124,56 @@ pub const ENTERPRISE_FEATURE_FLAGS: &[(&str, &str)] = &[
     ("model_traffic_import", "traffic_import"),
     ("mcp_registry", "mcp_registry"),
     ("knowledge_base", "knowledge_base"),
+];
+
+/// The values of the shared vocabulary that only an Enterprise feature
+/// writes, as `(subject, feature, values)`, in the order of the rows of
+/// `shared_vocabulary` in `editions.yaml` marked `edition_guard: value`. A
+/// subject is `<table>.<column>`, except [`GUARDRAIL_SURFACES_SUBJECT`].
+pub const ENTERPRISE_VALUES: &[(&str, &str, &[&str])] = &[
+    ("agent_grants.action_type", "runtime_hooks", &["host_tool"]),
+    (
+        "argument_policies.surface",
+        "runtime_hooks",
+        &["host_tool_input"],
+    ),
+    (
+        GUARDRAIL_SURFACES_SUBJECT,
+        "runtime_hooks",
+        &["host_input", "host_output", "host_tool_output"],
+    ),
+    // A step of a run a host reported (the run history).
+    (
+        "run_event_facts.provenance",
+        "runtime_hooks",
+        &["host_reported"],
+    ),
+];
+
+/// The value check that reads every surface column of a guardrail
+/// configuration ([`GUARDRAIL_SURFACE_COLUMNS`]).
+pub const GUARDRAIL_SURFACES_SUBJECT: &str = "guardrail_configs.surfaces";
+
+/// Every surface column of `guardrail_configs`, by name: each check's
+/// surface list (`*_surfaces`) and its per-surface overrides
+/// (`*_per_surface`, keyed by surface). A column holds a value as an element
+/// of its list or a key of its map (`?|`). The control plane reads the same
+/// columns from its model; a test holds this list to the schema.
+pub const GUARDRAIL_SURFACE_COLUMNS: &[&str] = &[
+    "banned_patterns_per_surface",
+    "banned_patterns_surfaces",
+    "banned_words_per_surface",
+    "banned_words_surfaces",
+    "jailbreak_per_surface",
+    "jailbreak_surfaces",
+    "pii_per_surface",
+    "pii_surfaces",
+    "prompt_injection_per_surface",
+    "prompt_injection_surfaces",
+    "secrets_per_surface",
+    "secrets_surfaces",
+    "toxic_content_per_surface",
+    "toxic_content_surfaces",
 ];
 
 /// What a check found when the statement's answer cannot be read as a count.
@@ -120,6 +187,7 @@ pub enum Kind {
     Table,
     Tenants,
     FeatureFlag,
+    Value,
 }
 
 impl Kind {
@@ -130,6 +198,7 @@ impl Kind {
             Self::Table => "table",
             Self::Tenants => "tenants",
             Self::FeatureFlag => "feature_flag",
+            Self::Value => "value",
         }
     }
 }
@@ -179,7 +248,57 @@ pub fn direct_checks() -> Vec<DirectCheck> {
                 sql: format!("SELECT count(*) FROM tenants WHERE (features ->> '{flag}') = 'true'"),
             }),
     );
+    checks.extend(
+        ENTERPRISE_VALUES
+            .iter()
+            .map(|(subject, feature, values)| DirectCheck {
+                kind: Kind::Value,
+                subject,
+                feature: Some(feature),
+                more_than: 0,
+                sql: value_check_sql(subject, values),
+            }),
+    );
     checks
+}
+
+fn listed(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|v| format!("'{v}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The statement of one value check: the rows, up to [`ROW_CAP`], that hold
+/// one of `values`.
+fn value_check_sql(subject: &str, values: &[&str]) -> String {
+    let (table, holds) = if subject == GUARDRAIL_SURFACES_SUBJECT {
+        let any = listed(values);
+        let holds = GUARDRAIL_SURFACE_COLUMNS
+            .iter()
+            .map(|column| format!("{column} ?| ARRAY[{any}]"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        ("guardrail_configs", holds)
+    } else {
+        let (table, column) = subject
+            .split_once('.')
+            .expect("a value subject is <table>.<column>");
+        (table, format!("{column} IN ({})", listed(values)))
+    };
+    format!("SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {holds} LIMIT {ROW_CAP}) AS capped")
+}
+
+/// `1 row`, `<n> rows`, or `1000 or more rows` at the cap.
+fn rows(count: i64) -> String {
+    if count >= ROW_CAP {
+        format!("{ROW_CAP} or more rows")
+    } else if count == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{count} rows")
+    }
 }
 
 /// One kind of Enterprise data that was found: what, and how much.
@@ -203,14 +322,11 @@ impl Finding {
                 self.detail.as_deref().unwrap_or("present")
             ),
             Kind::Table => {
-                let rows = if self.count >= ROW_CAP {
-                    format!("{ROW_CAP} or more rows")
-                } else if self.count == 1 {
-                    "1 row".to_string()
-                } else {
-                    format!("{} rows", self.count)
-                };
-                format!("Enterprise table {} ({feature}): {rows}", self.subject)
+                format!(
+                    "Enterprise table {} ({feature}): {}",
+                    self.subject,
+                    rows(self.count)
+                )
             }
             Kind::Tenants => format!(
                 "tenants: {} (the Community Edition runs a single tenant)",
@@ -225,6 +341,14 @@ impl Finding {
                 format!(
                     "Enterprise feature flag {} ({feature}): switched on for {tenants}",
                     self.subject
+                )
+            }
+            Kind::Value => {
+                let verb = if self.count == 1 { "holds" } else { "hold" };
+                format!(
+                    "value {}: {} {verb} an Enterprise-only value (feature {feature})",
+                    self.subject,
+                    rows(self.count)
                 )
             }
         }
@@ -247,6 +371,7 @@ impl Undecided {
             Kind::Table => format!("Enterprise table {}", self.subject),
             Kind::Tenants => "tenants".to_string(),
             Kind::FeatureFlag => format!("Enterprise feature flag {}", self.subject),
+            Kind::Value => format!("value {}", self.subject),
         };
         format!("{what}: the check failed ({})", self.error)
     }
@@ -367,14 +492,16 @@ async fn rows_of(
 ) -> Result<Vec<sqlx::postgres::PgRow>, &'static str> {
     let run = async {
         let mut tx = db.begin().await?;
-        sqlx::raw_sql(&format!(
+        // The text is a constant and an integer.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {}",
             timeout.as_millis().max(1)
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
         // Not a cached prepared statement: it runs once per start.
-        let rows = sqlx::query(sql)
+        // `sql` is one of this file's constants.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .persistent(false)
             .fetch_all(&mut *tx)
             .await?;
@@ -403,7 +530,7 @@ async fn count_of(db: &PgPool, sql: &str, timeout: Duration) -> Result<Option<i6
     }
 }
 
-fn iso(at: DateTime<Utc>) -> String {
+fn iso(at: UtcDateTime) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -418,9 +545,9 @@ fn printable(version: &str) -> String {
 
 /// The marker's line, as the contract writes it.
 pub fn marker_detail(
-    first_started_at: DateTime<Utc>,
+    first_started_at: UtcDateTime,
     first_version: &str,
-    last_started_at: DateTime<Utc>,
+    last_started_at: UtcDateTime,
     last_version: &str,
 ) -> String {
     format!(
@@ -449,9 +576,9 @@ async fn read_marker(db: &PgPool, timeout: Duration) -> Result<Option<Finding>, 
     };
     let read = || -> Result<String, sqlx::Error> {
         Ok(marker_detail(
-            row.try_get::<DateTime<Utc>, _>(0)?,
+            row.try_get::<UtcDateTime, _>(0)?,
             &row.try_get::<String, _>(2)?,
-            row.try_get::<DateTime<Utc>, _>(1)?,
+            row.try_get::<UtcDateTime, _>(1)?,
             &row.try_get::<String, _>(3)?,
         ))
     };
@@ -526,13 +653,14 @@ mod tests {
     }
 
     #[test]
-    fn there_are_43_checks_in_the_contract_order() {
+    fn there_are_62_checks_in_the_contract_order() {
         let checks = direct_checks();
-        assert_eq!(checks.len(), 43);
-        assert_eq!(ENTERPRISE_ONLY_TABLES.len(), 37);
-        assert!(checks[..37].iter().all(|c| c.kind == Kind::Table));
-        assert_eq!(checks[37].kind, Kind::Tenants);
-        assert!(checks[38..].iter().all(|c| c.kind == Kind::FeatureFlag));
+        assert_eq!(checks.len(), 62);
+        assert_eq!(ENTERPRISE_ONLY_TABLES.len(), 52);
+        assert!(checks[..52].iter().all(|c| c.kind == Kind::Table));
+        assert_eq!(checks[52].kind, Kind::Tenants);
+        assert!(checks[53..58].iter().all(|c| c.kind == Kind::FeatureFlag));
+        assert!(checks[58..].iter().all(|c| c.kind == Kind::Value));
         // No subject twice within a kind: a duplicate would hide a missing one.
         let mut seen = std::collections::BTreeSet::new();
         for c in &checks {
@@ -641,13 +769,109 @@ mod tests {
     }
 
     #[test]
+    fn the_value_lines_are_the_contracts() {
+        let line = |subject: &str, count| {
+            Finding {
+                kind: Kind::Value,
+                subject: subject.to_string(),
+                feature: Some("runtime_hooks"),
+                count,
+                detail: None,
+            }
+            .line()
+        };
+        assert_eq!(
+            line("agent_grants.action_type", 1),
+            "value agent_grants.action_type: 1 row holds an Enterprise-only value (feature runtime_hooks)"
+        );
+        assert_eq!(
+            line("argument_policies.surface", 2),
+            "value argument_policies.surface: 2 rows hold an Enterprise-only value (feature runtime_hooks)"
+        );
+        assert_eq!(
+            line(GUARDRAIL_SURFACES_SUBJECT, 1000),
+            "value guardrail_configs.surfaces: 1000 or more rows hold an Enterprise-only value (feature runtime_hooks)"
+        );
+        assert_eq!(
+            Undecided {
+                kind: Kind::Value,
+                subject: GUARDRAIL_SURFACES_SUBJECT.into(),
+                error: "UndefinedColumn",
+            }
+            .line(),
+            "value guardrail_configs.surfaces: the check failed (UndefinedColumn)"
+        );
+    }
+
+    #[test]
+    fn a_value_check_reads_the_column_or_every_surface_column() {
+        let value = |subject: &str| {
+            direct_checks()
+                .into_iter()
+                .find(|c| c.kind == Kind::Value && c.subject == subject)
+                .expect("a value check")
+                .sql
+        };
+        assert_eq!(
+            value("agent_grants.action_type"),
+            "SELECT count(*) FROM (SELECT 1 FROM agent_grants WHERE action_type IN ('host_tool') LIMIT 1000) AS capped"
+        );
+        assert_eq!(
+            value("argument_policies.surface"),
+            "SELECT count(*) FROM (SELECT 1 FROM argument_policies WHERE surface IN ('host_tool_input') LIMIT 1000) AS capped"
+        );
+        let surfaces = value(GUARDRAIL_SURFACES_SUBJECT);
+        assert_eq!(GUARDRAIL_SURFACE_COLUMNS.len(), 14);
+        let mut sorted = GUARDRAIL_SURFACE_COLUMNS.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, GUARDRAIL_SURFACE_COLUMNS, "in name order");
+        for column in GUARDRAIL_SURFACE_COLUMNS {
+            assert!(
+                column.ends_with("_surfaces") || column.ends_with("_per_surface"),
+                "{column}"
+            );
+            assert_eq!(
+                surfaces
+                    .matches(&format!(
+                        "{column} ?| ARRAY['host_input','host_output','host_tool_output']"
+                    ))
+                    .count(),
+                1,
+                "{column}"
+            );
+        }
+        assert_eq!(surfaces.matches(" OR ").count(), 13);
+    }
+
+    #[test]
+    fn the_values_are_the_ones_the_gateways_own_names_spell() {
+        use crate::services::argument_policy::policy::Surface;
+        use crate::services::guardrails::per_surface::HOST_SURFACE_TOKENS;
+
+        let values = |subject: &str| {
+            ENTERPRISE_VALUES
+                .iter()
+                .find(|(s, _, _)| *s == subject)
+                .expect("a value row")
+                .2
+        };
+        assert_eq!(
+            values("argument_policies.surface"),
+            [Surface::HostToolInput.as_str()]
+        );
+        assert_eq!(values(GUARDRAIL_SURFACES_SUBJECT), HOST_SURFACE_TOKENS);
+        assert_eq!(values("agent_grants.action_type"), ["host_tool"]);
+        assert!(
+            ENTERPRISE_VALUES
+                .iter()
+                .all(|(_, feature, _)| *feature == "runtime_hooks")
+        );
+    }
+
+    #[test]
     fn the_marker_line_gives_utc_seconds_and_keeps_to_one_line() {
-        let first = DateTime::parse_from_rfc3339("2026-11-11T10:00:00.123456+01:00")
-            .unwrap()
-            .with_timezone(&Utc);
-        let last = DateTime::parse_from_rfc3339("2026-11-12T07:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let first = UtcDateTime::parse_rfc3339("2026-11-11T10:00:00.123456+01:00").unwrap();
+        let last = UtcDateTime::parse_rfc3339("2026-11-12T07:30:00Z").unwrap();
         assert_eq!(
             marker_detail(first, "0.11.40", last, "0.11.41"),
             "the Enterprise Edition first started on this database at 2026-11-11T09:00:00Z \

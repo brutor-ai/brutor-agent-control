@@ -45,8 +45,10 @@ beforeEach(() => {
         'fetch',
         vi.fn((url: unknown, init?: RequestInit) => {
             sent.push(`${init?.method ?? 'GET'} ${String(url)}${describeBody(init?.body)} [${headerNames(init)}]`);
+            // A paged list answers an empty page; anything else an empty object.
+            const body = /\/v1\/admin\/system-alerts\?/.test(String(url)) ? '{"alerts":[],"total":0}' : '{}';
             return Promise.resolve(
-                new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+                new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }),
             );
         }),
     );
@@ -94,7 +96,12 @@ describe('the recorded requests', () => {
         await client.bulkHealthCheckA2AAgentCards();
         await client.fetchA2ARegistryCatalog({ force_refresh: true });
         await client.fetchA2ARegistryCatalog({ force_refresh: undefined });
-        await client.getA2ATenantPublicKey();
+        await client.getA2ATenantKeys();
+        await client.rotateA2ATenantKey({ activation_delay_secs: 300, overlap_secs: 86400 });
+        await client.retireA2ATenantKey('kid/1');
+        await client.getA2ASettings();
+        await client.updateA2ASettings(true);
+        await client.verifyA2APartnerCard('card-1');
         await client.setA2AAgentCardGroups('card-1', ['group-1', 'group-2']);
         expect(sent).toMatchInlineSnapshot(`
           [
@@ -115,7 +122,12 @@ describe('the recorded requests', () => {
             "POST http://cp.test/v1/admin/agent-cards/health-check/bulk [Accept,Content-Type]",
             "GET http://cp.test/v1/admin/agent-cards/catalog?force_refresh=true [Accept,Content-Type]",
             "GET http://cp.test/v1/admin/agent-cards/catalog [Accept,Content-Type]",
-            "GET http://cp.test/v1/admin/agent-cards/tenant-key [Accept,Content-Type]",
+            "GET http://cp.test/v1/admin/agent-cards/tenant-keys [Accept,Content-Type]",
+            "POST http://cp.test/v1/admin/agent-cards/tenant-keys/rotate {"activation_delay_secs":300,"overlap_secs":86400} [Accept,Content-Type]",
+            "POST http://cp.test/v1/admin/agent-cards/tenant-keys/kid%2F1/retire [Accept,Content-Type]",
+            "GET http://cp.test/v1/admin/agent-cards/settings [Accept,Content-Type]",
+            "PUT http://cp.test/v1/admin/agent-cards/settings {"require_signed_cards":true} [Accept,Content-Type]",
+            "POST http://cp.test/v1/admin/agent-cards/card-1/verify-partner [Accept,Content-Type]",
             "PUT http://cp.test/v1/admin/agent-cards/card-1/resource-groups {"group_ids":["group-1","group-2"]} [Accept,Content-Type]",
           ]
         `);
@@ -224,20 +236,16 @@ describe('the recorded requests', () => {
     });
 
     it('system alerts, on the client and through the hook Mission Control calls', async () => {
-        await client.fetchSystemAlerts({ limit: 100 });
         await client.fetchSystemAlerts({ status: 'active', severity: 'critical', category: 'internal_error' });
         await client.fetchSystemAlerts();
 
         const { result } = renderHook(() => useAlertsGateway({ addError, gatewayClient: client }));
-        await result.current.fetchSystemAlerts({ limit: 100 });
         await result.current.fetchSystemAlerts();
         expect(sent).toMatchInlineSnapshot(`
           [
-            "GET http://cp.test/v1/admin/system-alerts?limit=100 [Accept,Content-Type]",
-            "GET http://cp.test/v1/admin/system-alerts?status=active&severity=critical&category=internal_error [Accept,Content-Type]",
-            "GET http://cp.test/v1/admin/system-alerts [Accept,Content-Type]",
-            "GET http://cp.test/v1/admin/system-alerts?limit=100 [Accept,Content-Type]",
-            "GET http://cp.test/v1/admin/system-alerts [Accept,Content-Type]",
+            "GET http://cp.test/v1/admin/system-alerts?status=active&severity=critical&category=internal_error&limit=500&offset=0 [Accept,Content-Type]",
+            "GET http://cp.test/v1/admin/system-alerts?limit=500&offset=0 [Accept,Content-Type]",
+            "GET http://cp.test/v1/admin/system-alerts?limit=500&offset=0 [Accept,Content-Type]",
           ]
         `);
     });
@@ -252,14 +260,14 @@ describe('the recorded requests', () => {
     });
 
     it('the administrator\'s own sessions and password, and the words the lifecycle gate knows', async () => {
-        await client.listTenantAdminSessions();
-        await client.listTenantAdminSessions({ include_inactive: true });
+        await client.listTenantAdminSessions({ offset: 0, limit: 50 });
+        await client.listTenantAdminSessions({ include_inactive: true, offset: 50, limit: 50 });
         await client.revokeTenantAdminSession('sess/1');
         await client.changeOwnPassword({ current_password: 'old', new_password: 'new' });
         await client.getGatePolicyVocabulary();
         expect(sent).toEqual([
-            'GET http://cp.test/v1/admin/users/tenant/sessions [Accept,Content-Type]',
-            'GET http://cp.test/v1/admin/users/tenant/sessions?include_inactive=true [Accept,Content-Type]',
+            'GET http://cp.test/v1/admin/users/tenant/sessions?limit=50&offset=0 [Accept,Content-Type]',
+            'GET http://cp.test/v1/admin/users/tenant/sessions?limit=50&offset=50&include_inactive=true [Accept,Content-Type]',
             'POST http://cp.test/v1/admin/users/tenant/sessions/sess%2F1/revoke [Accept,Content-Type]',
             'POST http://cp.test/v1/admin/users/me/change-password {"current_password":"old","new_password":"new"} [Accept,Content-Type]',
             'GET http://cp.test/v1/admin/ai-systems/gate-policy/vocabulary [Accept,Content-Type]',

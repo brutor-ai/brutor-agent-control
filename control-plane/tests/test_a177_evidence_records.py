@@ -70,6 +70,8 @@ class TestModelParity:
     def test_proxy_log_to_dict_exposes_record_id(self):
         row = MagicMock(spec=ProxyLog)
         row.record_id = "abc123"
+        # The declared price of the call is a number, not a mock.
+        row.tool_cost_usd = row.tool_list_price = row.tool_fx_rate = None
         assert ProxyLog.to_dict(row)["record_id"] == "abc123"
 
     def test_index_column_name_is_the_orm_attribute(self):

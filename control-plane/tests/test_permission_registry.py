@@ -36,6 +36,8 @@ from app.composition.features import (
     KNOWLEDGE_BASE,
     MCP_REGISTRY,
     POLICY_AS_CODE,
+    PORTAL,
+    RUNTIME_HOOKS,
 )
 from app.composition.permissions import (
     BUILTIN_PERMISSIONS,
@@ -112,6 +114,11 @@ RECORDED_ENTERPRISE = {
         "policy:template:read",
         "policy:template:manage",
     ],
+    # Resetting a Portal end user's second factor: only the Portal's routes
+    # require it.
+    PORTAL: ["enduser:mfa:reset"],
+    # The runtime hooks and the ACS attachments of an agent's host.
+    RUNTIME_HOOKS: ["runtime_hooks:read", "runtime_hooks:manage", "acs:manage"],
 }
 
 # What the registry grants to Tenant Read-Only. Until C4 these were entries of
@@ -129,6 +136,7 @@ RECORDED_READ_ONLY_GRANTS = [
     "llm:runner:model:deployed:read",
     "prompt_cache:read",
     "discovery:read",
+    "runtime_hooks:read",
     "policy:read",
     "policy:template:read",
 ]
@@ -163,6 +171,7 @@ READ_ONLY_BEFORE_C4 = [
     "guardrail:read",
     "identity_policy:read",
     "idp:server:read",
+    "integration_credentials:read",
     "llm:router:read",
     "llm:runner:machine:read",
     "llm:runner:model:catalog:read",
@@ -184,8 +193,11 @@ READ_ONLY_BEFORE_C4 = [
     "resourcegroup:members:read",
     "resourcegroup:read",
     "roles:read",
+    "run_policy:read",
+    "runtime_hooks:read",
     "semantic_policy:read",
     "server:config:read",
+    "service_account:read",
     "system:read",
     "virtual:server:read",
 ]

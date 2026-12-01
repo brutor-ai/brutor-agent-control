@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-# Catalog trust tiers + Ed25519 signatures
+# Catalog trust tiers + signatures with the tenant's card keys
 
 Locks down `sign_catalog_entry()` and `verify_catalog_entry_signature()`
 — the sign/verify pair that turns a `mcp_catalog_entries` row into
@@ -21,11 +21,16 @@ others' signing keys.
   5. Revoked entries verify=False even with a valid signature.
   6. Sign mutates trust_tier → tenant_signed; revoke → revoked.
   7. Re-signing a revoked entry is rejected (terminal state).
-  8. The signing-key generation reuses the tenant's A2A signing
-     key — operators don't need a separate catalog key.
+  8. Entries are signed with the tenant's Agent Card keys (made at the
+     first signature when the tenant has none): one key set to rotate.
 """
 
 from __future__ import annotations
+
+import os
+
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
+os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
 from sqlalchemy import create_engine
@@ -39,35 +44,13 @@ from app.database.models.mcp_catalog_entry import (
     TRUST_TIER_UNSIGNED,
 )
 from app.database.models.tenant import Tenant
-from app.database.models.tenant_a2a_key import TenantA2AKey
+from app.database.models.a2a_card_signing_key import A2ACardSigningKey
 from app.services.mcp.catalog_signing import (
     CatalogSigningError,
     revoke_catalog_entry,
     sign_catalog_entry,
     verify_catalog_entry_signature,
 )
-
-
-# ---------------------------------------------------------------------------
-# Stub EncryptionService — same pattern as the audit-export tests.
-# Real Fernet encryption is exercised by the A2A signing test suite;
-# here we just want sign/verify to round-trip through a known
-# encryption stub.
-# ---------------------------------------------------------------------------
-
-
-class _StubEncryptionService:
-    """Stub that base64-encodes the input. The A2A signing path
-    decodes via `_b64url_decode` (URL-safe base64), so the stub's
-    `encrypt()` MUST produce something that round-trips correctly.
-    Easiest: just pass the value through unchanged — the private
-    key is already base64'd before reaching here."""
-
-    def encrypt(self, plaintext: str) -> str:
-        return plaintext  # no-op; tests don't care about ciphertext
-
-    def decrypt(self, ciphertext: str) -> str:
-        return ciphertext
 
 
 @pytest.fixture
@@ -77,7 +60,7 @@ def db():
         engine,
         tables=[
             Tenant.__table__,
-            TenantA2AKey.__table__,
+            A2ACardSigningKey.__table__,
             MCPCatalogEntry.__table__,
         ],
     )
@@ -97,7 +80,8 @@ def db():
 
 @pytest.fixture
 def encryption():
-    return _StubEncryptionService()
+    """Signing reads the tenant's keys through the keyring itself."""
+    return None
 
 
 def _seed_entry(db, **overrides) -> MCPCatalogEntry:
@@ -128,15 +112,14 @@ class TestRoundTrip:
     def test_sign_then_verify_returns_true(self, db, encryption):
         entry = _seed_entry(db)
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         assert verify_catalog_entry_signature(db=db, entry=entry) is True
         assert entry.trust_tier == TRUST_TIER_TENANT_SIGNED
         assert entry.signature is not None
         assert len(entry.signature) > 40  # base64-encoded 64-byte signature
-        assert entry.signature_algorithm == "ed25519"
+        assert entry.signature_algorithm == "ES256"
         assert entry.signed_by == "admin-1"
         assert entry.signed_at is not None
 
@@ -156,8 +139,7 @@ class TestTamperDetection:
         # accidental edit) changes the name, verify must reject.
         entry = _seed_entry(db, name="Original")
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         assert verify_catalog_entry_signature(db=db, entry=entry) is True
@@ -169,8 +151,7 @@ class TestTamperDetection:
     def test_changing_runtime_invalidates_signature(self, db, encryption):
         entry = _seed_entry(db, runtime="remote")
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         entry.runtime = "containerized"
@@ -183,8 +164,7 @@ class TestTamperDetection:
         # invalidate.
         entry = _seed_entry(db, env_vars=[{"key": "API_KEY", "required": True}])
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         entry.env_vars = [{"key": "API_KEY", "required": False}]
@@ -203,8 +183,7 @@ class TestEscapeHatches:
         # entry's definition, not its activation state.
         entry = _seed_entry(db, enabled=True)
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         entry.enabled = False
@@ -217,8 +196,7 @@ class TestEscapeHatches:
         # as the hash matches.
         entry = _seed_entry(db, icon_data=b"old", icon_hash="abc123")
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         entry.icon_data = b"new"  # binary changes but hash stays
@@ -230,8 +208,7 @@ class TestEscapeHatches:
         # signing body.
         entry = _seed_entry(db, icon_data=b"old", icon_hash="abc123")
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         entry.icon_hash = "def456"
@@ -247,8 +224,7 @@ class TestRevocation:
     def test_revoke_terminates_trust(self, db, encryption):
         entry = _seed_entry(db)
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         revoke_catalog_entry(db=db, entry=entry, revoked_by="admin-2")
@@ -263,8 +239,7 @@ class TestRevocation:
     def test_revoked_entries_cannot_be_re_signed(self, db, encryption):
         entry = _seed_entry(db)
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         revoke_catalog_entry(db=db, entry=entry, revoked_by="admin-2")
@@ -272,44 +247,40 @@ class TestRevocation:
 
         with pytest.raises(CatalogSigningError, match="revoked"):
             sign_catalog_entry(
-                db=db, entry=entry, signed_by="admin-3",
-                encryption_service=encryption,
+                db=db, entry=entry, signed_by="admin-3"
             )
 
 
 # ---------------------------------------------------------------------------
-# 5. Tenant signing key is shared with A2A
+# 5. The tenant's card keys sign catalog entries
 # ---------------------------------------------------------------------------
 
 
 class TestSharedSigningKey:
     def test_first_sign_creates_tenant_signing_key(self, db, encryption):
-        # No TenantA2AKey row exists yet.
-        assert db.query(TenantA2AKey).count() == 0
+        # No A2ACardSigningKey row exists yet.
+        assert db.query(A2ACardSigningKey).count() == 0
         entry = _seed_entry(db)
         sign_catalog_entry(
-            db=db, entry=entry, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry, signed_by="admin-1"
         )
         db.commit()
         # Signing created the tenant's keypair.
-        assert db.query(TenantA2AKey).filter_by(tenant_id="t1").count() == 1
+        assert db.query(A2ACardSigningKey).filter_by(tenant_id="t1").count() == 1
 
     def test_subsequent_signs_reuse_existing_key(self, db, encryption):
         entry_a = _seed_entry(db, id="ent-a", slug="ent-a")
         entry_b = _seed_entry(db, id="ent-b", slug="ent-b")
 
         sign_catalog_entry(
-            db=db, entry=entry_a, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry_a, signed_by="admin-1"
         )
         sign_catalog_entry(
-            db=db, entry=entry_b, signed_by="admin-1",
-            encryption_service=encryption,
+            db=db, entry=entry_b, signed_by="admin-1"
         )
         db.commit()
         # Still exactly one signing key per tenant — both entries
         # signed by the same key.
-        assert db.query(TenantA2AKey).filter_by(tenant_id="t1").count() == 1
+        assert db.query(A2ACardSigningKey).filter_by(tenant_id="t1").count() == 1
         assert verify_catalog_entry_signature(db=db, entry=entry_a) is True
         assert verify_catalog_entry_signature(db=db, entry=entry_b) is True

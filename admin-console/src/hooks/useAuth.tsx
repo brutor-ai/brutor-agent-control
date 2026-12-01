@@ -4,11 +4,11 @@
  */
 
 import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo, useCallback } from 'react';
-import { GatewayApiClient, TOKEN_EXPIRED_EVENT, TokenExpiredError } from '../lib/gatewayApiClient';
-import { PASSWORD_CHANGE_REQUIRED_EVENT } from '../lib/gatewayApi/base';
+import { GatewayApiClient, SESSION_ENDED_EVENT } from '../lib/gatewayApiClient';
+import { PASSWORD_CHANGE_REQUIRED_EVENT, sessionExpiresAt } from '../lib/gatewayApi/base';
 import { runBackground } from '../lib/asyncSafe';
 import { debugLog } from '../lib/debugLog';
-import { errorKind, isRecord, parseJson } from '../lib/narrow';
+import { errorKind, isRecord } from '../lib/narrow';
 import { useSlot, type PrincipalSlotItem } from '../app/slots';
 import type { components } from '../lib/generated/control-plane-api';
 
@@ -78,11 +78,10 @@ interface AuthContextType {
     login: (username: string, password: string, adminType?: string, tenantId?: string) => Promise<void>;
     /**
      * Second step of the password + TOTP flow. The 2FA login endpoint
-     * returns `{token, admin, tenant_id, tenant_display_name, is_trial, ...}` —
-     * mirror the same localStorage/state setup that the password-only
-     * `login()` performs so the session is usable without a page reload.
-     * Also ends an enrolment at sign-in, whose response carries the session
-     * as `access_token` (see TwoFactorEnrollmentStep).
+     * answers `{admin, tenant_id, tenant_display_name, is_trial, csrf_token,
+     * ...}` and sets the session cookie; the client has held the session
+     * already. This sets the same state the password-only `login()` sets.
+     * Also ends an enrolment at sign-in (see TwoFactorEnrollmentStep).
      */
     complete2FALogin: (resp: any, adminType: string, tenantIdFallback?: string) => void;
     logout: () => Promise<void>;
@@ -90,6 +89,7 @@ interface AuthContextType {
     hasPermission: (permission: string) => boolean;
     gatewayClient: GatewayApiClient;
     isTokenExpired: boolean;
+    /** Ask the Control Plane again whether the session holds; false (and signed out) when it does not. */
     refreshToken: () => Promise<boolean>;
     isTenantAdmin: () => boolean;
     /**
@@ -133,102 +133,82 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         [principals],
     );
 
-    // Handle token expiration callback - Clear user immediately
+    // The session has ended (expired, signed out elsewhere, revoked):
+    // nothing of it is kept. The cookie is the Control Plane's to expire;
+    // nothing of the session is stored in the browser.
     const handleTokenExpired = useCallback(() => {
-        console.warn('Token expired - clearing all auth state immediately');
-
-        // Set expired flag first
+        console.warn('The session has ended - clearing the auth state');
         setIsTokenExpired(true);
-
-        // Then clear user (this makes isAuthenticated false)
         setUser(null);
-
-        // Clear stored data
-        if (typeof window !== 'undefined') {
-            localStorage.removeItem('gateway_auth_token');
-            localStorage.removeItem('gateway_user');
-            localStorage.removeItem('gateway_admin_type');
-            localStorage.removeItem('gateway_tenant_id');
-        }
-
-        debugLog('Session cleared: the token expired');
+        debugLog('Session cleared: the session ended');
     }, []);
 
-    // Create gateway client instance with stable reference and token expiration handler
-    const gatewayClient = useMemo(() => {
-        const client = new GatewayApiClient(
-            gatewayUrl,
-            (error, context) => {
-                console.error(`Auth service error in ${context?.operation ?? 'a request'}:`, errorKind(error));
-            },
-            handleTokenExpired
-        );
+    // One client per provider; the session it sends is the browser's cookie.
+    const gatewayClient = useMemo(
+        () =>
+            new GatewayApiClient(
+                gatewayUrl,
+                (error, context) => {
+                    console.error(`Auth service error in ${context?.operation ?? 'a request'}:`, errorKind(error));
+                },
+                handleTokenExpired,
+            ),
+        [gatewayUrl, handleTokenExpired],
+    );
 
-        // Load existing token on creation
-        const existingToken = typeof window !== 'undefined' ? localStorage.getItem('gateway_auth_token') : null;
-        if (existingToken) {
-            client.setAuthToken(existingToken);
-        }
+    // The user of a session the Control Plane vouches for, or null: the kind
+    // of administrator as the session says and as the profile says must be
+    // one this console knows, and the same.
+    const userOfSession = useCallback(
+        (restored: { valid: boolean; user?: any; admin_type?: string; tenant_id?: string | null }): User | null => {
+            if (!restored.valid || !restored.user) return null;
+            const adminType = statedAdminType(isKnownAdminType, [restored.admin_type, statement(restored.user, 'admin_type')]);
+            if (!adminType) return null;
+            return {
+                ...restored.user,
+                admin_type: adminType,
+                tenant_id: adminType === TENANT_ADMIN_TYPE ? restored.tenant_id ?? restored.user.tenant_id ?? undefined : undefined,
+            };
+        },
+        [isKnownAdminType],
+    );
 
-        return client;
-    }, [gatewayUrl, handleTokenExpired]);
-
-    // Refresh token by re-validating with server
+    // Ask the Control Plane again whether the session holds.
     const refreshToken = useCallback(async (): Promise<boolean> => {
-        const token = localStorage.getItem('gateway_auth_token');
-        if (!token) {
-            return false;
-        }
-
         try {
-            const validationResult = await gatewayClient.validateToken();
-            const adminType = statedAdminType(isKnownAdminType, [
-                localStorage.getItem('gateway_admin_type'),
-                statement(validationResult.user, 'admin_type'),
-            ]);
-            if (validationResult.valid && validationResult.user && adminType) {
-                setUser(validationResult.user);
+            const restored = userOfSession(await gatewayClient.restoreSession());
+            if (restored) {
+                setUser((current) => ({ ...restored, tenant_display_name: current?.tenant_display_name ?? restored.tenant_display_name }));
                 setIsTokenExpired(false);
-                debugLog('Session token validated again');
+                debugLog('Session confirmed again');
                 return true;
-            } else {
-                console.warn('Token validation failed, clearing auth');
-                handleTokenExpired();
-                return false;
             }
+            handleTokenExpired();
+            return false;
         } catch (error) {
-            if (error instanceof TokenExpiredError) {
-                console.warn('Token expired during refresh attempt');
-                handleTokenExpired();
-                return false;
-            }
-            console.error('Token refresh failed:', errorKind(error));
+            console.error('Session check failed:', errorKind(error));
             handleTokenExpired();
             return false;
         }
-    }, [gatewayClient, handleTokenExpired, isKnownAdminType]);
+    }, [gatewayClient, handleTokenExpired, userOfSession]);
 
-    // Listen for global token expiration events
+    // Listen for the end of the session, wherever a request learnt of it.
     useEffect(() => {
         const handleGlobalTokenExpired = () => {
             handleTokenExpired();
         };
 
         if (typeof window !== 'undefined') {
-            window.addEventListener(TOKEN_EXPIRED_EVENT, handleGlobalTokenExpired);
+            window.addEventListener(SESSION_ENDED_EVENT, handleGlobalTokenExpired);
             return () => {
-                window.removeEventListener(TOKEN_EXPIRED_EVENT, handleGlobalTokenExpired);
+                window.removeEventListener(SESSION_ENDED_EVENT, handleGlobalTokenExpired);
             };
         }
     }, [handleTokenExpired]);
 
-    // Sets whether the signed-in account owes a password change, in the
-    // session and in what is stored of it. Nothing when signed out.
+    // Sets whether the signed-in account owes a password change. Nothing when signed out.
     const setPasswordChangeRequired = useCallback((owed: boolean) => {
         setUser((current) => (!current || !!current.password_change_required === owed ? current : { ...current, password_change_required: owed }));
-        // What is stored of the session says the same, so a reload starts where this left off.
-        const stored = parseJson(localStorage.getItem('gateway_user') ?? '');
-        if (isRecord(stored)) localStorage.setItem('gateway_user', JSON.stringify({ ...stored, password_change_required: owed }));
     }, []);
 
     // A route refused until the password is changed, wherever it was asked:
@@ -239,103 +219,60 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         return () => window.removeEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, owed);
     }, [setPasswordChangeRequired]);
 
-    // Check authentication status on app start
+    // On start: the session the browser holds, if the Control Plane vouches for it.
     useEffect(() => {
         const checkAuthStatus = async () => {
             try {
-                // Check for existing auth
-                const token = localStorage.getItem('gateway_auth_token');
-                const storedUser = localStorage.getItem('gateway_user');
-                const storedAdminType = localStorage.getItem('gateway_admin_type');
-                const storedTenantId = localStorage.getItem('gateway_tenant_id');
-
-                if (!token || !storedUser) {
-                    debugLog('No stored session');
-                    setIsLoading(false);
-                    return;
-                }
-
-                // Token was already set during client creation, now validate it
-                const validationResult = await gatewayClient.validateToken();
-                // What kind of administrator the session is of: as stored at
-                // sign-in and as the control plane says now. A kind this
-                // console does not know, or two that disagree, is no session.
-                const adminType = statedAdminType(isKnownAdminType, [
-                    storedAdminType,
-                    statement(validationResult.user, 'admin_type'),
-                ]);
-                if (validationResult.valid && validationResult.user && !adminType) {
-                    console.warn('Stored session is of an unknown administrator type — clearing it');
-                    gatewayClient.clearAuthToken();
-                    handleTokenExpired();
-                } else if (validationResult.valid && validationResult.user && adminType) {
-                    debugLog('Stored session is valid');
-
-                    // Restore admin type and tenant ID from storage
-                    const userData = {
-                        ...validationResult.user,
-                        admin_type: adminType,
-                        tenant_id: storedTenantId || undefined
-                    };
-
-                    setUser(userData);
+                const restored = await gatewayClient.restoreSession();
+                const restoredUser = userOfSession(restored);
+                if (restoredUser) {
+                    debugLog('Session restored');
+                    setUser(restoredUser);
                     setIsTokenExpired(false);
                 } else {
-                    // Token invalid, clear storage
-                    console.warn('Token validation failed');
-                    handleTokenExpired();
+                    if (restored.valid) {
+                        // A session of a kind this console does not know, or
+                        // two statements that disagree: no session.
+                        console.warn('The session is of an unknown administrator type - signing out');
+                        await gatewayClient.logout();
+                    }
+                    debugLog('No session');
                 }
             } catch (error) {
-                if (error instanceof TokenExpiredError) {
-                    debugLog('Stored session expired');
-                    handleTokenExpired();
-                } else {
-                    // Any other failure — the control plane is unreachable, it
-                    // returned a 5xx, CORS rejected the call — means we could
-                    // NOT establish who this is. The only safe outcome is no
-                    // session: clear the stored token and land on the login
-                    // screen.
-                    //
-                    // No fallback user is ever set here: anyone can make this
-                    // request fail — by blocking it, or by waiting for a
-                    // control-plane blip — and a client that renders any
-                    // privileged surface on an auth *failure* is exactly
-                    // backwards. Fail closed.
-                    console.error('Auth check failed — clearing session:', errorKind(error));
-                    handleTokenExpired();
-                }
+                // Any other failure — the control plane is unreachable, it
+                // returned a 5xx, CORS rejected the call — means we could
+                // NOT establish who this is. The only safe outcome is no
+                // session: land on the sign-in screen.
+                //
+                // No fallback user is ever set here: anyone can make this
+                // request fail — by blocking it, or by waiting for a
+                // control-plane blip — and a client that renders any
+                // privileged surface on an auth *failure* is exactly
+                // backwards. Fail closed.
+                console.error('Auth check failed - no session:', errorKind(error));
+                handleTokenExpired();
             } finally {
                 setIsLoading(false);
             }
         };
 
         runBackground(checkAuthStatus(), 'check auth status');
-    }, [gatewayClient, handleTokenExpired, isKnownAdminType]);
+    }, [gatewayClient, handleTokenExpired, userOfSession]);
 
-    // Periodic session validity check — detects expired JWT without waiting
-    // for a failed request. Checks every 60 seconds.
+    // The session's end, as the Control Plane stated it: signed out when it
+    // passes, without waiting for a refused request. Checked every 60 seconds.
     useEffect(() => {
         if (!user) return;
 
         const checkSession = () => {
-            const token = localStorage.getItem('gateway_auth_token');
-            if (!token) {
-                handleTokenExpired();
-                return;
-            }
-            try {
-                const payload = JSON.parse(atob(token.split('.')[1]));
-                const now = Math.floor(Date.now() / 1000);
-                if (payload.exp < now) {
-                    console.warn('Session expired (detected by periodic check)');
-                    handleTokenExpired();
-                }
-            } catch {
+            const ends = sessionExpiresAt();
+            if (ends && Date.parse(ends) <= Date.now()) {
+                console.warn('Session ended (detected by periodic check)');
                 handleTokenExpired();
             }
         };
 
-        const interval = setInterval(checkSession, 60_000); // every 60 seconds
+        const interval = setInterval(checkSession, 60_000);
         return () => clearInterval(interval);
     }, [user, handleTokenExpired]);
 
@@ -357,13 +294,13 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
                 ? await contributed.signIn(gatewayClient, { username, password })
                 : await gatewayClient.login({ username, password, tenant_id: tenantId });
 
-            // Check if 2FA is required
+            // A code is owed: no session was issued, and the second step's
+            // token is a cookie the page never sees.
             if (result.requires_2fa) {
-                const err = new Error('2FA_REQUIRED');
-                (err as any).temp_token = result.temp_token;
-                (err as any).tenant_id = result.tenant_id;
-                (err as any).tenant_display_name = result.tenant_display_name;
-                throw err;
+                throw Object.assign(new Error('2FA_REQUIRED'), {
+                    tenant_id: result.tenant_id,
+                    tenant_display_name: result.tenant_display_name,
+                });
             }
 
             // The tenant's policy requires 2FA and this admin has none: no
@@ -371,7 +308,6 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
             // its own name, so the form shows the enrolment step.
             if (result.requires_2fa_enrollment) {
                 throw Object.assign(new Error('2FA_ENROLLMENT_REQUIRED'), {
-                    temp_token: result.temp_token,
                     tenant_id: result.tenant_id,
                     tenant_display_name: result.tenant_display_name,
                 });
@@ -379,9 +315,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
 
             // The answer may say what kind of administrator it is for. It has
             // to be the kind that was asked for: an answer for another kind
-            // is not a session of this one, and its token is dropped.
+            // is not a session of this one, and it is signed out at once.
             if (statedAdminType(isKnownAdminType, [adminType, statement(result.user, 'admin_type')]) !== adminType) {
-                gatewayClient.clearAuthToken();
+                await gatewayClient.logout();
                 throw new Error(UNKNOWN_ADMIN_TYPE);
             }
 
@@ -401,13 +337,6 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
                 password_change_required: result.password_change_required === true,
             };
 
-            // Store user data and metadata in localStorage for persistence
-            localStorage.setItem('gateway_user', JSON.stringify(userData));
-            localStorage.setItem('gateway_admin_type', adminType);
-            if (resolvedTenantId) {
-                localStorage.setItem('gateway_tenant_id', resolvedTenantId);
-            }
-
             // Set user state and clear expiration flag
             setUser(userData);
             setIsTokenExpired(false);
@@ -415,7 +344,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
             debugLog('Signed in', adminType);
         } catch (error) {
             // The kind alone: an answer that owes a code or an enrolment
-            // is thrown with its temp token on it.
+            // is thrown with its tenant on it.
             console.error('Login error:', errorKind(error));
             throw error;
         }
@@ -427,22 +356,20 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         tenantIdFallback?: string,
     ): void => {
         // As in `login`: the kind of administrator asked for must be one this
-        // console knows, and the answer must not be for another. Checked
-        // before the token is installed.
+        // console knows, and the answer must not be for another; such an
+        // answer's session is signed out at once.
         const answered: unknown = resp;
         const stated = [adminType, statement(answered, 'admin_type'), statement(statement(answered, 'admin'), 'admin_type')];
         if (statedAdminType(isKnownAdminType, stated) !== adminType) {
+            runBackground(gatewayClient.logout(), 'sign out a session of another kind');
             throw new Error(UNKNOWN_ADMIN_TYPE);
         }
 
-        // The 2FA endpoint returns `token` (the LoginResponse uses
-        // `access_token`). Normalize so the rest of the app doesn't
-        // care which endpoint minted it.
-        const token: string = resp?.token || resp?.access_token;
-        if (!token) {
-            throw new Error('2FA response missing token');
+        // The answer issued a session: its cookie is set and the client holds
+        // its CSRF token. Without one there is no session to show.
+        if (typeof statement(answered, 'csrf_token') !== 'string') {
+            throw new Error('2FA response issued no session');
         }
-        gatewayClient.setAuthToken(token);
 
         const rawAdmin = resp?.admin || {};
         const resolvedTenantId = resp?.tenant_id || rawAdmin?.tenant_id || tenantIdFallback;
@@ -460,29 +387,19 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
             password_change_required: statement(answered, 'password_change_required') === true || statement(statement(answered, 'admin'), 'password_change_required') === true,
         };
 
-        localStorage.setItem('gateway_user', JSON.stringify(userData));
-        localStorage.setItem('gateway_admin_type', adminType);
-        if (resolvedTenantId) {
-            localStorage.setItem('gateway_tenant_id', resolvedTenantId);
-        }
-
         setUser(userData);
         setIsTokenExpired(false);
     };
 
     const logout = async (): Promise<void> => {
         try {
-            // Use gateway client for logout (handles server-side logout)
+            // The Control Plane ends the session and expires its cookies.
             await gatewayClient.logout();
         } catch (error) {
             console.error('Logout error:', errorKind(error));
             // Continue with local cleanup even if server logout fails
         } finally {
-            // Always clean up local storage and state
-            localStorage.removeItem('gateway_auth_token');
-            localStorage.removeItem('gateway_user');
-            localStorage.removeItem('gateway_admin_type');
-            localStorage.removeItem('gateway_tenant_id');
+            // Always clean up the state (the client has forgotten the session)
             setUser(null);
             setIsTokenExpired(false);
             debugLog('Signed out');

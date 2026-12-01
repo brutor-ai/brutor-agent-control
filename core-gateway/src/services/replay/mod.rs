@@ -1,31 +1,33 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shadow replay.
+//! Replay.
 //!
-//! Re-runs recorded production requests under a candidate contract and
-//! diffs the resulting trajectory against the recorded one.
+//! Re-decides every recorded step of a suite's cases under the contract a
+//! run names, and diffs those verdicts against what actually happened.
+//! Nothing is sent upstream: no model, MCP server, agent or skill is called.
 //!
 //! ## The safety property
 //!
-//! **Replay must never move money.** Every case carries a
-//! `side_effect_policy` defaulting to `mock`, and replay-produced runs are
-//! written with `is_replay = true` so they can never reach a baseline,
-//! a liveness window or a drift comparison. A simulation that taught the
-//! detector a shape which never happened would produce drift alerts about
-//! a system that behaved perfectly normally.
+//! **Replay must never move money**, and it cannot: there is no path out of
+//! this module to anything upstream (`tests/replay_guard.rs` holds that,
+//! with the rule that the named contract decides, never the live
+//! configuration). Replay writes its own run rows and nothing else: no
+//! audit row, no `ai_system_runs` row, so nothing it does can reach a
+//! baseline, a liveness window or a drift comparison.
 //!
 //! ## Module layout
 //!
-//! * [`diff`] — comparing an observed trajectory against a recorded one.
-//!   Pure, so the calibration decisions are arguable against a table of
-//!   cases rather than only observable by running a replay.
-//! * [`executor`] — re-deciding a recorded run's steps under the candidate
-//!   contract. **Dispatches nothing**; see its docs for why authorization
-//!   replay is both the safer and the more useful question than trajectory
-//!   replay.
-//! * [`runner`] — the suite-level orchestration that writes a replay run.
+//! * [`contract`]: the contract a run names, read from its frozen closure.
+//! * [`diff`]: comparing an observed trajectory against a recorded one, and
+//!   the one statement of what each verdict means. Pure, so the calibration
+//!   decisions are arguable against a table of cases.
+//! * [`executor`]: re-deciding a recorded run's steps under the contract.
+//!   **Sends nothing**; see its docs for why authorization replay is the
+//!   question the promotion gate asks.
+//! * [`runner`]: the suite-level orchestration that writes a replay run.
 
+pub mod contract;
 pub mod diff;
 pub mod executor;
 pub mod runner;

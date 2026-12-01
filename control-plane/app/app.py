@@ -22,12 +22,12 @@ from app import env_registry, env_vars
 
 # How the application is put together: the services every router is built
 # from, and the ordered list of routers.
-from app.composition.edition import composed_enterprise_features
+from app.composition.edition import composed_enterprise_features, edition_of
 from app.composition.extensions import Extension, compose
 from app.composition.routers import mount_routers
 from app.composition.services import build_services
 from app.composition.startup import StartupContext, run_steps
-from app.core import account_lock, validation_errors
+from app.core import validation_errors
 from app.middleware.maintenance import MaintenanceMiddleware
 
 
@@ -39,6 +39,7 @@ from app.middleware.tenant import TenantMiddleware
 from app.middleware.cors import CORSMiddleware
 from app.middleware.authorship import AuthorshipContextMiddleware
 from app.middleware.trusted_proxies import TrustedProxyMiddleware
+from app.middleware.request_id import RequestIdMiddleware
 from app.middleware.cache_invalidation import (
     CacheInvalidationWarningMiddleware,
     CommitBeforeResponseMiddleware,
@@ -193,8 +194,16 @@ def create_app(
             "governance and compliance evidence. The Admin Console is its client."
         ),
         version=env_vars.BRUTOR_VERSION.require(),
-        lifespan=lifespan
+        lifespan=lifespan,
+        # The API's description is not public: `/openapi.json` and `/docs`
+        # are routes of the registry that need an administrator
+        # (`app/api/v1/endpoints/api_docs.py`); there is no `/redoc`.
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
     )
+    # What `/auth/info` and `/version` answer as `edition`: what was composed.
+    app.state.edition = edition_of(enterprise_features)
 
     # ========================================================================
     # 4. Add middleware (needs app to exist)
@@ -206,6 +215,10 @@ def create_app(
     # own send path — the BaseHTTPMiddlewares below run the inner app in
     # another task.
     app.add_middleware(CommitBeforeResponseMiddleware)
+    # Next to it, inside every BaseHTTPMiddleware: refuses a JSON body
+    # holding NaN or an infinity when the route reads it, in the route's own
+    # task (app/core/validation_errors.py).
+    app.add_middleware(validation_errors.NonFiniteNumberGuard)
     app.add_middleware(CORSMiddleware, logger=logger, config_manager=config_manager)
     # Maintenance gate. Starlette runs middleware in
     # REVERSE add order, so TenantMiddleware (added below) runs first to
@@ -219,6 +232,10 @@ def create_app(
     # app/middleware/authorship.py for why a plain ContextVar.set there
     # silently does nothing.
     app.add_middleware(AuthorshipContextMiddleware)
+    # Outside every middleware below that answers: every response, whichever
+    # layer answered it, names its request (app/middleware/request_id.py),
+    # and the id is in the request's state before anything below reads it.
+    app.add_middleware(RequestIdMiddleware)
     # Outside every middleware that reads the request: the client's
     # address, scheme and host every layer below sees are what
     # BRUTOR_TRUSTED_PROXIES allows a reverse proxy to say
@@ -233,8 +250,6 @@ def create_app(
     # A request that fails validation is answered without any secret it
     # carried (app/core/validation_errors.py).
     validation_errors.install(app)
-    # A 423 says which case it is (app/core/account_lock.py).
-    account_lock.install(app)
 
     # ========================================================================
     # 5. Add routes (needs app to exist)

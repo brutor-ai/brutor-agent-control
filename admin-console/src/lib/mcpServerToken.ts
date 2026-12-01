@@ -20,7 +20,7 @@
  * none: the save removes it.
  */
 
-export type ServerAuthType = 'none' | 'bearer' | 'oauth';
+export type ServerAuthType = 'none' | 'bearer' | 'oauth' | 'oauth_client_credentials';
 
 /** The `auth_token` of an update: undefined is "not named". */
 export function serverTokenForUpdate(form: {

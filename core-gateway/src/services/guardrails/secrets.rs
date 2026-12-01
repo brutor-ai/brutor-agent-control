@@ -411,10 +411,10 @@ impl SecretsDetector {
             let re = pattern.re();
             for m in re.find_iter(content) {
                 let matched = m.as_str();
-                if let Some(filter) = pattern.filter {
-                    if !filter(matched) {
-                        continue;
-                    }
+                if let Some(filter) = pattern.filter
+                    && !filter(matched)
+                {
+                    continue;
                 }
                 hits.push((
                     pattern.category,
@@ -866,23 +866,23 @@ mod tests {
         // could pick it up — but its entropy is low. Accept zero
         // OR exact-zero overlap; bound is "no double-flag on
         // aws_secret_key substring".
-        if secret_hits > 0 {
-            if let Detection::Hit { matches, .. } = &det {
-                let secret_span = matches
-                    .iter()
-                    .find(|s| s.redaction.as_deref() == Some("[REDACTED-AWS_SECRET_KEY]"));
-                let entropy_spans: Vec<_> = matches
-                    .iter()
-                    .filter(|s| s.redaction.as_deref() == Some("[REDACTED-HIGH_ENTROPY]"))
-                    .collect();
-                if let Some(secret) = secret_span {
-                    for e in &entropy_spans {
-                        // No overlap with the aws_secret_key span.
-                        assert!(
-                            e.end <= secret.start || e.start >= secret.end,
-                            "generic_high_entropy must not overlap aws_secret_key"
-                        );
-                    }
+        if secret_hits > 0
+            && let Detection::Hit { matches, .. } = &det
+        {
+            let secret_span = matches
+                .iter()
+                .find(|s| s.redaction.as_deref() == Some("[REDACTED-AWS_SECRET_KEY]"));
+            let entropy_spans: Vec<_> = matches
+                .iter()
+                .filter(|s| s.redaction.as_deref() == Some("[REDACTED-HIGH_ENTROPY]"))
+                .collect();
+            if let Some(secret) = secret_span {
+                for e in &entropy_spans {
+                    // No overlap with the aws_secret_key span.
+                    assert!(
+                        e.end <= secret.start || e.start >= secret.end,
+                        "generic_high_entropy must not overlap aws_secret_key"
+                    );
                 }
             }
         }

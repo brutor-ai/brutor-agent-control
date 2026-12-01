@@ -44,6 +44,7 @@ from app.constants.tenant import TenantDefaultRole
 from app.constants.groups import ResourceGroupName
 from app.core.logging_system import BrutorLogger
 from app.database.models.tenant import Tenant
+from app.database.names import same_name
 
 
 def run_seed_with_retry(
@@ -239,6 +240,9 @@ class TenantProvisioner:
         not_tenant_admins = {Permission.SYSTEM_ADMIN.value}
         if PRINCIPALS.has_platform_wide():
             not_tenant_admins.add(Permission.PLATFORM_CATALOG_MANAGE.value)
+            # The installation keyring is the system administrator's to
+            # rotate where one exists.
+            not_tenant_admins.add(Permission.KEYRING_MANAGE.value)
 
         roles = {
             TenantDefaultRole.ADMIN_USER.value: {
@@ -343,6 +347,7 @@ class TenantProvisioner:
                     Permission.IDP_SERVER_READ.value,
                     Permission.ADMIN_USER_READ.value,
                     Permission.ADMIN_AUDIT_READ.value,
+                    Permission.SERVICE_ACCOUNT_READ.value,
                     Permission.END_USER_READ.value,
                     Permission.END_USER_GROUP_READ.value,
                     Permission.RESOURCE_GROUP_READ.value,
@@ -361,6 +366,10 @@ class TenantProvisioner:
                     Permission.COMPLIANCE_READ.value,
                     Permission.AGENT_IDENTITY_READ.value,
                     Permission.IDENTITY_POLICY_READ.value,
+                    # Partner integrations: sources, their trust policy and
+                    # credentials (never a secret), read.
+                    Permission.INTEGRATION_CREDENTIALS_READ.value,
+                    Permission.RUN_POLICY_READ.value,
                     Permission.SEMANTIC_POLICY_READ.value,
                     Permission.AI_MODEL_READ.value,
                     Permission.LLM_ROUTER_READ.value,
@@ -476,7 +485,7 @@ class TenantProvisioner:
         # Check for existing admin with same username
         existing = db.query(TenantAdmin).filter(
             TenantAdmin.tenant_id == tenant_id,
-            TenantAdmin.username == username,
+            same_name(TenantAdmin.username, username),
         ).first()
 
         if existing:
@@ -499,7 +508,6 @@ class TenantProvisioner:
             full_name=full_name,
             avatar_url=avatar_url or None,
             is_active=True,
-            is_locked=False,
             failed_login_attempts=0,
             created_by="system",
             created_at=datetime.now(timezone.utc),
@@ -601,7 +609,7 @@ class TenantProvisioner:
             display_name=ResourceGroupName.DEFAULT.value,
             description=(
                 "System resource group. All seeded models are assigned here. "
-                f"Models in {ResourceGroupName.DEFAULT.value} are accessible to all users. "
+                f"Models in {ResourceGroupName.DEFAULT.value} are available to its members. "
                 "Remove a model from Default to restrict it to specific groups only."
             ),
             group_type="custom",

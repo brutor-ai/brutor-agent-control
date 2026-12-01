@@ -33,6 +33,7 @@ from typing import Any, Dict, Union
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.refusal import Refusal
 from app.core.sync_bridge import block_on
 from app.api.v1.models.admin.end_user_group import (
     EndUserGroupResourceGroupRef,
@@ -67,10 +68,7 @@ _ERROR_HTTP_MAP: Dict[str, int] = {
 
 
 def _http_for(err: EndUserGroupError) -> HTTPException:
-    return HTTPException(
-        status_code=_ERROR_HTTP_MAP.get(err.code, 400),
-        detail={"code": err.code, "message": err.message},
-    )
+    return Refusal(_ERROR_HTTP_MAP.get(err.code, 400), err.code, err.message)
 
 
 # One tenant-scoping rule for every admin route — see
@@ -116,13 +114,7 @@ def create_resource_group_end_user_groups_router(
             ResourceGroup.tenant_id == tenant_id,
         ).first()
         if rg is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "not_found",
-                    "message": f"ResourceGroup {group_id!r} not found",
-                },
-            )
+            raise Refusal(404, "not_found", f"ResourceGroup {group_id!r} not found")
         # `resource_groups.end_user_groups` is lazy=selectin on the
         # EndUserGroup side; pull via the relationship for consistency
         # with the other detail endpoints.

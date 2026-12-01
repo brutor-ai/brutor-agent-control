@@ -13,7 +13,10 @@ Audit-export service — single-shot run of one configured destination.
   3. Flatten via `flatten_proxy_log` (same projection used by the
      interactive admin export — single source of truth for "what a
      proxy log looks like as a flat record").
-  4. Apply the destination's field allowlist if set.
+  4. Apply the destination's field allowlist if set. A destination with
+     the abuse-detection preset sends the preset's columns instead
+     (`abuse_preset.py`: sealed, chain, metering and network columns, and
+     an optional keyed hash of the client address; never the address).
   5. Encode as JSONL, gzip, hand to the backend.
   6. On success, advance `last_exported_at` to the end of what was
      exported and mark the destination `success`: the window end when
@@ -89,13 +92,14 @@ from app.database.models.audit_export_destination import (
     STATUS_NO_DATA,
     STATUS_RUNNING,
     STATUS_SUCCESS,
+    secret_row,
 )
 from app.database.models.proxy_log import ProxyLog
 from app.services.admin_export import (
     PROXY_LOG_CSV_HEADERS,
     flatten_proxy_log,
 )
-from app.services.audit_export import backends
+from app.services.audit_export import abuse_preset, backends
 from app.services.audit_chain_canonical import CHAIN_COLUMNS, chain_evidence
 
 
@@ -282,8 +286,14 @@ class AuditExportService:
         window_start: Optional[datetime],
         window_end: datetime,
     ) -> bytes:
-        """Flatten, project through the allowlist, JSONL-encode, gzip."""
+        """Flatten, project through the allowlist, JSONL-encode, gzip. A
+        destination with a preset sends the preset's columns instead
+        (`abuse_preset`): it has no allow-list of its own."""
         allowlist = self._effective_allowlist(dest.field_allowlist)
+        preset = dest.preset == abuse_preset.PRESET
+        # The address key is opened once per run, never logged; a key that
+        # does not open fails the run rather than sending rows unhashed.
+        key = abuse_preset.open_key(self.encryption_service, dest) if preset else None
 
         buf = io.BytesIO()
         with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
@@ -306,9 +316,14 @@ class AuditExportService:
                     "field_allowlist": dest.field_allowlist,
                 }
             }
+            if preset:
+                meta["_meta"].update(abuse_preset.meta(address_hmac_on=key is not None))
             gz.write((json.dumps(meta, default=str) + "\n").encode("utf-8"))
 
             for row in rows:
+                if preset:
+                    gz.write((json.dumps(abuse_preset.row(row, key), default=str) + "\n").encode("utf-8"))
+                    continue
                 flat = flatten_proxy_log(row.to_dict(), tenant_id=row.tenant_id)
                 # The chain block: the chain columns plus every field
                 # the row's sealed format covers, under their column names,
@@ -439,7 +454,7 @@ class AuditExportService:
         if not access_key_id or not secret_enc:
             return False, "S3 config missing access_key_id / secret_access_key_encrypted"
         try:
-            secret = self.encryption_service.decrypt(secret_enc)
+            secret = self.encryption_service.open_row(secret_row(dest.id, dest.tenant_id, "secret_access_key_encrypted"), secret_enc)
         except Exception as e:
             return False, f"S3 secret decrypt failed: {e}"
 
@@ -504,7 +519,7 @@ class AuditExportService:
         bearer_enc = cfg.get("bearer_token_encrypted")
         if bearer_enc:
             try:
-                bearer = self.encryption_service.decrypt(bearer_enc)
+                bearer = self.encryption_service.open_row(secret_row(dest.id, dest.tenant_id, "bearer_token_encrypted"), bearer_enc)
             except Exception as e:
                 return False, f"webhook bearer decrypt failed: {e}"
 
@@ -513,7 +528,7 @@ class AuditExportService:
         headers_enc = cfg.get("headers_encrypted")
         if headers_enc:
             try:
-                headers = json.loads(self.encryption_service.decrypt(headers_enc))
+                headers = json.loads(self.encryption_service.open_row(secret_row(dest.id, dest.tenant_id, "headers_encrypted"), headers_enc))
             except Exception as e:
                 return False, f"webhook headers decrypt failed: {e}"
             if not isinstance(headers, dict):
@@ -552,7 +567,7 @@ class AuditExportService:
         token_enc = cfg.get("token_encrypted")
         if token_enc:
             try:
-                token = self.encryption_service.decrypt(token_enc)
+                token = self.encryption_service.open_row(secret_row(dest.id, dest.tenant_id, "token_encrypted"), token_enc)
             except Exception as e:
                 return False, f"splunk_hec token decrypt failed: {e}"
         if not token:

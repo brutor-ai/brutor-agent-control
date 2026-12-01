@@ -215,6 +215,79 @@ async def assurance_scheduler_loop() -> None:
             raise
         except Exception:
             log.exception("assurance scheduler: tick crashed")
+        try:
+            # Gate exception reminders ride the same tick under a lease of
+            # their own: a reminder 14 days ahead does not need a loop.
+            from app.services import gate_exception_reminders
+
+            await asyncio.to_thread(
+                run_as_leader, gate_exception_reminders.LEASE_NAME, gate_exception_reminders.run_once
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: gate exception reminders crashed")
+        try:
+            # Delegates that returned outcomes without a valid basis: one
+            # Inbox finding per caller and delegate per UTC day, every
+            # tick, whatever the delegate's health setting.
+            from app.services import delegate_basis_findings
+
+            await asyncio.to_thread(
+                run_as_leader, delegate_basis_findings.LEASE_NAME, delegate_basis_findings.run_once
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: delegate basis findings crashed")
+        try:
+            # Run-policy findings: audit hits per policy per day, and runs at
+            # or near their history limit or whose history lost rows.
+            from app.services import run_history_inbox
+
+            await asyncio.to_thread(run_as_leader, run_history_inbox.LEASE_NAME, run_history_inbox.run_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: run history inbox crashed")
+        try:
+            # Enforce run policies that can never pass on systems in service
+            # (a grant, an extractor or a trust flag removed after the save):
+            # one critical item each, swept once an hour.
+            from app.services import run_policy_check_findings
+
+            await asyncio.to_thread(
+                run_as_leader, run_policy_check_findings.LEASE_NAME, run_policy_check_findings.run_once
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: run policy check findings crashed")
+        try:
+            # Systems in service whose credential level can no longer be
+            # presented (the installation stopped offering a form, an
+            # issuer was disabled, an exception lapsed): a finding, never a
+            # demotion. The first tick runs at start, so a configuration
+            # change that needed a restart is seen at once.
+            from app.services import production_presentability
+
+            await asyncio.to_thread(
+                run_as_leader, production_presentability.LEASE_NAME, production_presentability.run_once
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: production presentability crashed")
+        try:
+            # Certificate denials whose certificate expired more than 7 days
+            # ago are pruned, once a day (the sweep keeps its own cadence).
+            from app.services import certificate_denials
+
+            await asyncio.to_thread(run_as_leader, certificate_denials.LEASE_NAME, certificate_denials.run_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assurance scheduler: certificate denial sweep crashed")
         await asyncio.sleep(TICK_INTERVAL_SECONDS)
 
 

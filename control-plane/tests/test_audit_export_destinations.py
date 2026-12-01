@@ -93,7 +93,7 @@ def _row(db, ident: str, timestamp: datetime) -> None:
 
 def _destination(db, **kwargs) -> AuditExportDestination:
     dest = AuditExportDestination(
-        id=f"axd-{uuid.uuid4().hex[:12]}", tenant_id="tenant-a", name=uuid.uuid4().hex, enabled=True,
+        id=kwargs.pop("id", None) or f"axd-{uuid.uuid4().hex[:12]}", tenant_id="tenant-a", name=uuid.uuid4().hex, enabled=True,
         destination_type=kwargs.pop("destination_type", DEST_TYPE_WEBHOOK),
         config=kwargs.pop("config", {"url": "https://siem.example.invalid/in"}),
         interval_seconds=3600, **kwargs,
@@ -215,6 +215,21 @@ def _stored(harness, destination_id: str) -> dict:
         s.close()
 
 
+def _opened(harness, destination_id: str, stored_key: str) -> str:
+    """The secret under `stored_key` of the destination's config, opened
+    for its row and its place."""
+    from app.database.models.audit_export_destination import secret_row
+
+    s = harness.Factory()
+    try:
+        tenant_id = s.get(AuditExportDestination, destination_id).tenant_id
+    finally:
+        s.close()
+    return _encryption().open_row(
+        secret_row(destination_id, tenant_id, stored_key), _stored(harness, destination_id)[stored_key]
+    )
+
+
 WEBHOOK = {"destination_type": DEST_TYPE_WEBHOOK, "config": {"url": "https://siem.example.invalid/in", "bearer_token": "wh-secret"}}
 SPLUNK = {"destination_type": DEST_TYPE_SPLUNK_HEC, "config": {"url": "https://splunk.example.invalid:8088/services/collector/event", "token": "hec-secret"}}
 S3 = {"destination_type": DEST_TYPE_S3, "config": {"bucket": "b", "access_key_id": "AKIAEXAMPLE", "secret_access_key": "s3-secret"}}
@@ -271,7 +286,7 @@ def test_an_empty_secret_removes_it_and_a_new_one_replaces_it(harness):
         f"{BASE}/{destination_id}", json={"config": {"url": url, "bearer_token": "another"}}, headers=harness.headers()
     )
     assert replaced.status_code == 200, replaced.text
-    assert _encryption().decrypt(_stored(harness, destination_id)["bearer_token_encrypted"]) == "another"
+    assert _opened(harness, destination_id, "bearer_token_encrypted") == "another"
 
     removed = harness.client.patch(
         f"{BASE}/{destination_id}", json={"config": {"url": url, "bearer_token": ""}}, headers=harness.headers()
@@ -377,7 +392,7 @@ def test_a_webhooks_headers_are_stored_encrypted_and_never_returned(harness):
     assert created.status_code == 201, created.text
     stored = _stored(harness, created.json()["id"])
     assert "headers" not in stored and "header-secret" not in json.dumps(stored)
-    assert json.loads(_encryption().decrypt(stored["headers_encrypted"])) == HEADERS
+    assert json.loads(_opened(harness, created.json()["id"], "headers_encrypted")) == HEADERS
 
     for response in (created, harness.client.get(f"{BASE}/{created.json()['id']}", headers=harness.headers())):
         assert "header-secret" not in response.text and "acme" not in response.text
@@ -427,9 +442,11 @@ def test_a_run_sends_the_decrypted_headers(db, monkeypatch):
     encryption = _encryption()
     _row(db, "a", datetime.now(timezone.utc) - timedelta(minutes=1))
     db.flush()
-    dest = _destination(db, config={
+    from app.database.models.audit_export_destination import secret_row
+
+    dest = _destination(db, id="axd-headers", config={
         "url": "https://siem.example.invalid/in",
-        "headers_encrypted": encryption.encrypt(json.dumps(HEADERS)),
+        "headers_encrypted": encryption.seal_row(secret_row("axd-headers", "tenant-a", "headers_encrypted"), json.dumps(HEADERS)),
         "header_names": sorted(HEADERS),
         # A clear-text object under the old key is not what is sent.
         "headers": {"X-Api-Key": "stale"},
@@ -438,3 +455,26 @@ def test_a_run_sends_the_decrypted_headers(db, monkeypatch):
     AuditExportService(db=db, encryption_service=encryption).run_destination(dest.id)
 
     assert sent["headers"] == HEADERS
+
+
+def test_two_secrets_of_one_destination_cannot_be_swapped(harness):
+    """Each secret of `config` is sealed for the destination's row and its
+    own key: the bearer token written under the headers' key does not open
+    there."""
+    from app.database.models.audit_export_destination import secret_row
+
+    created = harness.client.post(BASE, json={
+        "name": "swap", "destination_type": DEST_TYPE_WEBHOOK,
+        "config": {"url": "https://siem.example.invalid/in", "bearer_token": "wh-secret", "headers": HEADERS},
+    }, headers=harness.headers())
+    assert created.status_code == 201, created.text
+    destination_id = created.json()["id"]
+    stored = _stored(harness, destination_id)
+    assert _opened(harness, destination_id, "bearer_token_encrypted") == "wh-secret"
+    s = harness.Factory()
+    try:
+        tenant_id = s.get(AuditExportDestination, destination_id).tenant_id
+    finally:
+        s.close()
+    with pytest.raises(ValueError):
+        _encryption().open_row(secret_row(destination_id, tenant_id, "headers_encrypted"), stored["bearer_token_encrypted"])

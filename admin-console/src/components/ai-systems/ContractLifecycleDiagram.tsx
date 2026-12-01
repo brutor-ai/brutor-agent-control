@@ -32,6 +32,7 @@
 import { useState } from 'react';
 import { Check, ChevronDown, ChevronRight, HelpCircle, X } from 'lucide-react';
 
+import { type ComplianceFrameworks, isHighRiskTier } from '../../lib/aiAssetTypes';
 import type { GateRequirement, TransitionOption } from '../../lib/aiSystemTypes';
 import {
     GATE_ACTIONS,
@@ -80,8 +81,11 @@ interface StageDiagramProps {
     currentStage?: string | null;
     /** The reachable transitions with their live checklists. */
     transitions?: TransitionOption[];
-    /** `high` draws the EU AI Act floor as applying, not as a footnote. */
+    /** A high-risk system (`riskTier` with `frameworks`) draws the floor as
+     *  applying, not as a footnote. */
     riskTier?: string | null;
+    /** The compliance profile's framework blocks (Korea's classification). */
+    frameworks?: ComplianceFrameworks | null;
     /** An operator clicked the operation that opens a gate. */
     onAction?: (requirementKey: string, toStage: string) => void;
     /** The action currently in flight, so its button reads as such. */
@@ -92,12 +96,13 @@ export function StageDiagram({
     currentStage,
     transitions,
     riskTier,
+    frameworks,
     onAction,
     busy,
 }: StageDiagramProps) {
     const forward = forwardTransition(currentStage, transitions);
     const backward = backwardTransition(currentStage, transitions);
-    const high = riskTier === 'high';
+    const high = isHighRiskTier(riskTier, frameworks);
 
     // The live gate's requirements come from the API; every other gate is
     // drawn from the pinned defaults so the whole road stays visible.
@@ -312,7 +317,7 @@ export function StageDiagram({
                 data-applies={high ? 'true' : 'false'}
             >
                 <p className="text-[10px] font-extrabold tracking-wider font-mono text-amber-700">
-                    HIGH-RISK (EU AI ACT) — A FLOOR NO TENANT POLICY CAN LOWER
+                    HIGH-RISK (EU AI ACT: HIGH OR UNACCEPTABLE; KOREA: HIGH-IMPACT) — A FLOOR NO TENANT POLICY CAN LOWER
                     {high && <span className="ml-2 text-red-700">· APPLIES TO THIS SYSTEM</span>}
                 </p>
                 <p className="mt-1 text-xs text-default">

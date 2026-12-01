@@ -88,6 +88,13 @@ const grant = (perms: string[]) =>
 
 // ─── Tests ───────────────────────────────────────────────────────
 
+/** The parsed answers of the reset and the release, as the client hands them over. */
+const ackOf = (over: object) => ({
+    correlationId: 'c-1', outcome: 'applied', replicas: 2, acknowledged: 2, applied: 2,
+    missing: [] as string[], failed: [] as string[], deadlineMs: 5000, answers: [] as unknown[], ...over,
+});
+const APPLIED = { status: 'applied', acknowledgement: ackOf({}) };
+
 describe('SystemCountersPane', () => {
     beforeEach(() => {
         mockListSystemCounters.mockReset();
@@ -316,7 +323,7 @@ describe('SystemCountersPane', () => {
         it('opens the confirm modal on Reset click and does not call the API until Confirm', async () => {
             grant(['system:read', 'system:operate']);
             mockListSystemCounters.mockResolvedValue(fixture([baseEntry()]));
-            mockResetSystemCounter.mockResolvedValue({ status: 'queued' });
+            mockResetSystemCounter.mockResolvedValue(APPLIED);
 
             render(<SystemCountersPane />);
             await waitFor(() =>
@@ -348,7 +355,7 @@ describe('SystemCountersPane', () => {
         it('calls resetSystemCounter with the row-derived payload on Confirm', async () => {
             grant(['system:read', 'system:operate']);
             mockListSystemCounters.mockResolvedValue(fixture([baseEntry()]));
-            mockResetSystemCounter.mockResolvedValue({ status: 'queued' });
+            mockResetSystemCounter.mockResolvedValue(APPLIED);
 
             render(<SystemCountersPane />);
             await waitFor(() =>
@@ -383,7 +390,7 @@ describe('SystemCountersPane', () => {
             mockListSystemCounters.mockResolvedValue(
                 fixture([baseEntry({ cooldown_active: true })]),
             );
-            mockReleaseSystemCooldown.mockResolvedValue({ status: 'queued' });
+            mockReleaseSystemCooldown.mockResolvedValue(APPLIED);
 
             render(<SystemCountersPane />);
             await waitFor(() =>
@@ -663,6 +670,57 @@ describe('SystemCountersPane', () => {
             expect(
                 screen.queryByTestId('system-counters-drawer-proxy-logs-link'),
             ).toBeNull();
+        });
+    });
+
+    describe('the replicas\' answer to an action', () => {
+        it('says every replica applied a reset', async () => {
+            grant(['system:read', 'system:operate']);
+            mockListSystemCounters.mockResolvedValue(fixture([baseEntry()]));
+            mockResetSystemCounter.mockResolvedValue(APPLIED);
+            render(<SystemCountersPane />);
+            fireEvent.click(await screen.findByTestId('system-counters-reset-llm_request_rate-gpt-4o'));
+            fireEvent.click(screen.getByTestId('system-counters-confirm-fire'));
+            const note = await screen.findByTestId('system-counters-action-result');
+            expect(note).toHaveAttribute('data-outcome', 'applied');
+            expect(note).toHaveTextContent('Counter reset: All 2 live gateway instances applied it.');
+            expect(screen.getByTestId('system-counters-action-result-count')).toHaveTextContent('2 of 2 instances applied');
+        });
+
+        it('names the replicas a partial release did not reach, and why', async () => {
+            grant(['system:read', 'system:operate']);
+            mockListSystemCounters.mockResolvedValue(fixture([baseEntry({ cooldown_active: true })]));
+            mockReleaseSystemCooldown.mockResolvedValue({
+                status: 'partial',
+                acknowledgement: ackOf({
+                    outcome: 'partial', replicas: 3, acknowledged: 2, applied: 1, missing: ['core-b'], failed: ['core-c'],
+                    answers: [{ instanceId: 'core-c', answered: true, applied: false, shared: null, error: 'redis timeout' }],
+                }),
+            });
+            render(<SystemCountersPane />);
+            fireEvent.click(await screen.findByTestId('system-counters-release-llm_request_rate-gpt-4o'));
+            fireEvent.click(screen.getByTestId('system-counters-confirm-fire'));
+            const note = await screen.findByTestId('system-counters-action-result');
+            expect(note).toHaveAttribute('data-outcome', 'partial');
+            expect(note).toHaveTextContent('Cooldown release: 1 of 3 live gateway instances applied it');
+            expect(screen.getByTestId('system-counters-action-result-count')).toHaveTextContent('1 of 3 instances applied · 1 did not answer in time');
+            const shortfall = screen.getByTestId('system-counters-action-result-shortfall');
+            expect(shortfall).toHaveTextContent('core-b: did not answer within 5 s');
+            expect(shortfall).toHaveTextContent('core-c: answered without applying it (redis timeout)');
+            expect(note).toHaveTextContent('c-1');
+        });
+
+        it('shows the Control Plane\'s sentence when the action could not be sent', async () => {
+            grant(['system:read', 'system:operate']);
+            mockListSystemCounters.mockResolvedValue(fixture([baseEntry()]));
+            mockResetSystemCounter.mockRejectedValue(
+                Object.assign(new Error('503'), { details: { detail: 'The action could not be sent to the gateway instances; nothing was changed.' } }),
+            );
+            render(<SystemCountersPane />);
+            fireEvent.click(await screen.findByTestId('system-counters-reset-llm_request_rate-gpt-4o'));
+            fireEvent.click(screen.getByTestId('system-counters-confirm-fire'));
+            expect(await screen.findByText(/nothing was changed/)).toBeDefined();
+            expect(screen.queryByTestId('system-counters-action-result')).toBeNull();
         });
     });
 });

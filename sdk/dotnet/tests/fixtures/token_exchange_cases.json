@@ -1,0 +1,993 @@
+{
+  "schema": "brutor/token-exchange-cases/1",
+  "error_envelope": {
+    "members": ["error", "error_description", "brutor_code"],
+    "error_description_prefix": "<brutor_code>: "
+  },
+  "error_codes": [
+    {
+      "brutor_code": "request_invalid",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "grant_type_unsupported",
+      "status": 400,
+      "error": "unsupported_grant_type"
+    },
+    {
+      "brutor_code": "subject_token_type_unsupported",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "requested_token_type_unsupported",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "actor_token_unsupported",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "audience_unsupported",
+      "status": 400,
+      "error": "invalid_target"
+    },
+    {
+      "brutor_code": "scope_unsupported",
+      "status": 400,
+      "error": "invalid_scope"
+    },
+    {
+      "brutor_code": "subject_token_invalid",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "subject_token_expiring",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "credential_ref_too_long",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_sts_request_invalid",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_sts_endpoint_not_allowed",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_server_id_missing",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_server_id_not_signed",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_server_id_unknown",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_request_stale",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_sts_refused",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_principal_not_role",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_partition_not_supported",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "aws_arn_invalid",
+      "status": 400,
+      "error": "invalid_request"
+    },
+    {
+      "brutor_code": "agent_not_bound",
+      "status": 403,
+      "error": "access_denied"
+    },
+    {
+      "brutor_code": "resource_group_required",
+      "status": 403,
+      "error": "access_denied"
+    },
+    {
+      "brutor_code": "resource_group_not_member",
+      "status": 403,
+      "error": "access_denied"
+    },
+    {
+      "brutor_code": "token_service_unavailable",
+      "status": 503,
+      "error": "temporarily_unavailable"
+    }
+  ],
+  "form_cases": [
+    {
+      "name": "a_jwt_subject",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "an_id_token_subject",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:id_token"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "an_access_token_subject",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:access_token"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "an_aws_signed_request_subject",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "e30"], ["subject_token_type", "urn:brutor:aws-sts-signed-request"]]},
+      "expect": "ok",
+      "note": "the form is valid; the subject itself is judged by aws_request_cases"
+    },
+    {
+      "name": "requested_token_type_access_token",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["requested_token_type", "urn:ietf:params:oauth:token-type:access_token"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "a_charset_on_the_content_type",
+      "request": {"content_type": "application/x-www-form-urlencoded; charset=utf-8", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "a_dpop_header_is_ignored",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {"DPoP": "eyJ0eXAiOiJkcG9wK2p3dCJ9.e30.c2ln"}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "an_x_resource_group_header",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {"X-Resource-Group": "rg-team"}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "a_json_body",
+      "request": {"content_type": "application/json", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "no_content_type",
+      "request": {"content_type": null, "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "a_body_over_32_kib",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["subject_token_padding_is_not_a_parameter", {"repeat": "a", "times": 32768}]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"},
+      "note": "the body exceeds 32768 bytes; refused before it is parsed"
+    },
+    {
+      "name": "an_authorization_header",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {"Authorization": "Basic Y2xpZW50OnNlY3JldA=="}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "no_grant_type",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "no_subject_token",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "an_empty_subject_token",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", ""], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "no_subject_token_type",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "a_subject_token_over_16_kib",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", {"repeat": "a", "times": 16385}], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "a_subject_token_of_16_kib",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", {"repeat": "a", "times": 16384}], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": "ok"
+    },
+    {
+      "name": "a_repeated_parameter",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "request_invalid"}
+    },
+    {
+      "name": "another_grant_type",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "client_credentials"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "unsupported_grant_type", "brutor_code": "grant_type_unsupported"}
+    },
+    {
+      "name": "a_saml_subject_token_type",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:saml2"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "subject_token_type_unsupported"}
+    },
+    {
+      "name": "a_refresh_token_requested",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["requested_token_type", "urn:ietf:params:oauth:token-type:refresh_token"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "requested_token_type_unsupported"}
+    },
+    {
+      "name": "an_actor_token",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["actor_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["actor_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "actor_token_unsupported"}
+    },
+    {
+      "name": "an_actor_token_type_alone",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["actor_token_type", "urn:ietf:params:oauth:token-type:jwt"]]},
+      "expect": {"status": 400, "error": "invalid_request", "brutor_code": "actor_token_unsupported"}
+    },
+    {
+      "name": "an_audience",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["audience", "https://api.example.com"]]},
+      "expect": {"status": 400, "error": "invalid_target", "brutor_code": "audience_unsupported"}
+    },
+    {
+      "name": "a_resource",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["resource", "https://api.example.com/"]]},
+      "expect": {"status": 400, "error": "invalid_target", "brutor_code": "audience_unsupported"}
+    },
+    {
+      "name": "a_scope",
+      "request": {"content_type": "application/x-www-form-urlencoded", "headers": {}, "params": [["grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"], ["subject_token", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ4In0.c2ln"], ["subject_token_type", "urn:ietf:params:oauth:token-type:jwt"], ["scope", "openid"]]},
+      "expect": {"status": 400, "error": "invalid_scope", "brutor_code": "scope_unsupported"}
+    }
+  ],
+  "aws_request_cases": [
+    {
+      "name": "a_regional_endpoint",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": true,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.eu-west-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "the_global_endpoint",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": null,
+      "sdk_produces": true,
+      "request": {"method": "POST", "url": "https://sts.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=c61df0a015c9b262a2bdadbfed6ec527ae2ce8f74f7c1c3433465cb09349f280"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC91cy1lYXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPWM2MWRmMGEwMTVjOWIyNjJhMmJkYWRiZmVkNmVjNTI3YWUyY2U4Zjc0ZjdjMWMzNDMzNDY1Y2IwOTM0OWYyODAifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "user_agent_and_content_length_are_dropped",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786", "User-Agent": "test/1.0", "Content-Length": "43"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.eu-west-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiIsIlVzZXItQWdlbnQiOiJ0ZXN0LzEuMCIsIkNvbnRlbnQtTGVuZ3RoIjoiNDMifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "x_amz_date_300_s_ahead",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120500Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.eu-west-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwNTAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "x_amz_date_300_s_behind",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T115500Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.eu-west-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTE1NTAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "not_base64url",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "note": "subject_token is '%%%'",
+      "subject_token": "%%%"
+    },
+    {
+      "name": "an_extra_member",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15", "extra": 1},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSIsImV4dHJhIjoxfQ"
+    },
+    {
+      "name": "a_header_named_twice",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786", "host": "sts.eu-west-1.amazonaws.com"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiIsImhvc3QiOiJzdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20ifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "headers_over_8_kib",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoidHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHQiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "get",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "GET", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJHRVQiLCJ1cmwiOiJodHRwczovL3N0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "another_action",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=AssumeRole&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUFzc3VtZVJvbGUmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_look_alike_host",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com.evil.example/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com.evil.example", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20uZXZpbC5leGFtcGxlLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbS5ldmlsLmV4YW1wbGUiLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "plain_http",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "http://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cDovL3N0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_port",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com:443/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb206NDQzLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "userinfo",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://user@sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly91c2VyQHN0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_query",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/?Action=GetCallerIdentity", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vP0FjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_path",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/x", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20veCIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "no_trailing_slash",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_china_host",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "cn-north-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.cn-north-1.amazonaws.com.cn/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.cn-north-1.amazonaws.com.cn", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuY24tbm9ydGgtMS5hbWF6b25hd3MuY29tLmNuLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5jbi1ub3J0aC0xLmFtYXpvbmF3cy5jb20uY24iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_govcloud_host",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-gov-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.us-gov-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.us-gov-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMudXMtZ292LXdlc3QtMS5hbWF6b25hd3MuY29tLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy51cy1nb3Ytd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_fips_host",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-east-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts-fips.us-east-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts-fips.us-east-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts-fips.us-east-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMtZmlwcy51cy1lYXN0LTEuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMtZmlwcy51cy1lYXN0LTEuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_govcloud_host_when_govcloud_is_accepted",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-gov-west-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws-us-gov"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts.us-gov-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.us-gov-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.us-gov-west-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMudXMtZ292LXdlc3QtMS5hbWF6b25hd3MuY29tLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy51cy1nb3Ytd2VzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_china_host_when_china_is_accepted",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "cn-north-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws", "aws-cn"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts.cn-north-1.amazonaws.com.cn/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.cn-north-1.amazonaws.com.cn", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.cn-north-1.amazonaws.com.cn/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuY24tbm9ydGgtMS5hbWF6b25hd3MuY29tLmNuLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5jbi1ub3J0aC0xLmFtYXpvbmF3cy5jb20uY24iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_china_region_on_the_commercial_suffix",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "cn-north-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws", "aws-cn"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts.cn-north-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.cn-north-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuY24tbm9ydGgtMS5hbWF6b25hd3MuY29tLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy5jbi1ub3J0aC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_commercial_host_when_only_govcloud_is_accepted",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws-us-gov"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "a_commercial_host_when_fips_is_required",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws"], "fips": true},
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "the_global_endpoint_when_fips_is_required",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-east-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws"], "fips": true},
+      "request": {"method": "POST", "url": "https://sts.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_fips_host_when_fips_is_required",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-west-2",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws"], "fips": true},
+      "request": {"method": "POST", "url": "https://sts-fips.us-west-2.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts-fips.us-west-2.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts-fips.us-west-2.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMtZmlwcy51cy13ZXN0LTIuYW1hem9uYXdzLmNvbS8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMtZmlwcy51cy13ZXN0LTIuYW1hem9uYXdzLmNvbSIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_govcloud_host_when_fips_is_required",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-gov-east-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws-us-gov"], "fips": true},
+      "request": {"method": "POST", "url": "https://sts.us-gov-east-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.us-gov-east-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"ok": true, "sts_url": "https://sts.us-gov-east-1.amazonaws.com/"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMudXMtZ292LWVhc3QtMS5hbWF6b25hd3MuY29tLyIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkOyBjaGFyc2V0PXV0Zi04IiwiSG9zdCI6InN0cy51cy1nb3YtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCJYLUJydXRvci1TZXJ2ZXItSWQiOiJicnV0b3I6ZGVmYXVsdDozZmE5YzJkMSIsIlgtQW16LURhdGUiOiIyMDI2MTExOFQxMjAwMDBaIiwiWC1BbXotU2VjdXJpdHktVG9rZW4iOiJmYWtlLXNlc3Npb24tdG9rZW4tZm9yLXRlc3RzLW9ubHkiLCJBdXRob3JpemF0aW9uIjoiQVdTNC1ITUFDLVNIQTI1NiBDcmVkZW50aWFsPUFLSURGQUtFRk9SVEVTVFMvMjAyNjExMTgvZXUtd2VzdC0xL3N0cy9hd3M0X3JlcXVlc3QsIFNpZ25lZEhlYWRlcnM9Y29udGVudC10eXBlO2hvc3Q7eC1hbXotZGF0ZTt4LWFtei1zZWN1cml0eS10b2tlbjt4LWJydXRvci1zZXJ2ZXItaWQsIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "a_china_host_when_fips_is_required",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "cn-northwest-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws", "aws-cn"], "fips": true},
+      "request": {"method": "POST", "url": "https://sts.cn-northwest-1.amazonaws.com.cn/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.cn-northwest-1.amazonaws.com.cn", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuY24tbm9ydGh3ZXN0LTEuYW1hem9uYXdzLmNvbS5jbi8iLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZDsgY2hhcnNldD11dGYtOCIsIkhvc3QiOiJzdHMuY24tbm9ydGh3ZXN0LTEuYW1hem9uYXdzLmNvbS5jbiIsIlgtQnJ1dG9yLVNlcnZlci1JZCI6ImJydXRvcjpkZWZhdWx0OjNmYTljMmQxIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_fips_label_in_govcloud",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "us-gov-west-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws-us-gov"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts-fips.us-gov-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts-fips.us-gov-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMtZmlwcy51cy1nb3Ytd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLWZpcHMudXMtZ292LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "a_fips_label_in_china",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "cn-north-1",
+      "sdk_produces": false,
+      "endpoints": {"partitions": ["aws-cn"], "fips": false},
+      "request": {"method": "POST", "url": "https://sts-fips.cn-north-1.amazonaws.com.cn/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts-fips.cn-north-1.amazonaws.com.cn", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMtZmlwcy5jbi1ub3J0aC0xLmFtYXpvbmF3cy5jb20uY24vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLWZpcHMuY24tbm9ydGgtMS5hbWF6b25hd3MuY29tLmNuIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "an_upper_case_host",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://STS.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_endpoint_not_allowed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9TVFMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "a_host_mismatch",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.us-east-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLnVzLWVhc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "an_unknown_header",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786", "X-Custom": "1"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiIsIlgtQ3VzdG9tIjoiMSJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "not_sigv4",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "Bearer abc"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkJlYXJlciBhYmMifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "no_signed_headers",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, Signature=00"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_sts_request_invalid"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduYXR1cmU9MDAifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "a_missing_server_id",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_server_id_missing"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1BbXotRGF0ZSI6IjIwMjYxMTE4VDEyMDAwMFoiLCJYLUFtei1TZWN1cml0eS1Ub2tlbiI6ImZha2Utc2Vzc2lvbi10b2tlbi1mb3ItdGVzdHMtb25seSIsIkF1dGhvcml6YXRpb24iOiJBV1M0LUhNQUMtU0hBMjU2IENyZWRlbnRpYWw9QUtJREZBS0VGT1JURVNUUy8yMDI2MTExOC9ldS13ZXN0LTEvc3RzL2F3czRfcmVxdWVzdCwgU2lnbmVkSGVhZGVycz1jb250ZW50LXR5cGU7aG9zdDt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "a_server_id_not_signed",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_server_id_not_signed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW4sIFNpZ25hdHVyZT00MDJjODZiYTAzMDNkMDM4MTk4ZWUyYTQ3NzBlNTc3MzZlMGFkM2Q1NzgyYzExMWNhNTI3NmYzZTFmY2E3Nzg2In0sImJvZHkiOiJBY3Rpb249R2V0Q2FsbGVySWRlbnRpdHkmVmVyc2lvbj0yMDExLTA2LTE1In0"
+    },
+    {
+      "name": "host_not_signed",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_server_id_not_signed"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTt4LWFtei1kYXRlO3gtYW16LXNlY3VyaXR5LXRva2VuO3gtYnJ1dG9yLXNlcnZlci1pZCwgU2lnbmF0dXJlPTQwMmM4NmJhMDMwM2QwMzgxOThlZTJhNDc3MGU1NzczNmUwYWQzZDU3ODJjMTExY2E1Mjc2ZjNlMWZjYTc3ODYifSwiYm9keSI6IkFjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUifQ"
+    },
+    {
+      "name": "an_unknown_server_id",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": true,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:00000000", "X-Amz-Date": "20261118T120000Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=70e8375539280296a39028e13d0b9b5797db17e9cc90f1b774bc119b7c2114cf"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_server_id_unknown"},
+      "note": "server_id is the tenant's enabled aws_iam IdP; the request names another",
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6MDAwMDAwMDAiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwMDAwWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NzBlODM3NTUzOTI4MDI5NmEzOTAyOGUxM2QwYjliNTc5N2RiMTdlOWNjOTBmMWI3NzRiYzExOWI3YzIxMTRjZiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "x_amz_date_301_s_ahead",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T120501Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_request_stale"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTIwNTAxWiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    },
+    {
+      "name": "x_amz_date_301_s_behind",
+      "clock": "2026-11-18T12:00:00Z",
+      "credentials": {"access_key_id": "AKIDFAKEFORTESTS", "secret_access_key": "fake-secret-for-tests-only", "session_token": "fake-session-token-for-tests-only"},
+      "server_id": "brutor:default:3fa9c2d1",
+      "region": "eu-west-1",
+      "sdk_produces": false,
+      "request": {"method": "POST", "url": "https://sts.eu-west-1.amazonaws.com/", "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "Host": "sts.eu-west-1.amazonaws.com", "X-Brutor-Server-Id": "brutor:default:3fa9c2d1", "X-Amz-Date": "20261118T115459Z", "X-Amz-Security-Token": "fake-session-token-for-tests-only", "Authorization": "AWS4-HMAC-SHA256 Credential=AKIDFAKEFORTESTS/20261118/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-brutor-server-id, Signature=402c86ba0303d038198ee2a4770e57736e0ad3d5782c111ca5276f3e1fca7786"}, "body": "Action=GetCallerIdentity&Version=2011-06-15"},
+      "expect": {"brutor_code": "aws_request_stale"},
+      "subject_token": "eyJtZXRob2QiOiJQT1NUIiwidXJsIjoiaHR0cHM6Ly9zdHMuZXUtd2VzdC0xLmFtYXpvbmF3cy5jb20vIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi94LXd3dy1mb3JtLXVybGVuY29kZWQ7IGNoYXJzZXQ9dXRmLTgiLCJIb3N0Ijoic3RzLmV1LXdlc3QtMS5hbWF6b25hd3MuY29tIiwiWC1CcnV0b3ItU2VydmVyLUlkIjoiYnJ1dG9yOmRlZmF1bHQ6M2ZhOWMyZDEiLCJYLUFtei1EYXRlIjoiMjAyNjExMThUMTE1NDU5WiIsIlgtQW16LVNlY3VyaXR5LVRva2VuIjoiZmFrZS1zZXNzaW9uLXRva2VuLWZvci10ZXN0cy1vbmx5IiwiQXV0aG9yaXphdGlvbiI6IkFXUzQtSE1BQy1TSEEyNTYgQ3JlZGVudGlhbD1BS0lERkFLRUZPUlRFU1RTLzIwMjYxMTE4L2V1LXdlc3QtMS9zdHMvYXdzNF9yZXF1ZXN0LCBTaWduZWRIZWFkZXJzPWNvbnRlbnQtdHlwZTtob3N0O3gtYW16LWRhdGU7eC1hbXotc2VjdXJpdHktdG9rZW47eC1icnV0b3Itc2VydmVyLWlkLCBTaWduYXR1cmU9NDAyYzg2YmEwMzAzZDAzODE5OGVlMmE0NzcwZTU3NzM2ZTBhZDNkNTc4MmMxMTFjYTUyNzZmM2UxZmNhNzc4NiJ9LCJib2R5IjoiQWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNSJ9"
+    }
+  ],
+  "arn_cases": [
+    {
+      "name": "an_assumed_role",
+      "arn": "arn:aws:sts::123456789012:assumed-role/loan-screener/i-0abc123",
+      "account": "123456789012",
+      "user_id": "AROAFAKEROLEIDFORTESTS:loan-screener",
+      "expect": {"subject": "arn:aws:iam::123456789012:role/loan-screener", "claims": {"account": "123456789012", "role_name": "loan-screener", "session_name": "i-0abc123", "arn": "arn:aws:sts::123456789012:assumed-role/loan-screener/i-0abc123", "user_id": "AROAFAKEROLEIDFORTESTS:loan-screener"}}
+    },
+    {
+      "name": "a_session_name_with_allowed_punctuation",
+      "arn": "arn:aws:sts::123456789012:assumed-role/Screener_Role/bot@example.com",
+      "account": "123456789012",
+      "user_id": "AROAFAKEROLEIDFORTESTS:bot@example.com",
+      "expect": {"subject": "arn:aws:iam::123456789012:role/Screener_Role", "claims": {"account": "123456789012", "role_name": "Screener_Role", "session_name": "bot@example.com", "arn": "arn:aws:sts::123456789012:assumed-role/Screener_Role/bot@example.com", "user_id": "AROAFAKEROLEIDFORTESTS:bot@example.com"}}
+    },
+    {
+      "name": "an_iam_user",
+      "arn": "arn:aws:iam::123456789012:user/alice",
+      "account": "123456789012",
+      "user_id": "AIDAFAKEUSERIDFORTESTS",
+      "expect": {"brutor_code": "aws_principal_not_role"}
+    },
+    {
+      "name": "an_iam_user_with_a_path",
+      "arn": "arn:aws:iam::123456789012:user/team/alice",
+      "account": "123456789012",
+      "user_id": "AIDAFAKEUSERIDFORTESTS",
+      "expect": {"brutor_code": "aws_principal_not_role"}
+    },
+    {
+      "name": "the_root_user",
+      "arn": "arn:aws:iam::123456789012:root",
+      "account": "123456789012",
+      "user_id": "123456789012",
+      "expect": {"brutor_code": "aws_principal_not_role"}
+    },
+    {
+      "name": "a_federated_user",
+      "arn": "arn:aws:sts::123456789012:federated-user/bob",
+      "account": "123456789012",
+      "user_id": "123456789012:bob",
+      "expect": {"brutor_code": "aws_principal_not_role"}
+    },
+    {
+      "name": "the_china_partition",
+      "arn": "arn:aws-cn:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"subject": "arn:aws-cn:iam::123456789012:role/r", "claims": {"account": "123456789012", "role_name": "r", "session_name": "s", "arn": "arn:aws-cn:sts::123456789012:assumed-role/r/s", "user_id": "AROAFAKE:s"}}
+    },
+    {
+      "name": "the_govcloud_partition",
+      "arn": "arn:aws-us-gov:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"subject": "arn:aws-us-gov:iam::123456789012:role/r", "claims": {"account": "123456789012", "role_name": "r", "session_name": "s", "arn": "arn:aws-us-gov:sts::123456789012:assumed-role/r/s", "user_id": "AROAFAKE:s"}}
+    },
+    {
+      "name": "an_unknown_partition",
+      "arn": "arn:aws-iso:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_partition_not_supported"}
+    },
+    {
+      "name": "a_govcloud_role_from_a_commercial_endpoint",
+      "endpoint_partition": "aws",
+      "arn": "arn:aws-us-gov:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_partition_not_supported"}
+    },
+    {
+      "name": "a_commercial_role_from_a_govcloud_endpoint",
+      "endpoint_partition": "aws-us-gov",
+      "arn": "arn:aws:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_partition_not_supported"}
+    },
+    {
+      "name": "a_china_role_from_a_china_endpoint",
+      "endpoint_partition": "aws-cn",
+      "arn": "arn:aws-cn:sts::123456789012:assumed-role/r/s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"subject": "arn:aws-cn:iam::123456789012:role/r", "claims": {"account": "123456789012", "role_name": "r", "session_name": "s", "arn": "arn:aws-cn:sts::123456789012:assumed-role/r/s", "user_id": "AROAFAKE:s"}}
+    },
+    {
+      "name": "an_account_of_eleven_digits",
+      "arn": "arn:aws:sts::12345678901:assumed-role/r/s",
+      "account": "12345678901",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    },
+    {
+      "name": "an_empty_role",
+      "arn": "arn:aws:sts::123456789012:assumed-role//s",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    },
+    {
+      "name": "an_empty_session",
+      "arn": "arn:aws:sts::123456789012:assumed-role/r/",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    },
+    {
+      "name": "no_session",
+      "arn": "arn:aws:sts::123456789012:assumed-role/r",
+      "account": "123456789012",
+      "user_id": "AROAFAKE",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    },
+    {
+      "name": "an_extra_segment",
+      "arn": "arn:aws:sts::123456789012:assumed-role/r/s/x",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    },
+    {
+      "name": "not_an_arn",
+      "arn": "loan-screener",
+      "account": "123456789012",
+      "user_id": "AROAFAKE:s",
+      "expect": {"brutor_code": "aws_arn_invalid"}
+    }
+  ],
+  "brutor_token_cases": [
+    {
+      "name": "the_full_900_s",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/ns/loans/sa/screener",
+      "parent_exp": 1795006800,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"header": {"alg": "ES256", "typ": "brutor-at+jwt", "kid": "kid-fake-thumbprint"}, "claims": {"iss": "https://gw.example.com", "aud": "https://gw.example.com", "sub": "agent-01JFAKEAGENT", "tid": "default", "rg": "rg-loans", "src": "token:idp-spire:spiffe://example.org/ns/loans/sa/screener", "idp": "idp-spire", "jti": "AAAAAAAAAAAAAAAAAAAAAA", "iat": 1795003200, "nbf": 1795003200, "exp": 1795004100}, "expires_in": 900, "credential_ref": "brutor_token:AAAAAAAAAAAAAAAAAAAAAA←token:idp-spire:spiffe://example.org/ns/loans/sa/screener"}
+    },
+    {
+      "name": "bounded_by_the_policy",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/ns/loans/sa/screener",
+      "parent_exp": 1795006800,
+      "policy_max_token_lifetime_s": 600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"header": {"alg": "ES256", "typ": "brutor-at+jwt", "kid": "kid-fake-thumbprint"}, "claims": {"iss": "https://gw.example.com", "aud": "https://gw.example.com", "sub": "agent-01JFAKEAGENT", "tid": "default", "rg": "rg-loans", "src": "token:idp-spire:spiffe://example.org/ns/loans/sa/screener", "idp": "idp-spire", "jti": "AAAAAAAAAAAAAAAAAAAAAA", "iat": 1795003200, "nbf": 1795003200, "exp": 1795003800}, "expires_in": 600, "credential_ref": "brutor_token:AAAAAAAAAAAAAAAAAAAAAA←token:idp-spire:spiffe://example.org/ns/loans/sa/screener"}
+    },
+    {
+      "name": "bounded_by_the_parent",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/ns/loans/sa/screener",
+      "parent_exp": 1795003500,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"header": {"alg": "ES256", "typ": "brutor-at+jwt", "kid": "kid-fake-thumbprint"}, "claims": {"iss": "https://gw.example.com", "aud": "https://gw.example.com", "sub": "agent-01JFAKEAGENT", "tid": "default", "rg": "rg-loans", "src": "token:idp-spire:spiffe://example.org/ns/loans/sa/screener", "idp": "idp-spire", "jti": "AAAAAAAAAAAAAAAAAAAAAA", "iat": 1795003200, "nbf": 1795003200, "exp": 1795003500}, "expires_in": 300, "credential_ref": "brutor_token:AAAAAAAAAAAAAAAAAAAAAA←token:idp-spire:spiffe://example.org/ns/loans/sa/screener"}
+    },
+    {
+      "name": "exactly_30_s_left_is_issued",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/ns/loans/sa/screener",
+      "parent_exp": 1795003230,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"header": {"alg": "ES256", "typ": "brutor-at+jwt", "kid": "kid-fake-thumbprint"}, "claims": {"iss": "https://gw.example.com", "aud": "https://gw.example.com", "sub": "agent-01JFAKEAGENT", "tid": "default", "rg": "rg-loans", "src": "token:idp-spire:spiffe://example.org/ns/loans/sa/screener", "idp": "idp-spire", "jti": "AAAAAAAAAAAAAAAAAAAAAA", "iat": 1795003200, "nbf": 1795003200, "exp": 1795003230}, "expires_in": 30, "credential_ref": "brutor_token:AAAAAAAAAAAAAAAAAAAAAA←token:idp-spire:spiffe://example.org/ns/loans/sa/screener"}
+    },
+    {
+      "name": "under_30_s_is_refused",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/ns/loans/sa/screener",
+      "parent_exp": 1795003229,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"brutor_code": "subject_token_expiring"}
+    },
+    {
+      "name": "an_aws_parent_has_no_exp",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-aws",
+      "parent_subject": "arn:aws:iam::123456789012:role/loan-screener",
+      "parent_exp": null,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"header": {"alg": "ES256", "typ": "brutor-at+jwt", "kid": "kid-fake-thumbprint"}, "claims": {"iss": "https://gw.example.com", "aud": "https://gw.example.com", "sub": "agent-01JFAKEAGENT", "tid": "default", "rg": "rg-loans", "src": "token:idp-aws:arn:aws:iam::123456789012:role/loan-screener", "idp": "idp-aws", "jti": "AAAAAAAAAAAAAAAAAAAAAA", "iat": 1795003200, "nbf": 1795003200, "exp": 1795004100}, "expires_in": 900, "credential_ref": "brutor_token:AAAAAAAAAAAAAAAAAAAAAA←token:idp-aws:arn:aws:iam::123456789012:role/loan-screener"}
+    },
+    {
+      "name": "a_reference_over_512_characters_is_refused",
+      "now": 1795003200,
+      "public_url": "https://gw.example.com/",
+      "tenant_id": "default",
+      "agent_id": "agent-01JFAKEAGENT",
+      "acting_group_id": "rg-loans",
+      "idp_server_id": "idp-spire",
+      "parent_subject": "spiffe://example.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parent_exp": 1795006800,
+      "policy_max_token_lifetime_s": 3600,
+      "kid": "kid-fake-thumbprint",
+      "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": {"brutor_code": "credential_ref_too_long"}
+    }
+  ]
+}

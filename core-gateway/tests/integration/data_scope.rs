@@ -48,14 +48,14 @@ async fn configure(pool: &PgPool, mode: &str, rules: Value) {
     .bind(mode)
     .bind(json!([{"key": "customer", "source": "declared"}]))
     .bind(rules)
-    .bind(json!(["crm_list_customers"]))
+    .bind(json!(["ms-scope/crm_list_customers"]))
     .execute(pool)
     .await
     .expect("seed data scope");
 }
 
 fn customer_rule() -> Value {
-    json!([{"tool": "crm_get_customer", "argument": "customer_id", "key": "customer"}])
+    json!([{"tool": "ms-scope/crm_get_customer", "argument": "customer_id", "key": "customer"}])
 }
 
 fn get_customer(id: &str) -> Value {
@@ -164,17 +164,26 @@ async fn enforce_lets_the_runs_own_record_through_and_stops_another(pool: PgPool
         vec!["in_scope", "out_of_scope"]
     );
 
-    let refs: Vec<(Option<String>,)> =
-        sqlx::query_as("SELECT record_ref FROM ai_system_record_access WHERE tenant_id = $1")
-            .bind(T)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let refs: Vec<(Option<String>, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT record_ref, record_ref_kid, record_refs FROM ai_system_record_access \
+          WHERE tenant_id = $1",
+    )
+    .bind(T)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert!(
-        refs.iter().all(|(r,)| r
-            .as_deref()
-            .is_some_and(|r| r.len() == 64 && !r.contains("C000"))),
-        "references, never the value: {refs:?}"
+        refs.iter().all(|(r, kid, by_kid)| {
+            let (Some(r), Some(kid), Some(by_kid)) = (r, kid, by_kid) else {
+                return false;
+            };
+            r.len() == 64
+                && !r.contains("C000")
+                && brutor_gateway_core::services::record_id::is_sealing_kid(kid)
+                && by_kid[kid.as_str()] == r.as_str()
+                && !by_kid.to_string().contains("C000")
+        }),
+        "keyed references citing their key version, never the value: {refs:?}"
     );
 
     let (sev,): (String,) = sqlx::query_as(
@@ -349,7 +358,7 @@ async fn a_system_server_tool_is_judged_against_the_runs_data_scope(pool: PgPool
     configure(
         &pool,
         "enforce",
-        json!([{"tool": ask::TOOL_LOAD, "argument": "skill_name", "key": "customer"}]),
+        json!([{"tool": data_scope::mcp_name("ms-scope-skills", ask::TOOL_LOAD), "argument": "skill_name", "key": "customer"}]),
     )
     .await;
     let run = run_id();
@@ -386,7 +395,10 @@ async fn a_system_server_tool_is_judged_against_the_runs_data_scope(pool: PgPool
 
     // A tool the system lists as unscoped is refused inside a scoped run.
     sqlx::query("UPDATE ai_system_data_scopes SET unscoped_tools = $1 WHERE tenant_id = $2")
-        .bind(json!([ask::TOOL_LIST]))
+        .bind(json!([data_scope::mcp_name(
+            "ms-scope-skills",
+            ask::TOOL_LIST
+        )]))
         .bind(T)
         .execute(&pool)
         .await

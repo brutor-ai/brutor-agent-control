@@ -62,6 +62,7 @@ function state(over: Partial<BreakGlassState> = {}): BreakGlassState {
         active: false,
         current: null,
         history: [],
+        history_total: 0,
         max_hours: 8,
         default_minutes: 60,
         ...over,
@@ -187,10 +188,19 @@ describe('BreakGlassPanel — history and failure', () => {
                 history: [
                     window_({ id: 'gbg-old', is_active: false, reason: 'earlier outage' }),
                 ],
+                history_total: 1,
             }),
         );
         render(<BreakGlassPanel />);
         expect(await screen.findByTestId('bg-history')).toHaveTextContent('earlier outage');
+        expect(screen.getByTestId('bg-history')).toHaveTextContent('Past break-glass windows (1)');
+    });
+
+    it('says the history is the latest of more, never ten as if they were all', async () => {
+        const history = Array.from({ length: 10 }, (_, i) => window_({ id: `gbg-${i}`, is_active: false }));
+        mockFetch.mockResolvedValue(state({ history, history_total: 13 }));
+        render(<BreakGlassPanel />);
+        expect(await screen.findByTestId('bg-history')).toHaveTextContent('Past break-glass windows (the latest 10 of 13)');
     });
 
     it('a failed read does not render as "enforcement is on": it says the state could not be loaded', async () => {

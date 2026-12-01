@@ -6,13 +6,14 @@ End User Model
 Represents end users who access MCP servers through the gateway
 """
 
-import json
 from datetime import datetime, timezone
 from typing import Dict, Any, List
 
-from sqlalchemy import Column, Text, Integer, String, Boolean, DateTime, Index, UniqueConstraint, ForeignKey, JSON, LargeBinary
+from sqlalchemy import (
+    BigInteger, Column, Text, Integer, String, Boolean, DateTime, Index, ForeignKey, JSON, LargeBinary, UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 
 from app.database import Base
 
@@ -20,6 +21,9 @@ from app.database import Base
 # `end_users.source` of a user a traffic import created: somebody found in a
 # vendor's usage report, who holds no password and cannot sign in.
 SOURCE_IMPORT = "import"
+# `end_users.source` of a user who made their own account through the
+# Portal's self-registration (`tenants.portal_self_registration`).
+SOURCE_PORTAL_SIGNUP = "portal_signup"
 
 
 class EndUser(Base):
@@ -139,44 +143,31 @@ class EndUser(Base):
     totp_secret = Column(Text, nullable=True, comment="Encrypted TOTP secret key")
     totp_enabled = Column(Boolean, default=False, nullable=False, comment="Whether 2FA is active")
     totp_verified_at = Column(DateTime(timezone=True), nullable=True, comment="When 2FA was first verified")
-    backup_codes = Column(JSON, nullable=True, comment="Hashed one-time backup codes")
+    totp_last_step = Column(BigInteger, nullable=True, comment="The RFC 6238 time step of the last TOTP code accepted: a code of that step or an earlier one is refused (a code is good once)")
     sessions_valid_after = Column(
         DateTime(timezone=True),
         nullable=True,
         comment="Portal tokens issued before this are refused (set on password change)",
     )
 
-    # ==========================================================================
-    # External identity. Nothing writes these columns in this release
-    # (SAML single sign-on and SCIM provisioning are not in it): every end
-    # user is created by an administrator or by a traffic import. They
-    # stay in the schema until the migrations are squashed.
-    # ==========================================================================
-    idp_server_id = Column(
-        String(255),
-        ForeignKey("idp_servers.id", ondelete="SET NULL"),
-        nullable=True,
-        comment="IdP that provisioned this user (null = password auth)",
-    )
-    idp_subject = Column(
-        String(500),
-        nullable=True,
-        comment="External NameID (SAML) or sub claim (OIDC)",
-    )
+    # The person's federation links (the identity provider subjects they
+    # are) are rows of `end_user_idp_links`: `federation_links` below.
     idp_last_login = Column(
         DateTime(timezone=True),
         nullable=True,
         comment="Most recent SSO completion (distinct from last_login)",
     )
 
-    # Provenance (Traffic Data Import). 'manual' (default) |
-    # 'import' (discovered from a vendor usage-import, not a login).
+    # Provenance. 'manual' (default, made by an administrator) | 'import'
+    # (discovered from a vendor usage-import, not a login) | 'portal_signup'
+    # (made by the person themselves, through the Portal's self-registration,
+    # after proving their address).
     source = Column(
         String(16),
         server_default="manual",
         default="manual",
         nullable=False,
-        comment="manual | saml | scim | import",
+        comment="manual | saml | scim | import | portal_signup",
     )
     source_external_id = Column(
         String(255),
@@ -205,6 +196,17 @@ class EndUser(Base):
         lazy="selectin",
     )
 
+    # The identity provider subjects this person is (`end_user_idp_link.py`).
+    # The database deletes them with the person.
+    federation_links = relationship(
+        "EndUserIdpLink",
+        primaryjoin="and_(EndUser.id == foreign(EndUserIdpLink.end_user_id), "
+                    "EndUser.tenant_id == foreign(EndUserIdpLink.tenant_id))",
+        order_by="EndUserIdpLink.linked_at",
+        lazy="selectin",
+        viewonly=True,
+    )
+
     # One-to-many with APIKey
     api_keys = relationship(
         "APIKey",
@@ -215,9 +217,24 @@ class EndUser(Base):
 
     # Indexes for common queries
     __table_args__ = (
-        # Usernames and emails must be unique within tenant, not globally
-        UniqueConstraint('tenant_id', 'username', name='uix_end_users_tenant_username'),
-        UniqueConstraint('tenant_id', 'email', name='uix_end_users_tenant_email'),
+        # Usernames and emails are unique within a tenant, not globally, and
+        # without regard to case: `Alice` and `alice` are one name, and
+        # `Bob@Example.com` one mailbox. Unique indexes on the lower-cased
+        # values, so the insert itself refuses a duplicate: two sign-ups
+        # racing for one name cannot both win a check-then-insert.
+        Index(
+            'uq_end_users_tenant_username_ci', 'tenant_id', text('lower(username)'),
+            unique=True,
+        ),
+        Index(
+            'uq_end_users_tenant_email_ci', 'tenant_id', text('lower(email)'),
+            unique=True, postgresql_where=text('email IS NOT NULL'),
+            sqlite_where=text('email IS NOT NULL'),
+        ),
+
+        # The key a tenant-scoped row (a federation link) names a person by,
+        # so the database refuses a reference across tenants.
+        UniqueConstraint('tenant_id', 'id', name='uq_end_users_tenant_id'),
 
         # Primary queries - "Get all active users for tenant"
         Index('ix_end_users_tenant_active', 'tenant_id', 'is_active'),
@@ -361,18 +378,11 @@ class EndUser(Base):
             "primary_group_id": self.primary_group_id,
             "source": self.source,
             "source_external_id": self.source_external_id,
+            "federation_links": [link.to_dict() for link in self.federation_links],
         }
 
-        if include_metadata and self.user_metadata:
-            if isinstance(self.user_metadata, dict):
-                data["metadata"] = self.user_metadata
-            else:
-                try:
-                    data["metadata"] = json.loads(self.user_metadata)
-                except (json.JSONDecodeError, TypeError):
-                    data["metadata"] = {}
-        elif include_metadata:
-            data["metadata"] = {}
+        if include_metadata:
+            data["metadata"] = self.get_metadata()
 
         if include_groups:
             data["groups"] = self.get_groups()
@@ -382,27 +392,22 @@ class EndUser(Base):
 
     def get_metadata(self) -> Dict[str, Any]:
         """
-        Get parsed user metadata
-
-        Returns:
-            Parsed metadata dictionary or empty dict if none
+        The user's metadata: the JSON object stored in `user_metadata` (a
+        copy), or an empty dict when there is none.
         """
-        if not self.user_metadata:
-            return {}
-
-        try:
-            return json.loads(self.user_metadata)
-        except json.JSONDecodeError:
-            return {}
+        value = self.user_metadata
+        return dict(value) if isinstance(value, dict) else {}
 
     def set_metadata(self, metadata: Dict[str, Any]) -> None:
         """
-        Set user metadata from dictionary
+        Store `metadata` as the user's metadata.
 
-        Args:
-            metadata: Dictionary to store as JSON
+        The column is JSON: it is given the object, which the engine encodes.
+        Text from `json.dumps` would be stored as a JSON string holding the
+        document, and every reader (the gateway's Portal profile, the Portal)
+        would get a string, not the object.
         """
-        self.user_metadata = json.dumps(metadata)
+        self.user_metadata = dict(metadata)
 
     def update_metadata(self, updates: Dict[str, Any]) -> None:
         """
@@ -424,8 +429,12 @@ class EndUser(Base):
         self.is_active = True
 
     def deactivate(self) -> None:
-        """Deactivate user account"""
+        """Deactivate the account and end every session and credential issued
+        to it so far: the gateways refuse a Portal session or a facade MCP
+        token issued before `sessions_valid_after`, and a reactivation does
+        not bring them back (the person signs in again)."""
         self.is_active = False
+        self.sessions_valid_after = datetime.now(timezone.utc)
 
     def verify_email(self) -> None:
         """Mark email as verified"""
@@ -451,5 +460,5 @@ class EndUser(Base):
             is_verified=data.get('is_verified', False),
             is_active=data.get('is_active', True),
             avatar_url=data.get('avatar_url'),
-            user_metadata=json.dumps(data['metadata']) if 'metadata' in data else None
+            user_metadata=dict(data['metadata']) if 'metadata' in data else None
         )

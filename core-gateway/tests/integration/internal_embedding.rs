@@ -26,7 +26,7 @@ use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use brutor_gateway_core::constants::headers::X_BRUTOR_INTERNAL_EMBEDDING;
-use brutor_gateway_core::services::a2a_delegation::{CallChain, derive_tenant_key};
+use brutor_gateway_core::services::a2a_delegation::CallChain;
 use brutor_gateway_core::services::internal_call::{InternalEmbedding, embedding_assertion};
 
 use crate::common;
@@ -95,12 +95,13 @@ async fn seed(pool: &PgPool) -> (MockServer, String) {
 
 struct Gateway {
     app: Router,
-    tenant_key: Vec<u8>,
+    tenant_key: brutor_gateway_core::services::encryption::keyring::DerivedKey,
 }
 
 fn gateway(pool: &PgPool) -> Gateway {
     let state = common::build_test_state(pool.clone());
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), T);
+    let tenant_key = brutor_gateway_core::services::run_identity::chain_signing_key(&state, T)
+        .expect("a call-chain key");
     Gateway {
         app: common::build_llm_app(state),
         tenant_key,
@@ -191,7 +192,11 @@ async fn the_platforms_call_is_served_without_a_grant_and_is_the_callers(
     let step = Ulid::new();
     let chain = CallChain::root(run).fork_child(step).expect("child");
     let mut headers = asserted(purpose);
-    for (name, value) in chain.to_header_pairs(&gw.tenant_key) {
+    // Issued for the caller whose credential the self-call carries, as
+    // `llm_helpers::self_call_headers` issues it.
+    for (name, value) in
+        common::chain_headers_for(&chain, &gw.tenant_key, &format!("agent:{AGENT}"))
+    {
         headers.push((name, value));
     }
     let (status, body) = send(&gw.app, embed(EMBED, &key, &headers)).await;
@@ -522,4 +527,59 @@ async fn the_platforms_call_is_held_to_the_groups_limits(pool: PgPool) {
     let (second, body) = send(&gw.app, embed(EMBED, &key, &headers)).await;
     assert_eq!(second, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(provider_calls(&mock).await, 1);
+}
+
+/// A chain an upstream received (an LLM provider's or an MCP server's copy,
+/// issued for nobody), one issued for another principal, and one past its
+/// expiry, replayed through the embeddings route exactly as the platform's
+/// self-call presents its own: the embedding is served as the caller's own
+/// call, never as a step of the run the chain names (`sig_failed`, a new
+/// root).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_replayed_chain_never_joins_the_embedding_to_its_run(pool: PgPool) {
+    use brutor_gateway_core::services::a2a_delegation::{DELEGATION_FRESHNESS_LEEWAY_SECS, Issue};
+    let (_mock, key) = seed(&pool).await;
+    let gw = gateway(&pool);
+    let me = format!("agent:{AGENT}");
+    let now = brutor_gateway_core::services::run_identity::now_secs();
+    let expired = Issue {
+        presenter: Some(me.as_str()),
+        expires_at: now - DELEGATION_FRESHNESS_LEEWAY_SECS as i64 - 1,
+    };
+    for (i, (name, issue)) in [
+        ("an upstream's copy", Issue::at(None, now)),
+        (
+            "another principal's",
+            Issue::at(Some("agent:upstream"), now),
+        ),
+        ("expired", expired),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Ulid::new();
+        let chain = CallChain::root(run).fork_child(Ulid::new()).expect("child");
+        let mut headers = asserted(InternalEmbedding::SemanticCacheLookup);
+        headers.extend(chain.to_header_pairs(&gw.tenant_key, &issue));
+        let (status, body) = send(&gw.app, embed(EMBED, &key, &headers)).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        // This call's row: the (i + 1)th of the tenant.
+        for _ in 0..120 {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM proxy_logs WHERE tenant_id = $1 AND http_status_code = 200",
+            )
+            .bind(T)
+            .fetch_one(&pool)
+            .await
+            .expect("proxy_logs");
+            if n > i as i64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let log = row(&pool, 200).await;
+        assert_eq!(log["trace_continuity"], "sig_failed", "{name}: {log}");
+        assert_ne!(log["root_task_id"], json!(run.to_string()), "{name}");
+        assert_eq!(log["delegation_depth"], 0, "{name}");
+    }
 }

@@ -123,20 +123,22 @@ fn the_guard_leaves_other_names_alone() {
 // ---------------------------------------------------------------------------
 
 /// The gates that can refuse a skill execution. Each is called from
-/// `judge_execution` and from nowhere else in the orchestrator: the
+/// `gate_execution` and from nowhere else in the orchestrator: the
 /// execution and its preview both go through that one function, so a front
-/// gate cannot hold a call the execution would refuse.
-const REFUSING_GATES: [&str; 9] = [
+/// gate cannot hold a call the execution would refuse. The run's controls,
+/// the grants and autonomy, the argument policy, the data scope and the hold
+/// are the action gate's (`action_gate::decide`).
+const REFUSING_GATES: [&str; 6] = [
     "resolve_skill(",
     "resolve_group(",
     "check_skill_group_access(",
     "check_permissions(",
     "execution_mode_gate(",
-    "run_controls::check(",
-    "data_scope::gate_recording(",
-    "check_input_policy(",
-    "autonomy::enforce_for_group(",
+    "action_gate::decide(",
 ];
+
+/// The one function both judge through.
+const JUDGE: &str = "gate_execution";
 
 /// The body of `async fn name(` in `src`: from its opening brace to the
 /// next line that is a lone closing brace.
@@ -152,23 +154,28 @@ fn async_fn_body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
 /// previews one.
 fn preview_problems(src: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    let Some(judge) = async_fn_body(src, "judge_execution") else {
-        return vec!["`judge_execution` is gone".to_string()];
+    let Some(judge) = async_fn_body(src, JUDGE) else {
+        return vec![format!("`{JUDGE}` is gone")];
     };
     for gate in REFUSING_GATES {
         if !judge.contains(gate) {
-            problems.push(format!("`judge_execution` does not call `{gate}`"));
+            problems.push(format!("`{JUDGE}` does not call `{gate}`"));
         }
+    }
+    // The execution mode's hold is stated to the gate, which raises it with
+    // the grant's and the argument band's as one hold.
+    if !judge.contains("mode_hold(") || !judge.contains("Access::Hold {") {
+        problems.push(format!(
+            "`{JUDGE}` does not state the execution mode's hold to the action gate"
+        ));
     }
     for caller in ["execute_skill", "skill_hold"] {
         let Some(body) = async_fn_body(src, caller) else {
             problems.push(format!("`{caller}` is gone"));
             continue;
         };
-        if !body.contains("judge_execution(") {
-            problems.push(format!(
-                "`{caller}` does not judge through `judge_execution`"
-            ));
+        if !body.contains(&format!("{JUDGE}(")) {
+            problems.push(format!("`{caller}` does not judge through `{JUDGE}`"));
         }
         for gate in REFUSING_GATES {
             if body.contains(gate) {
@@ -178,9 +185,9 @@ fn preview_problems(src: &str) -> Vec<String> {
                 ));
             }
         }
-        if !body.contains("person_gate(") {
+        if body.contains("require_or_enqueue(") {
             problems.push(format!(
-                "`{caller}` does not decide the hold through `person_gate`"
+                "`{caller}` raises a hold itself; the action gate raises the one hold"
             ));
         }
     }
@@ -206,12 +213,11 @@ fn the_preview_and_the_execution_judge_through_one_function() {
 #[test]
 fn the_preview_guard_catches_a_preview_that_reads_fewer_gates() {
     let judge = format!(
-        "async fn judge_execution(x: X) -> Y {{\n    {}\n}}\n",
+        "async fn gate_execution(x: X) -> Y {{\n    {}\n    mode_hold(x);\n    Access::Hold {{ x }};\n}}\n",
         REFUSING_GATES.join("x);\n    ") + "x);"
     );
-    let through = |name: &str| {
-        format!("async fn {name}(x: X) -> Y {{\n    judge_execution(x);\n    person_gate(x);\n}}\n")
-    };
+    let through =
+        |name: &str| format!("async fn {name}(x: X) -> Y {{\n    gate_execution(x);\n}}\n");
     let good = format!(
         "{judge}{}{}",
         through("execute_skill"),
@@ -219,17 +225,17 @@ fn the_preview_guard_catches_a_preview_that_reads_fewer_gates() {
     );
     assert_eq!(preview_problems(&good), Vec::<String>::new());
 
-    // The shape that shipped: the preview read some gates itself and left
-    // out the run's controls, the data scope and the autonomy.
+    // The shape that shipped: the preview read some gates itself and raised
+    // its own hold.
     let own_reading = "async fn skill_hold(x: X) -> Y {\n    resolve_skill(x);\n    \
                        resolve_group(x);\n    check_skill_group_access(x);\n    \
                        check_permissions(x);\n    execution_mode_gate(x);\n    \
-                       check_input_policy(x);\n    person_gate(x);\n}\n";
+                       require_or_enqueue(x);\n}\n";
     let shipped = format!("{judge}{}{own_reading}", through("execute_skill"));
     let problems = preview_problems(&shipped);
     assert_eq!(problems.len(), 7, "{problems:?}");
 
     // A gate dropped from the one function.
-    let fewer = good.replace("    data_scope::gate_recording(x);\n", "");
+    let fewer = good.replace("    action_gate::decide(x);\n", "");
     assert_eq!(preview_problems(&fewer).len(), 1);
 }

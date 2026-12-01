@@ -18,7 +18,146 @@ from app.constants.identity import (
     CREDENTIAL_POLICY_OUTCOMES,
     sql_in,
 )
+from app.constants.outcomes import BASIS_CONFORMANCES
+from app.services.outcome_basis_read import clear_basis_state
+from app.constants.pricing import PRICE_KINDS
+from app.database.models.credential_sighting import NETWORK_CLASSES
 from app.database import Base
+from app.database.models.exact_numeric import ExactNumeric
+
+
+def _exact(value) -> Optional[str]:
+    """An exact decimal as its shortest text (`0.37`, `1.0823`, `0`), never a float."""
+    if value is None:
+        return None
+    from decimal import Decimal
+
+    text_ = format(Decimal(value).normalize(), "f")
+    return text_
+
+def _one_of(path: str, values) -> str:
+    """A jsonpath predicate: the item at `path` equals one of `values`."""
+    return "(" + " || ".join(f'{path} == "{v}"' for v in values) + ")"
+
+
+#: The members a sealed basis may carry, and the members of one sealed record.
+OUTCOME_BASIS_MEMBERS = (
+    "carrier", "received_at", "basis_signature", "raw_hmac", "problem", "records", "as_of", "ruleset", "expires",
+    "expires_effective", "missing",
+)
+OUTCOME_BASIS_RECORD_MEMBERS = ("kind", "id_hmac", "version")
+#: The members of the sealed signature verdict, and its verdicts.
+OUTCOME_BASIS_SIGNATURE_MEMBERS = ("verdict", "kid")
+OUTCOME_BASIS_SIGNATURE_VERDICTS = ("verified", "invalid", "absent")
+
+#: No clear record id or raw text can be sealed, whatever the writer does: a
+#: sealed basis carries record ids and the raw text only as keyed hashes (an
+#: `id_hmac` is a string of the form `rid1:<kid>:<64 hex>`, the key id that of
+#: the keyring version that made it), and neither the basis nor a record
+#: carries a member the sealed form does not define, so a clear value cannot
+#: ride in under another name. The delegate's signature is sealed only as its
+#: verdict: `verdict` and, for a key the card registered, its `kid`.
+OUTCOME_BASIS_SEALED_FORM_CHECK = (
+    "outcome_basis IS NULL OR ("
+    "NOT (outcome_basis ? 'raw') "
+    "AND NOT jsonb_path_exists(outcome_basis, '$.records[*].id') "
+    "AND NOT jsonb_path_exists(outcome_basis, '$.records[*] ? (!(exists(@.id_hmac)) "
+    "|| @.id_hmac.type() != \"string\" "
+    "|| !(@.id_hmac like_regex \"^rid1:[a-z][a-z0-9-]{2,47}:[0-9a-f]{64}$\"))') "
+    "AND (NOT (outcome_basis ? 'raw_hmac') "
+    "OR outcome_basis->>'raw_hmac' ~ '^rraw1:[a-z][a-z0-9-]{2,47}:[0-9a-f]{64}$') "
+    "AND (NOT (outcome_basis ? 'basis_signature') "
+    "OR (jsonb_typeof(outcome_basis->'basis_signature') = 'object' "
+    "AND NOT jsonb_path_exists(outcome_basis, '$.basis_signature ? ("
+    "exists(@.keyvalue() ? (!" + _one_of("@.key", OUTCOME_BASIS_SIGNATURE_MEMBERS) + ")) "
+    "|| !exists(@.verdict) || @.verdict.type() != \"string\" "
+    "|| !" + _one_of("@.verdict", OUTCOME_BASIS_SIGNATURE_VERDICTS) + " "
+    "|| (exists(@.kid) && (@.kid.type() != \"string\" "
+    "|| !(@.kid like_regex \"^[A-Za-z0-9._-]{1,64}$\") || @.verdict == \"absent\")) "
+    "|| (@.verdict == \"verified\" && !exists(@.kid)))'))) "
+    "AND NOT jsonb_path_exists(outcome_basis, '$.keyvalue() ? (!" + _one_of("@.key", OUTCOME_BASIS_MEMBERS) + ")') "
+    "AND NOT jsonb_path_exists(outcome_basis, '$.records[*] ? (@.type() != \"object\" "
+    "|| exists(@.keyvalue() ? (!" + _one_of("@.key", OUTCOME_BASIS_RECORD_MEMBERS) + ")))'))"
+)
+
+#: The members of one sealed run-policy decision, and its vocabularies (the
+#: run-policy kinds, modes and verdicts).
+RUN_POLICY_DECISION_MEMBERS = (
+    "seq", "policy_id", "policy_version", "ai_system_id", "kind", "mode", "verdict", "reason",
+    "relied_on_seqs", "correlation_ref", "decided_at",
+)
+RUN_POLICY_KINDS = (
+    "requires", "forbids_after", "at_most", "sum_at_most", "exclusive", "once_per", "consumes", "confines",
+)
+RUN_POLICY_MODES = ("audit", "enforce")
+RUN_POLICY_VERDICTS = ("pass", "deny", "approval_required", "warn")
+#: The published bound of a run's events, and of the events one decision relies on.
+RUN_EVENT_SEQ_MAX = 100000
+RUN_POLICY_RELIED_ON_MAX = 64
+
+
+def _integer(path: str, low: int, high: int) -> str:
+    return (
+        f"!exists({path}) || {path}.type() != \"number\" || {path} < {low} || {path} > {high} "
+        f"|| {path} != {path}.floor()"
+    )
+
+
+def _string(path: str, regex: str, required: bool = True, flag: str = "") -> str:
+    flags = f' flag "{flag}"' if flag else ""
+    wrong = f'{path}.type() != "string" || !({path} like_regex "{regex}"{flags})'
+    return f"!exists({path}) || {wrong}" if required else f"(exists({path}) && ({wrong}))"
+
+
+def _member_of(path: str, values) -> str:
+    return f'!exists({path}) || {path}.type() != "string" || !' + _one_of(path, values)
+
+
+_BAD_DECISION = " || ".join([
+    '@.type() != "object"',
+    "exists(@.keyvalue() ? (!" + _one_of("@.key", RUN_POLICY_DECISION_MEMBERS) + "))",
+    _integer("@.seq", 1, RUN_EVENT_SEQ_MAX),
+    _string("@.policy_id", "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"),
+    _integer("@.policy_version", 1, 2147483647),
+    _string("@.ai_system_id", "^.{1,255}$", flag="s"),
+    _member_of("@.kind", RUN_POLICY_KINDS),
+    _member_of("@.mode", RUN_POLICY_MODES),
+    _member_of("@.verdict", RUN_POLICY_VERDICTS),
+    # A reason may accompany any verdict (an audited pass without a readable
+    # history says so).
+    _string("@.reason", "^[a-z_]{1,32}$", required=False),
+    f'!exists(@.relied_on_seqs) || @.relied_on_seqs.type() != "array" '
+    f"|| @.relied_on_seqs.size() > {RUN_POLICY_RELIED_ON_MAX} "
+    f'|| exists(@.relied_on_seqs[*] ? (@.type() != "number" || @ < 1 || @ > {RUN_EVENT_SEQ_MAX} '
+    f"|| @ != @.floor()))",
+    # At most 512 characters (a regular expression bounds a repetition at 255).
+    _string("@.correlation_ref", "^(.{1,128}){1,4}$", required=False, flag="s"),
+    _string("@.decided_at", "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{6}Z$"),
+])
+
+#: The sealed run-policy decisions of a step: a non-empty array of decisions,
+#: each with exactly the defined members and well-formed values. Whatever a
+#: writer does, nothing else can be sealed under this column.
+RUN_POLICY_DECISIONS_CHECK = (
+    "run_policy_decisions IS NULL OR ("
+    "jsonb_typeof(run_policy_decisions) = 'array' "
+    "AND jsonb_array_length(run_policy_decisions) >= 1 "
+    "AND NOT jsonb_path_exists(run_policy_decisions, '$[*] ? (" + _BAD_DECISION + ")'))"
+)
+BASIS_CONFORMANCE_CHECK = (
+    "outcome_basis_conformance IS NULL OR outcome_basis_conformance IN "
+    "(" + ",".join(f"'{v}'" for v in BASIS_CONFORMANCES) + ")"
+)
+
+
+def _exact(value) -> Optional[str]:
+    """An exact decimal as its shortest text (`0.37`, `1.0823`, `0`), never a float."""
+    if value is None:
+        return None
+    from decimal import Decimal
+
+    text_ = format(Decimal(value).normalize(), "f")
+    return text_
 
 
 class ProxyLog(Base):
@@ -198,6 +337,39 @@ class ProxyLog(Base):
     # (verbatim, truncated to 128), on the same row as the run-end marker so
     # the sweeper's backstop finalize keeps the outcome. NULL on every other
     # step.
+    # The basis a delegate reported with its outcome (outbound A2A rows). The
+    # sealed form carries record ids and the raw text as keyed hashes; the
+    # clear values sit beside it, outside the chain, where erasure reaches
+    # them.
+    outcome_basis = Column(
+        JSONB,
+        nullable=True,
+        comment=(
+            "The basis a delegate reported with its outcome on an outbound A2A row, normalised with "
+            "record ids and raw text as keyed hashes; sealed"
+        ),
+    )
+    outcome_basis_clear = Column(
+        JSONB,
+        nullable=True,
+        comment="The clear record ids and raw text of outcome_basis; outside the audit chain, erasable",
+    )
+    outcome_basis_conformance = Column(
+        String(16),
+        nullable=True,
+        comment="The basis judged against the delegate's active catalogue at call time; sealed",
+    )
+    # The run-policy decisions taken on this step: one per applicable policy
+    # per judged event, in (seq, policy_id) order; sealed in the audit chain.
+    run_policy_decisions = Column(
+        JSONB,
+        nullable=True,
+        comment=(
+            "The run-policy decisions taken on this step, one per applicable policy per judged event, "
+            "in (seq, policy_id) order; NULL when no run policy applied; sealed"
+        ),
+    )
+
     outcome_id = Column(
         String(128),
         nullable=True,
@@ -345,6 +517,26 @@ class ProxyLog(Base):
         String(45),
         nullable=True,
         comment="Client IP address (IPv6 compatible)"
+    )
+
+    # The client address's network, for the identity findings. Only the
+    # prefix is kept here; the address stays in `client_ip`. Erasure clears
+    # the network and its label and keeps the class (a class is not an
+    # identifier).
+    source_network = Column(
+        String(64),
+        nullable=True,
+        comment="The client address's /24 (IPv4) or /48 (IPv6); NULL when the row has no client address",
+    )
+    network_class = Column(
+        String(16),
+        nullable=True,
+        comment="loopback, private, cgnat, link_local, cloud or other; NULL exactly when source_network is",
+    )
+    network_label = Column(
+        String(64),
+        nullable=True,
+        comment="aws:<region>, gcp:<scope>, azure:<region> (cloud) or as<asn>[:<CC>] (other); NULL otherwise",
     )
 
     user_agent = Column(
@@ -605,6 +797,79 @@ class ProxyLog(Base):
         Float,
         nullable=True,
         comment="Estimated cost in USD"
+    )
+
+    # ==========================================================================
+    # Declared prices (metering, outside the audit chain)
+    #
+    # A dispatched priceable call (an MCP tool call, resource read or prompt
+    # get, a skill invocation, an A2A request that creates a task) is either
+    # priced (`tool_cost_usd`, 0 for a declared free call), unpriced
+    # (`tool_unpriced`), or priced and not charged because its price entry
+    # charges on success and the answer was an error (`tool_charge_waived`),
+    # and `priced_kind` says which kind it was. Every other row (refused, not
+    # dispatched, not priceable) carries all four NULL.
+    # ==========================================================================
+
+    tool_cost_usd = Column(
+        Numeric(18, 8),
+        nullable=True,
+        comment=(
+            "Declared price of a dispatched priced call of any kind (tool, resource, prompt, "
+            "skill, A2A task); NULL = not priced"
+        ),
+    )
+    tool_unpriced = Column(
+        Boolean,
+        nullable=True,
+        comment="TRUE on a dispatched priceable call with no declared price; NULL otherwise",
+    )
+    tool_charge_waived = Column(
+        Boolean,
+        nullable=True,
+        comment=(
+            "TRUE on a dispatched priced call not charged because its price entry charges on "
+            "success and the answer was an error; NULL otherwise"
+        ),
+    )
+    priced_kind = Column(
+        String(16),
+        nullable=True,
+        comment=(
+            "Price kind of a dispatched priceable call: tool, resource, prompt, skill, "
+            "a2a_task; NULL = not priceable or not dispatched"
+        ),
+    )
+
+    # The list price behind the charge: the price table may be declared in any
+    # ISO 4217 currency, and the gateway charges its US-dollar value (above).
+    # A priced or waived row also carries the currency the table was declared
+    # in, the declared amount of the entry or default that priced it, and the
+    # rate (US dollars per unit) the control plane converted it at; a table
+    # declared in US dollars says USD and 1. NULL on every other row.
+    tool_list_currency = Column(
+        String(3),
+        nullable=True,
+        comment=(
+            "ISO 4217 currency the price table of a priced or waived call was declared in; "
+            "NULL otherwise"
+        ),
+    )
+    tool_list_price = Column(
+        ExactNumeric(24, 8),
+        nullable=True,
+        comment=(
+            "Declared price of a priced or waived call in tool_list_currency (the entry or "
+            "default that priced it); NULL otherwise"
+        ),
+    )
+    tool_fx_rate = Column(
+        ExactNumeric(30, 18),
+        nullable=True,
+        comment=(
+            "US dollars per unit of tool_list_currency the declared price was converted at "
+            "(1 for USD); NULL otherwise"
+        ),
     )
 
     # ==========================================================================
@@ -1003,6 +1268,16 @@ class ProxyLog(Base):
             "pass, or count a real inspection as none at all."
         ),
     )
+    pii_placeholder_kids = Column(
+        JSONB,
+        nullable=True,
+        comment=(
+            "The keyring versions the PII placeholders in the stored bodies "
+            "name ([REDACTED-<CAT>:<kid>:<mac>]), as a JSON array of key ids. "
+            "A version is not retired while a row cites it: the placeholders "
+            "stay matchable only under the key that made them."
+        ),
+    )
     guardrails_skipped = Column(
         JSONB,
         nullable=True,
@@ -1205,7 +1480,7 @@ class ProxyLog(Base):
         ),
         # The canonical formats the verifier knows how to dispatch.
         CheckConstraint(
-            "chain_version IN ('v5')",
+            "chain_version IN ('v6')",
             name="ck_proxy_logs_chain_version",
         ),
         # Closed vocabularies of the credential facts.
@@ -1221,8 +1496,91 @@ class ProxyLog(Base):
             sql_in("credential_policy_outcome", CREDENTIAL_POLICY_OUTCOMES),
             name="ck_proxy_logs_credential_outcome",
         ),
+        CheckConstraint(BASIS_CONFORMANCE_CHECK, name="ck_proxy_logs_outcome_basis_conformance"),
+        CheckConstraint(
+            "outcome_basis IS NULL OR jsonb_typeof(outcome_basis) = 'object'",
+            name="ck_proxy_logs_outcome_basis_object",
+        ).ddl_if(dialect="postgresql"),
+        # A basis is reported with an outcome, never without one.
+        CheckConstraint(
+            "(outcome_basis IS NULL AND outcome_basis_conformance IS NULL) OR outcome_id IS NOT NULL",
+            name="ck_proxy_logs_outcome_basis_needs_outcome",
+        ),
+        CheckConstraint(
+            OUTCOME_BASIS_SEALED_FORM_CHECK, name="ck_proxy_logs_outcome_basis_sealed_form"
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "outcome_basis_clear IS NULL OR (jsonb_typeof(outcome_basis_clear) = 'object' "
+            "AND outcome_basis IS NOT NULL)",
+            name="ck_proxy_logs_outcome_basis_clear_object",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            RUN_POLICY_DECISIONS_CHECK, name="ck_proxy_logs_run_policy_decisions_sealed_form"
+        ).ddl_if(dialect="postgresql"),
+        # Erasure by record finds the rows that sealed one record id.
+        Index(
+            'ix_proxy_logs_outcome_basis_records',
+            'outcome_basis',
+            postgresql_using='gin',
+            postgresql_ops={'outcome_basis': 'jsonb_path_ops'},
+            postgresql_where=text('outcome_basis IS NOT NULL'),
+        ),
+        CheckConstraint(
+            sql_in("network_class", NETWORK_CLASSES),
+            name="ck_proxy_logs_network_class",
+        ),
+        CheckConstraint(
+            "(source_network IS NULL) = (network_class IS NULL) OR erased_at IS NOT NULL",
+            name="ck_proxy_logs_network_pair",
+        ),
+        # A declared price is never negative; a row is priced, unpriced,
+        # waived or none of them, never two; the kind is set exactly when
+        # one of them is.
+        CheckConstraint(
+            "tool_cost_usd IS NULL OR tool_cost_usd >= 0",
+            name="ck_proxy_logs_tool_cost_nonneg",
+        ),
+        CheckConstraint(
+            "(tool_unpriced IS NULL OR tool_unpriced) "
+            "AND NOT (tool_cost_usd IS NOT NULL AND tool_unpriced IS NOT NULL)",
+            name="ck_proxy_logs_tool_price_state",
+        ),
+        CheckConstraint(
+            sql_in("priced_kind", PRICE_KINDS),
+            name="ck_proxy_logs_priced_kind",
+        ),
+        CheckConstraint(
+            "tool_charge_waived IS NULL "
+            "OR (tool_charge_waived AND tool_cost_usd IS NULL AND tool_unpriced IS NULL)",
+            name="ck_proxy_logs_tool_charge_waived",
+        ),
+        CheckConstraint(
+            "(priced_kind IS NULL) = "
+            "(tool_cost_usd IS NULL AND tool_unpriced IS NULL AND tool_charge_waived IS NULL)",
+            name="ck_proxy_logs_priced_kind_state",
+        ),
+        # The list price is set exactly on a priced or waived row, all three
+        # together; a US-dollar list price is at rate 1.
+        CheckConstraint(
+            "(tool_list_currency IS NULL) = (tool_list_price IS NULL) "
+            "AND (tool_list_currency IS NULL) = (tool_fx_rate IS NULL) "
+            "AND (tool_list_currency IS NULL) = (tool_cost_usd IS NULL AND tool_charge_waived IS NULL)",
+            name="ck_proxy_logs_tool_list_state",
+        ),
+        CheckConstraint(
+            "tool_list_currency IS NULL OR (length(tool_list_currency) = 3 "
+            "AND upper(tool_list_currency) = tool_list_currency AND tool_list_price >= 0 "
+            "AND tool_fx_rate > 0 AND (tool_list_currency <> 'USD' OR tool_fx_rate = 1))",
+            name="ck_proxy_logs_tool_list_values",
+        ),
         # The lifecycle gate's look-back and the identity summary read
         # credential facts per group and window through this index.
+        # The identity detector's below-policy scan.
+        Index(
+            'ix_proxy_logs_below_policy',
+            'tenant_id', 'timestamp',
+            postgresql_where=text("credential_policy_outcome = 'below_policy'"),
+        ),
         Index(
             'ix_proxy_logs_credential',
             'tenant_id',
@@ -1304,8 +1662,16 @@ class ProxyLog(Base):
         # Common Cross-Proxy Queries
         # ==========================
 
-        # Time-series queries (most common)
-        Index('ix_upl_tenant_timestamp', 'tenant_id', 'timestamp'),
+        # Time-series queries (most common). The cost views and the daily
+        # cost roll-up read the cost columns from the index alone.
+        Index(
+            'ix_proxy_logs_cost_day',
+            'tenant_id', 'timestamp',
+            postgresql_include=[
+                'proxy_type', 'priced_kind', 'tool_cost_usd', 'tool_charge_waived',
+                'llm_estimated_cost_usd', 'tool_list_currency', 'tool_list_price', 'tool_fx_rate',
+            ],
+        ),
         # The scheduled export reads in the order rows were written.
         Index('ix_upl_tenant_created_at', 'tenant_id', 'created_at', 'id'),
         Index('ix_upl_tenant_proxy_timestamp', 'tenant_id', 'proxy_type', 'timestamp'),
@@ -1449,6 +1815,13 @@ class ProxyLog(Base):
             postgresql_where=text('guardrails_skipped IS NOT NULL'),
         ),
         Index(
+            'ix_proxy_logs_pii_placeholder_kids',
+            'pii_placeholder_kids',
+            postgresql_using='gin',
+            postgresql_ops={'pii_placeholder_kids': 'jsonb_path_ops'},
+            postgresql_where=text('pii_placeholder_kids IS NOT NULL'),
+        ),
+        Index(
             'ix_proxy_logs_guardrails_degraded',
             'tenant_id',
             'timestamp',
@@ -1518,8 +1891,29 @@ class ProxyLog(Base):
             "trace_continuity": self.trace_continuity,
             "run_end_state": self.run_end_state,
             "outcome_id": self.outcome_id,
+            "outcome_basis": self.outcome_basis,
+            "outcome_basis_conformance": self.outcome_basis_conformance,
+            # The clear record ids and raw text a delegate sent: content,
+            # shown under the bodies permission like the stored bodies.
+            "outcome_basis_clear": self.outcome_basis_clear if include_sensitive else None,
+            "outcome_basis_clear_state": clear_basis_state(
+                self.outcome_basis, self.outcome_basis_clear,
+                row_erased=self.erased_at is not None, may_read_bodies=include_sensitive,
+            ),
+            "run_policy_decisions": self.run_policy_decisions,
             "source": self.source or "gateway",
             "record_id": self.record_id,
+
+            # Declared price of the call (any priced kind); metering, not
+            # covered by the audit chain.
+            "tool_cost_usd": float(self.tool_cost_usd) if self.tool_cost_usd is not None else None,
+            "tool_unpriced": self.tool_unpriced,
+            "tool_charge_waived": self.tool_charge_waived,
+            "priced_kind": self.priced_kind,
+            # The declared list price behind it (currency, amount, rate).
+            "tool_list_currency": self.tool_list_currency,
+            "tool_list_price": _exact(self.tool_list_price),
+            "tool_fx_rate": _exact(self.tool_fx_rate),
 
             # Agent Identity (subject/actor) + per-agent authz decision
             "actor_agent_id": self.actor_agent_id,
@@ -1581,6 +1975,9 @@ class ProxyLog(Base):
             "session_id": self.end_user_session_id,
             "resource_group_id": self.resource_group_id,
             "client_ip": self.client_ip,
+            "source_network": self.source_network,
+            "network_class": self.network_class,
+            "network_label": self.network_label,
             "user_agent": self.user_agent,
             "client_label": self.client_label,
             "agent_impl_name": self.agent_impl_name,
@@ -1919,3 +2316,18 @@ class ProxyLog(Base):
             skill_id=skill_id,
             skill_execution_id=skill_execution_id,
         )
+
+
+# Every process that loads the models (the application, the operator
+# commands) keeps a key version that a sealed basis cites from being retired.
+def _register_record_id_citations() -> None:
+    from app.services.record_id import RecordKeyUnavailable, register_citations
+
+    try:
+        register_citations()
+    except RecordKeyUnavailable:
+        # A keyring without the record-id purpose seals nothing to cite.
+        pass
+
+
+_register_record_id_citations()

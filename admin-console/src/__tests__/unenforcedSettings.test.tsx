@@ -63,10 +63,13 @@ describe('MCP limits', () => {
 });
 
 describe('media limits', () => {
-    it('offers the daily images, and no monthly limit', () => {
+    it('offers the day\'s and the month\'s images, and their warning percentages', () => {
         render(<MediaLimitsForm mode="image_generation" value={{}} onChange={vi.fn()} />);
-        expect(screen.queryByText(/monthly/i)).toBeNull();
         expect(screen.getByText('Daily images')).toBeInTheDocument();
+        expect(screen.getByText('Monthly images')).toBeInTheDocument();
+        expect(screen.getByText('Monthly budget (USD)')).toBeInTheDocument();
+        expect(screen.getByText('Daily warning (%)')).toBeInTheDocument();
+        expect(screen.getByText('Monthly warning (%)')).toBeInTheDocument();
     });
 
     it('offers no limits of embeddings, which the group\'s LLM limits bound', () => {
@@ -75,21 +78,23 @@ describe('media limits', () => {
         expect(screen.getByTestId('media-limits-embedding-unavailable')).toBeInTheDocument();
     });
 
-    it('shows a stored monthly limit read-only and leaves it out at the next change', () => {
+    it('keeps a stored monthly limit editable and in the next change', () => {
         const onChange = vi.fn();
         render(
             <MediaLimitsForm mode="image_generation" value={{ image_generation: { daily_images: 10, monthly_images: 100 } }} onChange={onChange} />,
         );
-        expect(screen.getByTestId('unavailable-image_generation.monthly_images')).toHaveTextContent('100');
+        expect(screen.queryByTestId('unavailable-image_generation.monthly_images')).toBeNull();
         fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '12' } });
-        expect(JSON.stringify(lastChange(onChange))).not.toContain('monthly_images');
+        expect(JSON.stringify(lastChange(onChange))).toContain('"monthly_images":100');
     });
 });
 
 describe('A2A limits', () => {
-    it('offers no warning percentages', () => {
-        render(<A2ALimitsForm value={{}} onChange={vi.fn()} />);
-        expect(screen.queryByText(/warning/i)).toBeNull();
+    it('offers the invocation caps\' warning percentages', () => {
+        const onChange = vi.fn();
+        render(<A2ALimitsForm value={{}} onChange={onChange} />);
+        expect(screen.getByText('Daily warning (%)')).toBeInTheDocument();
+        expect(screen.getByText('Monthly warning (%)')).toBeInTheDocument();
     });
 });
 

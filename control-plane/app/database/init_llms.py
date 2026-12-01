@@ -1096,6 +1096,7 @@ def seed_llm_catalog(db, logger=None) -> int:
 
     Returns the number of rows inserted (existing rows are updates).
     """
+    from app.database.provider_data.batch_prices import batch_prices
     from app.database.models.llm_catalog import (
         CATALOG_SOURCE_BUILTIN,
         LlmCatalog,
@@ -1135,7 +1136,15 @@ def seed_llm_catalog(db, logger=None) -> int:
         # dict that create_llm_models used to put directly on the llm_model
         # instance. Carried on the catalog so import_to_model can copy them
         # onto a freshly imported audio/image/video/reasoning model.
+        if mode == "chat":
+            batch_in, batch_out = batch_prices(provider_key, model_name, cost_in, cost_out)
+        else:
+            batch_in, batch_out = None, None
         import_defaults = {
+            "batch_cost_per_input_token": llm_data.get("batch_cost_per_input_token", batch_in),
+            "batch_cost_per_output_token": llm_data.get(
+                "batch_cost_per_output_token", batch_out
+            ),
             "cost_per_image": llm_data.get("cost_per_image"),
             "supported_image_sizes": llm_data.get("supported_image_sizes"),
             "supported_image_qualities": llm_data.get("supported_image_qualities"),

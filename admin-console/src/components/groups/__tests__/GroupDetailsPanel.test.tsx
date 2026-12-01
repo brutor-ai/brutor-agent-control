@@ -32,7 +32,13 @@ vi.mock('../../../context/TenantThemeContext', async () => (await shared()).tena
 vi.mock('../subtabs/GroupGeneralTab', async () => (await shared()).generalTabModule());
 vi.mock('../subtabs/GroupUsageTab', async () => (await shared()).paneModule('usage'));
 vi.mock('../subtabs/GroupMembersTab', async () => (await shared()).paneModule('members'));
-vi.mock('../subtabs/GroupAPIKeysTab', async () => (await shared()).paneModule('api-keys'));
+vi.mock('../subtabs/GroupAPIKeysTab', () => ({
+    default: ({ onOpenIdentity }: { onOpenIdentity?: () => void }) => (
+        <div data-testid="pane-api-keys">
+            <button onClick={onOpenIdentity}>open identity</button>
+        </div>
+    ),
+}));
 vi.mock('../subtabs/GroupComplianceTab', async () => (await shared()).paneModule('compliance'));
 vi.mock('../subtabs/GroupGuardrailsPanel', async () => (await shared()).paneModule('guardrails'));
 vi.mock('../subtabs/GroupResourceLimitsTab', async () => (await shared()).paneModule('limits'));
@@ -159,6 +165,24 @@ describe('GroupDetailsPanel — the Governance strip', () => {
         fireEvent.click(screen.getByText('Governance'));
         fireEvent.click(screen.getByText('Identity'));
         expect(screen.getByTestId('pane-identity')).toBeInTheDocument();
+    });
+
+    it('a deep link to a Governance sub-tab beats the remembered one', () => {
+        localStorage.setItem('groupDetailsActiveTab', 'members');
+        localStorage.setItem('groupDetailsGovernanceSubTab', 'usage-limits');
+        renderPanel({ initialTab: 'governance', initialGovernanceSection: 'identity' });
+        expect(screen.getByTestId('pane-identity')).toBeInTheDocument();
+    });
+
+    it('a key warning on API Keys opens Governance → Identity', () => {
+        renderPanel({ initialTab: 'api-keys' });
+        fireEvent.click(screen.getByText('open identity'));
+        expect(screen.getByTestId('pane-identity')).toBeInTheDocument();
+    });
+
+    it('a Governance sub-tab deep link that names no sub-tab is ignored', () => {
+        renderPanel({ initialTab: 'governance', initialGovernanceSection: 'atlantis' });
+        expect(screen.getByTestId('pane-compliance')).toBeInTheDocument();
     });
 
     it('opens Governance on the remembered sub-tab', () => {

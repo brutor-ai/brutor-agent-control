@@ -4,7 +4,7 @@
 //! The one approval-window resolver, against a real schema.
 //!
 //! Precedence: the policy's own window > the Resource Group chain (min-wins,
-//! always inherited) > the tenant default > the platform's 300 s. The
+//! always inherited) > the tenant default > the platform's 24 h. The
 //! table-driven surface tests live beside the run-attribution ones
 //! (`approval_hold_attribution.rs`: MCP, A2A outbound, A2A v1, skills ×
 //! grant / demoted); this file pins the resolver itself, the capability
@@ -226,6 +226,146 @@ async fn a_tools_own_window_overrides_the_groups(pool: PgPool) {
     assert_eq!(source.as_deref(), Some("policy"));
 }
 
+// ── the MCP server's window: a ceiling, min-wins with the policy's ──────
+
+async fn hold_source(pool: &PgPool) -> Option<String> {
+    let (source,): (Option<String>,) = sqlx::query_as(
+        "SELECT request_metadata->>'approval_window_source' FROM tool_approval_requests \
+         WHERE tenant_id = $1",
+    )
+    .bind(T)
+    .fetch_one(pool)
+    .await
+    .expect("hold row");
+    source
+}
+
+/// A held tool whose filter row states `row_window`, a group default of a
+/// day, and the server's `tenant_governance`: the hold's window.
+async fn held_under_server(
+    pool: &PgPool,
+    user: i32,
+    row_window: Option<i32>,
+    server: Option<Value>,
+) -> Value {
+    let mock = upstream_never_called().await;
+    let key = mcp_topology(pool, &mock.uri(), user).await;
+    common::set_mcp_capability_filter_with_timeout(
+        pool,
+        T,
+        "aw-team",
+        "sc-aw",
+        "tool",
+        "applications_add_note",
+        "approval_required",
+        row_window,
+    )
+    .await;
+    common::set_rg_approval_window(pool, "aw-org", Some(86_400)).await;
+    common::set_mcp_server_tenant_governance(pool, "ms-aw", server).await;
+    let (status, body) = call_tool(pool, &key).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body["timeout_seconds"].clone()
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_servers_window_shortens_the_tools_own(pool: PgPool) {
+    let window = held_under_server(
+        &pool,
+        9741,
+        Some(3600),
+        Some(json!({"approval_timeout_seconds": 600})),
+    )
+    .await;
+    assert_eq!(window, json!(600));
+    assert_eq!(hold_source(&pool).await.as_deref(), Some("policy"));
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_servers_window_never_lengthens_the_tools_own(pool: PgPool) {
+    let window = held_under_server(
+        &pool,
+        9742,
+        Some(120),
+        Some(json!({"approval_timeout_seconds": 600})),
+    )
+    .await;
+    assert_eq!(window, json!(120));
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_servers_window_holds_a_tool_whose_row_states_none(pool: PgPool) {
+    // The row holds without a window: the server's statement is the
+    // policy's, ahead of the group's day.
+    let window = held_under_server(
+        &pool,
+        9743,
+        None,
+        Some(json!({"approval_timeout_seconds": 600})),
+    )
+    .await;
+    assert_eq!(window, json!(600));
+    assert_eq!(hold_source(&pool).await.as_deref(), Some("policy"));
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_unset_server_window_changes_nothing(pool: PgPool) {
+    let window = held_under_server(&pool, 9744, None, None).await;
+    assert_eq!(window, json!(86_400));
+    assert_eq!(hold_source(&pool).await.as_deref(), Some("resource_group"));
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_null_server_window_changes_nothing(pool: PgPool) {
+    let window = held_under_server(
+        &pool,
+        9745,
+        None,
+        Some(json!({"default_tool_access": "enabled", "approval_timeout_seconds": null})),
+    )
+    .await;
+    assert_eq!(window, json!(86_400));
+    assert_eq!(hold_source(&pool).await.as_deref(), Some("resource_group"));
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_servers_window_caps_the_group_wide_default(pool: PgPool) {
+    // No filter row: the group-wide MCP default holds the tool for an hour;
+    // the server caps it at ten minutes.
+    let mock = upstream_never_called().await;
+    let key = mcp_topology(&pool, &mock.uri(), 9746).await;
+    common::set_rg_mcp_governance(
+        &pool,
+        "aw-org",
+        json!({"default_tool_access": "approval_required", "approval_timeout_seconds": 3600}),
+    )
+    .await;
+    common::set_mcp_server_tenant_governance(
+        &pool,
+        "ms-aw",
+        Some(json!({"approval_timeout_seconds": 600})),
+    )
+    .await;
+    let (status, body) = call_tool(&pool, &key).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["timeout_seconds"], json!(600), "{body}");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn the_servers_own_hold_and_a_groups_take_the_smaller_window(pool: PgPool) {
+    // The server's `default_tool_access: approval_required` is no stricter
+    // than the group's hold, so its access does not replace the group's —
+    // its window still caps the hold.
+    let window = held_under_server(
+        &pool,
+        9747,
+        Some(3600),
+        Some(json!({"default_tool_access": "approval_required", "approval_timeout_seconds": 600})),
+    )
+    .await;
+    assert_eq!(window, json!(600));
+}
+
 // ── a skill held by its execution mode ───────────────────────────────────
 
 async fn hold_skill(pool: &PgPool, governance: Value, user: i32) -> i64 {
@@ -276,7 +416,7 @@ async fn hold_skill_with(
         .as_str()
         .unwrap_or_else(|| panic!("the call is held: {body}"))
         .to_string();
-    let (expires, timeout): (chrono::DateTime<chrono::Utc>, i32) = sqlx::query_as(
+    let (expires, timeout): (brutor_time::UtcDateTime, i32) = sqlx::query_as(
         "SELECT expires_at, timeout_seconds FROM tool_approval_requests \
          WHERE id = $1 AND capability_type = 'skill_exec'",
     )
@@ -291,7 +431,7 @@ async fn hold_skill_with(
             .await
             .expect("executions");
     assert_eq!(executions, 0, "a held call is not an execution");
-    let left = (expires - crate::common::db_now()).num_seconds();
+    let left = (expires - crate::common::db_now()).as_secs();
     assert!(
         (i64::from(timeout) - 10..=i64::from(timeout)).contains(&left),
         "the deadline is the window: {left}s of {timeout}s"

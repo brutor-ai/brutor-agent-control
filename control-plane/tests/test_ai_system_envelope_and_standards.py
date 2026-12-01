@@ -91,8 +91,7 @@ def _seed_runs(h, sid, *, n, state="completed", cost=0.01, approvals=0,
                     finalized_by="explicit",
                     total_cost_usd=cost,
                     approval_request_count=approvals,
-                    is_replay=False,
-                )
+                    )
             )
 
     h.seed(fn)
@@ -507,8 +506,7 @@ def _seed_one_expensive_run(h, sid, *, cost, tenant="t1"):
                 max_delegation_depth=7,
                 duration_ms=540_000,
                 active_duration_ms=540_000,
-                is_replay=False,
-            )
+                )
         )
 
     h.seed(fn)
@@ -533,8 +531,7 @@ def _seed_timed_run(h, sid, *, rid, elapsed_ms, awaiting_ms, tenant="t1"):
                 awaiting_human_ms=awaiting_ms,
                 active_duration_ms=elapsed_ms - awaiting_ms,
                 approval_request_count=1 if awaiting_ms else 0,
-                is_replay=False,
-            )
+                )
         )
 
     h.seed(fn)
@@ -674,6 +671,10 @@ class TestEnforcedTermValidation:
     def test_every_enforced_term_is_declarable(self, h, term):
         _add_system(h, f"sys-v-{term}")
         bound = 0.5 if term.endswith("_usd") else 10
+        if env.ENVELOPE_TERMS[term]["unit"] == env.UNIT_FLAG:
+            bound = True
+        if env.ENVELOPE_TERMS[term]["unit"] == env.UNIT_MAP:
+            bound = {"mcp": 3} if env.MAP_KEY_KINDS[term] == "surface" else {"mcp:crm/export": 3}
         envelope = {term: bound}
         if term == env.TERM_NEW_RUNS_WINDOW_SECONDS:
             # The window of a maximum: declared with it.
@@ -782,6 +783,7 @@ class TestEnforcedOnlyTerms:
             {"max_actions_per_run": 5},
             {"max_new_runs_per_window": 3, "new_runs_window_seconds": 600},
             {env.TERM_MAX_COST_PER_SESSION: 2.5},
+            {env.TERM_REQUIRE_TOOL_PRICES: True, env.TERM_REQUIRE_RESOURCE_PRICES: True},
         ],
     )
     def test_the_report_carries_it_as_not_graded(self, h, envelope):

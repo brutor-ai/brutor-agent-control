@@ -6,6 +6,8 @@ use std::sync::Arc;
 use crate::env_registry::{Env, EnvError, EnvVar, Problem};
 use crate::env_vars;
 
+pub mod tls;
+
 /// Values that were environment variables and are fixed in code: internal
 /// tuning nobody set to anything but these. `AppConfig` still carries them so a test can pass
 /// its own.
@@ -45,15 +47,27 @@ pub struct AppConfig {
     /// (`services::trusted_proxies`). `BRUTOR_TRUSTED_PROXIES`; empty: none.
     pub trusted_proxies: crate::services::trusted_proxies::TrustedProxies,
     pub public_url: String,
+    /// The TLS listeners (mTLS, proxy), their handshake limits and the
+    /// forwarded-certificate mode (`BRUTOR_GATEWAY_MTLS_*`,
+    /// `BRUTOR_GATEWAY_PROXY_*`, `BRUTOR_FORWARDED_CLIENT_CERT*`).
+    pub tls: tls::TlsSettings,
     pub database_url: String,
     pub db_pool_size: u32,
+    /// The installation's ceiling on every tenant's maximum price per call
+    /// (`BRUTOR_TOOL_PRICE_CEILING_USD`), US dollars.
+    pub tool_price_ceiling_usd: i64,
     pub redis_url: Option<String>,
-    pub jwt_secret: String,
-    pub jwt_algorithm: String,
+    /// The extra trust roots (`BRUTOR_EXTRA_CA_FILE`, PEM), added to the
+    /// system's for the gateway's own TLS connections (`services::extra_ca`).
+    pub extra_ca_pem: Option<Vec<u8>>,
     pub default_mcp_timeout_secs: u64,
     pub guardrail_cache_ttl_secs: u64,
     pub encryption_key: String,
     pub jwt_expires_in: i64,
+    /// The absolute lifetime of an OAuth facade grant: its refresh tokens
+    /// expire this long after the code's redemption
+    /// (`BRUTOR_OAUTH_REFRESH_TOKEN_LIFETIME_SECS`).
+    pub oauth_refresh_token_lifetime_secs: i64,
 
     // Multimodal Files API. Backend selection:
     //   - "filesystem" → files under BRUTOR_MEDIA_FILESYSTEM_DIR, one
@@ -130,13 +144,43 @@ pub struct AppConfig {
     /// before the alert fires — prevents one-shot spikes from
     /// page-storming the on-call.
     pub pool_saturation_sustained_secs: u64,
+
+    /// `BRUTOR_LIMITS_WITHOUT_REDIS`: refuse the calls whose limits must be
+    /// admitted while Redis cannot be reached, or admit them against each
+    /// replica's share (`usage_state::store`).
+    pub limits_without_redis: crate::services::cache::usage_state::store::WithoutRedis,
+    /// `BRUTOR_A2A_DEMO_HANDLERS_ENABLED`: an inbound A2A message may run a
+    /// built-in demonstration handler (`multi_turn_demo`). Off by default.
+    pub a2a_demo_handlers_enabled: bool,
+    /// `BRUTOR_AUDIT_LOSS_POLICY`: refuse calls or discard records when the
+    /// audit writer cannot keep a record (`services::audit_admission`).
+    pub audit_loss_policy: crate::services::audit_admission::LossPolicy,
+    /// `BRUTOR_AUDIT_WAL_DIR`: the audit spill's directory; `None`, no spill.
+    pub audit_wal_dir: Option<std::path::PathBuf>,
+    /// `BRUTOR_AUDIT_WAL_MAX_BYTES`: its size limit.
+    pub audit_wal_max_bytes: u64,
+    /// `BRUTOR_AUDIT_ADMISSION_WAIT_MS`: how long a governed call waits for
+    /// room in the audit writer.
+    pub audit_admission_wait: std::time::Duration,
+    /// `BRUTOR_CLOUD_IP_RANGES_DIR` and `BRUTOR_IP_INTEL_MMDB_PATH`: the
+    /// files the network classification loads (`services::source_network`).
+    /// More than two databases refuse the start.
+    pub network_classification: crate::services::source_network::Settings,
+    /// `BRUTOR_CONTROL_PLANE_INTERNAL_URL` and `BRUTOR_GATEWAY_SERVICE_API_KEY`:
+    /// where the mTLS listener forwards partner findings, and the key it
+    /// presents there. `None`: no forward.
+    pub integration_forward: Option<crate::services::integration_forward::ForwardSettings>,
+    /// `BRUTOR_SPOOL_MAX_ITEMS`: the most items each Redis spool list holds.
+    pub spool_max_items: u64,
+    /// `BRUTOR_USAGE_DEAD_LETTER_TTL_SECS`: how long a refused usage row is
+    /// retried before its terminal record.
+    pub usage_dead_letter_ttl: std::time::Duration,
 }
 
 /// Placeholder fragments that appear in example configuration files. A
 /// secret containing one of them is the value from a public repository,
 /// not a secret; refusing to start is the only honest behaviour, because
-/// every admin, portal and gateway token is signed with `JWT_SECRET` and
-/// every stored provider key is wrapped with `ENCRYPTION_KEY`.
+/// every stored provider key is wrapped under `ENCRYPTION_KEY`.
 pub const PLACEHOLDER_SECRET_MARKERS: &[&str] = &["your-", "change-this", "changeme", "example"];
 
 /// Whether `value` is missing, blank, too short, or one of the published
@@ -159,6 +203,24 @@ fn required_secret(env: &Env, var: &'static EnvVar) -> Result<String, EnvError> 
         ));
     }
     Ok(value)
+}
+
+/// `BRUTOR_EXTRA_CA_FILE`, read: a readable file that holds a certificate,
+/// or the start is refused. The refusal names the variable, never the
+/// file's content.
+fn extra_ca_pem(env: &Env) -> Result<Option<Vec<u8>>, EnvError> {
+    let Some(path) = env.path(&env_vars::BRUTOR_EXTRA_CA_FILE) else {
+        return Ok(None);
+    };
+    let pem = std::fs::read(&path)
+        .map_err(|_| env_vars::invalid(&env_vars::BRUTOR_EXTRA_CA_FILE, "a readable PEM file"))?;
+    if !crate::services::extra_ca::holds_a_certificate(&pem) {
+        return Err(env_vars::invalid(
+            &env_vars::BRUTOR_EXTRA_CA_FILE,
+            "a PEM file with at least one certificate",
+        ));
+    }
+    Ok(Some(pem))
 }
 
 /// The values of a configuration being read, and what was wrong with them:
@@ -192,29 +254,44 @@ impl AppConfig {
             .string(&env_vars::BRUTOR_GATEWAY_PUBLIC_URL)
             .unwrap_or_else(|| format!("http://{}", listen_addr.replace("0.0.0.0", "localhost")));
         let media_storage_backend = reading.take(media_storage_backend(env));
-        let jwt_algorithm = reading.take(jwt_algorithm(env));
+        let trusted_proxies = reading.take(trusted_proxies(env));
+        let tls = reading.take(tls::TlsSettings::from_env(env, &trusted_proxies));
 
         let config = Self {
             metrics_listen_addr: reading
                 .take(env.required_string(&env_vars::BRUTOR_METRICS_LISTEN_ADDR)),
-            cors_origins: crate::middleware::cors::parse_origins(
-                env.string(&env_vars::BRUTOR_CORS_ORIGINS).as_deref(),
-            ),
-            trusted_proxies: reading.take(trusted_proxies(env)),
+            cors_origins: reading.take(cors_origins(env)),
+            trusted_proxies,
             listen_addr,
             public_url,
+            tls,
             database_url: reading.take(env.required_string(&env_vars::DATABASE_URL)),
             db_pool_size: reading.take(positive(env, &env_vars::BRUTOR_GATEWAY_DB_POOL_SIZE)),
+            tool_price_ceiling_usd: reading.take(env_vars::positive_at_most(
+                env,
+                &env_vars::BRUTOR_TOOL_PRICE_CEILING_USD,
+                crate::services::tool_pricing::MAX_CEILING_USD,
+            )),
             // Redis is required: `env_vars::load` refuses a start without
             // REDIS_URL, and the builder refuses one it cannot reach.
             redis_url: env.string(&env_vars::REDIS_URL),
-            jwt_secret: reading.take(required_secret(env, &env_vars::JWT_SECRET)),
-            jwt_algorithm,
+            extra_ca_pem: reading.take(extra_ca_pem(env)),
             default_mcp_timeout_secs: reading
                 .take(positive(env, &env_vars::BRUTOR_MCP_TIMEOUT_SECS)),
             guardrail_cache_ttl_secs: fixed::GUARDRAIL_CACHE_TTL_SECS,
             encryption_key: reading.take(required_secret(env, &env_vars::ENCRYPTION_KEY)),
-            jwt_expires_in: reading.take(positive(env, &env_vars::JWT_EXPIRES_IN_SECS)),
+            // At most the token lifetime the keyring's overlaps cover: a
+            // longer one would let a key rotation end live tokens early.
+            jwt_expires_in: reading.take(env_vars::positive_at_most(
+                env,
+                &env_vars::JWT_EXPIRES_IN_SECS,
+                brutor_keyring::purpose::TOKEN_LIFETIME_MAX_SECS,
+            )),
+            oauth_refresh_token_lifetime_secs: reading.take(env_vars::positive_at_most(
+                env,
+                &env_vars::BRUTOR_OAUTH_REFRESH_TOKEN_LIFETIME_SECS,
+                crate::services::mcp_access_token::MAX_REFRESH_LIFETIME_S,
+            )),
 
             // Unset, the backend is "filesystem" when its directory is set
             // and "memory" otherwise, so an install from source starts
@@ -234,8 +311,13 @@ impl AppConfig {
                 .flag(&env_vars::BRUTOR_MEDIA_S3_FORCE_PATH_STYLE_ENABLED),
             media_s3_access_key_id: env.string(&env_vars::BRUTOR_MEDIA_S3_ACCESS_KEY_ID),
             media_s3_secret_access_key: env.string(&env_vars::BRUTOR_MEDIA_S3_SECRET_ACCESS_KEY),
-            media_signed_url_ttl_secs: reading
-                .take(env.number(&env_vars::BRUTOR_MEDIA_SIGNED_URL_TTL_SECS)),
+            // At least 1 and at most the lifetime the keyring's media-link
+            // overlap covers (1 to 59 is used as 60, where links are signed).
+            media_signed_url_ttl_secs: reading.take(env_vars::positive_at_most(
+                env,
+                &env_vars::BRUTOR_MEDIA_SIGNED_URL_TTL_SECS,
+                brutor_keyring::purpose::TOKEN_LIFETIME_MAX_SECS as u64,
+            )),
             media_gc_interval_secs: fixed::MEDIA_GC_INTERVAL_SECS,
 
             mcp_request_state_max_bytes: fixed::MCP_REQUEST_STATE_MAX_BYTES,
@@ -248,6 +330,23 @@ impl AppConfig {
             pool_sampler_interval_secs: fixed::POOL_SAMPLER_INTERVAL_SECS,
             model_metrics_flush_interval_secs: fixed::MODEL_METRICS_FLUSH_INTERVAL_SECS,
             pool_saturation_sustained_secs: fixed::POOL_SATURATION_SUSTAINED_SECS,
+
+            limits_without_redis: reading.take(limits_without_redis(env)),
+            a2a_demo_handlers_enabled: env.flag(&env_vars::BRUTOR_A2A_DEMO_HANDLERS_ENABLED),
+            audit_loss_policy: reading.take(audit_loss_policy(env)),
+            audit_wal_dir: env.path(&env_vars::BRUTOR_AUDIT_WAL_DIR),
+            audit_wal_max_bytes: reading.take(positive(env, &env_vars::BRUTOR_AUDIT_WAL_MAX_BYTES)),
+            audit_admission_wait: std::time::Duration::from_millis(
+                reading.take(positive(env, &env_vars::BRUTOR_AUDIT_ADMISSION_WAIT_MS)),
+            ),
+            network_classification: reading
+                .take(crate::services::source_network::Settings::from_env(env)),
+            integration_forward: reading
+                .take(crate::services::integration_forward::ForwardSettings::from_env(env)),
+            spool_max_items: reading.take(positive(env, &env_vars::BRUTOR_SPOOL_MAX_ITEMS)),
+            usage_dead_letter_ttl: std::time::Duration::from_secs(
+                reading.take(positive(env, &env_vars::BRUTOR_USAGE_DEAD_LETTER_TTL_SECS)),
+            ),
         };
         if reading.problems.is_empty() {
             Ok(config)
@@ -273,6 +372,20 @@ impl AppConfig {
         )
     }
 
+    /// The warning a start logs when the mTLS listener is configured and its
+    /// public URL (`BRUTOR_GATEWAY_MTLS_PUBLIC_URL`, or its localhost
+    /// default) is a loopback address: agents elsewhere address their DPoP
+    /// proofs to that URL, so it must be the one they reach. Never refused.
+    pub fn loopback_mtls_public_url_warning(&self) -> Option<&'static str> {
+        let mtls = self.tls.mtls.as_ref()?;
+        if !is_loopback_url(&mtls.public_url) {
+            return None;
+        }
+        Some(
+            "BRUTOR_GATEWAY_MTLS_PUBLIC_URL is a loopback address (or unset): DPoP proofs sent              to the mTLS listener must name it as their htu, which only a client on this host              can. Set BRUTOR_GATEWAY_MTLS_PUBLIC_URL to the https URL agents reach the mTLS              listener at.",
+        )
+    }
+
     /// Construct a minimal `AppConfig` for integration tests.
     ///
     /// Caller supplies the database URL (typically from `sqlx::test`'s
@@ -283,18 +396,23 @@ impl AppConfig {
         Self {
             listen_addr: "127.0.0.1:0".to_string(),
             metrics_listen_addr: "127.0.0.1:0".to_string(),
-            cors_origins: crate::middleware::cors::parse_origins(None),
+            cors_origins: vec![
+                "http://localhost:3001".to_string(),
+                "http://localhost:3002".to_string(),
+            ],
             trusted_proxies: Default::default(),
             public_url: "http://localhost:8100".to_string(),
+            tls: tls::TlsSettings::default(),
             database_url,
             db_pool_size: 2,
+            tool_price_ceiling_usd: 100_000,
             redis_url: None,
-            jwt_secret: "test-jwt-secret-for-integration-tests-min32chars!!".to_string(),
-            jwt_algorithm: "HS256".to_string(),
+            extra_ca_pem: None,
             default_mcp_timeout_secs: 30,
             guardrail_cache_ttl_secs: 60,
             encryption_key: "test-encryption-key-32-chars-ok!".to_string(),
             jwt_expires_in: 3600,
+            oauth_refresh_token_lifetime_secs: 30 * 24 * 3600,
             media_storage_backend: "memory".to_string(),
             media_filesystem_dir: None,
             media_filesystem_max_bytes: 10 * 1024 * 1024 * 1024,
@@ -315,6 +433,18 @@ impl AppConfig {
             pool_sampler_interval_secs: 5,
             model_metrics_flush_interval_secs: 0,
             pool_saturation_sustained_secs: 60,
+            limits_without_redis: Default::default(),
+            a2a_demo_handlers_enabled: false,
+            audit_loss_policy: crate::services::audit_admission::LossPolicy::FailClosed,
+            audit_wal_dir: None,
+            audit_wal_max_bytes: 1024 * 1024 * 1024,
+            audit_admission_wait: std::time::Duration::from_millis(1000),
+            network_classification: Default::default(),
+            integration_forward: None,
+            spool_max_items: crate::services::usage_spool::DEFAULT_MAX_ITEMS,
+            usage_dead_letter_ttl: std::time::Duration::from_secs(
+                crate::services::usage_spool::DEFAULT_DEAD_LETTER_TTL_SECS,
+            ),
         }
     }
 }
@@ -339,14 +469,26 @@ fn is_loopback_url(url: &str) -> bool {
     }
 }
 
+/// `BRUTOR_CORS_ORIGINS`: required, each entry an origin
+/// (`middleware::cors::parse_origins`). The refusal says which entry and why,
+/// never the value.
+fn cors_origins(env: &Env) -> Result<Vec<String>, EnvError> {
+    let var = &env_vars::BRUTOR_CORS_ORIGINS;
+    let raw = env.required_string(var)?;
+    crate::middleware::cors::parse_origins(&raw).map_err(|why| env_vars::invalid(var, &why))
+}
+
 /// `BRUTOR_TRUSTED_PROXIES`: addresses and CIDR ranges. An entry that is
-/// neither refuses the start (the name, never the value).
+/// neither refuses the start (the name, never the value). With
+/// `BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED`, a forwarded header from any other peer is
+/// refused.
 fn trusted_proxies(
     env: &Env,
 ) -> Result<crate::services::trusted_proxies::TrustedProxies, EnvError> {
     let var = &env_vars::BRUTOR_TRUSTED_PROXIES;
     crate::services::trusted_proxies::TrustedProxies::parse(&env.string(var).unwrap_or_default())
         .map_err(|_| env_vars::invalid(var, var.accepted))
+        .map(|list| list.with_strict(env.flag(&env_vars::BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED)))
 }
 
 /// `BRUTOR_MEDIA_STORAGE_BACKEND`: one of the three stores, in lower case.
@@ -372,14 +514,22 @@ fn media_storage_backend(env: &Env) -> Result<String, EnvError> {
     }
 }
 
-/// `JWT_ALGORITHM`: one of the three the token manager signs with.
-fn jwt_algorithm(env: &Env) -> Result<String, EnvError> {
-    let var = &env_vars::JWT_ALGORITHM;
-    let algorithm = env.required_string(var)?;
-    match algorithm.as_str() {
-        "HS256" | "HS384" | "HS512" => Ok(algorithm),
-        _ => Err(env_vars::invalid(var, var.accepted)),
-    }
+/// `BRUTOR_LIMITS_WITHOUT_REDIS`: `refuse` or `divide_by_replicas`.
+fn limits_without_redis(
+    env: &Env,
+) -> Result<crate::services::cache::usage_state::store::WithoutRedis, EnvError> {
+    let var = &env_vars::BRUTOR_LIMITS_WITHOUT_REDIS;
+    let raw = env.required_string(var)?;
+    crate::services::cache::usage_state::store::WithoutRedis::parse(&raw)
+        .ok_or_else(|| env_vars::invalid(var, var.accepted))
+}
+
+/// `BRUTOR_AUDIT_LOSS_POLICY`: `fail_closed` or `shed`, nothing else.
+fn audit_loss_policy(env: &Env) -> Result<crate::services::audit_admission::LossPolicy, EnvError> {
+    let var = &env_vars::BRUTOR_AUDIT_LOSS_POLICY;
+    let raw = env.required_string(var)?;
+    crate::services::audit_admission::LossPolicy::parse(&raw)
+        .ok_or_else(|| env_vars::invalid(var, var.accepted))
 }
 
 /// What is wrong with the settings the services read where they use them
@@ -393,12 +543,19 @@ pub fn check(env: &Env) -> Result<(), EnvError> {
         autonomy::fallback_floor_from(env).map(drop),
         a2a_delegation::max_age_from(env).map(drop),
         audit_chain::signing_key_from(env).map(drop),
+        audit_chain::signing_key_ref_from(env).map(drop),
+        audit_chain::check_required(env),
         audit_chain::trusted_keys_from(env).map(drop),
         evidence::key::signing_key_from(env).map(drop),
+        evidence::key::signing_key_ref_from(env).map(drop),
+        evidence::key::check_required(env),
+        evidence::key::tenant_custody_from(env).map(drop),
         evidence::key::retired_kids_from(env).map(drop),
         evidence::heads::cadence_from(env).map(drop),
         skill_runner_client::check(env),
+        crate::services::token_service::aws_sts::check(env),
         crate::services::outbound_policy::OutboundPolicy::try_from_env(env).map(drop),
+        crate::services::outbound_policy::egress_from(env).map(drop),
         crate::services::telemetry::log_filter_from(env).map(drop),
     ])
 }
@@ -472,19 +629,17 @@ pub fn load(
 mod tests {
     use super::*;
 
-    const JWT: &str = "test-jwt-secret-for-config-tests-min32chars!!";
-
     /// `AppConfig` from the required variables plus `vars`, read through the
     /// registry: no test touches the process environment.
     fn read(vars: &[(&str, &str)]) -> Result<AppConfig, EnvError> {
         let mut pairs = vec![
             ("DATABASE_URL", "postgres://test:test@localhost/test"),
             ("REDIS_URL", "redis://localhost:6379/0"),
-            ("JWT_SECRET", JWT),
             (
                 "ENCRYPTION_KEY",
                 "test-encryption-key-for-config-tests-32c!",
             ),
+            ("BRUTOR_CORS_ORIGINS", "http://localhost:3001"),
         ];
         for (name, value) in vars {
             pairs.retain(|(known, _)| known != name);
@@ -519,10 +674,19 @@ mod tests {
             config.redis_url,
             Some("redis://localhost:6379/0".to_string())
         );
-        assert_eq!(config.jwt_algorithm, "HS256");
         assert_eq!(config.default_mcp_timeout_secs, 30);
         assert_eq!(config.guardrail_cache_ttl_secs, 60);
         assert_eq!(config.jwt_expires_in, 3600);
+    }
+
+    #[test]
+    fn strict_trusted_proxies_are_off_unless_asked_for() {
+        assert!(!config(&[]).trusted_proxies.is_strict());
+        assert!(
+            config(&[("BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED", "true")])
+                .trusted_proxies
+                .is_strict()
+        );
     }
 
     #[test]
@@ -639,10 +803,10 @@ mod tests {
     #[test]
     fn a_placeholder_secret_still_refuses_to_start() {
         let text = refusal(&[(
-            "JWT_SECRET",
-            "your-super-secret-jwt-key-change-this-in-production",
+            "ENCRYPTION_KEY",
+            "your-super-secret-encryption-key-change-this-in-production",
         )]);
-        assert!(text.contains("JWT_SECRET is not valid"), "{text}");
+        assert!(text.contains("ENCRYPTION_KEY is not valid"), "{text}");
         assert!(!text.contains("your-super-secret"), "{text}");
     }
 
@@ -652,18 +816,18 @@ mod tests {
         let text = refusal(&[
             ("BRUTOR_GATEWAY_DB_POOL_SIZE", "0"),
             ("BRUTOR_MEDIA_STORAGE_BACKEND", "gcs"),
-            ("JWT_ALGORITHM", "RS256"),
+            ("JWT_EXPIRES_IN_SECS", "999999"),
             ("ENCRYPTION_KEY", "short"),
         ]);
         for name in [
             "BRUTOR_GATEWAY_DB_POOL_SIZE",
             "BRUTOR_MEDIA_STORAGE_BACKEND",
-            "JWT_ALGORITHM",
+            "JWT_EXPIRES_IN_SECS",
             "ENCRYPTION_KEY",
         ] {
             assert!(text.contains(&format!("{name} is not valid")), "{text}");
         }
-        assert!(!text.contains("gcs") && !text.contains("RS256"), "{text}");
+        assert!(!text.contains("gcs") && !text.contains("999999"), "{text}");
     }
 }
 

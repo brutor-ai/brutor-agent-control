@@ -33,7 +33,7 @@ const PREDICATE: &str = "model_available_sql!(";
 
 /// `(file, reads of llm_model, of which use the predicate, why the rest do
 /// not need it)`.
-const READS: [(&str, usize, usize, &str); 19] = [
+const READS: [(&str, usize, usize, &str); 20] = [
     (
         "src/services/cache/model_cache.rs",
         3,
@@ -46,8 +46,8 @@ const READS: [(&str, usize, usize, &str); 19] = [
     ("src/services/semantic_policy.rs", 3, 3, ""),
     (
         "src/routes/llm.rs",
-        5,
-        3,
+        4,
+        2,
         "the other two read the row an operator's probe names (the catalog probe and its \
          recorded result), with the provider address of that row: a probe is how an operator \
          examines a model that is not serving",
@@ -98,16 +98,25 @@ const READS: [(&str, usize, usize, &str); 19] = [
         0,
         "the drift analysis reads what a recorded call's model was",
     ),
+    ("enterprise/src/prompt_cache.rs", 1, 1, ""),
+    ("enterprise/src/semantic_cache.rs", 1, 1, ""),
     (
-        "src/services/replay/executor.rs",
+        "enterprise/src/semantic_response_cache.rs",
         1,
         0,
-        "replay asks whether a group is bound to a model by name (access); the replayed call \
-         resolves its model like any other",
+        "resolves the ids of the shared pool's model filter to the names the cache keys answers \
+         by: which models' answers are shared, not a model to call; a model that is not \
+         available is refused where the request's model is resolved, before the cache",
     ),
-    ("enterprise/src/prompt_cache.rs", 1, 1, ""),
-    ("enterprise/src/knowledge_base.rs", 1, 1, ""),
-    ("enterprise/src/semantic_cache.rs", 1, 1, ""),
+    (
+        "enterprise/src/batch/cost.rs",
+        1,
+        0,
+        "prices a batch job's requests at the model the job was submitted to (its \
+         availability asked at submit, enterprise/src/batch/db.rs); the results are priced \
+         hours later, whatever the row's state is then, so a model retired since is still \
+         costed, never free",
+    ),
     (
         "enterprise/src/batch/db.rs",
         2,
@@ -120,9 +129,10 @@ const READS: [(&str, usize, usize, &str); 19] = [
         "enterprise/src/routes/portal_models.rs",
         2,
         1,
-        "the other read is the detail of one model the portal user names; the chat that \
-         follows resolves the model like any other call",
+        "the other read is the detail of one model the portal user names, which is then \
+         asked whether the user may call it (llm_preflight::callable_models)",
     ),
+    ("enterprise/src/routes/portal_kb.rs", 1, 1, ""),
     ("src/lib.rs", 0, 0, "defines the predicate"),
 ];
 

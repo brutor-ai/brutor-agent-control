@@ -24,7 +24,6 @@
 //! - MCP quota path enforces ONLY ancestor budgets
 //!   (`frequency.max_calls_per_day`); per-call rate limits are a separate path.
 
-use chrono::Duration;
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -275,7 +274,7 @@ async fn llm_yesterday_usage_excluded_from_daily(pool: PgPool) {
     common::seed_resource_group(&pool, "g1", T).await;
     common::set_llm_global_limits(&pool, "g1", json!({"tokens": {"daily_limit": 1000}})).await;
     // 5000 tokens YESTERDAY — must not count toward today's daily window.
-    let yesterday = crate::common::db_now() - Duration::days(1);
+    let yesterday = crate::common::db_now() - brutor_time::days(1);
     common::insert_usage_log(&pool, T, "g1", None, "llm", "m1", 5000, 0.0, yesterday).await;
     let g = common::load_resource_group(&pool, "g1").await;
 
@@ -705,6 +704,7 @@ const EST: Shape = Shape {
     choices: 1,
     in_micros_per_token: 100.0,
     out_micros_per_token: 0.0,
+    flat_micros: 0,
 };
 
 #[sqlx::test(migrations = "./tests/migrations")]

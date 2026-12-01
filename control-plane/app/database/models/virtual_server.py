@@ -156,12 +156,12 @@ class VirtualServer(Base):
                 ]
                 removed_count += original_len - len(self.capabilities[cap_type])
 
-        # The name mappings the core reads, then tell the ORM: plain JSON, so an
-        # in-place edit alone is never written.
-        mapping = self.capabilities.get("source_mapping") or {}
-        for name in [n for n, source in mapping.items() if source == server_id]:
-            mapping.pop(name, None)
-            (self.capabilities.get("reverse_name_mapping") or {}).pop(name, None)
+        # The routing maps the core reads (`mappings.<kind>`), then tell the
+        # ORM: plain JSON, so an in-place edit alone is never written.
+        for routes in (self.capabilities.get("mappings") or {}).values():
+            if isinstance(routes, dict):
+                for name in [n for n, r in routes.items() if (r or {}).get("server_id") == server_id]:
+                    routes.pop(name, None)
         flag_modified(self, "capabilities")
 
         return removed_count

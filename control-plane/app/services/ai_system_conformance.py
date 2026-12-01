@@ -56,6 +56,7 @@ from app.constants.outcomes import (
     EXPECT_FORBIDS_CAPABILITIES,
     EXPECT_REQUIRES_CAPABILITIES,
 )
+from app.constants.risk_tier import is_high_risk_tier
 from app.database.models.ai_system_run import AISystemRun
 from app.database.models.ai_system_run_segment import AISystemRunSegment
 from app.database.models.proxy_log import ProxyLog
@@ -86,10 +87,10 @@ OUTCOME_FINDING_PENALTY: Dict[str, float] = {
     # fewer outcomes, so the rare end later arrives undeclared.
     "unused_outcome": 0.0,
 }
-#: The newest this-many declared runs with an `expect` are checked for
-#: evidence per evaluation — enough to evidence a pattern, bounded so a busy
-#: system's report stays one query.
-MAX_EVIDENCE_RUNS = 2000
+#: Every declared run of the window is checked for evidence, read this many
+#: at a time (newest first) so a busy system's report holds a batch in
+#: memory, never the whole window, and never stops at a ceiling.
+EVIDENCE_BATCH_RUNS = 2000
 #: Run ids quoted per evidence finding.
 EVIDENCE_EXAMPLES = 3
 
@@ -212,7 +213,6 @@ _CLIENTS_SQL = text(
       FROM ai_system_runs r
      WHERE r.tenant_id = :tenant_id
        AND r.ai_system_id = :ai_system_id
-       AND NOT r.is_replay
        AND r.started_at >= :cutoff
        AND NOT ({_MEMBER_AGENT_RUN})
      GROUP BY 1
@@ -226,7 +226,6 @@ _MEMBER_RUNS_SQL = text(
       FROM ai_system_runs r
      WHERE r.tenant_id = :tenant_id
        AND r.ai_system_id = :ai_system_id
-       AND NOT r.is_replay
        AND r.started_at >= :cutoff
        AND ({_MEMBER_AGENT_RUN})
     """
@@ -287,6 +286,7 @@ def own_rows(db: Session, tenant_id: str, ai_system_id: str, *columns):
     each caller applies its own window.
     """
     from app.services.ai_system_composition import nearest_ai_system_map
+    from app.services.governed_calls import is_call
 
     foreign_groups = [
         rg for rg, sid in nearest_ai_system_map(db, tenant_id).items()
@@ -304,6 +304,8 @@ def own_rows(db: Session, tenant_id: str, ai_system_id: str, *columns):
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
+            # A step: the opening of a run is none.
+            is_call(ProxyLog.proxy_type),
         )
     )
     if foreign_groups:
@@ -427,7 +429,6 @@ def observed_outcome_counts(
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= _cutoff(period_hours),
         )
         .group_by(
@@ -462,76 +463,83 @@ def evidence_mismatches(
     the core's rule, so a promotion never re-grades history."""
     from app.database.models.ai_system_contract import AISystemContract
 
-    runs = (
-        db.query(
-            AISystemRun.id,
-            AISystemRun.root_task_id,
-            AISystemRun.outcome_id,
-            AISystemRun.contract_id,
-            AISystemRun.action_count,
-            AISystemRun.llm_call_count,
-            AISystemRun.total_cost_usd,
-        )
-        .filter(
-            AISystemRun.tenant_id == tenant_id,
-            AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
-            AISystemRun.started_at >= _cutoff(period_hours),
-            AISystemRun.outcome_conformance == CONFORMANCE_DECLARED,
-        )
-        .order_by(AISystemRun.started_at.desc(), AISystemRun.id.desc())
-        .limit(MAX_EVIDENCE_RUNS)
-        .all()
+    base = db.query(
+        AISystemRun.id,
+        AISystemRun.root_task_id,
+        AISystemRun.outcome_id,
+        AISystemRun.contract_id,
+        AISystemRun.action_count,
+        AISystemRun.llm_call_count,
+        AISystemRun.total_cost_usd,
+        AISystemRun.started_at,
+    ).filter(
+        AISystemRun.tenant_id == tenant_id,
+        AISystemRun.ai_system_id == ai_system_id,
+        AISystemRun.started_at >= _cutoff(period_hours),
+        AISystemRun.outcome_conformance == CONFORMANCE_DECLARED,
     )
-    stamped = sorted({r.contract_id for r in runs if r.contract_id})
     catalogues: Dict[Optional[str], Any] = {None: catalogue}
-    if stamped:
-        for cid, closure in db.query(AISystemContract.id, AISystemContract.resolved_closure).filter(
-            AISystemContract.tenant_id == tenant_id, AISystemContract.id.in_(stamped)
-        ):
-            catalogues[cid] = (closure or {}).get("outcomes")
 
     def expect_of(r) -> Optional[Dict[str, Any]]:
         cat = catalogues.get(r.contract_id, catalogue) if r.contract_id else catalogue
         return catalogue_rules.merged_expect(cat, r.outcome_id)
 
-    checked = [(r, exp) for r in runs if (exp := expect_of(r))]
-    needs_caps = {
-        r.root_task_id
-        for r, exp in checked
-        if EXPECT_REQUIRES_CAPABILITIES in exp or EXPECT_FORBIDS_CAPABILITIES in exp
-    }
-    caps: Dict[str, set] = {}
-    if needs_caps:
-        for root, cap in (
-            db.query(ProxyLog.root_task_id, ProxyLog.mcp_capability_name)
-            .filter(
-                ProxyLog.tenant_id == tenant_id,
-                ProxyLog.root_task_id.in_(sorted(needs_caps)),
-                ProxyLog.mcp_capability_name.isnot(None),
-            )
-            .distinct()
-            .all()
-        ):
-            caps.setdefault(root, set()).add(cap)
     out: Dict[str, Dict[str, Any]] = {}
-    for r, exp in checked:
-        broken = catalogue_rules.expect_violations(
-            exp,
-            action_count=int(r.action_count or 0),
-            llm_call_count=int(r.llm_call_count or 0),
-            total_cost_usd=float(r.total_cost_usd or 0),
-            capabilities=caps.get(r.root_task_id, ()),
-        )
-        if not broken:
-            continue
-        entry = out.setdefault(r.outcome_id, {"runs": 0, "run_ids": [], "violations": []})
-        entry["runs"] += 1
-        if len(entry["run_ids"]) < EVIDENCE_EXAMPLES:
-            entry["run_ids"].append(r.id)
-        for v in broken:
-            if v not in entry["violations"]:
-                entry["violations"].append(v)
+    after: Optional[tuple] = None
+    while True:
+        # Keyset pages of the window, newest first: every declared run once.
+        q = base
+        if after is not None:
+            at, rid = after
+            q = q.filter(or_(AISystemRun.started_at < at, and_(AISystemRun.started_at == at, AISystemRun.id < rid)))
+        runs = q.order_by(AISystemRun.started_at.desc(), AISystemRun.id.desc()).limit(EVIDENCE_BATCH_RUNS).all()
+        if not runs:
+            break
+        after = (runs[-1].started_at, runs[-1].id)
+        stamped = sorted({r.contract_id for r in runs if r.contract_id and r.contract_id not in catalogues})
+        if stamped:
+            for cid, closure in db.query(AISystemContract.id, AISystemContract.resolved_closure).filter(
+                AISystemContract.tenant_id == tenant_id, AISystemContract.id.in_(stamped)
+            ):
+                catalogues[cid] = (closure or {}).get("outcomes")
+        checked = [(r, exp) for r in runs if (exp := expect_of(r))]
+        needs_caps = {
+            r.root_task_id
+            for r, exp in checked
+            if EXPECT_REQUIRES_CAPABILITIES in exp or EXPECT_FORBIDS_CAPABILITIES in exp
+        }
+        caps: Dict[str, set] = {}
+        if needs_caps:
+            for root, cap in (
+                db.query(ProxyLog.root_task_id, ProxyLog.mcp_capability_name)
+                .filter(
+                    ProxyLog.tenant_id == tenant_id,
+                    ProxyLog.root_task_id.in_(sorted(needs_caps)),
+                    ProxyLog.mcp_capability_name.isnot(None),
+                )
+                .distinct()
+                .all()
+            ):
+                caps.setdefault(root, set()).add(cap)
+        for r, exp in checked:
+            broken = catalogue_rules.expect_violations(
+                exp,
+                action_count=int(r.action_count or 0),
+                llm_call_count=int(r.llm_call_count or 0),
+                total_cost_usd=float(r.total_cost_usd or 0),
+                capabilities=caps.get(r.root_task_id, ()),
+            )
+            if not broken:
+                continue
+            entry = out.setdefault(r.outcome_id, {"runs": 0, "run_ids": [], "violations": []})
+            entry["runs"] += 1
+            if len(entry["run_ids"]) < EVIDENCE_EXAMPLES:
+                entry["run_ids"].append(r.id)
+            for v in broken:
+                if v not in entry["violations"]:
+                    entry["violations"].append(v)
+        if len(runs) < EVIDENCE_BATCH_RUNS:
+            break
     return out
 
 
@@ -688,6 +696,7 @@ def evaluate(
     granted_resources: Sequence[str],
     used: Sequence[str],
     risk_tier: Optional[str] = None,
+    frameworks: Optional[Dict[str, Any]] = None,
     declared_client_systems: Optional[Sequence[str]] = None,
     observed_systems: Optional[Dict[str, int]] = None,
     via_dependencies: Optional[Dict[str, List[str]]] = None,
@@ -740,7 +749,7 @@ def evaluate(
             ConformanceFinding(
                 kind="undeclared_client_system",
                 subject=caller,
-                severity="high" if risk_tier == "high" else "medium",
+                severity="high" if is_high_risk_tier(risk_tier, frameworks) else "medium",
                 detail=(
                     f"AI System {caller!r} called this system but is not in its "
                     f"intended client systems."
@@ -762,7 +771,7 @@ def evaluate(
             # On a high-risk system an undeclared caller is the finding a
             # risk owner reads first, so it is escalated rather than
             # uniformly "medium".
-            severity = "high" if risk_tier == "high" else "medium"
+            severity = "high" if is_high_risk_tier(risk_tier, frameworks) else "medium"
             report.findings.append(
                 ConformanceFinding(
                     kind="undeclared_client",
@@ -857,6 +866,8 @@ def for_system(
     granted_resources: Optional[Sequence[str]] = None,
 ) -> ConformanceReport:
     """Gather the facts and evaluate them."""
+    from app.services.compliance.profile import system_frameworks
+
     observed = observed_clients(db, system.tenant_id, system.id, period_hours)
     # Own steps in its own runs, plus its steps in the runs it served.
     used = sorted(
@@ -897,6 +908,7 @@ def for_system(
         granted_resources=granted_resources or [],
         used=used,
         risk_tier=system.eu_ai_act_risk_tier,
+        frameworks=system_frameworks(db, system),
         declared_client_systems=system.intended_client_systems,
         observed_systems=callers,
         via_dependencies=via,
